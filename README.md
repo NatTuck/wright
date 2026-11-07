@@ -155,7 +155,7 @@ Wright has these features:
 
 Wright has these limits:
 
-- Wright has no vision tower. It does not accept images or video.
+- The vision tower is untested except on Qwen3.8-27B. Other models do not accept images or video.
 - The Qwen3.5 models run on one card. Qwen3.8-27B runs on 1, 2, 4 or 8 cards, and on 1 card only with `-f oldqwen`.
 - The full Mistral-Large-4 model needs 8 cards. On 4 cards, its weights do not fit in card memory.
 - GLM-5.3-Flash needs 4 or 8 cards.
