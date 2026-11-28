@@ -1637,14 +1637,18 @@ def index_row_chunk_graph(
         ksv = lg.view(ksf, (INDEX_DIM, rows))
         scf = lg.tensor((rows, W), BF16)
         lg.node("batch_gemm", [q8, ksv], [scf], GEMM_NT)
-        # this tile's head-reduced (rows, T) scores land in their own slice of the slab
-        sl = lg.g.tensor_in_section(f"ix_t{i}", (rows, T), F32, slab, i * rows * T * 4)
-        last = lg.g.node(
+        # the tile writes its own tensor, then ONE memcpy places it in its slice of the persistent slab: a
+        # section written by a single node (and only read later) is a different direction from the failing
+        # "sections written by the tiles themselves", which validateUserMemorySections rejects
+        ti = lg.tensor((rows, T), F32)
+        lg.g.node(
             "rg_ds_ix_qacc_tile_f32",
             [scf, w, table, qsc, kf],
-            [lg.tensor((64, 1), I32), sl],
+            [lg.tensor((64, 1), I32), ti],
             struct.pack("f", INDEX_SCALE),
         )
+        sl = lg.g.tensor_in_section(f"ix_c{i}", (rows, T), F32, slab, i * rows * T * 4)
+        last = lg.g.node("memcpy", [ti], [sl])
     # thr is a persistent OUTPUT (as index_select_graph does): as a graph-local the scheduler called ix_thr
     # unreachable ("Unreachable node n89_rg_ix_thr_f32 in graph")
     thr = lg.input("ix_thr", (64, T), I32)
