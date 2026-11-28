@@ -135,6 +135,53 @@ def test_q8rows_and_gemm_isolated(device, recipes):
     g2.destroy()
 
 
+# ---- scatter probes: is a computed-address scalar store a scatter, and are scalars per lane?
+def _run(device, recipes, guid, ins, outs, shape_n, T):
+    from resin_models_gaudi.synapse.runtime import F32, I32
+    from resin_models_gaudi.synapse.graph import Graph
+    g = Graph(device, f"t_{guid}")
+    tensors = {n: g.input(n, s, dt) for n, s, dt in ins + outs}
+    g.node(f"rg_{guid}_f32", [tensors[n] for n, _, _ in ins], [tensors[n] for n, _, _ in outs])
+    rng = np.random.default_rng(1)
+    src = rng.standard_normal((T, shape_n)).astype(np.float32)  # logical (shape_n, T): uploaded (T, shape_n)
+    perm = np.stack([rng.permutation(shape_n) for _ in range(T)], axis=1).astype(np.int32)  # logical (shape_n, T)
+    b = {}
+    for n, s, dt in ins + outs:
+        if n == "in":
+            b[n] = _malloc_upload(device, np.ascontiguousarray(src))
+        elif n == "p":  # logical (N, T): uploaded (T, N)
+            b[n] = _malloc_upload(device, np.ascontiguousarray(perm.T))
+        else:
+            b[n] = _malloc_upload(device, np.ascontiguousarray(np.full((s[1], s[0]), -7.0 if dt == F32 else -7, {F32: np.float32, I32: np.int32}[dt])))
+    r = recipes.compile(g)
+    for n in r.persistent:
+        r.bind(n, b[n])
+    r.launch()
+    device.sync()
+    got = device.d2h(b["out"], (T, shape_n), np.float32)
+    for a in b.values():
+        device.free(a)
+    g.destroy()
+    return src, perm, got  # got is (T, shape_n) rows = columns
+
+
+def test_scatter_probe_scalar_loop(device, recipes):
+    from resin_models_gaudi.synapse.runtime import F32, I32
+    from resin_models_gaudi.synapse.graph import Graph
+    T, N = 16, 64
+    src, perm, got = _run(device, recipes, "ds_scatter_probe",
+                          [("in", (N, T), F32), ("p", (N, T), I32)], [("out", (N, T), F32)], N, T)
+    # want: out[perm[i, c], c] == in[i, c]  for every i, c
+    want = np.full((T, N), -7.0, np.float32)
+    for c in range(T):
+        for i in range(N):
+            want[c, perm[i, c]] = src[c, i]
+    ok = np.array_equal(got, want)
+    print(f"\nSCATTER scalar-loop: exact permutation landed = {ok}; "
+          f"untouched slots kept -7: {int((got == -7.0).sum())} (want {int((want == -7.0).sum())})", flush=True)
+    assert ok
+
+
 @pytest.mark.parametrize("R", [128], ids=["R128"])
 def test_qacc_rows_matches_numpy(device, recipes, R):
     """ds_ix_qacc_rows end to end against numpy, through the REAL batch_gemm: the rows arm's score recipe
@@ -1399,6 +1446,7 @@ def _time_two(device, recipes, d, T, K, score, vis):
     from resin_models_gaudi.deepseek_v41 import layers as L
     from resin_models_gaudi.synapse.graph import Graph
     from resin_models_gaudi.synapse.runtime import F32, I32
+    from resin_models_gaudi.synapse.graph import Graph
 
     KB = -(-K // 8)
     out = {}
