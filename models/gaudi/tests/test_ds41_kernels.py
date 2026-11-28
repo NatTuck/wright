@@ -2622,3 +2622,56 @@ def test_ds_cat_blk_placement_probe(device, recipes):
     probe = {f"[{d},{k},{q}]": float(got[d, k, q])
              for d in (0, 1, 2, 64) for k in (0, 4) for q in (0, 1, 2)}
     raise AssertionError(f"got[d,key,q] with value=d: {probe}")
+
+def test_mx4_decs_stack_equals_the_plain_dequant(device, recipes):
+    """`rg_mx4_decs_stack_f32` writes the same D decoded rows NH times along dim 0, bit-exactly, so a GEMM can
+    sum the head axis into K instead of materialising per-head scores (the thing that bounds a full-key-range
+    score slab). Every block of D rows h*D..(h+1)*D must equal the plain `rg_mx4_dec_f32` output of the same
+    codes and scales; RED control: the plain output must not be zeros."""
+    import numpy as np
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import F8, U8
+
+    rng = np.random.default_rng(5)
+    # STACK_NH defaults to 1: at NH > 1 the index space (units, D*NH) exceeds the codes/scales tensor's dim 1
+    # (D rows), which Synapse rejects at compile (status 26), so the stacked OUTPUT must be viewed as
+    # (K, NH, D) with a rank-3 index space before the multi-copy case can run. NH=1 is the bit-exactness gate.
+    D, NH, K = 8, int(__import__('os').environ.get('STACK_NH', '1')), 2048
+    codes = rng.integers(0, 256, (K // 2, D), dtype=np.uint8)
+    scales = rng.integers(110, 140, (K // 32, D), dtype=np.uint8)
+    g = Graph(device, f"t_mx4_stack_{D}x{K}")
+    c, sc = g.input("codes", (K // 2, D), U8), g.input("scales", (K // 32, D), U8)
+    o1 = g.input("out1", (K, D), F8)
+    g.node("rg_mx4_dec_f32", [c, sc], [o1], struct.pack("<i", 0))
+    o2 = g.input("out2", (K, D * NH), F8)
+    g.node("rg_mx4_decs_stack_f32", [c, sc], [o2], struct.pack("<iii", 0, NH, D))
+    rec = recipes.compile(g)
+    alloc = []
+    try:
+
+        def put(name, a):
+            t = device.malloc(a.nbytes)
+            device.h2d(t, np.ascontiguousarray(a))
+            alloc.append(t)
+            rec.bind(name, t)
+            return t
+
+        put("codes", codes)
+        put("scales", scales)
+        t1 = device.malloc(K * D)
+        t2 = device.malloc(K * D * NH)
+        alloc += [t1, t2]
+        rec.bind("out1", t1)
+        rec.bind("out2", t2)
+        rec.launch()
+        device.sync()
+        got1 = device.d2h(t1, (K, D), np.uint8)
+        got2 = device.d2h(t2, (K, D * NH), np.uint8)
+        assert not np.array_equal(got1, np.zeros_like(got1)), "RED: the plain dequant wrote zeros"
+        for h in range(NH):
+            np.testing.assert_array_equal(got2[:, h * D:(h + 1) * D], got1, err_msg=f"stack copy {h}")
+        print(f"\nSTACK OK: {NH} copies of {D}x{K} bit-exact; RED control OK", flush=True)
+    finally:
+        for a in alloc:
+            device.free(a)
+        g.destroy()
