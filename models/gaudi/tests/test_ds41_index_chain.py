@@ -1528,7 +1528,7 @@ def _time_source(device, recipes, d, T, K, B, KB, score, vis, bits):
 
 
 @pytest.mark.parametrize("K,R", [(16384, 512), (400000, 128)], ids=["K16k_R512", "K400k_R128"])
-@pytest.mark.parametrize("mode", ["thr", "pieces"], ids=["thr", "pieces"])
+@pytest.mark.parametrize("mode", ["thr", "pieces", "prefilter"], ids=["thr", "pieces", "prefilter"])
 def test_index_select_production_width(device, recipes, mode, K, R):
     """The ONE-PASS selection at production width, per launch: T=2048 columns over 16384 keys (the 8 tiles of
     C=2048 that the chain scores per chunk, all in one slab). This is the measurement that decides whether the
@@ -1552,6 +1552,37 @@ def test_index_select_production_width(device, recipes, mode, K, R):
         print(f"\nPIECES K={K} rows={T}: bmax {p['bmax']:.1f} us ({p['bmax'] / T:.2f} us/col), "
               f"block thr {p['bthr']:.1f} us ({p['bthr'] / T:.2f} us/col), "
               f"sum {(p['bmax'] + p['bthr']) / T:.2f} us/col", flush=True)
+        return
+    if mode == "prefilter":
+        # the candidate-pruned selection as ONE recipe: bmax -> thr(NBL) -> bcnt -> list(NBL) -> ix_bgather ->
+        # ix_cfix (packed (8*NBL, T) with global positions) -> the plain selection over the packed slab.
+        # NBL=512 is the proven superset bound (every top-512 entry's block has max >= the 512th entry).
+        # Removed for prefill by 061258b on an unmeasured assertion; this measures it at the production shape.
+        for NBL in (512, 256):
+            g = L.index_select_graph(device, d, T, K, prefilter=NBL)
+            KC = 8 * NBL
+            bind = {"ix_score": _malloc_upload(device, score), "ix_vis": _malloc_upload(device, vis),
+                    "ix_visb": _malloc_upload(device, np.full(T, K // 8, np.int32)),
+                    "ix_visc": _malloc_upload(device, np.full(T, KC, np.int32)),
+                    "ix_list": _malloc_upload(device, np.zeros((T, L.INDEX_TOP), np.int32)),
+                    "ix_lslots": _malloc_upload(device, np.zeros((T, 8), np.int32))}
+            rec = recipes.compile(g)
+            for n in rec.persistent:
+                rec.bind(n, bind[n])
+            for _ in range(2):
+                rec.launch()
+            device.sync()
+            best = 1e18
+            for _ in range(7):
+                t0 = time.perf_counter_ns()
+                rec.launch()
+                device.sync()
+                best = min(best, time.perf_counter_ns() - t0)
+            print(f"\nPREFILTER K={K} rows={T} NBL={NBL}: {best / 1e3:.0f} us -> {best / 1e3 / T:.2f} us/col "
+                  f"(plain selection at K=400k: 84.75; the whole pruned path in one recipe)", flush=True)
+            for a in bind.values():
+                device.free(a)
+            g.destroy()
         return
     if mode == "cand":  # the candidate path measured worse at both production shapes and its `cand_bits` knob is
         pytest.skip("candidate path: 96.8 vs 84.5 us/col at K=400k, and 8.4 vs 3.7 at K=16k -- it loses")
