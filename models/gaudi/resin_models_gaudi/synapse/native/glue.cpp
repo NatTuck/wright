@@ -246,6 +246,14 @@ static bool geom_ix_gvis(const HabanaKernelParams* p, uint64_t is[5], uint32_t* 
     return true;
 }
 // ix_list
+// ix_q8rows: params (T, R, t0); index space [NH = q8.dim1 / T, ceil(R / 64)]
+static bool geom_ix_q8rows(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    const int32_t* prm = (const int32_t*)p->nodeParams.nodeParams;
+    if (!prm || p->nodeParams.nodeParamsSize < 12) return false;
+    const int64_t T = prm[0], R = prm[1];
+    if (T <= 0 || R <= 0) return false;
+    is[0] = sz(p, false, 0, 1) / T; is[1] = blocks64(R); *rank = 2; return true;
+}
 static bool geom_ix_list(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     const int n = p->nodeParams.nodeParams && p->nodeParams.nodeParamsSize >= 4 ? *(const int*)p->nodeParams.nodeParams : 1;
     is[0] = n > 0 ? n : 1; is[1] = sz(p, true, 0, 1); *rank = 2; return true;
@@ -589,6 +597,7 @@ static GeomFn geom_for(const char* n) {
     if (is("ix_bgather")) return geom_bgather;
     if (is("ix_cfix")) return geom_k512;
     if (is("ix_slot_q8")) return geom_slot_q;
+    if (is("ix_q8rows")) return geom_ix_q8rows;  // (NH, ceil(R/64)) from params (T, R)
     if (is("ix_q8")) return geom_columns;
     if (is("ix_rsel")) return geom_columns;
     if (is("ix_mask")) return geom_elem64;

@@ -1645,6 +1645,7 @@ def index_score_rows_graph(
     kvis: int,
     tiles: int,
     keys: int = 2048,
+    tokens: int = 0,
 ) -> Graph:
     """One ROW CHUNK of the row-chunked arm's score, over the SHARED ``ix_keys`` buffer: for each key tile,
     ``batch_gemm(q8 (ID, IH*R), ix_keys[:, tile] (ID, keys)) -> sc (keys, IH*R)`` then ``ds_ix_qacc_tile`` head-
@@ -1663,7 +1664,13 @@ def index_score_rows_graph(
     W = IH * R
     lg = LayerGraph(device, f"ix_rows_T{R}_K{kvis}_C{C}_B{tiles}", d, R)
     keys_buf = lg.input("ix_keys", (ID, kvis), F8)
-    q8, qsc = lg.input("ix_q8", (ID, W), F8), lg.input("ix_qs", (W,), F32)
+    # ix_q8 is (ID, IH*T) head-major, so the chunk's R columns are 32 strided blocks: gather them into a
+    # contiguous (ID, IH*R) graph-local slab first (one TPC node, ~2 MB at R=512), then the GEMM reads that.
+    T = tokens or (R * 1)  # the step's T (ix_q8 is (ID, IH*T)); 0 would mean a chunk == the step
+    q8_all, qsc_all = lg.input("ix_q8", (ID, IH * T), F8), lg.input("ix_qs", (IH * T,), F32)
+    t0 = lg.input("ix_t0", (1,), I32)  # the chunk's first column, a 1-element persistent bound per chunk
+    q8, qsc = lg.tensor((ID, W), F8), lg.tensor((W,), F32)
+    lg.node("rg_ix_q8rows_f32", [q8_all, qsc_all, t0], [q8, qsc], struct.pack("ii", T, R))
     w = lg.input("ix_w", (IH, R), F32)
     slab = lg.input("ix_score", (kvis, R), F32)
     sk_buf = lg.input("ix_sk", (kvis,), F32)

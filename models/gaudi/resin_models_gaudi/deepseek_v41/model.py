@@ -846,37 +846,47 @@ class DeepSeekV41Gaudi:
             return out
 
         def row_ops():
-            """The row-chunked arm (RESIN_IX_SELECT=rows): per row chunk, one score launch per key tile writing
-            that tile's slice of the (K_vis, R) slab, then ONE ix_thr and ONE ix_list over the whole slab -- no
-            running set, no assemble, no merge. The slab is reused chunk to chunk (the ops are sequential)."""
+            """The row-chunked arm (RESIN_IX_SELECT=rows): the shared key buffer filled once per layer, then per
+            row chunk one score recipe (every key tile from the buffer, into the chunk's slab slice) and one
+            one-pass selection over the slab -- no running set, no assemble, no merge. Launches per layer:
+            ceil(tiles/G) keys + ceil(T/R) x 2."""
             Rr = self.ix_row_R
-            ntiles = self.ix_chain_recipes(ratio) * IX_CHAIN_G
+            kvis = self.ix_rows(s)
+            ntiles = -(-kvis // INDEX_KEYS)
             stride = self.ix_rec_stride(s)
             vis_b = self.table + tb.off[f"ix_vis{ratio}"]
             out = []
+            # (1) the keys stage: every key tile gathered+dequantized into the shared buffer, one launch per
+            # G tiles' worth of sections -- the graph declares ``tiles`` sections, so launch it in G-tile
+            # chunks of the tile range (the recipe is built for tiles_all; bind the same buffer each time)
+            tiles_all = self.ix_tiles_padded(ratio) if ratio in self.cfg.compress_ratios else self.ix_chunks(ratio)
+            g = IX_CHAIN_G
+            for k in range(-(-tiles_all // g)):
+                names = {**head, "ix_keys": self.ix_keys, "ix_sk": self.ix_sk, "cmp_loff": self.loff[owner],
+                         "cmp_blocks": self.table + tb.off[f"cmp_blocks{ratio}"], "dep": self.io["dep"]}
+                for j in range(g):
+                    tt = k * g + j
+                    if tt >= tiles_all:
+                        break
+                    names[f"ix_s{tt}.p0"] = self.table + tb.off[f"ix{ratio}.rec"] + 4 * 8 * stride * tt
+                    names[f"ix_keys{tt}"] = self.ix_keys + 4 * INDEX_DIM * INDEX_KEYS * tt
+                    names[f"ix_sk{tt}"] = self.ix_sk + 4 * INDEX_KEYS * tt
+                out.append(self._op(self.r["ixr_keys", s, k], layer, names))
+            # (2) per row chunk: score (all tiles, from the buffer) + selection over the slab
             for c in range(-(-s.T // Rr)):
+                col = 4 * c * Rr
+                sc = {**head, "ix_keys": self.ix_keys, "ix_sk": self.ix_sk, "ix_q8": self.io["ix_q8"],
+                      "ix_qs": self.io["ix_qs"], "ix_t0": self.ix_t0s + 4 * c,
+                      "ix_score": self.ix_slab, "dep": self.io["dep"]}
                 for i in range(ntiles):
-                    names = {
-                        **head,
-                        "ix_score": self.ix_slab + 4 * INDEX_KEYS * Rr * i,
-                        "ix_vis": vis_b + 4 * c * Rr,
-                        "cmp_blocks": self.table + tb.off[f"cmp_blocks{ratio}"] + 4 * c * Rr,
-                        "cmp_loff": self.loff[owner],
-                        f"ix_s{i}.p0": self.table + tb.off[f"ix{ratio}.rec"] + 4 * 8 * stride * i,
-                        # index_score_graph names its slot table "ix_slots" when parts == 1 (the chain names
-                        # the same memory "ix_s{i}.p0"); bind both, extra names are ignored
-                        "ix_slots": self.table + tb.off[f"ix{ratio}.rec"] + 4 * 8 * stride * i,
-                        "ix_sink": self.io["ix_sink"],
-                        "ix_sink.p0": self.io["ix_sink"],
-                    }
-                    out.append(self._op(self.r["ixr_score", s], layer, names))
-                sel = {**head, "ix_score": self.ix_slab, "ix_vis": vis_b + 4 * c * Rr,
-                       "ix_thr": self.io["ix_thr"]}
-                out.append(self._op(self.r["ixr_thr", s], layer, sel))
-                sel.update(
-                    ix_list=self.io["ix_list"] + 4 * c * Rr,
-                    ix_lslots=self.io["ix_lslots"] + 4 * c * Rr,
-                )
+                    sc[f"ix_s{i}.p0"] = self.table + tb.off[f"ix{ratio}.rec"] + 4 * 8 * stride * i
+                    sc[f"ixk{i}"] = self.ix_keys + 4 * INDEX_DIM * INDEX_KEYS * i
+                    sc[f"ixt{i}"] = self.ix_slab + 4 * INDEX_KEYS * Rr * i
+                    sc[f"ix_sk{i}"] = self.ix_sk + 4 * INDEX_KEYS * i
+                out.append(self._op(self.r["ixr_score", s], layer, sc))
+                sel = {**head, "ix_score": self.ix_slab, "ix_vis": vis_b + col, "ix_thr": self.io["ix_thr"],
+                       "ix_list": self.io["ix_list"] + 4 * L.INDEX_RUN * c * Rr if False else self.io["ix_list"] + 4 * L.INDEX_RUN * (c * Rr),
+                       "ix_lslots": self.io["ix_lslots"] + 4 * 8 * (c * Rr)}
                 out.append(self._op(self.r["ixr_sel", s], layer, sel))
             return out
 
@@ -1260,6 +1270,11 @@ class DeepSeekV41Gaudi:
         # of the KV pool's budget for nothing.
         self.ix_row_R = ix_row_chunk(self.kmax)
         self.ix_slab = buf(4 * self.kmax * self.ix_row_R) if IX_SELECT == "rows" else 0
+        # the rows arm's shared key buffer: every key tile dequantized ONCE per layer into it (67 MB at 512k)
+        self.ix_keys = buf(L.INDEX_DIM * self.kmax) if IX_SELECT == "rows" else 0
+        self.ix_sk = buf(4 * self.kmax) if IX_SELECT == "rows" else 0
+        # per-row-chunk first column (a 1-element i32 per chunk), for the rows arm's q8 re-layout
+        self.ix_t0s = buf(4 * 64) if IX_SELECT == "rows" else 0
         # the candidate source's running top-INDEX_BLOCKS BLOCK list, carried across G-tile recipes exactly like
         # ix_rbuf/ix_pbuf (recipe k reads [k%2], writes [(k+1)%2]). Bounded (INDEX_BLOCKS, T), not (kb, TMAX): the
         # full block-maxima array is never published. ix_bbase[tt] = tt*BLOCK_TILE (the tile's first block index).
@@ -1415,19 +1430,21 @@ class DeepSeekV41Gaudi:
                 # fresh (carry=False), later recipes fold the incoming running set (carry=True). One slot per
                 # query block (s.blocks); the record stride is ix_rec_stride for 256-aligned section bases.
                 if IX_SELECT == "rows":
-                    # the rows arm: one score recipe per key tile (writing its slice of the slab) and ONE
-                    # one-pass selection over the slab, per row chunk. Two recipes, no new kernels.
-                    # parts=1: one slot table per tile, named "ix_slots" (parts > 1 would split it into
-                    # ix_slots.p{p}, and the tiled chain's per-tile record is a single table)
-                    graphs["ixr_score", s] = L.index_score_graph(
-                        dev, d, self.ix_row_R, s.ix_slots, INDEX_KEYS, nb, INDEX_KEYS,
-                        query_block=qb, parts=1, cpages=self.pages,
+                    # the rows arm: (1) index_keys_graph fills the shared ix_keys/ix_sk buffers ONCE per
+                    # index layer (all key tiles, gather+dequant, each tile a section slice); (2) per row
+                    # chunk, index_score_rows_graph scores every tile from the shared buffer into the chunk's
+                    # slab slice (GEMM + head-reduce, no gather/dequant) and index_select_graph runs the
+                    # one-pass selection over the slab. No running set, no assemble, no merge.
+                    tiles_all = self.ix_tiles_padded(ratio) if ratio in self.cfg.compress_ratios else self.ix_chunks(ratio)
+                    kvis = self.ix_rows(s)
+                    graphs["ixr_keys", s] = L.index_keys_graph(
+                        dev, d, tiles_all, INDEX_KEYS, nb, cpages=self.pages, kmax=self.kmax,
                     )  # fmt: skip
-                    graphs["ixr_thr", s] = L.index_thr_graph(
-                        dev, d, self.ix_row_R, self.ix_rows(s)
-                    )
+                    graphs["ixr_score", s] = L.index_score_rows_graph(
+                        dev, d, self.ix_row_R, kvis, -(-kvis // INDEX_KEYS), keys=INDEX_KEYS, tokens=s.T,
+                    )  # fmt: skip
                     graphs["ixr_sel", s] = L.index_select_graph(
-                        dev, d, self.ix_row_R, self.ix_rows(s)
+                        dev, d, self.ix_row_R, kvis
                     )
                 for kind in ("plain", "bmax", "mask"):
                     for carry in (False, True):
