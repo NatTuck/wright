@@ -1580,6 +1580,108 @@ def index_chain_graph(
     return lg.g
 
 
+def index_keys_graph(
+    device: Device,
+    dims: Dims,
+    tiles: int,
+    keys: int,
+    blocks: int,
+    cpages: int = 0,
+    kmax: int = 0,
+) -> Graph:
+    """The row-chunked arm's SHARED key buffer, filled ONCE per index layer: ``tiles`` key tiles gathered and
+    dequantized in one recipe, each tile writing its own section of the persistent ``ix_keys (INDEX_DIM, kmax)``
+    fp8 buffer at ``tile_i * keys``. Every tile's slice is a distinct persistent tensor (one producer each,
+    disjoint offsets) -- the cross-recipe pattern the chain already uses for its per-tile records.
+
+    Why: the per-tile score graph re-gathers and re-dequantizes its tile on every launch, so a row-chunked arm
+    that scores ``ceil(T/R)`` chunks per layer runs the dequant ``ceil(T/R)`` times per tile. With the keys
+    dequantized once into ``ix_keys``, every row chunk's score GEMM reads the shared buffer and the dequant
+    runs once per layer regardless of the chunk count.
+
+    ``ix_s{i}.p0`` is tile i's slot record (ds_ix_gslot builds them on the device); the gather is per KEY
+    (the record's column range is the tile's own keys), so ``cmp_blocks`` is bound per tile with the pages
+    of the columns that see those keys.
+    """
+    d = dims
+    ID = INDEX_DIM
+    lg = LayerGraph(device, f"ix_keys_T{tiles}_K{keys}_B{blocks}_A{kmax}", d, 1)
+    pages, loff = lg.input("cmp_blocks", (cpages, keys), I32), lg.input("cmp_loff", (64,), I32)
+    arena = lg.arena(blocks)
+    keys_buf = lg.input("ix_keys", (ID, kmax), F8)
+    sk_buf = lg.input("ix_sk", (kmax,), F32)
+    for i in range(tiles):
+        table = lg.input(f"ix_s{i}.p0", (8, 1), I32)
+        codes = lg.tensor((ID // 2, keys, 1), U8)
+        scales = lg.tensor((ID // 32, keys, 1), U8)
+        sk, ktab, ids = lg.tensor((keys, 1), F32), lg.tensor((keys, 1), I32), lg.tensor((keys, 1), I32)
+        codes2 = lg.tensor((ID // 2, keys), U8)
+        scales2 = lg.tensor((ID // 32, keys), U8)
+        kf = lg.tensor((keys,), F32)
+        ktab2, ids2 = lg.tensor((keys,), I32), lg.tensor((keys,), I32)
+        dec = lg.tensor((ID, keys), F8)
+        lg.node(
+            "rg_ds_ix_gather_tile_f32",
+            [arena, pages, table, lg.dep(), loff],
+            [codes, scales, sk, ktab, ids],
+            struct.pack("i", CMP_PAGE_ROWS),
+        )
+        for flat, shaped in ((codes2, codes), (scales2, scales), (kf, sk), (ktab2, ktab), (ids2, ids)):
+            lg.node("reshape", [shaped], [flat])
+        lg.node("rg_mx4_decs_f32", [codes2, scales2, ids2, ktab2], [dec], struct.pack("ii", 0, 0))
+        # the tile's dequantized keys and their per-key scales land in their slices of the shared buffers:
+        # one persistent section per tile, written once per layer, read by every row chunk's score
+        dst = lg.g.tensor_in_section(f"ix_keys{i}", (ID, keys), F8, keys_buf, i * ID * keys)
+        lg.node("memcpy", [dec], [dst])
+        dst_sk = lg.g.tensor_in_section(f"ix_sk{i}", (keys,), F32, sk_buf, i * keys * 4)
+        lg.node("memcpy", [kf], [dst_sk])
+    return lg.g
+
+
+def index_score_rows_graph(
+    device: Device,
+    dims: Dims,
+    rows: int,
+    kvis: int,
+    tiles: int,
+    keys: int = 2048,
+) -> Graph:
+    """One ROW CHUNK of the row-chunked arm's score, over the SHARED ``ix_keys`` buffer: for each key tile,
+    ``batch_gemm(q8 (ID, IH*R), ix_keys[:, tile] (ID, keys)) -> sc (keys, IH*R)`` then ``ds_ix_qacc_tile`` head-
+    reduces to ``(keys, R)`` into the tile's slice of the chunk's ``(kvis, R)`` f32 slab -- the chain's prefill
+    branch exactly, minus the per-tile gather+dequant (the keys were dequantized once per layer by
+    index_keys_graph). The slab is persistent (``ix_score``), each tile's slice a section written by one node.
+
+    The selection over the slab is a SEPARATE recipe (index_thr_graph + index_select_graph, or one
+    index_select_graph(thr=True)): Synapse's validateUserMemorySections rejects a sectioned tensor that is
+    written and then read inside one recipe, so the score writes and the selection read must be different
+    launches. No running set, no assemble, no merge: the selection is one pass per row chunk.
+    """
+    d = dims
+    ID, IH = INDEX_DIM, INDEX_HEADS
+    R, C = rows, keys
+    W = IH * R
+    lg = LayerGraph(device, f"ix_rows_T{R}_K{kvis}_C{C}_B{tiles}", d, R)
+    keys_buf = lg.input("ix_keys", (ID, kvis), F8)
+    q8, qsc = lg.input("ix_q8", (ID, W), F8), lg.input("ix_qs", (W,), F32)
+    w = lg.input("ix_w", (IH, R), F32)
+    slab = lg.input("ix_score", (kvis, R), F32)
+    sk_buf = lg.input("ix_sk", (kvis,), F32)
+    for i in range(tiles):
+        ksv = lg.view(lg.g.tensor_in_section(f"ixk{i}", (ID, C), F8, keys_buf, i * ID * C), (ID, C))
+        scf = lg.tensor((C, W), BF16)
+        lg.node("batch_gemm", [q8, ksv], [scf], GEMM_NT)
+        tile = lg.g.tensor_in_section(f"ixt{i}", (C, R), F32, slab, i * C * R * 4)
+        lg.node(
+            "rg_ds_ix_qacc_tile_f32",
+            [scf, w, lg.input(f"ix_s{i}.p0", (8, 1), I32), qsc,
+             lg.g.tensor_in_section(f"ix_sk{i}", (C,), F32, sk_buf, i * C * 4)],
+            [lg.tensor((64, 1), I32), tile],
+            struct.pack("f", INDEX_SCALE),
+        )
+    return lg.g
+
+
 def index_thr_graph(device: Device, dims: Dims, tokens: int, scores: int) -> Graph:
     """The one-pass selection's threshold step on its own, for the row-chunked arm: ``ix_thr`` over the whole
     ``(scores, T)`` slab -> ``ix_thr`` (64, T). ``index_select_graph`` reads ``ix_thr`` as an input, so the rows

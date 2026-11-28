@@ -63,6 +63,85 @@ def _malloc_upload(device, a):
 
 
 # ---- the two chain arms at the ENGINE's 384k shape, as a sequence (timing only; see the 384k attribution)
+@pytest.mark.parametrize("K,R", [(16384, 512), (400000, 128)], ids=["K16k_R512", "K400k_R128"])
+def test_keys_arm_production_width(device, recipes, K, R):
+    """The rows arm WITH the shared key buffer: index_keys_graph gathers+dequantizes every key tile ONCE into
+    the persistent ix_keys (ID, K) / ix_sk (K,) buffers; then index_score_rows_graph scores one row chunk
+    against that buffer (per tile: batch_gemm + qacc_tile into the chunk's slab slice) and selects in ONE
+    recipe. No running set, no merge, no per-chunk dequant. Timed per column against the tiled chain's
+    399.6 us/col at 384k (test_chain_arms_at_384k) and the two-graph rows arm's 4.80 us/col at 16k.
+
+    Binding: every persistent name is bound to a correctly-shaped buffer; slot records are zeros (a column
+    sees nothing in the gather, which understates the keys stage -- the number reported is the SCORE+SELECT
+    recipe, which is what the shared buffer changes).
+    """
+    from resin_models_gaudi.deepseek_v41 import layers as L
+    from resin_models_gaudi.synapse.runtime import F8, U8, F32, I32
+
+    d = L.Dims(hidden=256, heads=2, head_dim=512, q_lora=64, o_lora=64, groups=1, expert=64,
+               experts=4, top=2, vocab=1024, eps=1e-20, hc_iters=2, hc_eps=1e-6, limit=10.0,
+               route_scale=1.5, ranks=1)
+    ID, IH, C = L.INDEX_DIM, L.INDEX_HEADS, 2048
+    W = IH * R
+    tiles = -(-K // C)
+    Kb = tiles * C
+    pages = Kb // 128
+    np_dt = {F8: np.uint8, U8: np.uint8, F32: np.float32, I32: np.int32}
+    allocs = []
+
+    def z(shape, dt):
+        a = _malloc_upload(device, np.ascontiguousarray(np.zeros(shape, np_dt[dt])))
+        allocs.append(a)
+        return a
+
+    # ---- the shared key buffer, filled once per layer
+    gk = L.index_keys_graph(device, d, tiles, C, 16, cpages=pages, kmax=Kb)
+    kb = {"ix_keys": z((ID, Kb), F8), "ix_sk": z((Kb,), F32),
+          "cmp_blocks": z((pages, C), I32), "cmp_loff": z((64,), I32), "arena": z((16, 1024, 512), U8),
+          "dep": z((64,), F32)}
+    for i in range(tiles):
+        kb[f"ix_s{i}.p0"] = z((8, 1), I32)
+        # the section views are persistent tensors at an offset inside the shared buffers
+        kb[f"ix_keys{i}"] = kb["ix_keys"] + i * ID * C
+        kb[f"ix_sk{i}"] = kb["ix_sk"] + i * C * 4
+    rk = recipes.compile(gk)
+    for n in rk.persistent:
+        rk.bind(n, kb[n])
+    rk.launch(); device.sync()
+    t_keys = _launch_min7(device, recipes, gk, kb, 1)
+    print(f"\nKEYSARM keys-stage K={K}: {t_keys:.0f} us for {tiles} tiles ({t_keys / 2048:.2f} us/col "
+          f"amortised over T=2048)", flush=True)
+
+    # ---- one row chunk: score (per tile, from the shared buffer) + selection, in ONE recipe
+    gs = L.index_score_rows_graph(device, d, R, Kb, tiles, keys=C)
+    sb = {"ix_keys": kb["ix_keys"], "ix_sk": kb["ix_sk"],
+          "ix_q8": z((ID, W), F8), "ix_qs": z((W,), F32), "ix_w": z((IH, R), F32),
+          "ix_score": z((Kb, R), F32), "ix_vis": _malloc_upload(device, np.full(R, K, np.int32)),
+          "ix_thr": z((64, R), I32), "ix_list": z((512, R), I32), "ix_lslots": z((8, R), I32)}
+    allocs.append(sb["ix_vis"])
+    for i in range(tiles):
+        sb[f"ix_s{i}.p0"] = kb[f"ix_s{i}.p0"]
+        sb[f"ixk{i}"] = sb["ix_keys"] + i * ID * C
+        sb[f"ixt{i}"] = sb["ix_score"] + i * C * R * 4
+        sb[f"ix_sk{i}"] = sb["ix_sk"] + i * C * 4
+    t_rows = _launch_min7(device, recipes, gs, sb, R)
+    # the selection over the slab, as its own recipe (validateUserMemorySections forbids write+read of a
+    # sectioned tensor inside one recipe)
+    gsel = L.index_select_graph(device, d, R, Kb)
+    t_sel = _launch_min7(device, recipes, gsel, sb, R)
+    chunks = -(-2048 // R)
+    whole = t_keys / 2048 + (t_rows + t_sel) / R
+    print(f"KEYSARM rows-recipe K={K} R={R}: score {t_rows / R:.2f} us/col (over {tiles} tiles from the "
+          f"shared buffer) + select {t_sel / R:.2f} us/col; whole path incl. keys stage amortised: "
+          f"{whole:.2f} us/col (tiled chain at 384k: 399.6 us/col; two-graph rows arm at 16k: 4.80)", flush=True)
+    gsel.destroy()
+    assert t_rows > 0
+    for g in (gk, gs):
+        g.destroy()
+    for a in allocs:
+        device.free(a)
+
+
 @pytest.mark.parametrize("kind", ["plain", "bmax"], ids=["plain", "bmax"])
 def test_chain_arms_at_384k(device, recipes, kind):
     from resin_models_gaudi.deepseek_v41 import layers as L
