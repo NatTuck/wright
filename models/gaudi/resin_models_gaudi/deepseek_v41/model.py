@@ -850,7 +850,7 @@ class DeepSeekV41Gaudi:
             score recipe into its slice of the full (kvis, T) slab -- gather+dequant+GEMM+head-reduce per tile,
             the chain's launch count; (2) ONE candidate-pruned selection over the slab (prefilter=512, a
             proven superset of the top-512's blocks). No running set, no assemble, no merge, no chunks."""
-            kvis = self.ix_rows(s)
+            kvis = self.ix_chunks(ratio) * INDEX_KEYS  # the whole visible range (kmax/ratio)
             ntiles = -(-kvis // INDEX_KEYS)
             stride = self.ix_rec_stride(s)
             vis_b = self.table + tb.off[f"ix_vis{ratio}"]
@@ -1423,8 +1423,10 @@ class DeepSeekV41Gaudi:
                         dev, d, T, s.ix_slots, INDEX_KEYS, nb, INDEX_KEYS,
                         query_block=qb, parts=1, cpages=self.pages,
                     )  # fmt: skip
+                    # the WHOLE visible range: kmax/ratio keys (ix_chunks tiles), NOT ix_rows (the merge
+                    # group's bounded workspace, 1-2 tiles -- the bug that made the 4k needle fail)
                     graphs["ixr_sel", s] = L.index_select_graph(
-                        dev, d, T, self.ix_rows(s), prefilter=512
+                        dev, d, T, self.ix_chunks(ratio) * INDEX_KEYS, prefilter=512
                     )
                 for kind in ("plain", "bmax", "mask"):
                     for carry in (False, True):
