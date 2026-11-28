@@ -1120,7 +1120,6 @@ def index_select_graph(
     radix: bool = False,
     sparse: bool = False,
     cand_blocks: int = 0,
-    cand_bits: int = 32,
     prefilter: int = 0,
 ) -> Graph:
     """The top-512 compressed entries of each column: ``ix_list`` (512, T) and the sparse slots ``ix_lslots`` (8, T),
@@ -1165,7 +1164,7 @@ def index_select_graph(
         bmax, visb = lg.input("cand_bmax", (KB, T), F32), lg.input("ix_visb", (T,), I32)
         cthr = lg.input("cand_thr", (64, T), I32)
         lg.node("rg_ix_bmax_f32", [score, vis], [bmax])
-        lg.node("rg_ix_thr_f32", [bmax, visb], [cthr], struct.pack("ii", cand_top, cand_bits))
+        lg.node("rg_ix_thr_f32", [bmax, visb], [cthr], struct.pack("i", cand_top))
         if sparse:
             cnt, gsum = lg.tensor((KB // 64, T), I32), lg.tensor((KB // 4096, T), I32)
             lg.node("rg_ix_bcnt_f32", [bmax, visb, cthr], [cnt, gsum])
@@ -1184,7 +1183,7 @@ def index_select_graph(
             bm = lg.tensor((KB, T), F32)
             lg.node("rg_ix_bmax_f32", [score, vis], [bm])
         bthr = lg.tensor((64, T), I32)
-        lg.node("rg_ix_thr_f32", [bm, visb], [bthr], struct.pack("ii", NBL, 32))
+        lg.node("rg_ix_thr_f32", [bm, visb], [bthr], struct.pack("i", NBL))
         cnt, gsum = lg.tensor((KB // 64, T), I32), lg.tensor((KB // 4096, T), I32)
         lg.node("rg_ix_bcnt_f32", [bm, visb, bthr], [cnt, gsum])
         blist, bslots = lg.tensor((NBL, T), I32), lg.tensor((8, T), I32)
@@ -1213,7 +1212,7 @@ def index_select_graph(
             if not prefilter and not cand
             else lg.tensor((64, T), I32)
         )
-        lg.node("rg_ix_thr_f32", [score, vis], [thr], struct.pack("ii", INDEX_TOP, 32))
+        lg.node("rg_ix_thr_f32", [score, vis], [thr], struct.pack("i", INDEX_TOP))
     # ix_bcnt writes whole 64-block groups of a column, so the counts cover every group of 4096 rows
     groups = -(-K // 4096)
     cnt, gsum = lg.tensor((64 * groups, T), I32), lg.tensor((groups, T), I32)
@@ -1267,7 +1266,7 @@ def index_merge_graph(
     lg.node("rg_ix_gvis_f32", [seen, base], [vis, exact], struct.pack("iii", run, rows, run))
     pos = lg.input("ix_pos", (run, T), I32)
     thr = lg.input("ix_thr", (64, T), I32)
-    lg.node("rg_ix_thr_f32", [score, vis], [thr], struct.pack("ii", run, 32))
+    lg.node("rg_ix_thr_f32", [score, vis], [thr], struct.pack("i", run))
     cnt, gsum = lg.tensor((K // 64, T), I32), lg.tensor((-(-K // 4096), T), I32)
     lg.node("rg_ix_bcnt_f32", [score, vis, thr], [cnt, gsum])
     # The merge is TWO nodes: the ordering (ds_ix_lanes, one reduction and one store per entry) and the emit
@@ -1508,7 +1507,7 @@ def index_chain_graph(
         )
         if stop == "gvis":
             continue
-        prev = lg.g.node("rg_ix_thr_f32", [m, vis], [thr], struct.pack("ii", run, 32))
+        prev = lg.g.node("rg_ix_thr_f32", [m, vis], [thr], struct.pack("i", run))
         if stop == "thr":
             continue
         prev = lg.g.node("rg_ix_bcnt_f32", [m, vis, thr], [cnt, gsum])
@@ -1552,7 +1551,7 @@ def index_chain_graph(
             bcnt = lg.tensor((bK // 64, T), I32)
             bgsum = lg.tensor((-(-bK // 4096), T), I32)
             lg.node("rg_ix_gvis_f32", [visb, bbase], [bvis, bexact], struct.pack("iii", INDEX_BLOCKS, rows // 8, INDEX_BLOCKS))
-            lg.node("rg_ix_thr_f32", [bm, bvis], [bthr], struct.pack("ii", INDEX_BLOCKS, 32))
+            lg.node("rg_ix_thr_f32", [bm, bvis], [bthr], struct.pack("i", INDEX_BLOCKS))
             lg.node("rg_ix_bcnt_f32", [bm, bvis, bthr], [bcnt, bgsum])
             blo, bli = (cslots, clist) if i == tiles - 1 else (lg.tensor((8, T), I32), lg.tensor((INDEX_BLOCKS, T), I32))
             brn, bpn = (brout, bpout) if i == tiles - 1 else (lg.tensor((INDEX_BLOCKS, T), F32), lg.tensor((INDEX_BLOCKS, T), I32))
@@ -1581,15 +1580,14 @@ def index_chain_graph(
     return lg.g
 
 
-def index_thr_graph(device: Device, dims: Dims, tokens: int, scores: int, bits: int = 32) -> Graph:
+def index_thr_graph(device: Device, dims: Dims, tokens: int, scores: int) -> Graph:
     """The one-pass selection's threshold step on its own, for the row-chunked arm: ``ix_thr`` over the whole
     ``(scores, T)`` slab -> ``ix_thr`` (64, T). ``index_select_graph`` reads ``ix_thr`` as an input, so the rows
     arm runs this once per row chunk between its score tiles and its listing."""
     d, T = dims, tokens
     lg = LayerGraph(device, f"ix_thr_T{T}_K{scores}", d, T)
     score, vis = lg.input("ix_score", (scores, T), F32), lg.input("ix_vis", (T,), I32)
-    lg.node("rg_ix_thr_f32", [score, vis], [lg.input("ix_thr", (64, T), I32)],
-            struct.pack("ii", INDEX_TOP, bits))
+    lg.node("rg_ix_thr_f32", [score, vis], [lg.input("ix_thr", (64, T), I32)], struct.pack("i", INDEX_TOP))
     return lg.g
 
 
@@ -1671,7 +1669,7 @@ def index_sparse_chain_graph(
         thr = lg.tensor((64, T), I32)
         cnt, gsum = lg.tensor((K // 64, T), I32), lg.tensor((-(-K // 4096), T), I32)
         lg.node("rg_ix_gvis_f32", [seen, base], [vis, exact], struct.pack("iii", run, rows, run))
-        lg.node("rg_ix_thr_f32", [m, vis], [thr], struct.pack("ii", run, 32))
+        lg.node("rg_ix_thr_f32", [m, vis], [thr], struct.pack("i", run))
         lg.node("rg_ix_bcnt_f32", [m, vis, thr], [cnt, gsum])
         lo, li = (lslots, ilist) if i == tiles - 1 else (lg.tensor((8, T), I32), lg.tensor((run, T), I32))
         rnext, pnext = lg.tensor((run, T), F32), lg.tensor((run, T), I32)
@@ -1764,7 +1762,7 @@ def index_block_select_graph(
     lg = LayerGraph(device, f"ix_bsel_T{T}_K{blocks}" + ("_l" if listed else ""), d, T)
     bmax, visb = lg.input("cand_bmax", (blocks, T), F32), lg.input("ix_visb", (T,), I32)
     thr = lg.input("cand_thr", (64, T), I32)
-    lg.node("rg_ix_thr_f32", [bmax, visb], [thr], struct.pack("ii", top, 32))
+    lg.node("rg_ix_thr_f32", [bmax, visb], [thr], struct.pack("i", top))
     if listed:
         cnt, gsum = lg.tensor((blocks // 64, T), I32), lg.tensor((-(-blocks // 4096), T), I32)
         lg.node("rg_ix_bcnt_f32", [bmax, visb, thr], [cnt, gsum])

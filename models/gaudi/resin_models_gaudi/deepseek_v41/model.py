@@ -1255,9 +1255,11 @@ class DeepSeekV41Gaudi:
         # in the context (run rows, not kmax) — the hierarchical merge's running set never leaves the device.
         self.ix_rbuf = [buf(4 * L.INDEX_RUN * T) for _ in range(2)]
         self.ix_pbuf = [buf(4 * L.INDEX_RUN * T) for _ in range(2)]
-        # the row-chunked selection's score slab, (kmax, R) f32: R from the budget so kmax*R*4 <= budget
+        # the row-chunked selection's score slab, (kmax, R) f32: R from the budget so kmax*R*4 <= budget.
+        # ONLY allocated for the rows arm -- on the tiled path it is 268 MB per rank of dead memory, taken out
+        # of the KV pool's budget for nothing.
         self.ix_row_R = ix_row_chunk(self.kmax)
-        self.ix_slab = buf(4 * self.kmax * self.ix_row_R)
+        self.ix_slab = buf(4 * self.kmax * self.ix_row_R) if IX_SELECT == "rows" else 0
         # the candidate source's running top-INDEX_BLOCKS BLOCK list, carried across G-tile recipes exactly like
         # ix_rbuf/ix_pbuf (recipe k reads [k%2], writes [(k+1)%2]). Bounded (INDEX_BLOCKS, T), not (kb, TMAX): the
         # full block-maxima array is never published. ix_bbase[tt] = tt*BLOCK_TILE (the tile's first block index).
