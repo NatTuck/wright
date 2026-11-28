@@ -1646,6 +1646,7 @@ def index_score_rows_graph(
     tiles: int,
     keys: int = 2048,
     tokens: int = 0,
+    chunk: int = 0,
 ) -> Graph:
     """One ROW CHUNK of the row-chunked arm's score, over the SHARED ``ix_keys`` buffer: for each key tile,
     ``batch_gemm(q8 (ID, IH*R), ix_keys[:, tile] (ID, keys)) -> sc (keys, IH*R)`` then ``ds_ix_qacc_tile`` head-
@@ -1663,28 +1664,31 @@ def index_score_rows_graph(
     R, C = rows, keys
     W = IH * R
     lg = LayerGraph(device, f"ix_rows_T{R}_K{kvis}_C{C}_B{tiles}", d, R)
-    keys_buf = lg.input("ix_keys", (ID, kvis), F8)
     # ix_q8 is (ID, IH*T) head-major, so the chunk's R columns are 32 strided blocks: gather them into a
     # contiguous (ID, IH*R) graph-local slab first (one TPC node, ~2 MB at R=512), then the GEMM reads that.
-    T = tokens or (R * 1)  # the step's T (ix_q8 is (ID, IH*T)); 0 would mean a chunk == the step
+    T = tokens  # the step's T (ix_q8 is (ID, IH*T)); every chunk re-lays its own R columns out of it
+    t0c = chunk * R  # this recipe's chunk: a compile-time constant, so one score recipe per chunk index
     q8_all, qsc_all = lg.input("ix_q8", (ID, IH * T), F8), lg.input("ix_qs", (IH * T,), F32)
-    t0 = lg.input("ix_t0", (1,), I32)  # the chunk's first column, a 1-element persistent bound per chunk
     q8, qsc = lg.tensor((ID, W), F8), lg.tensor((W,), F32)
-    lg.node("rg_ix_q8rows_f32", [q8_all, qsc_all, t0], [q8, qsc], struct.pack("ii", T, R))
-    w = lg.input("ix_w", (IH, R), F32)
+    lg.node("rg_ix_q8rows_f32", [q8_all, qsc_all], [q8, qsc], struct.pack("iii", T, R, t0c))
+    w = lg.input("ix_w", (IH, T), F32)
     slab = lg.input("ix_score", (kvis, R), F32)
-    sk_buf = lg.input("ix_sk", (kvis,), F32)
+    seen = lg.input("ix_vis", (R,), I32)
     for i in range(tiles):
-        ksv = lg.view(lg.g.tensor_in_section(f"ixk{i}", (ID, C), F8, keys_buf, i * ID * C), (ID, C))
+        # the tile's keys: a plain persistent input bound at the tile's offset in ix_keys (the chain binds
+        # its per-tile tensors the same way) -- a section VIEW is not a valid GEMM operand layout
+        ksv = lg.input(f"ixk{i}", (ID, C), F8)
         scf = lg.tensor((C, W), BF16)
         lg.node("batch_gemm", [q8, ksv], [scf], GEMM_NT)
         tile = lg.g.tensor_in_section(f"ixt{i}", (C, R), F32, slab, i * C * R * 4)
+        # the head reduction for this chunk's columns: whole ix_w + the chunk's t0, the chunk's own vis, sq
+        # in ix_q8rows' head-major order, the tile's key range from its record's lanes 3/4
         lg.node(
-            "rg_ds_ix_qacc_tile_f32",
+            "rg_ds_ix_qacc_rows_f32",
             [scf, w, lg.input(f"ix_s{i}.p0", (8, 1), I32), qsc,
-             lg.g.tensor_in_section(f"ix_sk{i}", (C,), F32, sk_buf, i * C * 4)],
+             lg.input(f"ix_sk{i}", (C,), F32), seen],
             [lg.tensor((64, 1), I32), tile],
-            struct.pack("f", INDEX_SCALE),
+            struct.pack("fi", INDEX_SCALE, t0c),
         )
     return lg.g
 
