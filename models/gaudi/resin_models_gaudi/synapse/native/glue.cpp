@@ -783,11 +783,11 @@ static void ap_mx4_decs_stack(const HabanaKernelParams* p, HabanaKernelInstantia
     ap_mx4(p, inst, false);
     // the row axis is D*NH here, so the output pattern must span it (the plain dequant maps one row)
     TensorAccessPattern& o = inst->outputTensorAccessPattern[0];
-    // dims 1 and 2 are dynamic per member, exactly as the plain dequant's single row axis is
+    const int nh = int(sz(p, true, 0, 1)), drow = int(sz(p, true, 0, 2));
     o.allRequired = 0;
     amap(o, 0, 0, 2048, 0, 2047);
-    amap(o, 1, 1, 1, 0, 0);
-    amap(o, 2, 2, 1, 0, 0);
+    amap(o, 1, 1, 1, 0, nh > 0 ? nh - 1 : 0);
+    amap(o, 2, 2, 1, 0, drow > 0 ? drow - 1 : 0);
 }
 
 static ApFn ap_for(const char* n) {
