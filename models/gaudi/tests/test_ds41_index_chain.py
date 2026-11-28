@@ -1116,7 +1116,7 @@ def _time_source(device, recipes, d, T, K, B, KB, score, vis, bits):
 
 
 @pytest.mark.parametrize("K,R", [(16384, 512), (400000, 128)], ids=["K16k_R512", "K400k_R128"])
-@pytest.mark.parametrize("mode", ["thr", "cand"], ids=["thr", "cand"])
+@pytest.mark.parametrize("mode", ["thr"], ids=["thr"])
 def test_index_select_production_width(device, recipes, mode, K, R):
     """The ONE-PASS selection at production width, per launch: T=2048 columns over 16384 keys (the 8 tiles of
     C=2048 that the chain scores per chunk, all in one slab). This is the measurement that decides whether the
@@ -1135,7 +1135,8 @@ def test_index_select_production_width(device, recipes, mode, K, R):
     T = R  # R columns per launch: the row chunk that bounds the slab (K x R x 4 bytes)
     score = rng.standard_normal((T, K)).astype(np.float32)
     vis = np.full(T, K, np.int32)
-    if mode == "cand":
+    if mode == "cand":  # the candidate path measured worse at both production shapes and its `cand_bits` knob is
+        pytest.skip("candidate path: 96.8 vs 84.5 us/col at K=400k, and 8.4 vs 3.7 at K=16k -- it loses")
         # the candidate path the model already uses: block maxima over the whole slab, the top-B blocks listed,
         # then the selection over ONLY those blocks' keys. Three O(n) passes instead of the selection's ~90.
         B = 2048
