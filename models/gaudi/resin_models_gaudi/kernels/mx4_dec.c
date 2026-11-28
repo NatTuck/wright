@@ -68,7 +68,13 @@ void main(tensor codes, tensor scales, tensor out, int k)
 #ifdef SLOTS
     scalar_cache_reset();
 #endif
+#ifdef STACK
+    // the index space is [units, NH, D]: dim 1 is the stack copy, dim 2 the source row
+    for (int m1 = off[1]; m1 < end[1]; m1++)
+    for (int m = off[2]; m < end[2]; m++) {
+#else
     for (int m = off[1]; m < end[1]; m++) {
+#endif
 #ifdef SLOTS
         int5 ic = {R ? m % R : m, R ? m / R : 0, 0, 0, 0};
         const int row = s_i32_ld_g(gen_addr(ic, ids));
@@ -87,7 +93,7 @@ void main(tensor codes, tensor scales, tensor out, int k)
         int5 sc = {(off[0] + u0) * 64, row, 0, 0, 0};
 #else
 #ifdef STACK
-        const int mrow = D > 0 ? m % D : m;  // the stack: NH copies of the same D source rows
+        const int mrow = m;  // dim 2 IS the source row
 #else
         const int mrow = m;
 #endif
@@ -97,7 +103,11 @@ void main(tensor codes, tensor scales, tensor out, int k)
         int v = off[0];
 
         if (end[0] - v >= BIG_MIN_UNITS) {
+        #ifdef STACK
+        int5 oc = {off[0] * 2048 - 3 * 512, m1, m, 0, 0};
+#else
         int5 oc = {off[0] * 2048 - 3 * 512, mrow, 0, 0, 0};
+#endif
         uchar256 R = v_u8_sub_b(v_u8_ld_tnsr_b(sc, scales), bsv, SW_SAT); sc[0] += 256;
         uchar256 Ac = BCAST_Q(R, 0);
         uchar256 ptb0 = undef8, pa0 = undef8, pb0 = undef8;
@@ -184,7 +194,11 @@ void main(tensor codes, tensor scales, tensor out, int k)
 #endif
         }
         if (v < end[0]) {
+        #ifdef STACK
+        int5 oc = {v * 2048 - 3 * 512, m1, m, 0, 0};
+#else
         int5 oc = {v * 2048 - 3 * 512, mrow, 0, 0, 0};
+#endif
         uchar256 A = BCAST_DG0(v_u8_sub_b(v_u8_ld_tnsr_b(sc, scales), bsv, SW_SAT)); sc[0] += 64;
         uchar256 qtb0 = undef8, qa0 = undef8, qb0 = undef8;
         uchar256 qtb1 = undef8, qa1 = undef8, qb1 = undef8;

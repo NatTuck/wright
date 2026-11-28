@@ -400,8 +400,9 @@ static bool geom_mx4_decs_stack(const HabanaKernelParams* p, uint64_t is[5], uin
     // the row axis comes from the OUTPUT (D*NH): the index space may not exceed any tensor's extent, and the
     // codes/scales rows are only D
     is[0] = (sz(p, true, 0, 0) + 2047) / 2048;
-    is[1] = sz(p, true, 0, 1);  // the output tensor's dim 1 = D*NH
-    *rank = 2;
+    is[1] = sz(p, true, 0, 1);  // the stack copy
+    is[2] = sz(p, true, 0, 2);  // the source row
+    *rank = 3;
     return true;
 }
 // mx4_dec, mx4_decs: 2048 elements of a row per member
@@ -782,9 +783,11 @@ static void ap_mx4_decs_stack(const HabanaKernelParams* p, HabanaKernelInstantia
     ap_mx4(p, inst, false);
     // the row axis is D*NH here, so the output pattern must span it (the plain dequant maps one row)
     TensorAccessPattern& o = inst->outputTensorAccessPattern[0];
-    const int rows = int(sz(p, true, 0, 1));
+    // dims 1 and 2 are dynamic per member, exactly as the plain dequant's single row axis is
     o.allRequired = 0;
-    amap(o, 0, 0, 2048, 0, 2047); amap(o, 1, 1, 1, 0, rows > 0 ? rows - 1 : 0);
+    amap(o, 0, 0, 2048, 0, 2047);
+    amap(o, 1, 1, 1, 0, 0);
+    amap(o, 2, 2, 1, 0, 0);
 }
 
 static ApFn ap_for(const char* n) {
