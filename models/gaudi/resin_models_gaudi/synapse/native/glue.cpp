@@ -395,16 +395,6 @@ static bool geom_in0_cols(const HabanaKernelParams* p, uint64_t is[5], uint32_t*
 static bool geom_gather16(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = 1; is[1] = sz(p, true, 0, 1) / 16; is[2] = sz(p, true, 0, 2); *rank = 3; return true;
 }
-// mx4_decs_stack: [units of 2048, D*NH] -- the same D source rows written NH times along dim 0
-static bool geom_mx4_decs_stack(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
-    // the row axis comes from the OUTPUT (D*NH): the index space may not exceed any tensor's extent, and the
-    // codes/scales rows are only D
-    is[0] = (sz(p, true, 0, 0) + 2047) / 2048;
-    is[1] = sz(p, false, 0, 1);  // the codes' D rows: the index space may not exceed any tensor's extent, so the
-                                 // stack is a loop inside the kernel, not an index-space axis
-    *rank = 2;
-    return true;
-}
 // mx4_dec, mx4_decs: 2048 elements of a row per member
 static bool geom_mx4(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = (sz(p, true, 0, 0) + 2047) / 2048; is[1] = sz(p, true, 0, 1); *rank = 2; return true;
@@ -455,7 +445,6 @@ static GeomFn geom_glm(const char* n) {
     if (is("gx_pool")) return geom_mla_store;
     if (is("gx_gather")) return geom_mla_gather;
     if (is("gx_mask")) return geom_gx_mask;
-    if (is("mx4_decs_stack")) return geom_mx4_decs_stack;  // before the mx4_dec prefix
     if (is("mx4_dec")) return geom_mx4;
     if (is("ds_slot_pw1") || is("ds_slot_p1")) return geom_slot_p1;   // (prefix: before ds_slot_pw)
     if (is("ds_slot_fused_dense")) return geom_slot_p;
@@ -779,20 +768,8 @@ static void ap_mx4(const HabanaKernelParams* p, HabanaKernelInstantiation* inst,
 }
 static void ap_mx4_dec(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) { ap_mx4(p, inst, false); }
 static void ap_mx4_decs(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) { ap_mx4(p, inst, true); }
-static void ap_mx4_decs_stack(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) {
-    ap_mx4(p, inst, false);
-    // the row axis is D*NH here, so the output pattern must span it (the plain dequant maps one row)
-    TensorAccessPattern& o = inst->outputTensorAccessPattern[0];
-    const int nh = int(sz(p, true, 0, 1)), drow = int(sz(p, true, 0, 2));
-    o.allRequired = 0;
-    amap(o, 0, 0, 2048, 0, 2047);
-    amap(o, 1, 1, 1, 0, nh > 0 ? nh - 1 : 0);
-    amap(o, 2, 2, 1, 0, drow > 0 ? drow - 1 : 0);
-}
-
 static ApFn ap_for(const char* n) {
     if (strcmp(n, "mx4_dec") == 0) return ap_mx4_dec;
-    if (strcmp(n, "mx4_decs_stack") == 0) return ap_mx4_decs_stack;
     if (strcmp(n, "mx4_decs") == 0) return ap_mx4_decs;
     if (strcmp(n, "x8_copy") == 0) return ap_x8_copy;
     if (strcmp(n, "gx_gather") == 0) return ap_mla_gather;
