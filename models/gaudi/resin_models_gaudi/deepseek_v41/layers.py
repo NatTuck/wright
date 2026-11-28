@@ -1580,6 +1580,83 @@ def index_chain_graph(
     return lg.g
 
 
+def index_row_chunk_graph(
+    device: Device,
+    dims: Dims,
+    tokens: int,
+    slots: int,
+    keys: int,
+    blocks: int,
+    query_block: int = 0,
+    parts: int = 1,
+    cpages: int = 0,
+) -> Graph:
+    """The ROW-CHUNKED index selection: the same key-tiled score as ``index_chain_graph`` (gather + dequant + one
+    GEMM + ``ds_ix_qacc_tile``, which head-reduces to ``(C, R)`` -- so the per-head slab stays a tile's, 16 MB at
+    R=128), each tile's scores written into its slice of a ``(K_vis, R)`` f32 slab, and then ONE one-pass
+    selection (``ix_thr`` -> ``ix_bcnt`` -> ``ix_list``) over the whole slab. No running set, no assemble, no
+    merge: each row's top-k is an independent problem (the reference's row-chunking), so the workspace is
+    ``K_vis x R x 4`` and the selection costs one launch instead of one merge per key tile.
+
+    ``ix_score`` is the slab and is a persistent input (the caller allocates ``K_vis x R x 4``); the tiles write
+    it through ``tensor_in_section`` slices, so every slice has exactly one producer. ``ix_s{i}.p{p}`` is tile
+    i's part p slot record (``ds_ix_gslot``), ``ix_gb{i}`` tile i's first key."""
+    d, T, S, C = dims, tokens, slots, keys
+    qb = query_block or T
+    rows = INDEX_TILE
+    tiles = -(-C // rows)
+    K = tiles * rows
+    lg = LayerGraph(device, f"ix_rows_T{T}_S{S}_C{C}_Q{qb}_B{tiles}", d, T)
+    W = INDEX_HEADS * T
+    q8, qsc = lg.input("ix_q8", (INDEX_DIM, W), F8), lg.input("ix_qs", (W,), F32)
+    w = lg.input("ix_w", (INDEX_HEADS, T), F32)
+    seen = lg.input("ix_vis", (T,), I32)
+    pages, loff = lg.input("cmp_blocks", (cpages, T), I32), lg.input("cmp_loff", (64,), I32)
+    slab = lg.input("ix_score", (K, T), F32)
+    for i in range(tiles):
+        table = lg.input(f"ix_s{i}.p0", (8, S), I32)
+        c1 = lg.tensor((INDEX_DIM // 2, rows, 1), U8)
+        s1 = lg.tensor((INDEX_DIM // 32, rows, 1), U8)
+        k1, t1, i1 = lg.tensor((rows, 1), F32), lg.tensor((rows, 1), I32), lg.tensor((rows, 1), I32)
+        lg.node(
+            "rg_ds_ix_gather_tile_f32",
+            [lg.arena(blocks), pages, table, lg.dep(), loff],
+            [c1, s1, k1, t1, i1],
+            struct.pack("i", CMP_PAGE_ROWS),
+        )
+        cf, sf = lg.tensor((INDEX_DIM // 2, rows), U8), lg.tensor((INDEX_DIM // 32, rows), U8)
+        kf, tf, idf = lg.tensor((rows,), F32), lg.tensor((rows,), I32), lg.tensor((rows,), I32)
+        for flat, shaped in ((cf, c1), (sf, s1), (kf, k1), (tf, t1), (idf, i1)):
+            lg.node("reshape", [shaped], [flat])
+        decf = lg.tensor((INDEX_DIM, rows), F8)
+        lg.node("rg_mx4_decs_f32", [cf, sf, idf, tf], [decf], struct.pack("ii", 0, 0))
+        ksf = lg.tensor((2 * INDEX_DIM, rows // 2), F8)
+        lg.node("reshape", [decf], [ksf])
+        ksv = lg.view(ksf, (INDEX_DIM, rows))
+        scf = lg.tensor((rows, W), BF16)
+        lg.node("batch_gemm", [q8, ksv], [scf], GEMM_NT)
+        # this tile's head-reduced (rows, T) scores land in their own slice of the slab
+        sl = lg.g.tensor_in_section(f"ix_t{i}", (rows, T), F32, slab, i * rows * T * 4)
+        lg.node(
+            "rg_ds_ix_qacc_tile_f32",
+            [scf, w, table, qsc, kf],
+            [lg.tensor((64, 1), I32), sl],
+            struct.pack("f", INDEX_SCALE),
+        )
+    thr = lg.tensor((64, T), I32)
+    lg.node("rg_ix_thr_f32", [slab, seen], [thr], struct.pack("i", INDEX_TOP))
+    groups = -(-K // 4096)
+    cnt, gsum = lg.tensor((64 * groups, T), I32), lg.tensor((groups, T), I32)
+    lg.node("rg_ix_bcnt_f32", [slab, seen, thr], [cnt, gsum])
+    lg.node(
+        "rg_ix_list_f32",
+        [slab, seen, thr, cnt, gsum],
+        [lg.input("ix_list", (INDEX_TOP, T), I32), lg.input("ix_lslots", (8, T), I32)],
+        struct.pack("iii", max(1, 48 // T), INDEX_TOP, d.heads),
+    )
+    return lg.g
+
+
 def index_sparse_chain_graph(
     device: Device,
     dims: Dims,

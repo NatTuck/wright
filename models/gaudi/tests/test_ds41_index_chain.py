@@ -354,6 +354,24 @@ def test_unrolled_chain_matches_full(device, recipes, B, T):
             per_col = (tot["score"] + tot["select"]) / R
             print(f"ROWARM whole path: {per_col:.2f} us/col at R={R} "
                   f"(tiled chain: 15583.6/2048 = 7.61 us/col)", flush=True)
+            # the rows arm as ONE graph: the key-tiled score writing per-tile slices of a (K_vis, R) slab, then
+            # one one-pass selection over the whole slab -- no running set, no assemble, no merge
+            grc = L.index_row_chunk_graph(device, d, R, S, KT, NB, query_block=qb, cpages=pages)
+            _r = recipes.compile(grc)
+            for _n in _r.persistent:
+                _r.bind(_n, rb[_n])
+            for _ in range(2):
+                _r.launch()
+            device.sync()
+            best = 1e18
+            for _ in range(7):
+                _t0 = _t.perf_counter_ns()
+                _r.launch()
+                device.sync()
+                best = min(best, _t.perf_counter_ns() - _t0)
+            print(f"ROWCHUNK one graph R={R} slab={KT * R * 4 / 2**20:.0f} MiB: {best / 1e3:.1f} us "
+                  f"({best / 1e3 / R:.2f} us/col) vs tiled 7.61 us/col", flush=True)
+            grc.destroy()
     finally:
         for a in set([rec_c, gb_c, rec_r, gb_r, rinit, pinit, rout, pout, snk, lst, lsl, tile, big, lst_r, lsl_r, thr_r,
                       *addr.values()]):
