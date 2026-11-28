@@ -1080,6 +1080,60 @@ def test_unrolled_chain_prefill(device, recipes, B):
             g.destroy()
 
 
+def _time_two(device, recipes, d, T, K, score, vis):
+    """The candidate path's two O(n) pieces measured separately, so a slow piece cannot hide behind the rest:
+    the block-maxima pass over the whole slab, and the block THRESHOLD over the maxima (a threshold + count,
+    no ix_list)."""
+    import struct
+
+    from resin_models_gaudi.deepseek_v41 import layers as L
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import F32, I32
+
+    KB = -(-K // 8)
+    out = {}
+    # (a) block maxima over the slab
+    g = Graph(device, f"t_bmax_{T}x{K}")
+    sc, vs = g.input("ix_score", (K, T), F32), g.input("ix_vis", (T,), I32)
+    bm = g.input("cand_bmax", (KB, T), F32)
+    g.node("rg_ix_bmax_f32", [sc, vs], [bm])
+    bind = {"ix_score": _malloc_upload(device, score), "ix_vis": _malloc_upload(device, vis),
+            "cand_bmax": _malloc_upload(device, np.zeros((T, KB), np.float32))}
+    out["bmax"] = _launch_min7(device, recipes, g, bind, T)
+    for a in bind.values():
+        device.free(a)
+    g.destroy()
+    # (b) the block threshold over the maxima: KS=2048 blocks, no list
+    g2 = Graph(device, f"t_bthr_{T}x{KB}")
+    bm2, visb = g2.input("cand_bmax", (KB, T), F32), g2.input("ix_visb", (T,), I32)
+    thr = g2.input("cand_thr", (64, T), I32)
+    g2.node("rg_ix_thr_f32", [bm2, visb], [thr], struct.pack("ii", 2048, 32))
+    b2 = {"cand_bmax": _malloc_upload(device, np.zeros((T, KB), np.float32)),
+          "ix_visb": _malloc_upload(device, np.full(T, KB, np.int32)),
+          "cand_thr": _malloc_upload(device, np.zeros((T, 64), np.int32))}
+    out["bthr"] = _launch_min7(device, recipes, g2, b2, T)
+    for a in b2.values():
+        device.free(a)
+    g2.destroy()
+    return out
+
+
+def _launch_min7(device, recipes, g, bind, T):
+    rec = recipes.compile(g)
+    for n in rec.persistent:
+        rec.bind(n, bind[n])
+    for _ in range(2):
+        rec.launch()
+    device.sync()
+    best = 1e18
+    for _ in range(7):
+        t0 = time.perf_counter_ns()
+        rec.launch()
+        device.sync()
+        best = min(best, time.perf_counter_ns() - t0)
+    return best / 1e3
+
+
 @pytest.mark.parametrize("K,R", [(16384, 512), (400000, 128)], ids=["K16k_R512", "K400k_R128"])
 def _time_source(device, recipes, d, T, K, B, KB, score, vis, bits):
     """One launch of the candidate SOURCE stage: bmax over the whole slab + the top-B block list, whose
@@ -1116,7 +1170,7 @@ def _time_source(device, recipes, d, T, K, B, KB, score, vis, bits):
 
 
 @pytest.mark.parametrize("K,R", [(16384, 512), (400000, 128)], ids=["K16k_R512", "K400k_R128"])
-@pytest.mark.parametrize("mode", ["thr"], ids=["thr"])
+@pytest.mark.parametrize("mode", ["thr", "pieces"], ids=["thr", "pieces"])
 def test_index_select_production_width(device, recipes, mode, K, R):
     """The ONE-PASS selection at production width, per launch: T=2048 columns over 16384 keys (the 8 tiles of
     C=2048 that the chain scores per chunk, all in one slab). This is the measurement that decides whether the
@@ -1135,6 +1189,12 @@ def test_index_select_production_width(device, recipes, mode, K, R):
     T = R  # R columns per launch: the row chunk that bounds the slab (K x R x 4 bytes)
     score = rng.standard_normal((T, K)).astype(np.float32)
     vis = np.full(T, K, np.int32)
+    if mode == "pieces":
+        p = _time_two(device, recipes, d, T, K, score, vis)
+        print(f"\nPIECES K={K} rows={T}: bmax {p['bmax']:.1f} us ({p['bmax'] / T:.2f} us/col), "
+              f"block thr {p['bthr']:.1f} us ({p['bthr'] / T:.2f} us/col), "
+              f"sum {(p['bmax'] + p['bthr']) / T:.2f} us/col", flush=True)
+        return
     if mode == "cand":  # the candidate path measured worse at both production shapes and its `cand_bits` knob is
         pytest.skip("candidate path: 96.8 vs 84.5 us/col at K=400k, and 8.4 vs 3.7 at K=16k -- it loses")
         # the candidate path the model already uses: block maxima over the whole slab, the top-B blocks listed,
