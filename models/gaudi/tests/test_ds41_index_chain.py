@@ -1080,9 +1080,9 @@ def test_unrolled_chain_prefill(device, recipes, B):
             g.destroy()
 
 
-@pytest.mark.parametrize("R", [2048, 512, 128], ids=["R2048", "R512", "R128"])
-@pytest.mark.parametrize("mode", ["thr", "radix"], ids=["thr", "radix"])
-def test_index_select_production_width(device, recipes, mode, R):
+@pytest.mark.parametrize("K,R", [(16384, 512), (400000, 128)], ids=["K16k_R512", "K400k_R128"])
+@pytest.mark.parametrize("mode", ["thr"], ids=["thr"])
+def test_index_select_production_width(device, recipes, mode, K, R):
     """The ONE-PASS selection at production width, per launch: T=2048 columns over 16384 keys (the 8 tiles of
     C=2048 that the chain scores per chunk, all in one slab). This is the measurement that decides whether the
     tiled merge is worth keeping for the selection, taken on this hardware at this shape rather than predicted:
@@ -1097,7 +1097,7 @@ def test_index_select_production_width(device, recipes, mode, R):
                experts=4, top=2, vocab=1024, eps=1e-20, hc_iters=2, hc_eps=1e-6, limit=10.0,
                route_scale=1.5, ranks=1)
     rng = np.random.default_rng(3)
-    T, K = R, 16384  # R columns per launch: the row chunk that bounds the slab (K x R x 4 bytes)
+    T = R  # R columns per launch: the row chunk that bounds the slab (K x R x 4 bytes)
     score = rng.standard_normal((T, K)).astype(np.float32)
     vis = np.full(T, K, np.int32)
     bind = {

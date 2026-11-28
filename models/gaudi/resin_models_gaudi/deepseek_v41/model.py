@@ -91,7 +91,9 @@ def ix_row_chunk(keys: int, budget_mb: int | None = None) -> int:
     ``M*N*4 <= cap`` rule, so the slab stays inside the budget at every context (256 MB default: R=128 at 512k,
     R=512 at 93k)."""
     mb = int(os.environ.get("RESIN_IX_ROW_BUDGET_MB", "256")) if budget_mb is None else budget_mb
-    return max(128, min(2048, (mb * 2**20) // (4 * max(1, keys))))
+    r = (mb * 2**20) // (4 * max(1, keys))
+    r = (r // 64) * 64  # a multiple of 64: the slot records are (8, S) and the column bases must be 256B aligned
+    return max(64, min(2048, r))
 
 SPARSE_BATCH = 64  # columns per sparse query-block batch: the compact (kc, batch) staging bounds the OOM term
 IX_CHAIN_G = 8  # tiles per bucketed index-chain recipe: ceil(tiles/G) launches carry one device-resident top-512
@@ -852,7 +854,7 @@ class DeepSeekV41Gaudi:
             stride = self.ix_rec_stride(s)
             vis_b = self.table + tb.off[f"ix_vis{ratio}"]
             out = []
-            for c in range(-(-T // Rr)):
+            for c in range(-(-s.T // Rr)):
                 for i in range(ntiles):
                     names = {
                         **head,
@@ -861,6 +863,11 @@ class DeepSeekV41Gaudi:
                         "cmp_blocks": self.table + tb.off[f"cmp_blocks{ratio}"] + 4 * c * Rr,
                         "cmp_loff": self.loff[owner],
                         f"ix_s{i}.p0": self.table + tb.off[f"ix{ratio}.rec"] + 4 * 8 * stride * i,
+                        # index_score_graph names its slot table "ix_slots" when parts == 1 (the chain names
+                        # the same memory "ix_s{i}.p0"); bind both, extra names are ignored
+                        "ix_slots": self.table + tb.off[f"ix{ratio}.rec"] + 4 * 8 * stride * i,
+                        "ix_sink": self.io["ix_sink"],
+                        "ix_sink.p0": self.io["ix_sink"],
                     }
                     out.append(self._op(self.r["ixr_score", s], layer, names))
                 sel = {**head, "ix_score": self.ix_slab, "ix_vis": vis_b + 4 * c * Rr,
@@ -1408,9 +1415,11 @@ class DeepSeekV41Gaudi:
                 if IX_SELECT == "rows":
                     # the rows arm: one score recipe per key tile (writing its slice of the slab) and ONE
                     # one-pass selection over the slab, per row chunk. Two recipes, no new kernels.
+                    # parts=1: one slot table per tile, named "ix_slots" (parts > 1 would split it into
+                    # ix_slots.p{p}, and the tiled chain's per-tile record is a single table)
                     graphs["ixr_score", s] = L.index_score_graph(
                         dev, d, self.ix_row_R, s.ix_slots, INDEX_KEYS, nb, INDEX_KEYS,
-                        query_block=qb, parts=self.ix_parts(s), cpages=self.pages,
+                        query_block=qb, parts=1, cpages=self.pages,
                     )  # fmt: skip
                     graphs["ixr_thr", s] = L.index_thr_graph(
                         dev, d, self.ix_row_R, self.ix_rows(s)
@@ -1904,6 +1913,7 @@ class DeepSeekV41Gaudi:
         self, recipe: Recipe, layer: int | None, names: dict[str, int], copy=None
     ) -> _Op:
         bound: dict[str, int] = {}
+        missing: dict[str, list[str]] = {}
         for n in recipe.persistent:
             if n in names:
                 bound[n] = names[n]
@@ -1916,7 +1926,16 @@ class DeepSeekV41Gaudi:
             elif n in self.consts:
                 bound[n] = self.consts[n]
             else:
+                if os.environ.get("RESIN_IX_BIND_REPORT"):
+                    # diagnostics: collect EVERY unbound name of a recipe instead of raising on the first, so
+                    # one program build enumerates them all (each boot otherwise reveals one name)
+                    missing.setdefault(recipe.name, []).append(n)
+                    continue
                 raise ValueError(f"{recipe.name}: unbound {n}")
+        if missing:
+            for name, unbound in missing.items():
+                log(f"[unbound] {name}: {sorted(unbound)}")
+            raise ValueError(f"{len(missing)} recipe(s) with unbound names; see [unbound] above")
         return _IxMergeOp(recipe, bound, copy) if copy else _Op(recipe, bound)
 
     def _ix_tile_copy(self, s: Shape, g: int, layer: int = -1) -> tuple[list, list, list]:
