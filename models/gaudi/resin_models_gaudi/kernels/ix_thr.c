@@ -7,7 +7,7 @@
 // mkey(score) >= thr; mla_slot_pk applies it.
 // tensors: 0 score (K, T) f32  1 vis (T) i32 | 2 thr (64, T) i32 (every lane holds the column's
 //          threshold)
-// params: KS. index space: [T]
+// params: KS, bits. index space: [T]
 // A column that sees at most NV * 64 keys reads its scores once, as keys in VLM (0 past vis[c]: every mid is
 // >= 1, so they never count), and the passes count from there; one that sees more re-reads the scratch each pass.
 #include "common.h"
@@ -22,7 +22,10 @@ static inline uint64 mkey(float64 v)
     return as_uint64(v_f32_sel_less_f32_b(v, 0.0f, as_float64(~b), as_float64(b | (uint64)0x80000000u)));
 }
 
-void main(tensor score, tensor vis, tensor thr, int KS)
+// ``bits`` bounds the bisection: 32 is the exact threshold, fewer iterations stop early and return a LOWER
+// BOUND on it (lo <= thr), which is conservative in the direction that matters -- a caller that only needs a
+// SUPERSET (a candidate-block list, refined later by an exact selection) can pay 8 passes instead of 32.
+void main(tensor score, tensor vis, tensor thr, int KS, int bits)
 {
     const int5 off = get_index_space_offset();
     const int5 end = off + get_index_space_size();
@@ -45,7 +48,7 @@ void main(tensor score, tensor vis, tensor thr, int KS)
                 KEYS[j] = as_uint64(v_f32_sel_less_f32_b(lanef + (float)(64 * j), limf, as_float64(k), as_float64((uint64)0)));
             }
             uint64 hi = (uint64)0xFFFFFFFFu;
-            for (int it = 0; it < 32; it++) {
+            for (int it = 0; it < bits; it++) {
                 const uint64 d = hi - lo;
                 const uint64 mid = lo + v_u32_shr_b(d, (int64)1) + (d & (uint64)1);
                 uint64 n[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // integer counts (exact), eight chains
@@ -63,7 +66,7 @@ void main(tensor score, tensor vis, tensor thr, int KS)
             }
         } else if (lim > KS) {  // more than NV * 64 keys: ix_thr's passes over the scratch
             uint64 hi = (uint64)0xFFFFFFFFu;
-            for (int it = 0; it < 32; it++) {
+            for (int it = 0; it < bits; it++) {
                 const uint64 d = hi - lo;
                 const uint64 mid = lo + v_u32_shr_b(d, (int64)1) + (d & (uint64)1);
                 float64 c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;

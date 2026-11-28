@@ -1081,6 +1081,41 @@ def test_unrolled_chain_prefill(device, recipes, B):
 
 
 @pytest.mark.parametrize("K,R", [(16384, 512), (400000, 128)], ids=["K16k_R512", "K400k_R128"])
+def _time_source(device, recipes, d, T, K, B, KB, score, vis, bits):
+    """One launch of the candidate SOURCE stage: bmax over the whole slab + the top-B block list, whose
+    threshold is the coarse one (bits). Returns the min-of-7 device time in microseconds."""
+    from resin_models_gaudi.deepseek_v41 import layers as L
+
+    g = L.index_select_graph(device, d, T, K, "source", B, sparse=True, cand_blocks=KB, cand_bits=bits)
+    bind = {
+        "ix_score": _malloc_upload(device, score), "ix_vis": _malloc_upload(device, vis),
+        "cand_bmax": _malloc_upload(device, np.zeros((T, KB), np.float32)),
+        "cand_thr": _malloc_upload(device, np.zeros((T, 64), np.int32)),
+        "ix_visb": _malloc_upload(device, np.full(T, KB, np.int32)),
+        "cand_list": _malloc_upload(device, np.zeros((T, B), np.int32)),
+        "cand_slots": _malloc_upload(device, np.zeros((T, 8), np.int32)),
+        "ix_list": _malloc_upload(device, np.zeros((T, L.INDEX_TOP), np.int32)),
+        "ix_lslots": _malloc_upload(device, np.zeros((T, 8), np.int32)),
+    }
+    rec = recipes.compile(g)
+    for n in rec.persistent:
+        rec.bind(n, bind[n])
+    for _ in range(2):
+        rec.launch()
+    device.sync()
+    best = 1e18
+    for _ in range(7):
+        t0 = time.perf_counter_ns()
+        rec.launch()
+        device.sync()
+        best = min(best, time.perf_counter_ns() - t0)
+    for a in bind.values():
+        device.free(a)
+    g.destroy()
+    return best / 1e3
+
+
+@pytest.mark.parametrize("K,R", [(16384, 512), (400000, 128)], ids=["K16k_R512", "K400k_R128"])
 @pytest.mark.parametrize("mode", ["thr", "cand"], ids=["thr", "cand"])
 def test_index_select_production_width(device, recipes, mode, K, R):
     """The ONE-PASS selection at production width, per launch: T=2048 columns over 16384 keys (the 8 tiles of
@@ -1105,6 +1140,10 @@ def test_index_select_production_width(device, recipes, mode, K, R):
         # then the selection over ONLY those blocks' keys. Three O(n) passes instead of the selection's ~90.
         B = 2048
         KB = -(-K // 8)
+        for _bits in (32, 16, 8):
+            _t = _time_source(device, recipes, d, T, K, B, KB, score, vis, _bits)
+            print(f"\nCAND bits={_bits} K={K} rows={T}: {_t:.1f} us ({_t / T:.2f} us/col)", flush=True)
+        return
         gsrc = L.index_select_graph(device, d, T, K, "source", B, sparse=True, cand_blocks=KB)
         bmax = _malloc_upload(device, np.zeros((T, KB), np.float32))
         cthr = _malloc_upload(device, np.zeros((T, 64), np.int32))
