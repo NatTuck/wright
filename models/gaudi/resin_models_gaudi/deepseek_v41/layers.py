@@ -1580,95 +1580,14 @@ def index_chain_graph(
     return lg.g
 
 
-def index_row_chunk_graph(
-    device: Device,
-    dims: Dims,
-    tokens: int,
-    slots: int,
-    keys: int,
-    blocks: int,
-    query_block: int = 0,
-    parts: int = 1,
-    cpages: int = 0,
-) -> Graph:
-    """The ROW-CHUNKED index selection: the same key-tiled score as ``index_chain_graph`` (gather + dequant + one
-    GEMM + ``ds_ix_qacc_tile``, which head-reduces to ``(C, R)`` -- so the per-head slab stays a tile's, 16 MB at
-    R=128), each tile's scores written into its slice of a ``(K_vis, R)`` f32 slab, and then ONE one-pass
-    selection (``ix_thr`` -> ``ix_bcnt`` -> ``ix_list``) over the whole slab. No running set, no assemble, no
-    merge: each row's top-k is an independent problem (the reference's row-chunking), so the workspace is
-    ``K_vis x R x 4`` and the selection costs one launch instead of one merge per key tile.
-
-    The slab is a GRAPH-LOCAL ``(K, R)`` f32 tensor: the tiles write ``tensor_in_section`` slices of it (one
-    producer per slice) and the selection reads the whole slab, so nothing is copied out and no persistent
-    tensor is both read and written (the compiler rejects that: "ix_t0 and ix_score share memory but no explicit
-    order", pass validateUserMemorySections). ``ix_s{i}.p{p}`` is tile
-    i's part p slot record (``ds_ix_gslot``), ``ix_gb{i}`` tile i's first key."""
-    d, T, S, C = dims, tokens, slots, keys
-    qb = query_block or T
-    rows = INDEX_TILE
-    tiles = -(-C // rows)
-    K = tiles * rows
-    lg = LayerGraph(device, f"ix_rows_T{T}_S{S}_C{C}_Q{qb}_B{tiles}", d, T)
-    W = INDEX_HEADS * T
-    q8, qsc = lg.input("ix_q8", (INDEX_DIM, W), F8), lg.input("ix_qs", (W,), F32)
-    w = lg.input("ix_w", (INDEX_HEADS, T), F32)
-    seen = lg.input("ix_vis", (T,), I32)
-    pages, loff = lg.input("cmp_blocks", (cpages, T), I32), lg.input("cmp_loff", (64,), I32)
-    slab = lg.input("ix_score", (K, T), F32)  # persistent: tensor_in_section needs a sectioned parent
-    for i in range(tiles):
-        table = lg.input(f"ix_s{i}.p0", (8, S), I32)
-        c1 = lg.tensor((INDEX_DIM // 2, rows, 1), U8)
-        s1 = lg.tensor((INDEX_DIM // 32, rows, 1), U8)
-        k1, t1, i1 = lg.tensor((rows, 1), F32), lg.tensor((rows, 1), I32), lg.tensor((rows, 1), I32)
-        lg.node(
-            "rg_ds_ix_gather_tile_f32",
-            [lg.arena(blocks), pages, table, lg.dep(), loff],
-            [c1, s1, k1, t1, i1],
-            struct.pack("i", CMP_PAGE_ROWS),
-        )
-        cf, sf = lg.tensor((INDEX_DIM // 2, rows), U8), lg.tensor((INDEX_DIM // 32, rows), U8)
-        kf, tf, idf = lg.tensor((rows,), F32), lg.tensor((rows,), I32), lg.tensor((rows,), I32)
-        for flat, shaped in ((cf, c1), (sf, s1), (kf, k1), (tf, t1), (idf, i1)):
-            lg.node("reshape", [shaped], [flat])
-        decf = lg.tensor((INDEX_DIM, rows), F8)
-        lg.node("rg_mx4_decs_f32", [cf, sf, idf, tf], [decf], struct.pack("ii", 0, 0))
-        ksf = lg.tensor((2 * INDEX_DIM, rows // 2), F8)
-        lg.node("reshape", [decf], [ksf])
-        ksv = lg.view(ksf, (INDEX_DIM, rows))
-        scf = lg.tensor((rows, W), BF16)
-        lg.node("batch_gemm", [q8, ksv], [scf], GEMM_NT)
-        # the tile writes its own tensor, then ONE memcpy places it in its slice of the persistent slab: a
-        # section written by a single node (and only read later) is a different direction from the failing
-        # "sections written by the tiles themselves", which validateUserMemorySections rejects
-        ti = lg.tensor((rows, T), F32)
-        lg.g.node(
-            "rg_ds_ix_qacc_tile_f32",
-            [scf, w, table, qsc, kf],
-            [lg.tensor((64, 1), I32), ti],
-            struct.pack("f", INDEX_SCALE),
-        )
-        sl = lg.g.tensor_in_section(f"ix_c{i}", (rows, T), F32, slab, i * rows * T * 4)
-        last = lg.g.node("memcpy", [ti], [sl])
-    # thr is a persistent OUTPUT (as index_select_graph does): as a graph-local the scheduler called ix_thr
-    # unreachable ("Unreachable node n89_rg_ix_thr_f32 in graph")
-    thr = lg.input("ix_thr", (64, T), I32)
-    nthr = lg.g.node("rg_ix_thr_f32", [slab, seen], [thr], struct.pack("i", INDEX_TOP))
-    groups = -(-K // 4096)
-    cnt, gsum = lg.tensor((64 * groups, T), I32), lg.tensor((groups, T), I32)
-    ncnt = lg.g.node("rg_ix_bcnt_f32", [slab, seen, thr], [cnt, gsum])
-    nlist = lg.g.node(
-        "rg_ix_list_f32",
-        [slab, seen, thr, cnt, gsum],
-        [lg.input("ix_list", (INDEX_TOP, T), I32), lg.input("ix_lslots", (8, T), I32)],
-        struct.pack("iii", max(1, 48 // T), INDEX_TOP, d.heads),
-    )
-    # the section writers must be ordered before the readers: without this the compiler fails
-    # validateUserMemorySections ("ix_t0 and ix_score share memory but no explicit order")
-    for _n in (nthr, ncnt, nlist):
-        lg.g.dep(last, _n)
-    # No copy out: the slab is graph-local, its slices are written by the tiles and read by the selection, and
-    # the graph's outputs are ix_list / ix_lslots / ix_thr. A memcpy to a persistent ix_score made the compiler
-    # report "ix_t0 and ix_score share memory but no explicit order" (validateUserMemorySections).
+def index_thr_graph(device: Device, dims: Dims, tokens: int, scores: int) -> Graph:
+    """The one-pass selection's threshold step on its own, for the row-chunked arm: ``ix_thr`` over the whole
+    ``(scores, T)`` slab -> ``ix_thr`` (64, T). ``index_select_graph`` reads ``ix_thr`` as an input, so the rows
+    arm runs this once per row chunk between its score tiles and its listing."""
+    d, T = dims, tokens
+    lg = LayerGraph(device, f"ix_thr_T{T}_K{scores}", d, T)
+    score, vis = lg.input("ix_score", (scores, T), F32), lg.input("ix_vis", (T,), I32)
+    lg.node("rg_ix_thr_f32", [score, vis], [lg.input("ix_thr", (64, T), I32)], struct.pack("i", INDEX_TOP))
     return lg.g
 
 

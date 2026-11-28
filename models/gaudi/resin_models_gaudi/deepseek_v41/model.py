@@ -77,6 +77,22 @@ GATHER_T = 16
 TMAX = PREFILL_BUCKETS[-1]
 QUERY_BLOCK = 128  # prefill columns per window slot
 INDEX_KEYS = 2048  # index keys per index slot
+# The selection arm: "tiled" is the key-tiled chain with its running set and per-tile merge (today's path);
+# "rows" is the row-chunked one-pass selection -- the same key-tiled SCORE, each tile writing its slice of a
+# (K_vis, R) f32 slab, then ONE ix_thr/ix_bcnt/ix_list over the slab. No running set, no assemble, no merge:
+# each row's top-k is an independent problem, so the workspace is K_vis x R x 4 and the selection is one launch
+# instead of one merge per key tile. MEASURED at the production width: tiled whole index path 7.61 us/col
+# (merge 7.58, every other stage 0.02), rows one-pass selection 3.68 us/col at R=512 / 4.31 at R=128.
+IX_SELECT = os.environ.get("RESIN_IX_SELECT", "tiled")
+
+
+def ix_row_chunk(keys: int, budget_mb: int | None = None) -> int:
+    """R for the row-chunked selection: ``clamp(budget / (4*keys), 128, 2048)`` -- the reference's
+    ``M*N*4 <= cap`` rule, so the slab stays inside the budget at every context (256 MB default: R=128 at 512k,
+    R=512 at 93k)."""
+    mb = int(os.environ.get("RESIN_IX_ROW_BUDGET_MB", "256")) if budget_mb is None else budget_mb
+    return max(128, min(2048, (mb * 2**20) // (4 * max(1, keys))))
+
 SPARSE_BATCH = 64  # columns per sparse query-block batch: the compact (kc, batch) staging bounds the OOM term
 IX_CHAIN_G = 8  # tiles per bucketed index-chain recipe: ceil(tiles/G) launches carry one device-resident top-512
 PREFILL_IX_SLOTS = 16
@@ -827,7 +843,37 @@ class DeepSeekV41Gaudi:
                 out.append(self._op(self.r["ixchain", s, kind, k > 0], layer, names))
             return out
 
-        ops: dict = {"ixp": chain_ops("plain"), "ixc2": chain_ops("mask" if cand == "user" else "bmax")}
+        def row_ops():
+            """The row-chunked arm (RESIN_IX_SELECT=rows): per row chunk, one score launch per key tile writing
+            that tile's slice of the (K_vis, R) slab, then ONE ix_thr and ONE ix_list over the whole slab -- no
+            running set, no assemble, no merge. The slab is reused chunk to chunk (the ops are sequential)."""
+            Rr = self.ix_row_R
+            ntiles = self.ix_chain_recipes(ratio) * IX_CHAIN_G
+            stride = self.ix_rec_stride(s)
+            vis_b = self.table + tb.off[f"ix_vis{ratio}"]
+            out = []
+            for c in range(-(-T // Rr)):
+                for i in range(ntiles):
+                    names = {
+                        **head,
+                        "ix_score": self.ix_slab + 4 * INDEX_KEYS * Rr * i,
+                        "ix_vis": vis_b + 4 * c * Rr,
+                        "cmp_blocks": self.table + tb.off[f"cmp_blocks{ratio}"] + 4 * c * Rr,
+                        "cmp_loff": self.loff[owner],
+                        f"ix_s{i}.p0": self.table + tb.off[f"ix{ratio}.rec"] + 4 * 8 * stride * i,
+                    }
+                    out.append(self._op(self.r["ixr_score", s], layer, names))
+                sel = {**head, "ix_score": self.ix_slab, "ix_vis": vis_b + 4 * c * Rr,
+                       "ix_thr": self.io["ix_thr"]}
+                out.append(self._op(self.r["ixr_thr", s], layer, sel))
+                sel.update(
+                    ix_list=self.io["ix_list"] + 4 * c * Rr,
+                    ix_lslots=self.io["ix_lslots"] + 4 * c * Rr,
+                )
+                out.append(self._op(self.r["ixr_sel", s], layer, sel))
+            return out
+
+        ops: dict = {"ixp": row_ops() if IX_SELECT == "rows" else chain_ops("plain"), "ixc2": chain_ops("mask" if cand == "user" else "bmax")}
         # the running block merge lists cand_list itself (last tile), so no separate ixbl selection tail.
         ops["ixc_tail"] = []
         if cand == "user" and self.ixc_launches(s):
@@ -1202,6 +1248,9 @@ class DeepSeekV41Gaudi:
         # in the context (run rows, not kmax) — the hierarchical merge's running set never leaves the device.
         self.ix_rbuf = [buf(4 * L.INDEX_RUN * T) for _ in range(2)]
         self.ix_pbuf = [buf(4 * L.INDEX_RUN * T) for _ in range(2)]
+        # the row-chunked selection's score slab, (kmax, R) f32: R from the budget so kmax*R*4 <= budget
+        self.ix_row_R = ix_row_chunk(self.kmax)
+        self.ix_slab = buf(4 * self.kmax * self.ix_row_R)
         # the candidate source's running top-INDEX_BLOCKS BLOCK list, carried across G-tile recipes exactly like
         # ix_rbuf/ix_pbuf (recipe k reads [k%2], writes [(k+1)%2]). Bounded (INDEX_BLOCKS, T), not (kb, TMAX): the
         # full block-maxima array is never published. ix_bbase[tt] = tt*BLOCK_TILE (the tile's first block index).
@@ -1356,6 +1405,19 @@ class DeepSeekV41Gaudi:
                 # IX_CHAIN_G tiles into ONE launch carrying the running top-512 device-resident; recipe 0 starts
                 # fresh (carry=False), later recipes fold the incoming running set (carry=True). One slot per
                 # query block (s.blocks); the record stride is ix_rec_stride for 256-aligned section bases.
+                if IX_SELECT == "rows":
+                    # the rows arm: one score recipe per key tile (writing its slice of the slab) and ONE
+                    # one-pass selection over the slab, per row chunk. Two recipes, no new kernels.
+                    graphs["ixr_score", s] = L.index_score_graph(
+                        dev, d, self.ix_row_R, s.ix_slots, INDEX_KEYS, nb, INDEX_KEYS,
+                        query_block=qb, parts=self.ix_parts(s), cpages=self.pages,
+                    )  # fmt: skip
+                    graphs["ixr_thr", s] = L.index_thr_graph(
+                        dev, d, self.ix_row_R, self.ix_rows(s)
+                    )
+                    graphs["ixr_sel", s] = L.index_select_graph(
+                        dev, d, self.ix_row_R, self.ix_rows(s)
+                    )
                 for kind in ("plain", "bmax", "mask"):
                     for carry in (False, True):
                         graphs["ixchain", s, kind, carry] = L.index_chain_graph(
