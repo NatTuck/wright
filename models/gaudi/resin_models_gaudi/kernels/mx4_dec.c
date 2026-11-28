@@ -20,11 +20,6 @@
 #define BCAST_Q(x, q) v_u8_mov_dual_group_all_b((x), 0xFFFFFFFF, q, q, q, q, MkWrA(0b11, 0b11, 0b11, 0b11), (x))
 #ifdef SLOTS
 void main(tensor codes, tensor scales, tensor ids, tensor ktab, tensor out, int R, int u0)
-#elif defined(STACK)
-// STACK: the same D decoded rows written NH times along dim 0, out (D*NH, K). A GEMM can then sum the head
-// axis into K (sc[c,t] = sum_h sum_d w[h,t]*q[d,h,t]*k[d,c]) instead of materialising per-head scores, which
-// is what bounds a full-key-range score slab: D*NH x K_vis at 8 bits instead of 32 x K_vis x T f32.
-void main(tensor codes, tensor scales, tensor out, int k, int NH, int D)
 #else
 void main(tensor codes, tensor scales, tensor out, int k)
 #endif
@@ -82,26 +77,16 @@ void main(tensor codes, tensor scales, tensor out, int k)
             bsv = (uchar256)(unsigned char)bsc;
             base = v_u8_add_b(v_u8_or_b(v_u8_and_b(bf, (uchar256)0x1F), (uchar256)0xE0), (uchar256)(unsigned char)offi, SW_SAT);
         }
-        const int mrow = row;  // SLOTS: the ids-selected row IS the output row (no stack)
         int5 cc = {(off[0] + u0) * 1024, row, 0, 0, 0};
         int5 sc = {(off[0] + u0) * 64, row, 0, 0, 0};
 #else
-#ifdef STACK
-        const int mrow = m;  // the index space stays [units, D]; the stack is a loop over the stores below
-#else
-        const int mrow = m;
-#endif
-        int5 cc = {off[0] * 1024, mrow, 0, 0, 0};
-        int5 sc = {off[0] * 64, mrow, 0, 0, 0};
+        int5 cc = {off[0] * 1024, m, 0, 0, 0};
+        int5 sc = {off[0] * 64, m, 0, 0, 0};
 #endif
         int v = off[0];
 
         if (end[0] - v >= BIG_MIN_UNITS) {
-        #ifdef STACK
-        int5 oc = {off[0] * 2048 - 3 * 512, 0, mrow, 0, 0};  // (keys, stack copy, source row)
-#else
-        int5 oc = {off[0] * 2048 - 3 * 512, mrow, 0, 0, 0};
-#endif
+        int5 oc = {off[0] * 2048 - 3 * 512, m, 0, 0, 0};
         uchar256 R = v_u8_sub_b(v_u8_ld_tnsr_b(sc, scales), bsv, SW_SAT); sc[0] += 256;
         uchar256 Ac = BCAST_Q(R, 0);
         uchar256 ptb0 = undef8, pa0 = undef8, pb0 = undef8;
@@ -188,11 +173,7 @@ void main(tensor codes, tensor scales, tensor out, int k)
 #endif
         }
         if (v < end[0]) {
-        #ifdef STACK
-        int5 oc = {v * 2048 - 3 * 512, 0, mrow, 0, 0};
-#else
-        int5 oc = {v * 2048 - 3 * 512, mrow, 0, 0, 0};
-#endif
+        int5 oc = {v * 2048 - 3 * 512, m, 0, 0, 0};
         uchar256 A = BCAST_DG0(v_u8_sub_b(v_u8_ld_tnsr_b(sc, scales), bsv, SW_SAT)); sc[0] += 64;
         uchar256 qtb0 = undef8, qa0 = undef8, qb0 = undef8;
         uchar256 qtb1 = undef8, qa1 = undef8, qb1 = undef8;
@@ -219,19 +200,9 @@ void main(tensor codes, tensor scales, tensor out, int k)
             TABLE(qtb2, A, idx3)
             A = An;
         }
-#ifdef STACK
-        // the stack: the same decoded unit written NH times, one per copy along dim 1 of out (K, NH, D)
-        { const int5 oc0 = oc;
-          for (int h = 0; h < NH; h++) { oc = oc0; oc[1] = h;
-            FINAL(qtb0, qa0, 1) FINAL(qtb0, qb0, 1)
-            FINAL(qtb1, qa1, 1) FINAL(qtb1, qb1, 1)
-            FINAL(qtb2, qa2, 1) FINAL(qtb2, qb2, 1)
-          } }
-#else
         FINAL(qtb0, qa0, 1) FINAL(qtb0, qb0, 1)
         FINAL(qtb1, qa1, 1) FINAL(qtb1, qb1, 1)
         FINAL(qtb2, qa2, 1) FINAL(qtb2, qb2, 1)
-#endif
         }
     }
 }
