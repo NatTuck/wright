@@ -62,6 +62,78 @@ def _malloc_upload(device, a):
     return addr
 
 
+# ---- the two chain arms at the ENGINE's 384k shape, as a sequence (timing only; see the 384k attribution)
+@pytest.mark.parametrize("kind", ["plain", "bmax"], ids=["plain", "bmax"])
+def test_chain_arms_at_384k(device, recipes, kind):
+    from resin_models_gaudi.deepseek_v41 import layers as L
+    from resin_models_gaudi.synapse.runtime import F8, U8, F32, I32
+
+    d = L.Dims(hidden=256, heads=2, head_dim=512, q_lora=64, o_lora=64, groups=1, expert=64,
+               experts=4, top=2, vocab=1024, eps=1e-20, hc_iters=2, hc_eps=1e-6, limit=10.0,
+               route_scale=1.5, ranks=1)
+    T, qb, C, run = 2048, 128, 2048, L.INDEX_RUN
+    B = L.IX_CHAIN_G if hasattr(L, "IX_CHAIN_G") else 8
+    S = T // qb
+    ID, IH = L.INDEX_DIM, L.INDEX_HEADS
+    W = IH * T
+    K_VIS = 384000
+    pages = K_VIS // 128
+    launches = -(-K_VIS // (C * B))
+
+    g = L.index_chain_graph(device, d, T, S, C, 16, run, B, query_block=qb, parts=1, cpages=pages,
+                            kind=kind, carry=False)
+    shapes = {
+        "ix_q8": ((ID, W), F8), "ix_qs": ((W,), F32), "ix_w": ((IH, T), F32),
+        "cmp_blocks": ((pages, T), I32), "cmp_loff": ((64,), I32),
+        "ix_rinit": ((run, T), F32), "ix_pinit": ((run, T), I32),
+        "ix_lslots": ((8, T), I32), "ix_list": ((run, T), I32),
+        "ix_rout": ((run, T), F32), "ix_pout": ((run, T), I32),
+        "cand_list": ((L.INDEX_BLOCKS, T), I32), "cand_slots": ((8, T), I32), "cand_thr": ((64, T), I32),
+        "ix_visb": ((T,), I32),
+        "ix_brinit": ((L.INDEX_BLOCKS, T), F32), "ix_bpinit": ((L.INDEX_BLOCKS, T), I32),
+        "ix_brout": ((L.INDEX_BLOCKS, T), F32), "ix_bpout": ((L.INDEX_BLOCKS, T), I32),
+        "arena": ((512, 1024, 16), U8), "dep": ((64,), F32),
+    }
+    for i in range(B):
+        shapes[f"ix_gb{i}"] = ((1,), I32)
+        shapes[f"ix_s{i}.p0"] = ((8, S), I32)
+        shapes[f"ix_gbb{i}"] = ((1,), I32)
+    vis = _malloc_upload(device, np.full(T, K_VIS, np.int32))
+    rec = recipes.compile(g)
+    allocs = []
+    _np = {F32: np.float32, I32: np.int32, F8: np.uint8, U8: np.uint8}
+    _zero = lambda shp, dt: _malloc_upload(device, np.ascontiguousarray(np.zeros(shp, _np[dt])))
+    try:
+        for n in rec.persistent:
+            if n == "ix_vis":
+                rec.bind(n, vis)
+                continue
+            shp, dt = shapes[n]
+            a = _zero(shp, dt)
+            allocs.append(a)
+            rec.bind(n, a)
+        for _ in range(2):
+            rec.launch()
+        device.sync()
+        best = 1e18
+        for _ in range(3):
+            t0 = time.perf_counter_ns()
+            for _ in range(launches):
+                rec.launch()
+            device.sync()
+            best = min(best, time.perf_counter_ns() - t0)
+        total_us = best / 1e3
+        print(f"\nCHAIN384 {kind}: {launches} launches x {B} tiles over {K_VIS} keys = {total_us:.0f} us "
+              f"-> {total_us / T:.1f} us/col for the whole visible range "
+              f"({total_us / launches / T:.2f} us/col per launch)", flush=True)
+        assert total_us > 0
+    finally:
+        for a in allocs:
+            device.free(a)
+        device.free(vis)
+        g.destroy()
+
+
 @pytest.mark.parametrize("T", [16, 2048], ids=["T16", "T2048"])
 @pytest.mark.parametrize("B", [1, 2, 4, 8], ids=["B1", "B2", "B4", "B8"])
 def test_unrolled_chain_matches_full(device, recipes, B, T):
