@@ -400,9 +400,9 @@ static bool geom_mx4_decs_stack(const HabanaKernelParams* p, uint64_t is[5], uin
     // the row axis comes from the OUTPUT (D*NH): the index space may not exceed any tensor's extent, and the
     // codes/scales rows are only D
     is[0] = (sz(p, true, 0, 0) + 2047) / 2048;
-    is[1] = sz(p, true, 0, 1);  // the stack copy
-    is[2] = sz(p, true, 0, 2);  // the source row
-    *rank = 3;
+    is[1] = sz(p, false, 0, 1);  // the codes' D rows: the index space may not exceed any tensor's extent, so the
+                                 // stack is a loop inside the kernel, not an index-space axis
+    *rank = 2;
     return true;
 }
 // mx4_dec, mx4_decs: 2048 elements of a row per member

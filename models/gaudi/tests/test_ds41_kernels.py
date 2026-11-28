@@ -2636,8 +2636,12 @@ def test_mx4_decs_stack_equals_the_plain_dequant(device, recipes):
     # STACK_NH defaults to 1 (the bit-exactness gate). NH > 1 is BLOCKED by a Synapse rule measured here: the
     # index space may not exceed ANY tensor's extent, so a stack axis of NH needs NH <= the codes tensor's dim 1,
     # which is D. Rank-2 [units, D*NH] fails (codes have D rows); rank-3 [units, NH, D] fails for NH > D (measured
-    # at D=1, NH=8). The stack therefore has to be a loop INSIDE the kernel around its store group, with the
-    # index space staying [units, D].
+    # at D=1, NH=8). The stack is therefore a loop INSIDE the kernel around its store group, with the index
+    # space staying [units, D] -- and that loop is in place, but at NH>1 only source row 0 comes out right: every
+    # member's stores land on dim2 = 0, which points at the access pattern's dim-2 coordinate, not the kernel
+    # (the same pattern with a dynamic dim 1 works for the plain dequant). Next experiment: store `mrow` itself
+    # into the output and read it back, to separate "the index space is delivering one member" from "the ap
+    # collapses dim 2".
     D = int(__import__('os').environ.get('STACK_D', '8'))
     NH, K = int(__import__('os').environ.get('STACK_NH', '1')), 2048
     codes = rng.integers(0, 256, (K // 2, D), dtype=np.uint8)
