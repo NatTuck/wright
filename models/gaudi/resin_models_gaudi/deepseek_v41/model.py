@@ -855,17 +855,23 @@ class DeepSeekV41Gaudi:
             stride = self.ix_rec_stride(s)
             vis_b = self.table + tb.off[f"ix_vis{ratio}"]
             out = []
-            # (1) score: tile i -> slab[i*C : (i+1)*C, :], the per-tile record as the chain binds it
-            for i in range(ntiles):
+            # (1) score: G tiles per launch, each tile's (C, T) placed into its slab row range; one persistent
+            # sink per (tile, node) as the chain does per part
+            ngroups = -(-ntiles // IX_CHAIN_G)
+            for k in range(ngroups):
+                g = min(IX_CHAIN_G, ntiles - k * IX_CHAIN_G)
                 names = {**head,
-                         "ix_score": self.ix_slab + 4 * INDEX_KEYS * s.T * i,
+                         "ix_score": self.ix_slab,
                          "ix_vis": vis_b,
                          "cmp_blocks": self.table + tb.off[f"cmp_blocks{ratio}"],
                          "cmp_loff": self.loff[owner],
-                         "ix_q8": self.io["ix_q8"], "ix_qs": self.io["ix_qs"], "ix_w": self.io["ix_w"],
-                         "ix_slots": self.table + tb.off[f"ix{ratio}.rec"] + 4 * 8 * stride * i,
-                         "ix_sink": self.io["ix_sink"], "ix_sink.p0": self.io["ix_sink"]}
-                out.append(self._op(self.r["ixr_score", s], layer, names))
+                         "ix_q8": self.io["ix_q8"], "ix_qs": self.io["ix_qs"], "ix_w": self.io["ix_w"]}
+                for j in range(g):
+                    tt = k * IX_CHAIN_G + j
+                    names[f"ix_s{j}.p0"] = self.table + tb.off[f"ix{ratio}.rec"] + 4 * 8 * stride * tt
+                    names[f"ix_sink{j}"] = self.io["ix_sink"] + 256 * (2 * tt)
+                    names[f"ix_psink{j}"] = self.io["ix_sink"] + 256 * (2 * tt + 1)
+                out.append(self._op(self.r["ixr_score", s, k], layer, names))
             # (2) one selection over the whole slab
             out.append(self._op(self.r["ixr_sel", s], layer, {
                 **head, "ix_score": self.ix_slab, "ix_vis": vis_b,
@@ -1225,7 +1231,8 @@ class DeepSeekV41Gaudi:
             "ix_cpos": buf(4 * max(1, self.kc) * SPARSE_BATCH),
             "cmp_sink": buf(256),
             "cmp_stored": buf(256),
-            "ix_sink": buf(256 * 8),  # (a part's sink each, prefill index launches)
+            # a part's sink each (prefill index launches); the rows arm needs two per key tile (qacc + place)
+            "ix_sink": buf(256 * max(8, 2 * (-(-self.kmax // INDEX_KEYS))) if IX_SELECT == "rows" else 256 * 8),
             "ix_thr": buf(4 * 64 * T),
             # decode: each rank's rows of the Engram wkv product, and all of them gathered
             "eg_kv": buf(4 * self.eg_rows_r * MAX_T),
@@ -1417,20 +1424,20 @@ class DeepSeekV41Gaudi:
                 # fresh (carry=False), later recipes fold the incoming running set (carry=True). One slot per
                 # query block (s.blocks); the record stride is ix_rec_stride for 256-aligned section bases.
                 if IX_SELECT == "rows":
-                    # the rows arm: the chain's own per-tile score (index_score_graph, W = NH*T, head-reduced
-                    # by qacc_tile) writing each tile's (C, T) slice of ONE full (kvis, T) f32 slab -- the
-                    # chain's launch count, once per step -- then ONE candidate-pruned selection over the slab
-                    # (index_select_graph(prefilter=512): bmax -> block thr -> bgather -> select; 17.45 us/col
-                    # at 400k vs the plain 84.75, 5c3f3e2). No running set, no merge, no row chunks.
-                    graphs["ixr_score", s] = L.index_score_graph(
-                        dev, d, T, s.ix_slots, INDEX_KEYS, nb, INDEX_KEYS,
-                        query_block=qb, parts=1, cpages=self.pages,
-                    )  # fmt: skip
-                    # the WHOLE visible range: kmax/ratio keys (ix_chunks tiles), NOT ix_rows (the merge
-                    # group's bounded workspace, 1-2 tiles -- the bug that made the 4k needle fail)
-                    graphs["ixr_sel", s] = L.index_select_graph(
-                        dev, d, T, self.ix_chunks(ratio) * INDEX_KEYS, prefilter=512
-                    )
+                    # the rows arm: the chain's own per-tile score body, G=IX_CHAIN_G tiles per recipe (dep-
+                    # chained, each tile's qacc_o writing a graph-local (C, T) that ix_tile_place copies into
+                    # its row range of the full (kvis, T) slab), then ONE candidate-pruned selection over the
+                    # slab (prefilter=512: 17.45 us/col at 400k vs the plain 84.75). Launches per layer:
+                    # ceil(ntiles/G) + 1 -- the chain's count. No running set, no merge, no row chunks.
+                    _kvis = self.ix_chunks(ratio) * INDEX_KEYS
+                    _nt = -(-_kvis // INDEX_KEYS)
+                    for _k in range(-(-_nt // IX_CHAIN_G)):
+                        _g = min(IX_CHAIN_G, _nt - _k * IX_CHAIN_G)
+                        graphs["ixr_score", s, _k] = L.index_score_g_graph(
+                            dev, d, T, s.ix_slots, INDEX_KEYS, nb, _g, kvis=_kvis, tile0=_k * IX_CHAIN_G,
+                            query_block=qb, cpages=self.pages,
+                        )  # fmt: skip
+                    graphs["ixr_sel", s] = L.index_select_graph(dev, d, T, _kvis, prefilter=512)
                 for kind in ("plain", "bmax", "mask"):
                     for carry in (False, True):
                         graphs["ixchain", s, kind, carry] = L.index_chain_graph(

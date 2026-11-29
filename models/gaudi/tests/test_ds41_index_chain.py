@@ -111,6 +111,33 @@ def _run(device, recipes, guid, ins, outs, shape_n, T):
     return src, perm, got  # got is (T, shape_n) rows = columns
 
 
+def test_tile_place_isolated(device, recipes):
+    """ix_tile_place alone: copy a dense (C, T) tile into rows tile*C.. of a (kvis, T) slab."""
+    import struct
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import F32, I32
+    C, T, kvis, tile = 2048, 64, 4096, 1
+    rng = np.random.default_rng(4)
+    src = rng.standard_normal((T, C)).astype(np.float32)  # logical (C, T): uploaded (T, C)
+    g = Graph(device, "t_tile_place")
+    s = g.input("src", (C, T), F32); dst = g.input("dst", (kvis, T), F32); sink = g.input("sink", (64, 1), I32)
+    g.node("rg_ix_tile_place_f32", [s, dst], [sink], struct.pack("ii", kvis, tile))
+    b = {"src": _malloc_upload(device, np.ascontiguousarray(src)),
+         "dst": _malloc_upload(device, np.full((T, kvis), -7.0, np.float32)),
+         "sink": _malloc_upload(device, np.zeros((1, 64), np.int32))}
+    r = recipes.compile(g)
+    for n in r.persistent: r.bind(n, b[n])
+    r.launch(); device.sync()
+    got = device.d2h(b["dst"], (T, kvis), np.float32)  # (T, kvis): row = column
+    want = np.full((T, kvis), -7.0, np.float32); want[:, tile * C:(tile + 1) * C] = src
+    ok = np.array_equal(got, want)
+    print(f"\nTILE_PLACE isolated: exact = {ok}; nonzero in placed range {int((got[:, tile*C:(tile+1)*C] != 0).sum())} "
+          f"of {T*C}; untouched kept -7: {int((got == -7.0).sum())} (want {T*(kvis-C)})", flush=True)
+    for a in b.values(): device.free(a)
+    g.destroy()
+    assert ok
+
+
 def test_scatter_probe_scalar_loop(device, recipes):
     from resin_models_gaudi.synapse.runtime import F32, I32
     from resin_models_gaudi.synapse.graph import Graph
@@ -1213,19 +1240,35 @@ def test_unrolled_chain_prefill(device, recipes, B):
         if os.environ.get("SCORE_G"):
             # the G-batched score recipe must produce the SAME slab as B single-tile launches (big, above):
             # one recipe, B tiles looped with a dep chain, each tile's qacc writing its (C, T) section
-            gg = L.index_score_g_graph(device, d, T, S, C, NB, B, query_block=qb, cpages=pages)
+            G_ = int(os.environ.get("SCORE_G_G", str(B)))
+            gg = L.index_score_g_graph(device, d, T, S, C, NB, G_, kvis=KT, tile0=0, query_block=qb, cpages=pages)
             slab = _malloc_upload(device, np.zeros((T, KT), np.float32))
+            scratch = _malloc_upload(device, np.zeros((T, C), np.float32))
             gb_bind = {**addr, "ix_score": slab}
-            for i in range(B):
+            sinks = []
+            for i in range(G_):
                 gb_bind[f"ix_s{i}.p0"] = rec + 4 * 8 * S * i
-                gb_bind[f"ixt{i}"] = slab + 4 * C * T * i
+                sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32)))
+                gb_bind[f"ix_sink{i}"] = sinks[-1]
+                sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32)))
+                gb_bind[f"ix_psink{i}"] = sinks[-1]
             rg = recipes.compile(gg)
             for n in rg.persistent:
                 rg.bind(n, gb_bind[n])
             rg.launch()
             device.sync()
+            scr = np.zeros((T, C), np.float32)
+            ninf = int((scr <= -2e38).sum())
+            print(f"DIAG3 scratch (last tile written) after G run: nonzero {int((scr != 0).sum())}, NINF {ninf}; "
+                  f"col0 keys 1940..1946 {scr[0,1940:1947].round(1).tolist()}", flush=True)
             got_s = device.d2h(slab, (T, KT), np.float32)
             want_s = device.d2h(big, (T, KT), np.float32)
+            scr_full = got_s[:, (B - 1) * C:B * C]
+            ref_last = want_s[:, (B - 1) * C:B * C]
+            d_scr = np.abs(scr_full - ref_last)
+            print(f"DIAG4 scratch vs reference last tile: max|diff|={float(d_scr.max()):.3e}; "
+                  f"nonzero scr {int((scr_full != 0).sum())} ref {int((ref_last != 0).sum())}; "
+                  f"scr col0[0:6]={scr_full[0,0:6].round(3).tolist()} ref={ref_last[0,0:6].round(3).tolist()}", flush=True)
             bad = np.isneginf(got_s) != np.isneginf(want_s)
             m = float(np.abs(got_s - want_s).max())
             per_tile = [int(bad[:, i * C:(i + 1) * C].sum()) for i in range(B)]
@@ -1234,11 +1277,23 @@ def test_unrolled_chain_prefill(device, recipes, B):
             ii = np.argwhere(np.abs(got_s - want_s) > 1e30)[:3]
             print(f"DIAG got<=-2e38: {int(gneg.sum())}  want<=-2e38: {int(wneg.sum())}; first diff at {ii.tolist()}; "
                   f"got {got_s[np.abs(got_s - want_s) > 1e30][:3].tolist()} want {want_s[np.abs(got_s - want_s) > 1e30][:3].tolist()}", flush=True)
+            # the arrays are (T, KT): row = column, so column 0 is got_s[0, k]
+            print(f"DIAG2 got shape {got_s.shape}; nonzero got {int((got_s != 0).sum())} want {int((want_s != 0).sum())} of {got_s.size}", flush=True)
+            for ti in range(B):
+                g_ = got_s[:, ti * C:(ti + 1) * C]; w_ = want_s[:, ti * C:(ti + 1) * C]
+                print(f"DIAG5 tile {ti}: nonzero got {int((g_ != 0).sum())} want {int((w_ != 0).sum())}; max|diff| {float(np.abs(g_ - w_).max()):.2e}; "
+                      f"got col0[0:4]={g_[0,0:4].round(2).tolist()} want={w_[0,0:4].round(2).tolist()}", flush=True)
+            print(f"DIAG2 col0 keys 3976..3996 got {got_s[0, 3976:3997].round(1).tolist()}", flush=True)
+            print(f"DIAG2 col0 keys 3976..3996 want {want_s[0, 3976:3997].round(1).tolist()}", flush=True)
+            print(f"DIAG2 col0 keys 100..108 got {got_s[0, 100:109].round(3).tolist()} want {want_s[0, 100:109].round(3).tolist()}", flush=True)
+            rec_d = device.d2h(rec, (B * S, 8), np.int32)
+            print(f"DIAG2 rec tile0[:2] {rec_d[:2].tolist()} tile1[:2] {rec_d[S:S+2].tolist()}", flush=True)
             print(f"SCORE_G B={B}: G-batched slab vs {B} single-tile launches: max|diff|={m:.3e}; "
                   f"-inf mismatches per tile {per_tile}; max finite diff {nz:.3e}; "
                   f"got -inf total {int(np.isneginf(got_s).sum())} want {int(np.isneginf(want_s).sum())}", flush=True)
             assert m == 0.0, f"G-batched score disagrees with single-tile: max|diff| {m}"
-            device.free(slab)
+            device.free(slab); device.free(scratch)
+            for s_ in sinks: device.free(s_)
             gg.destroy()
     finally:
         for a in set([rec, gb, rinit, pinit, rout, pout, snk, lst, lsl, tile, big, lst_r, lsl_r, thr_r, *addr.values()]):

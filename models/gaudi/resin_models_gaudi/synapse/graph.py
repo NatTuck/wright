@@ -105,6 +105,10 @@ class Graph:
     def _record(self, text: str, params: bytes = b"") -> None:
         self._definition.update(f"{len(text)}:{text}{len(params)}:".encode())
         self._definition.update(params)
+        _dump = os.environ.get("RG_GRAPH_DUMP")
+        if _dump:  # diagnostics: append every definition line to a per-graph file
+            with open(f"{_dump}/{self.name}.txt", "a") as _f:
+                _f.write(text + "\n")
 
     def tensor(
         self,

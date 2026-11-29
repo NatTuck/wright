@@ -1118,6 +1118,8 @@ def index_score_g_graph(
     keys: int,
     blocks: int,
     g: int,
+    kvis: int = 0,
+    tile0: int = 0,
     query_block: int = 0,
     cpages: int = 0,
 ) -> Graph:
@@ -1135,14 +1137,14 @@ def index_score_g_graph(
     d, T, S, C = dims, tokens, slots, keys
     qb = query_block or T
     prefill = qb % 8 == 0 and C % 1024 == 0
-    lg = LayerGraph(device, f"index_score_g{g}_T{T}_S{S}_C{C}_Q{qb}_A{blocks}", d, T)
+    lg = LayerGraph(device, f"index_scoreg{g}_T{T}_S{S}_C{C}_Q{qb}_A{blocks}_v3", d, T)
     M = INDEX_HEADS * qb
     W = INDEX_HEADS * T
     q8, qsc = lg.input("ix_q8", (INDEX_DIM, W), F8), lg.input("ix_qs", (W,), F32)
     w = lg.input("ix_w", (INDEX_HEADS, T), F32)
     pages, loff = lg.input("cmp_blocks", (cpages, T), I32), lg.input("cmp_loff", (64,), I32)
     arena = lg.arena(blocks)
-    slab = lg.input("ix_score", (g * C, T), F32)
+    slab = lg.input("ix_score", (kvis, T), F32)
     prev = -1
     for i in range(g):
         # per-tile graph-local staging (the chain's pattern): the dep chain makes the previous tile's dead, so
@@ -1176,15 +1178,22 @@ def index_score_g_graph(
         lg.node("reshape", [dec], [ks2])
         ksv = lg.view(ks2, (INDEX_DIM, C, S))
         lg.node("batch_gemm", [qs, ksv], [sc], GEMM_NT)
-        # tile i's (C, T) section of the slab, written through the base qacc's `score` slot (an input tensor
-        # the kernel writes; rg_ds_ix_qacc_f32 is the #else signature)
-        tile = lg.g.tensor_in_section(f"ixt{i}", (C, T), F32, slab, i * C * T * 4)
-        prev = lg.g.node(
-            "rg_ds_ix_qacc_f32",
-            [sc, w, table, tile, sq, sk],
-            [lg.tensor((64, 1), I32)],  # a graph-local sink per tile (8 writers to one persistent would break
-            # the single-producer rule; the chain uses one sink per part for the same reason)
+        # the tile's dense (C, T) score (the chain's own output shape), then placed into its row range of the
+        # slab by ix_tile_place -- rg_ds_ix_qacc_f32 is the #else signature (score is its 4th tensor, written)
+        # the tile's dense (C, T) score as a GRAPH-LOCAL OUTPUT (rg_ds_ix_qacc_o_f32 = the SCORE_OUT form the
+        # chain's prefill path uses): single-producer dataflow, so the place that reads it is ordered after it.
+        # (The #else form writes `score` through an input slot; a write-through-input is NOT ordered before a
+        # later read of that input inside one recipe -- measured: the place copied the previous tile's scores.)
+        tile = lg.tensor((C, T), F32)
+        n_acc = lg.g.node(
+            "rg_ds_ix_qacc_o_f32",
+            [sc, w, table, sq, sk],
+            [lg.input(f"ix_sink{i}", (64, 1), I32), tile],
             struct.pack("f", INDEX_SCALE),
+        )
+        prev = lg.g.node(
+            "rg_ix_tile_place_f32", [tile, slab], [lg.input(f"ix_psink{i}", (64, 1), I32)],
+            struct.pack("ii", kvis, tile0 + i),
         )
     return lg.g
 

@@ -246,6 +246,10 @@ static bool geom_ix_gvis(const HabanaKernelParams* p, uint64_t is[5], uint32_t* 
     return true;
 }
 // ix_list
+// ix_tile_place: index space [ceil(C/64), T] from the SOURCE tile (input 0)
+static bool geom_ix_tile_place(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = blocks64(sz(p, false, 0, 0)); is[1] = sz(p, false, 0, 1); *rank = 2; return true;
+}
 // scatter probes: index space [T] from the output's dim 1
 static bool geom_scatter_probe(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = sz(p, true, 0, 1); *rank = 1; return true;
@@ -594,6 +598,7 @@ static GeomFn geom_for(const char* n) {
     if (is("ix_cfix")) return geom_k512;
     if (is("ix_slot_q8")) return geom_slot_q;
     if (is("ds_scatter_probe") || is("ds_scatter_lane")) return geom_scatter_probe;
+    if (is("ix_tile_place")) return geom_ix_tile_place;
     if (is("ix_q8")) return geom_columns;
     if (is("ix_rsel")) return geom_columns;
     if (is("ix_mask")) return geom_elem64;
