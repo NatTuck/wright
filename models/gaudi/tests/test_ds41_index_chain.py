@@ -1210,6 +1210,36 @@ def test_unrolled_chain_prefill(device, recipes, B):
             a, b = got[c, :n].tolist(), want[c, :n].tolist()
             assert a == b, (B, c, a[:12], b[:12], len(set(a) ^ set(b)))
         print(f"\nprefill B={B} qb={qb} parts={P}: chain == full selection, {T} columns bit-exact")
+        if os.environ.get("SCORE_G"):
+            # the G-batched score recipe must produce the SAME slab as B single-tile launches (big, above):
+            # one recipe, B tiles looped with a dep chain, each tile's qacc writing its (C, T) section
+            gg = L.index_score_g_graph(device, d, T, S, C, NB, B, query_block=qb, cpages=pages)
+            slab = _malloc_upload(device, np.zeros((T, KT), np.float32))
+            gb_bind = {**addr, "ix_score": slab}
+            for i in range(B):
+                gb_bind[f"ix_s{i}.p0"] = rec + 4 * 8 * S * i
+                gb_bind[f"ixt{i}"] = slab + 4 * C * T * i
+            rg = recipes.compile(gg)
+            for n in rg.persistent:
+                rg.bind(n, gb_bind[n])
+            rg.launch()
+            device.sync()
+            got_s = device.d2h(slab, (T, KT), np.float32)
+            want_s = device.d2h(big, (T, KT), np.float32)
+            bad = np.isneginf(got_s) != np.isneginf(want_s)
+            m = float(np.abs(got_s - want_s).max())
+            per_tile = [int(bad[:, i * C:(i + 1) * C].sum()) for i in range(B)]
+            nz = np.abs(got_s - want_s)[~bad].max() if (~bad).any() else 0.0
+            gneg = (got_s <= -2e38); wneg = (want_s <= -2e38)
+            ii = np.argwhere(np.abs(got_s - want_s) > 1e30)[:3]
+            print(f"DIAG got<=-2e38: {int(gneg.sum())}  want<=-2e38: {int(wneg.sum())}; first diff at {ii.tolist()}; "
+                  f"got {got_s[np.abs(got_s - want_s) > 1e30][:3].tolist()} want {want_s[np.abs(got_s - want_s) > 1e30][:3].tolist()}", flush=True)
+            print(f"SCORE_G B={B}: G-batched slab vs {B} single-tile launches: max|diff|={m:.3e}; "
+                  f"-inf mismatches per tile {per_tile}; max finite diff {nz:.3e}; "
+                  f"got -inf total {int(np.isneginf(got_s).sum())} want {int(np.isneginf(want_s).sum())}", flush=True)
+            assert m == 0.0, f"G-batched score disagrees with single-tile: max|diff| {m}"
+            device.free(slab)
+            gg.destroy()
     finally:
         for a in set([rec, gb, rinit, pinit, rout, pout, snk, lst, lsl, tile, big, lst_r, lsl_r, thr_r, *addr.values()]):
             device.free(a)

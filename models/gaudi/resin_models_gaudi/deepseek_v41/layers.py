@@ -1110,6 +1110,85 @@ def index_score_graph(
     return lg.g
 
 
+def index_score_g_graph(
+    device: Device,
+    dims: Dims,
+    tokens: int,
+    slots: int,
+    keys: int,
+    blocks: int,
+    g: int,
+    query_block: int = 0,
+    cpages: int = 0,
+) -> Graph:
+    """``g`` key tiles scored in ONE recipe for the row-chunked arm: each tile is index_score_graph's prefill
+    body (gather -> dequant -> GEMM -> qacc over all T columns, W = NH*T) with its own slot record
+    ``ix_s{i}.p0``, its qacc writing tile i's ``(C, T)`` SECTION of the persistent ``(kvis, T)`` slab, and a
+    control dep from tile i's first nodes to tile i-1's qacc (the staging tensors -- qs, codes, dec, sc -- are
+    reused across tiles, so the tiles serialize exactly as the chain's do). One launch per ``g`` tiles instead
+    of ``g``: at 381k that is 24 score launches per layer against 186, which at the measured 44 us/launch of
+    host cost is the difference between the rows arm's measured +8% and its selection's 4.9x.
+
+    The slab is persistent and is NOT read in this recipe (the selection recipe reads it), so every section has
+    one producer and no reader in-graph -- the cross-recipe pattern that compiles.
+    """
+    d, T, S, C = dims, tokens, slots, keys
+    qb = query_block or T
+    prefill = qb % 8 == 0 and C % 1024 == 0
+    lg = LayerGraph(device, f"index_score_g{g}_T{T}_S{S}_C{C}_Q{qb}_A{blocks}", d, T)
+    M = INDEX_HEADS * qb
+    W = INDEX_HEADS * T
+    q8, qsc = lg.input("ix_q8", (INDEX_DIM, W), F8), lg.input("ix_qs", (W,), F32)
+    w = lg.input("ix_w", (INDEX_HEADS, T), F32)
+    pages, loff = lg.input("cmp_blocks", (cpages, T), I32), lg.input("cmp_loff", (64,), I32)
+    arena = lg.arena(blocks)
+    slab = lg.input("ix_score", (g * C, T), F32)
+    prev = -1
+    for i in range(g):
+        # per-tile graph-local staging (the chain's pattern): the dep chain makes the previous tile's dead, so
+        # the compiler aliases them -- one workspace, G tiles
+        qs, sq = lg.tensor((INDEX_DIM, M, S), F8), lg.tensor((M, S), F32)
+        ks2, sk = lg.tensor((2 * INDEX_DIM, C // 2, S), F8), lg.tensor((C, S), F32)
+        codes = lg.tensor((INDEX_DIM // 2, C, S), U8)
+        scales = lg.tensor((INDEX_DIM // 32, C, S), U8)
+        ktab, ids = lg.tensor((C, S), I32), lg.tensor((C, S), I32)
+        codes2 = lg.tensor((INDEX_DIM // 2, C * S), U8)
+        scales2 = lg.tensor((INDEX_DIM // 32, C * S), U8)
+        ktab2, ids2 = lg.tensor((C * S,), I32), lg.tensor((C * S,), I32)
+        dec = lg.tensor((INDEX_DIM, C * S), F8)
+        sc = lg.tensor((C, M, S), BF16 if prefill else F32)
+        table = lg.input(f"ix_s{i}.p0", (8, S), I32)
+        nq = lg.g.node("rg_ix_slot_q8_f32", [q8, qsc, table], [qs, sq])
+        ng = lg.g.node(
+            "rg_ds_ix_gather_f4_f32",
+            [arena, pages, table, lg.dep(), loff],
+            [codes, scales, sk, ktab, ids],
+            struct.pack("i", CMP_PAGE_ROWS),
+        )
+        if prev >= 0:  # tile i's gather waits for tile i-1's qacc: the staging is reused
+            lg.g.dep(prev, nq)
+            lg.g.dep(prev, ng)
+        lg.node("reshape", [codes], [codes2])
+        lg.node("reshape", [scales], [scales2])
+        lg.node("reshape", [ktab], [ktab2])
+        lg.node("reshape", [ids], [ids2])
+        lg.node("rg_mx4_decs_f32", [codes2, scales2, ids2, ktab2], [dec], struct.pack("ii", 0, 0))
+        lg.node("reshape", [dec], [ks2])
+        ksv = lg.view(ks2, (INDEX_DIM, C, S))
+        lg.node("batch_gemm", [qs, ksv], [sc], GEMM_NT)
+        # tile i's (C, T) section of the slab, written through the base qacc's `score` slot (an input tensor
+        # the kernel writes; rg_ds_ix_qacc_f32 is the #else signature)
+        tile = lg.g.tensor_in_section(f"ixt{i}", (C, T), F32, slab, i * C * T * 4)
+        prev = lg.g.node(
+            "rg_ds_ix_qacc_f32",
+            [sc, w, table, tile, sq, sk],
+            [lg.tensor((64, 1), I32)],  # a graph-local sink per tile (8 writers to one persistent would break
+            # the single-producer rule; the chain uses one sink per part for the same reason)
+            struct.pack("f", INDEX_SCALE),
+        )
+    return lg.g
+
+
 def index_select_graph(
     device: Device,
     dims: Dims,
