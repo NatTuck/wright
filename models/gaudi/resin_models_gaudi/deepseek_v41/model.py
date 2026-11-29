@@ -928,12 +928,12 @@ class DeepSeekV41Gaudi:
             # the fill's `Counts::pfsel` register, so both are bound here and only one launch runs
             sel = {**head, "ix_score": self.ix_slab, "ix_vis": vis_b,
                    "ix_list": self.io["ix_list"], "ix_lslots": self.io["ix_lslots"]}
-            out.append(self._op(self.r["ixr_sel", s, ratio], layer, sel))
+            plain_sel = self._op(self.r["ixr_sel", s, ratio], layer, sel)
             # ix_visb is the column's BLOCK count (its own table region), NOT the key count `ix_vis` holds:
             # binding both to one address is two persistent inputs aliasing, which Synapse rejects as status 30
             pf = {**sel, "ix_visb": self.table + tb.off["ix_visb"], "ix_visc": self.ix_visc}
-            ops_pf = [self._op(self.r["ixr_selpf", s, ratio], layer, pf)]
-            return out, ops_pf
+            pf_sel = self._op(self.r["ixr_selpf", s, ratio], layer, pf)
+            return out, plain_sel, pf_sel
 
         # the rows arm is PREFILL only: decode keeps the chain (its merge / radix selection is decode-tuned,
         # and the rows arm's record layout is the prefill one -- running it on T=1 lost the needle at 4k while
@@ -956,10 +956,14 @@ class DeepSeekV41Gaudi:
         # rows arm consumes `cand_list`: with `ixsp` gone its only consumer is gone too.
         rows_arm = IX_SELECT == "rows" and s.prefill
         if rows_arm:
-            ixp, ixpf = row_ops()
-            if not IX_PREFILTER:  # a wash end to end (it is 5% of device time, and slower per launch in situ)
-                ixp, ixpf = ixp + ixpf, []
-            ops: dict = {"ixp": ixp, "ixpf": ixpf}
+            scores, plain_sel, pf_sel = row_ops()
+            # THREE lists, not two: `ixp` is the score launches and ONLY those, because the step program TAKES
+            # `counts.ix[ratio]` of them (the step's visible tile groups) and a take is a prefix -- with the
+            # selection appended to that list it was truncated away whenever the take was smaller than the
+            # score count, which is every step of more than one tile group. `ixsel` is the plain one-pass
+            # selection, `ixpf` the candidate-pruned one; the program launches one of them by `Counts::pfsel`.
+            ops: dict = {"ixp": scores, "ixsel": plain_sel,
+                         "ixpf": pf_sel if IX_PREFILTER else None}
             return ops
         ixp, ixpf = chain_ops("plain"), []
         ops: dict = {"ixp": ixp, "ixpf": ixpf, "ixc2": chain_ops("mask" if cand == "user" else "bmax")}
@@ -1800,6 +1804,14 @@ class DeepSeekV41Gaudi:
             _np.save(f"{_td2}/ix_cpos_{tag}_r{self.rank}.npy", dev.d2h(self.io["ix_cpos"], (_kc * SPARSE_BATCH,), np.int32).reshape(SPARSE_BATCH, _kc)[0])
             _np.save(f"{_td2}/ixlist2_{tag}_r{self.rank}.npy", dev.d2h(self.io["ix_list"], (L.INDEX_TOP * MAX_T,), np.int32).reshape(MAX_T, L.INDEX_TOP)[0])
             _np.save(f"{_td2}/ixlistfull_{tag}_r{self.rank}.npy", dev.d2h(self.io["ix_list"], (L.INDEX_TOP * TMAX,), np.int32).reshape(TMAX, L.INDEX_TOP))
+            if IX_SELECT == "rows":
+                # the selection's INPUT: the slab the score wrote. A column's rows are contiguous (the slab is
+                # (kmax, TMAX) FCD-first), so this is one 2 MiB copy per column -- the cheapest way to tell "the
+                # score never wrote it" from "the selection read nothing".
+                _n = min(self.kmax, 131072)
+                for _c in (0, 1, 1000):
+                    _np.save(f"{_td2}/ixslab_c{_c}_{tag}_r{self.rank}.npy",
+                             dev.d2h(self.ix_slab + 4 * self.kmax * _c, (_n,), np.float32))
             _np.save(f"{_td2}/ixvisb_{tag}_r{self.rank}.npy", dev.d2h(self.table + self.tables[Shape(1, False)].off["ix_visb"], (MAX_T,), np.int32))
             if hasattr(self, "ixcap_list"):
                 _np.save(f"{_td2}/ixlistpf_{tag}_r{self.rank}.npy", dev.d2h(self.ixcap_list, (L.INDEX_TOP * TMAX,), np.int32).reshape(TMAX, L.INDEX_TOP))
@@ -2424,7 +2436,8 @@ class DeepSeekV41Gaudi:
             # one-pass selection and `ixpf` holds the candidate-pruned one. `_R_PFSEL` (the fill's per-step
             # Counts::pfsel) picks which launch runs -- the prefilter pays only from 32768 visible keys up.
             ixpf = ops.get("ixpf") or []
-            taken = plain[:-1] if ixpf else plain
+            ixsel = ops.get("ixsel")
+            taken = plain
             arms = (
                 (taken, _R_IX[ratio], []),
                 (ops.get("ixc2", plain), _R_PF[ratio], ops.get("ixc_tail", [])),
@@ -2453,13 +2466,18 @@ class DeepSeekV41Gaudi:
                 for op in tail:
                     launch(op)
             native.end()
-            if ixpf:  # one selection over the slab, plain or candidate-pruned, by the step's counts
+            # one selection over the slab -- the plain one-pass, or the candidate-pruned one, by the step's
+            # counts. It is NOT part of the taken list: `take` truncates a prefix, so a selection appended to
+            # the score launches is dropped as soon as the step needs fewer groups than the plan has.
+            if ixsel is not None and ixpf:
                 native.select([(_R_PFSEL[ratio], 2)], [0, 1])
                 native.arm()
-                launch(plain[-1])
+                launch(ixsel)
                 native.arm()
-                launch(ixpf[0])
+                launch(ixpf)
                 native.end()
+            elif ixsel is not None:
+                launch(ixsel)
 
 
         native.section("embed")
