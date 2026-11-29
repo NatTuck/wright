@@ -101,7 +101,12 @@ def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1):
         def __getitem__(self, key):
             self.asked.append(key)
             return self.graphs.get(key) or type("Unused", (), {"persistent": [], "name": f"unused{key}"})()
-    s = type("Shape", (), {"T": T, "qb": qb, "prefill": True, "blocks": T // qb, "ix_slots": S})()
+    # The stub's ix_slots is the PRODUCTION formula, not the fixture's S: `ix_slots` is the width a launch is
+    # SPLIT to (min(16, 8*blocks)), while a tile's slot-record region holds `blocks` records. Conflating them
+    # is the bug this tool has to be able to see -- with ix_slots = S = blocks the two are equal and the recipe
+    # can declare a section wider than the tile's region (two sections at one address range: status 30).
+    s = type("Shape", (), {"T": T, "qb": qb, "prefill": True, "blocks": T // qb,
+                           "ix_slots": min(M.PREFILL_IX_SLOTS, 8 * (T // qb))})()
     # the real recipes, keyed exactly as the driver asks for them
     # the model's OWN registration (rows_arm_graphs), keyed exactly as row_ops asks; kmax is set so the plan has
     # a tail group (9 tiles -> (0,8),(1,1)) at both ratios, which is where registration and row_ops disagreed
