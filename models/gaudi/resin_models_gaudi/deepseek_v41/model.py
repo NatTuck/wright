@@ -121,7 +121,7 @@ PREFILTER_MIN = 10240
 # list and a threshold that the inert mask never used.
 DENSE_KEYS = 2048
 DSPARK_ROWS = (
-    2  # rows per speculative step: (block + 1) columns each fit the decode buckets
+    8  # rows per speculative step: (block + 1) columns each fit the decode buckets
 )
 RADIX_MIN = 20480  # decode steps whose columns see more index keys pick their top 512 by radix passes (ix_thr counts up to 20480 keys)
 J = 24  # Engram rows per column: (max n-gram - 1) x heads
