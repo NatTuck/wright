@@ -73,31 +73,54 @@ def _ffn_paged_bytes(name: str) -> float:
 
 HEAD_DIM = 512
 HEADS = 64
-# layers.py: ATTN_KEY_BLK keys per block over a 128-key window plus a 512-key listed set
-ATTN_KEY_BLK = 128
-ATTN_BLOCKS = 128 // ATTN_KEY_BLK + 512 // ATTN_KEY_BLK
+# layers.py: the unified 640-key stream is TWO blocks at their natural sizes -- one WINDOW block of
+# ATTN_WIN_BLK = 128 keys (fp8 window latents) and one listed block of ATTN_LIST_BLK = 512 keys (fp4 compressed
+# latents). The block count is the recipe's cost (one accumulator round-trip and one serialized
+# gather->dequant->QK->softmax->PV->acc step per block), not the keys per block.
+ATTN_WIN_BLK = 128
+ATTN_LIST_BLK = 512
+ATTN_BLOCKS = 2
 
 
 def _attn_out_tile_bytes(name: str) -> float:
-    # one launch runs the whole 10-block online softmax over one query tile of Q columns. Per block:
+    # one launch runs the whole 2-block online softmax over one query tile of Q columns. Per block:
     #   ks_blk (D,B,Q) bf16 written by the gather and read by both gemms  -> 3*D*B*Q*2
     #   sc     (B,nh,Q) f32  written by the QK gemm, read by online       -> 2*B*nh*Q*4
     #   P      (B,nh,Q) bf16 written by online, read by the PV gemm       -> 2*B*nh*Q*2
     #   pv     (D,nh,Q) f32  written by the PV gemm, read by acc          -> 2*D*nh*Q*4
     #   acc_o  (D,nh,Q) f32  read and written by acc                      -> 2*D*nh*Q*4
     # then fin reads the last acc_o and writes o_tile, both (D,nh,Q) f32  -> 2*D*nh*Q*4
-    # the shipping geometry is Q=ATTN_TILE_Q=128, B=ATTN_KEY_BLK; a name without them (a grading label,
-    # not a recipe) gets the shipping values
-    found = re.search(r"_Q(\d+)_B(\d+)_A", name)
-    q, b = (int(found.group(1)), int(found.group(2))) if found else (128, ATTN_KEY_BLK)
+    # the shipping geometry is Q=ATTN_TILE_Q; a name without it (a grading label, not a recipe) gets the
+    # shipping value
+    found = re.search(r"_Q(\d+)_B\d+_A", name)
+    q = int(found.group(1)) if found else 128
+
+    def block(b: int) -> float:
+        return (
+            3 * HEAD_DIM * b * q * 2
+            + 2 * b * HEADS * q * 4
+            + 2 * b * HEADS * q * 2
+            + 2 * HEAD_DIM * HEADS * q * 4
+            + 2 * HEAD_DIM * HEADS * q * 4
+        )
+
+    return block(ATTN_WIN_BLK) + block(ATTN_LIST_BLK) + 2 * HEAD_DIM * HEADS * q * 4
+
+
+def _attn_out_tile_bytes_5block(name: str) -> float:
+    """The geometry this replaced: five blocks of 128 keys (1 window + 4 listed). Kept so a test can assert the
+    new geometry strictly moves less, per launch, at the same Q -- the change is a byte/step reduction, not a
+    relabelling."""
+    found = re.search(r"_Q(\d+)_B\d+_A", name)
+    q = int(found.group(1)) if found else 128
     per_block = (
-        3 * HEAD_DIM * b * q * 2
-        + 2 * b * HEADS * q * 4
-        + 2 * b * HEADS * q * 2
+        3 * HEAD_DIM * 128 * q * 2
+        + 2 * 128 * HEADS * q * 4
+        + 2 * 128 * HEADS * q * 2
         + 2 * HEAD_DIM * HEADS * q * 4
         + 2 * HEAD_DIM * HEADS * q * 4
     )
-    return ATTN_BLOCKS * per_block + 2 * HEAD_DIM * HEADS * q * 4
+    return 5 * per_block + 2 * HEAD_DIM * HEADS * q * 4
 
 
 def _attn_out_wo_bytes(name: str) -> float:
@@ -139,8 +162,9 @@ FLOORS: dict[str, Floor] = {
     "ds41_attn_out_tile": Floor(
         "tpc",
         _attn_out_tile_bytes,
-        "one online-softmax block per ATTN_BLOCKS, each ks_blk(3x) + sc(2x) + P(2x) + pv(2x) + acc_o(2x) in "
-        "D=512, nh=64, then fin reads acc_o and writes o_tile; dominated by the f32 (D,nh,Q) pv and acc_o",
+        "two online-softmax blocks (128-key window + 512-key listed), each ks_blk(3x) + sc(2x) + P(2x) + "
+        "pv(2x) + acc_o(2x) in D=512, nh=64, then fin reads acc_o and writes o_tile; dominated by the gathered "
+        "bf16 ks_blk slab, whose 3 passes are the term the OneCat-shaped wide GEMM removes",
     ),
     "ds41_attn_out_wo": Floor(
         "tpc",

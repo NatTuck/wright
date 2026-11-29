@@ -2096,16 +2096,26 @@ def _dense_fused(
 # then one wo_a / wo_b recipe over the full T output (attention_out_wo_graph). PREFILL only; decode keeps
 # the small single-launch path (attention_out_graph).
 ATTN_TILE_Q = 256  # query-tile columns (the batch_gemm batch dim S = Q, nh a separate matrix dim)
-# keys per block. 64 is NVIDIA's block, but the cost of this recipe is the number of blocks, not the keys:
-# each block round-trips the loop-carried acc_o (D, nh, Q) f32 accumulator, so 10 blocks pay that 10 times,
-# and every block's tiles (gather ~4.2 MB, online ~3 MB) sit far below the ~16 MB where the TPC/DMA envelope
-# is measured. 128 halves the block count and doubles the tile: 5 blocks, ~8.4 MB tiles. The kernels take B
-# as a runtime parameter (ds_gather_list_blk_f4's index space is [1, B/16, Q]), and the online recurrence's
-# f32 noise compounds with the block count, so fewer blocks is also the numerically safer direction.
-ATTN_KEY_BLK = 128
-ATTN_WIN_BLOCKS = WINDOW // ATTN_KEY_BLK  # window blocks (128 keys, fp8 -> bf16, causal mask)
-ATTN_LIST_BLOCKS = INDEX_TOP // ATTN_KEY_BLK  # listed blocks (512 keys, fp4 -> bf16, count mask)
-ATTN_BLOCKS = ATTN_WIN_BLOCKS + ATTN_LIST_BLOCKS  # blocks in the unified stream
+# Keys per block, WINDOW and LISTED SEPARATELY. The block count is the whole cost of this recipe: each block
+# round-trips the loop-carried acc_o (D, nh, Q) f32 accumulator and adds one serialized
+# gather -> dequant -> QK -> softmax -> PV -> acc step, so the number of blocks sets the recipe's latency while
+# the key count per block is free (the same keys in one wider GEMM). OneCat's short-context reference
+# (`vllm_gaudi/ops/deepseek_v41_prefill_mla.py`) does exactly one gather of all <=640 keys per query tile and
+# ONE wide QK/softmax/PV, never a per-block recurrence -- its N is 640, ours was 128.
+#
+# The two sets have different natural sizes and nothing requires them to match: the window is exactly WINDOW
+# = 128 keys, the listed set is exactly INDEX_TOP = 512. So the stream is 2 blocks -- one 128-key window
+# block and one 512-key listed block -- not 5 blocks of 128 (which split the listed set into four and paid the
+# accumulator round-trip four times for one contiguous set of keys). The kernels take B as a runtime parameter
+# (ds_gather_list_blk_f4's index space is [1, B/16, Q]; ds_attn_online's tile is (B, nh, Q)), so a block's B is
+# per-block, not global. The online recurrence's f32 noise also compounds with the block count, so fewer blocks
+# is the numerically safer direction as well.
+ATTN_WIN_BLK = 128  # = WINDOW: one window block
+ATTN_LIST_BLK = 512  # = INDEX_TOP: one listed block
+ATTN_WIN_BLOCKS = WINDOW // ATTN_WIN_BLK  # 1
+ATTN_LIST_BLOCKS = INDEX_TOP // ATTN_LIST_BLK  # 1
+ATTN_BLOCKS = ATTN_WIN_BLOCKS + ATTN_LIST_BLOCKS  # 2 blocks in the unified stream
+ATTN_KEY_BLK = ATTN_LIST_BLK  # the listed block's B (the name span_floors.py and the tests still read)
 
 
 def _stream_listed_block(
@@ -2172,11 +2182,16 @@ def attention_out_tile_graph(
     dbg_o: str = "",
 ) -> Graph:
     """ONE query-tile of the bounded listed attention stream: ``tile_q`` columns (default min(ATTN_TILE_Q, T))
-    attend over the unified 640-key set as ATTN_BLOCKS unrolled key-blocks of B = 64, the online-softmax
-    accumulator acc_o / max / sum loop-carried device-resident across every block (window blocks 0..1 then
-    listed blocks 2..9, ONE recurrence — no split-then-merge). The staging tensors (ks_blk / sc / P / pv /
-    idx / codes / scales) are reused across blocks; a control dependency serializes block i+1's gather after
-    block i's accumulate (Phase 1 single ks_blk buffer; Phase 2 double-buffers for TPC-gather ∥ MME-GEMM).
+    attend over the unified 640-key set as ATTN_BLOCKS unrolled key-blocks -- one window block of
+    ATTN_WIN_BLK = 128 keys, then one listed block of ATTN_LIST_BLK = 512 keys -- with the online-softmax
+    accumulator acc_o / max / sum loop-carried device-resident across them (ONE recurrence — no
+    split-then-merge). The staging tensors (ks_blk / sc / P / pv / idx / codes / scales) are per block; the
+    blocks are independent (no control dependency), so both gathers and both QK GEMMs can be in flight
+    together and only the online-softmax/acc chain is serial.
+
+    The block count, not the key count, is this recipe's cost: each block round-trips the (D, nh, Q) f32
+    accumulator and adds a serialized gather -> dequant -> QK -> softmax -> PV -> acc step. That is why the two
+    sets are blocked at their natural sizes (one block each) rather than at a shared 128.
 
     The tile's q_all / cs_inv / o_tile are bound to the tile's column slice of the persistent buffers; the
     listed gather reads the FULL ix_list / ix_lslots / cmp_blocks at column tile_off + q (tile_off a runtime
@@ -2186,7 +2201,6 @@ def attention_out_tile_graph(
     d, T = dims, tokens
     D, nh = d.head_dim, d.heads
     Q = tile_q or min(ATTN_TILE_Q, T)
-    B = ATTN_KEY_BLK
     lg = LayerGraph(device, f"attn_out_tile_T{T}_Q{Q}_B{blocks}_A{arena_blocks}", d, T)
     q_tile = lg.view(lg.input("q_all", (D, nh * Q), BF16), (D, nh, Q))
     # The loop-carried online-softmax state is SSA across the blocks of ONE recipe: Synapse treats
@@ -2205,6 +2219,9 @@ def attention_out_tile_graph(
     # one block's staging (~15 MiB), NOT the graph-tensor identity.
     prev = -1
     for blk in range(ATTN_BLOCKS):
+        # B is PER BLOCK: the window set is WINDOW keys, the listed set is INDEX_TOP keys, and the kernels take
+        # B as a runtime parameter, so nothing forces them to match.
+        B = ATTN_WIN_BLK if blk < ATTN_WIN_BLOCKS else ATTN_LIST_BLK
         ks_blk = lg.tensor((D, B, Q), BF16)
         idx = lg.tensor((B, Q), I32)
         sc = lg.tensor((B, nh, Q), F32)
@@ -2216,7 +2233,7 @@ def attention_out_tile_graph(
                 lg, arena_blocks, blk, B, Q, win_pages, None, ks_blk, idx
             )
         else:
-            b0 = blk - ATTN_WIN_BLOCKS  # listed key-block index 0..7
+            b0 = blk - ATTN_WIN_BLOCKS  # listed key-block index
             codes = lg.tensor((D // 2, B, Q), U8)
             scales = lg.tensor((D // 16, B, Q), U8)
             codes2 = lg.tensor((D // 2, B * Q), U8)
@@ -2226,11 +2243,10 @@ def attention_out_tile_graph(
                 lg, arena_blocks, blocks, b0, B, Q, codes, scales, idx, codes2, scales2, ks2, ks_blk
             )
         # No control dependency on the previous block: every block's staging is its own tensor (ks_blk, idx, sc,
-        # P, sscale, pv are all allocated inside this loop), so the gathers and the QK GEMMs of all five blocks
-        # can be in flight together and only the online-softmax/acc chain is serial. The dep this replaces forced
-        # block i+1's gather to wait for block i's acc, which is what made the recipe ten strictly sequential
-        # small GEMMs (M=128, N=nh=8) instead of a pipeline. Workspace grows from one block's staging to five
-        # (~75 MB), which is the trade.
+        # P, sscale, pv are all allocated inside this loop), so the gathers and the QK GEMMs of both blocks can be
+        # in flight together and only the online-softmax/acc chain is serial. The dep this replaces forced
+        # block i+1's gather to wait for block i's acc, which is what made the recipe a chain of strictly
+        # sequential small GEMMs (M=nh, N=B) instead of a pipeline.
         lg.node("batch_gemm", [q_tile, ks_blk], [sc], GEMM_NT)
         lg.node(
             "rg_ds_attn_online_f32", [sc, mx[blk], sm[blk], idx], [P, sscale, mx[blk + 1], sm[blk + 1]],

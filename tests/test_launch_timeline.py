@@ -145,17 +145,31 @@ def test_span_grade_labels_a_launch_by_its_nodes():
     assert classify({"n22_rg_ds_gather_list_blk_f4_f32"}) is None
 
 
-def test_the_attention_tile_floor_is_dominated_by_its_f32_state():
-    """The 10-block online softmax moves a (D, nh, Q) f32 accumulator twice per block plus the PV product;
-    those two terms must dominate, because that is the traffic worth removing."""
-    from scripts.span_floors import ATTN_BLOCKS, floor
+def test_the_attention_tile_floor_is_dominated_by_its_gathered_key_slab():
+    """Two blocks (128-key window + 512-key listed) means the traffic worth removing is no longer the f32
+    accumulator: the gathered+dequantised bf16 ``ks_blk`` slab is written once and read by both GEMMs, so its
+    three passes are the largest single term and the next lever is to stop materialising it. The 5-block
+    geometry this replaced paid the (D, nh, Q) f32 state term once per block instead, which is what made the
+    state look dominant at B = 128.
 
+    The second assertion is the one that fails on the old geometry: at the same Q the blocked-at-natural-size
+    stream must move strictly fewer bytes per launch, because the f32 state term is per block and the block
+    count fell from 5 to 2.
+    """
+    from scripts.span_floors import ATTN_BLOCKS, _attn_out_tile_bytes_5block, floor
+
+    assert ATTN_BLOCKS == 2, "the unified stream is one window block + one listed block"
     declared = floor("ds41_attn_out_tile_T512_Q128_B64_A27588")
     assert declared is not None, "the attention tile floor must be declared"
     moved, regime, rate = declared
     assert regime == "tpc"
-    state = ATTN_BLOCKS * (2 * 512 * 64 * 128 * 4 + 2 * 512 * 64 * 128 * 4)  # pv + acc_o, per block
-    assert state / moved > 0.6
-    # and it is not a small-tile case: one launch moves hundreds of MB (526 MB at B=128; it was 1019 MB at
-    # B=64, before ATTN_KEY_BLK doubled and the block count halved)
-    assert moved > 5e8
+    q = 128
+    keys = 3 * 512 * (128 + 512) * q * 2  # ks_blk, written by the gather + read by both GEMMs
+    state = ATTN_BLOCKS * (2 * 512 * 64 * q * 4 + 2 * 512 * 64 * q * 4)  # pv + acc_o, per block
+    assert keys / moved > 0.4, "the gathered key slab must be the largest term"
+    assert state / moved < 0.35, "the f32 accumulator must no longer dominate"
+    old = _attn_out_tile_bytes_5block("ds41_attn_out_tile_T512_Q128_B64_A27588")
+    assert moved < old, "blocking at each set's natural size must move fewer bytes than 5 blocks of 128"
+    assert moved / old < 0.8, "and by a material margin"
+    # and it is still not a small-tile case: one launch moves hundreds of MB
+    assert moved > 4e8
