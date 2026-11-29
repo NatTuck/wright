@@ -42,7 +42,7 @@ WP = 4096  # win_pages entries
 LAYERS = 38  # compressed layers that run out_tile per chunk (compress_ratios 2..39)
 WALL_4K = 1234.0  # ms, f20406e ladder: 4037 tokens at 3272 tok/s
 TOK_4K = 4037
-ATTRIB_OUT_TILE = 351.0  # ms per chunk at 4k, from ATTRIBUTION.md's per-chunk terms (see notes/prefill-4k-budget.md)
+CHUNKS_4K = 2  # 4037 tokens at prefill_chunk_size 2048
 
 _device_sync = None
 
@@ -137,20 +137,23 @@ def stages(device, recipes, d, Q, reps):
         q_tile = lg.input("q", (D, nh * Q), L.BF16)
         qt = lg.view(q_tile, (D, nh, Q))
         for i, b in enumerate(blocks):
+            # every tensor that no node PRODUCES has to be a bound input: a non-persistent graph tensor
+            # with no producer is not allocated, and the compile fails with status 26 (which is generic
+            # and reads as an OOM -- it is not).
             ks = lg.input(f"ks{i}", (D, b, Q), L.BF16)
             sc = lg.tensor((b, nh, Q), L.F32)
             lg.node("batch_gemm", [qt, ks], [sc], L.GEMM_NT)
             P = lg.tensor((b, nh, Q), L.BF16)
             lg.node("rg_ds_attn_online_f32",
-                    [sc, lg.tensor((nh, Q), L.F32), lg.tensor((nh, Q), L.F32),
-                     lg.tensor((b, Q), L.I32)],
+                    [sc, lg.input(f"mx{i}", (nh, Q), L.F32), lg.input(f"sm{i}", (nh, Q), L.F32),
+                     lg.input(f"idx{i}", (b, Q), L.I32)],
                     [P, lg.tensor((nh, Q), L.F32), lg.tensor((nh, Q), L.F32),
                      lg.tensor((nh, Q), L.F32)],
                     _struct.pack("fii", d.scale, nh, b))  # fmt: skip
             pv = lg.tensor((D, nh, Q), L.F32)
             lg.node("batch_gemm", [P, ks], [pv], L.GEMM_NN)
-            acc = lg.input(f"acc{i}", (D, nh, Q), L.F32)
-            lg.node("rg_ds_attn_acc_f32", [acc, lg.tensor((nh, Q), L.F32), pv],
+            lg.node("rg_ds_attn_acc_f32", [lg.input(f"acc{i}", (D, nh, Q), L.F32),
+                                          lg.input(f"ss{i}", (nh, Q), L.F32), pv],
                     [lg.input(f"accout{i}", (D, nh, Q), L.F32)])  # fmt: skip
         run(label, lg.g, {})
 
@@ -223,7 +226,6 @@ def main() -> None:
             ms, med = timeit(rc.launch, args.reps)
             launches = (T // Q) * LAYERS
             chunk = launches * ms
-            saved = launches * (ATTRIB_OUT_TILE / ((T // Q) * LAYERS) - ms) if label.endswith("Q256") else None
             out[label] = {"min_ms": round(ms, 3), "median_ms": round(med, 3), "workspace_mib":
                           round(rc.workspace / 2**20, 1), "nodes": len(g.tensors), "blocks": L.ATTN_BLOCKS,
                           "Q": Q, "launches_per_chunk": launches, "out_tile_ms_per_chunk": round(chunk, 1)}
@@ -235,17 +237,20 @@ def main() -> None:
                 device.free(a)
             g.destroy()
 
-    # ---- the projection: everything else per chunk is unchanged, so the wall moves by 2 chunks x the delta
+    # ---- the projection. Everything except out_tile is unchanged, so the wall moves by CHUNKS_4K times the
+    # per-chunk delta. (Subtracting the delta once instead of twice halves the predicted win -- the first run
+    # of this bench did exactly that and printed 3 757 where the answer is 4 411.)
+    # The control is the production geometry at production Q; the absolute is inflated by the per-launch sync
+    # in timeit, which is identical in every arm, so the DELTA is device work removed.
     base = out["5blk_128_Q256"]["out_tile_ms_per_chunk"]
-    print(f"\n4k projection (wall {WALL_4K:.0f} ms, out_tile {base:.0f} ms of it = 2 chunks):")
+    print(f"\n4k projection (wall {WALL_4K:.0f} ms = {CHUNKS_4K} chunks, production out_tile "
+          f"{base:.1f} ms/chunk; delta x {CHUNKS_4K}):")
     for label, r in out.items():
-        if r["Q"] != 256:
-            continue
-        wall = WALL_4K - (base - r["out_tile_ms_per_chunk"])
+        wall = WALL_4K - CHUNKS_4K * (base - r["out_tile_ms_per_chunk"])
         out[label]["projected_4k_tok_s"] = round(TOK_4K / wall * 1e3)
         print(f"  {label:16s} out_tile {r['out_tile_ms_per_chunk']:7.1f} ms/chunk "
-              f"({100 * (r['out_tile_ms_per_chunk'] / base - 1):+5.1f}%)  -> wall {wall:7.0f} ms  "
-              f"= {TOK_4K / wall * 1e3:5.0f} tok/s")
+              f"({100 * (r['out_tile_ms_per_chunk'] / base - 1):+5.1f}% vs production)  "
+              f"ws {r['workspace_mib']:6.1f} MiB  -> wall {wall:7.0f} ms = {TOK_4K / wall * 1e3:5.0f} tok/s")
 
     if args.stages:
         print("\n=== stage ablation at a fixed 640 keys/tile (what a blocking change cannot touch) ===")
