@@ -69,7 +69,10 @@ def index_fixtures(device, recipes):
         for b in range(nblk):
             blk[b, 0] = pos[b * qb]
             blk[b, 1] = vis[b * qb + qb - 1]
-        ixkeys = rng.standard_normal((KT, ID)).astype(np.float32)
+        # spread the keys so the fixture is not degenerate: random fp8 queries underflow against
+        # standard-normal keys, leaving mostly exact zeros, which puts the block-max cut AT the zero mass and
+        # makes every above-cut key a tie. x3 keeps the ordering while lifting the products clear of zero.
+        ixkeys = (rng.standard_normal((KT, ID)) * 3.0).astype(np.float32)
         rows = np.full((8, KT), -1, np.int32)
         rows[0] = (np.arange(KT) // 128) * PAIR
         rows[1] = np.arange(KT) % 128

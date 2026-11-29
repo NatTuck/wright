@@ -11,6 +11,15 @@ RED control: corrupt lane 3 (key0) of tile 1's record -> the rows arm's list mus
 import numpy as np
 import pytest
 
+
+class _TotalOff(dict):
+    """Table offsets that answer for any key: the driver reads ix_vis{ratio}, ix_vis2, cmp_blocks{ratio} and
+    friends at every ratio, and a stub that only knows one ratio is a stub that fails for the wrong reason."""
+
+    def __missing__(self, k):
+        return 0
+
+
 from resin_models_gaudi.deepseek_v41 import layers as L
 from resin_models_gaudi.deepseek_v41 import model as M
 from resin_models_gaudi.synapse.runtime import F32, I32
@@ -65,6 +74,11 @@ def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1):
     visb_np = np.minimum(((vis_np + 7) // 8 + 63) // 64 * 64, fx["KT"] // 8).astype(np.int32)
     visb = _malloc_upload(device, np.ascontiguousarray(visb_np))
     m.tables[None].off = {"ix_vis1": fx["addr"]["ix_vis"], "cmp_blocks1": fx["addr"]["cmp_blocks"],
+                          # ratio 2 reads its own table names; the fixture has one set of buffers, so both
+                          # ratios point at it (the shapes are what the plan is being checked for)
+                          "ix_vis2": fx["addr"]["ix_vis"], "cmp_blocks2": fx["addr"]["cmp_blocks"],
+                          # the slot-record table is per ratio too (ix1.rec / ix2.rec)
+                          "ix1.rec": fx["rec"], "ix2.rec": fx["rec"], "ix2.gb": fx["gb"],
                           "ix1.rec": fx["rec"], "ix1.gb": fx["gb"], "ix_visb": visb}
     m.tables[None]._extra = [visb]
     m.loff = {0: fx["addr"]["cmp_loff"]}
