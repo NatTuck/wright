@@ -116,7 +116,9 @@ J = 24  # Engram rows per column: (max n-gram - 1) x heads
 # the registers of a decode step's native program: sparse, cand, candidate launches, and per index ratio
 # (1, 2) the radix selection and the index launches
 _R_SPARSE, _R_CAND, _R_IXC = 0, 1, 2
-_R_RADIX = {1: 3, 2: 4}
+_R_PFSEL = {1: 3, 2: 4}  # was _R_RADIX: the fill never wrote it and the step program never read it. It now
+# carries the step's selection choice -- 0 plain one-pass, 1 candidate-pruned (prefilter) -- set by the fill
+# from the step's visible key tiles (Counts::pfsel, PREFILTER_MIN_CHUNKS = 16 tiles = 32768 keys).
 _R_IX = {1: 5, 2: 6}
 _R_COLUMN = 7  # the column whose logits a one-column head gathers
 # per index ratio, a prefill step's dense attention and its prefiltered selection
@@ -761,6 +763,11 @@ class DeepSeekV41Gaudi:
         # the threshold is computed INSIDE this graph: index_select_graph reads ix_thr as an input, and across
         # a recipe boundary nothing guarantees it was written
         out["ixr_sel", s, r] = L.index_select_plain_graph(dev, d, T, kvis)
+        # the candidate-pruned selection over the same slab: block maxima, the top PREFILTER_BLOCKS blocks by
+        # max, their entries packed, then the same threshold/list. PROVABLY a superset of the plain list above
+        # the cut (NBL >= INDEX_TOP: a dropped block carrying an above-cut key would need 513 keys above the
+        # 512th), and measured 4.67x at 400k / 0.48x at 4k -- the fill picks per step (Counts::pfsel).
+        out["ixr_selpf", s, r] = L.index_select_graph(dev, d, T, kvis, prefilter=PREFILTER_BLOCKS)
         return out
 
     def score_groups(self, ratio: int) -> list[tuple[int, int]]:
@@ -914,11 +921,16 @@ class DeepSeekV41Gaudi:
                     names[f"ix_sink{j}"] = self.io["ix_sink"] + 256 * (2 * tt)
                     names[f"ix_psink{j}"] = self.io["ix_sink"] + 256 * (2 * tt + 1)
                 out.append(self._op(self.r["ixr_score", s, ratio, k], layer, names))
-            # (2) one selection over the whole slab
-            out.append(self._op(self.r["ixr_sel", s, ratio], layer, {
-                **head, "ix_score": self.ix_slab, "ix_vis": vis_b,
-                "ix_list": self.io["ix_list"], "ix_lslots": self.io["ix_lslots"]}))
-            return out
+            # (2) one selection over the whole slab -- plain, or candidate-pruned; the step program picks one by
+            # the fill's `Counts::pfsel` register, so both are bound here and only one launch runs
+            sel = {**head, "ix_score": self.ix_slab, "ix_vis": vis_b,
+                   "ix_list": self.io["ix_list"], "ix_lslots": self.io["ix_lslots"]}
+            out.append(self._op(self.r["ixr_sel", s, ratio], layer, sel))
+            # ix_visb is the column's BLOCK count (its own table region), NOT the key count `ix_vis` holds:
+            # binding both to one address is two persistent inputs aliasing, which Synapse rejects as status 30
+            pf = {**sel, "ix_visb": self.table + tb.off["ix_visb"], "ix_visc": self.ix_visc}
+            ops_pf = [self._op(self.r["ixr_selpf", s, ratio], layer, pf)]
+            return out, ops_pf
 
         # the rows arm is PREFILL only: decode keeps the chain (its merge / radix selection is decode-tuned,
         # and the rows arm's record layout is the prefill one -- running it on T=1 lost the needle at 4k while
@@ -928,7 +940,11 @@ class DeepSeekV41Gaudi:
         # both use kvis = ix_chunks(2)*INDEX_KEYS = kmax/2 (kmax is a 4096 multiple), the score recipe and the
         # selection declare the same (kvis, T) view of the one (kmax, TMAX) slab, and each layer's score
         # launches rewrite [0, kvis) before its selection reads it.
-        ops: dict = {"ixp": row_ops() if (IX_SELECT == "rows" and s.prefill) else chain_ops("plain"), "ixc2": chain_ops("mask" if cand == "user" else "bmax")}
+        if IX_SELECT == "rows" and s.prefill:
+            ixp, ixpf = row_ops()
+        else:
+            ixp, ixpf = chain_ops("plain"), []
+        ops: dict = {"ixp": ixp, "ixpf": ixpf, "ixc2": chain_ops("mask" if cand == "user" else "bmax")}
         # the running block merge lists cand_list itself (last tile), so no separate ixbl selection tail.
         ops["ixc_tail"] = []
         if cand == "user" and self.ixc_launches(s):
@@ -1313,7 +1329,9 @@ class DeepSeekV41Gaudi:
         # ix_visb (the block count per column) is the table's own, written by the fill for the bmax arm.
         self.ix_visc = buf(4 * TMAX) if IX_SELECT == "rows" else 0
         if IX_SELECT == "rows":
-            self.device.h2d(self.ix_visc, np.full(TMAX, 8 * 512, np.int32))
+            # the packed-entry count a prefiltered selection scans: 8 entries per kept block. A stale 8*512 here
+            # would stop the second pass 64 blocks short of the 576 blocks the prefilter keeps.
+            self.device.h2d(self.ix_visc, np.full(TMAX, 8 * PREFILTER_BLOCKS, np.int32))
         # per-row-chunk first column (a 1-element i32 per chunk), for the rows arm's q8 re-layout
         # the candidate source's running top-INDEX_BLOCKS BLOCK list, carried across G-tile recipes exactly like
         # ix_rbuf/ix_pbuf (recipe k reads [k%2], writes [(k+1)%2]). Bounded (INDEX_BLOCKS, T), not (kb, TMAX): the
@@ -2384,8 +2402,13 @@ class DeepSeekV41Gaudi:
             the sparse reindex path (its launches over the candidate blocks and their compact selection). The
             register of each arm takes its groups' launches, so a step runs only the groups it needs."""
             plain = ops["ixp"]
+            # the rows arm's selection is an ALTERNATIVE, not part of the taken list: `ixp` ends with the plain
+            # one-pass selection and `ixpf` holds the candidate-pruned one. `_R_PFSEL` (the fill's per-step
+            # Counts::pfsel) picks which launch runs -- the prefilter pays only from 32768 visible keys up.
+            ixpf = ops.get("ixpf") or []
+            taken = plain[:-1] if ixpf else plain
             arms = (
-                (plain, _R_IX[ratio], []),
+                (taken, _R_IX[ratio], []),
                 (ops.get("ixc2", plain), _R_PF[ratio], ops.get("ixc_tail", [])),
                 (ops.get("ixsp", plain), _R_IXC, ops.get("ixsp_tail", [])),
             )
@@ -2408,6 +2431,13 @@ class DeepSeekV41Gaudi:
                 for op in tail:
                     launch(op)
             native.end()
+            if ixpf:  # one selection over the slab, plain or candidate-pruned, by the step's counts
+                native.select([(_R_PFSEL[ratio], 2)], [0, 1])
+                native.arm()
+                launch(plain[-1])
+                native.arm()
+                launch(ixpf[0])
+                native.end()
 
 
         native.section("embed")

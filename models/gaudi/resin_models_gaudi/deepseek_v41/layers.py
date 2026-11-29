@@ -1272,7 +1272,15 @@ def index_select_graph(
             lg.node("rg_ix_bmax_f32", [score, vis], [bm])
         bthr = lg.tensor((64, T), I32)
         lg.node("rg_ix_thr_f32", [bm, visb], [bthr], struct.pack("i", NBL))
-        cnt, gsum = lg.tensor((KB // 64, T), I32), lg.tensor((KB // 4096, T), I32)
+        # `rg_ix_bcnt_f32`'s member grid is one member per 64 blocks of a group of 4096, taken from `gsum`'s row
+        # count, and it writes 64 `cnt` rows per member. Sized as floor(KB/64) / floor(KB/4096) -- which is what
+        # this was -- the grid covers only the first floor(KB/4096)*64 blocks and `ix_list` then reads counts for
+        # the rest of the blocks from rows nothing wrote, and one `gsum` row past the end. Measured: a dropped
+        # above-cut key per column at K=16384 (gsum 0 rows, so the kernel's grid was empty and every count was
+        # garbage) and 2-3 per column at K=100000. The ceiling, with cnt a whole 64-row multiple of the grid,
+        # keeps every read and write inside its tensor; `ix_visb` still bounds which blocks are listed.
+        _G = max(1, -(-KB // 4096))
+        cnt, gsum = lg.tensor((64 * _G, T), I32), lg.tensor((_G, T), I32)
         lg.node("rg_ix_bcnt_f32", [bm, visb, bthr], [cnt, gsum])
         blist, bslots = lg.tensor((NBL, T), I32), lg.tensor((8, T), I32)
         lg.node(
