@@ -2096,18 +2096,17 @@ def _dense_fused(
 # then one wo_a / wo_b recipe over the full T output (attention_out_wo_graph). PREFILL only; decode keeps
 # the small single-launch path (attention_out_graph).
 # query-tile columns (the batch_gemm batch dim S = Q, nh a separate matrix dim).
-# Q=512, measured on one card after the stream was blocked at each set's natural size (bench_ds41_out_tile.py,
-# min of 9, card 3): 2 blocks at Q=128/256/512 = 514.4 / 469.4 / 445.8 ms per chunk of out_tile, so Q=512 is
-# -5.0 % against Q=256 and -11.8 % against Q=128. At the old 5-block geometry Q=512 was only -6.6 % against
-# Q=256, so the wider tile pays off once the block count is down: fewer, bigger tiles amortise the per-launch
-# ramp and the (D,nh,Q) f32 accumulator round-trips over more columns.
+# MEASURED: Q=512 is a NO-OP. Boot ladder-out-tile-q512.log (git 6f9243a) against ladder-out-tile-2blk.log
+# (b53c732), same box, ~50 min apart: 4k server-side 1019.6 ms at Q=512 vs 1023.3 ms at Q=256, i.e. -0.36 %
+# against a predicted -1.9 % (the one-card bench's 445.8 vs 469.4 ms/chunk). The bench syncs after every
+# launch, so a per-launch fixed cost is amortised over twice the columns at Q=512 THERE and production does
+# not pay that amortisation. Rule: from that bench only the BLOCK-COUNT ratio transfers (it removes device
+# work); the Q ratio does not (it removes harness overhead). Q=512 also costs +186 MiB of compile workspace
+# per recipe (288.9 -> 474.7 MiB at T=2048), so it was reverted: 0.36 % is not worth the footprint.
 #
-# The cost is compile workspace, which scales with Q: 1.13 MiB per tile column measured at T=2048, so
-# T=2048/Q=512 needs ~578 MiB against ~289 MiB at Q=256, and the prefill buckets (32, 128, 512, 1024, 2048)
-# mean three of the five out_tile recipes land at Q=512 -> ~+0.85 GiB of retained workspace. Every bucket is an
-# exact multiple of min(Q, T) (32//32, 128//128, 512//512, 1024//512, 2048//512 all exact), so the T//Q tile
-# loop covers every column: no bucket loses columns and no shape needs a partial tile.
-ATTN_TILE_Q = 512
+# Q stays 256, which divides every prefill bucket (32, 128, 512, 1024, 2048) exactly at min(Q, T), so the
+# T//Q tile loop covers every column.
+ATTN_TILE_Q = 256
 # Keys per block, WINDOW and LISTED SEPARATELY. The block count is the whole cost of this recipe: each block
 # round-trips the loop-carried acc_o (D, nh, Q) f32 accumulator and adds one serialized
 # gather -> dequant -> QK -> softmax -> PV -> acc step, so the number of blocks sets the recipe's latency while
