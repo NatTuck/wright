@@ -866,6 +866,17 @@ class DeepSeekV41Gaudi:
             # (1) score: G tiles per launch, each tile's (C, T) placed into its slab row range; one persistent
             # sink per (tile, node) as the chain does per part
             for k, g in self.score_groups(ratio):
+                names = {**head,
+                         "ix_score": self.ix_slab,
+                         "ix_vis": vis_b,
+                         "cmp_blocks": self.table + tb.off[f"cmp_blocks{ratio}"],
+                         "cmp_loff": self.loff[owner],
+                         "ix_q8": self.io["ix_q8"], "ix_qs": self.io["ix_qs"], "ix_w": self.io["ix_w"]}
+                for j in range(g):
+                    tt = k * IX_CHAIN_G + j
+                    names[f"ix_s{j}.p0"] = self.table + tb.off[f"ix{ratio}.rec"] + 4 * 8 * stride * tt
+                    names[f"ix_sink{j}"] = self.io["ix_sink"] + 256 * (2 * tt)
+                    names[f"ix_psink{j}"] = self.io["ix_sink"] + 256 * (2 * tt + 1)
                 out.append(self._op(self.r["ixr_score", s, k], layer, names))
             # (2) one selection over the whole slab
             out.append(self._op(self.r["ixr_sel", s], layer, {
