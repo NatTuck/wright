@@ -183,7 +183,7 @@ def stages(device, recipes, d, Q, reps):
             [lg.arena(NB), lg.input("ix_list", (L.INDEX_TOP, T), L.I32),
              lg.input("cmp_blocks", (CPAGES, T), L.I32), lg.input("cmp_loff", (64,), L.I32),
              lg.input("ix_lslots", (8, T), L.I32), lg.input("tile_off", (1,), L.I32), lg.dep()],
-            [codes, scales, idx], _struct.pack("iii", 0, 640, Q))  # fmt: skip
+            [codes, scales, idx], _struct.pack("iiii", 0, 640, Q, 0))  # fmt: skip
     lg.node("reshape", [lg.view(codes, (D // 2 * 640 * Q,))],
             [lg.input("csink", (D // 2 * 640 * Q,), L.U8)])  # fmt: skip
     run("gather_640keys", lg.g, {})

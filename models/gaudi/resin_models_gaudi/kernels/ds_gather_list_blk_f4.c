@@ -12,14 +12,18 @@
 // tensors: 0 arena (512, PR, NB) u8  1 list (C, T) i32  2 blocks (P, T) i32  3 loff (64,) i32
 //          4 slots (8, T) i32 (ix_lslots)  5 tile_off (1,) i32  6 after (unread)
 //        | 7 codes (256, B, Q) u8  8 scales (32, B, Q) u8  9 idx (B, Q) i32 (source key index, -1=invalid)
-// params: b0 (key-block index), B (keys/block=64), Q (tile columns). index space: [1, B/16, Q]
+// params: b0 (key-block index), B (keys/block=64), Q (tile columns), shared (0: the page table is
+// (P, T) and each column reads its own row; 1: the table is (P,) and every column reads row 0 -- at prefill
+// all columns' rows are identical, see the fill's "compute each row's page buffer once, copy to its columns"
+// and ds_ix_gather_tile.c:6-9, so `shared` removes a (T, pages) table's 2048x duplication without changing a
+// single value). index space: [1, B/16, Q]
 #include "common.h"
 
 #define KEYS 16
 #define ROW(r) (r) & pm, (r) >> psh
 
 void main(tensor arena, tensor list, tensor blocks, tensor loff, tensor slots, tensor tile_off,
-          tensor after, tensor codes, tensor scales, tensor idx, int b0, int B, int Q)
+          tensor after, tensor codes, tensor scales, tensor idx, int b0, int B, int Q, int shared)
 {
     const int5 off = get_index_space_offset();
     const int5 end = off + get_index_space_size();
@@ -51,7 +55,8 @@ void main(tensor arena, tensor list, tensor blocks, tensor loff, tensor slots, t
             }
             #pragma unroll
             for (int u = 0; u < KEYS; u++) {
-                int5 bc = {p[u] >> 7, s, 0, 0, 0};
+                // shared: one row for every column (the table is (P,)); otherwise this column's own row
+                int5 bc = {p[u] >> 7, shared ? 0 : s, 0, 0, 0};
                 lat[u] = s_i32_ld_g(gen_addr(bc, blocks)) + lat_off;
             }
             #pragma unroll

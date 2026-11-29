@@ -2145,7 +2145,7 @@ def _stream_listed_block(
          lg.input("cmp_blocks", (blocks, lg.T), I32), lg.input("cmp_loff", (64,), I32),
          lg.input("ix_lslots", (8, lg.T), I32), lg.input("tile_off", (1,), I32), lg.dep()],
         [codes, scales, idx],
-        struct.pack("iii", b0, B, Q),
+        struct.pack("iiii", b0, B, Q, 0),  # shared=0: the page table is (P, T), this column's own row
     )  # fmt: skip
     lg.node("reshape", [codes], [codes2])
     lg.node("reshape", [scales], [scales2])
