@@ -1288,7 +1288,7 @@ class DeepSeekV41Gaudi:
         # the prefilter selection's packed-entry count per column (8*512 = 4096, constant): a const upload.
         # ix_visb (the block count per column) is the table's own, written by the fill for the bmax arm.
         self.ix_visc = buf(4 * TMAX) if IX_SELECT == "rows" else 0
-            if IX_SELECT == "rows":
+        if IX_SELECT == "rows":
             self.device.h2d(self.ix_visc, np.full(TMAX, 8 * 512, np.int32))
         # per-row-chunk first column (a 1-element i32 per chunk), for the rows arm's q8 re-layout
         # the candidate source's running top-INDEX_BLOCKS BLOCK list, carried across G-tile recipes exactly like
