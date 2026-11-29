@@ -5,13 +5,22 @@ use crate::{
 };
 
 #[derive(Default)]
-pub struct EventSink(Vec<AttributedEvent>);
+pub struct EventSink {
+    events: Vec<AttributedEvent>,
+    warnings: Vec<String>,
+}
 impl EventSink {
     pub fn push(&mut self, event: Event) {
-        self.0.push(event.into());
+        self.events.push(event.into());
     }
     pub fn text(&mut self, text: AttributedText, reasoning: bool) {
-        self.0.push(text.event(reasoning));
+        self.events.push(text.event(reasoning));
+    }
+    /// Something the model emitted that the grammar could not use as intended. The response is
+    /// produced regardless; the caller logs these against the request. A warning never becomes a
+    /// client-visible event: a turn is not worth discarding over one.
+    pub fn warn(&mut self, message: impl Into<String>) {
+        self.warnings.push(message.into());
     }
 }
 
@@ -38,6 +47,7 @@ pub struct Parser<G> {
     decoder: Box<dyn Decoder>,
     finished: bool,
     pub(crate) next_token_index: u32,
+    warnings: Vec<String>,
 }
 
 impl<G: Grammar> Parser<G> {
@@ -47,6 +57,7 @@ impl<G: Grammar> Parser<G> {
             decoder,
             finished: false,
             next_token_index: 0,
+            warnings: Vec::new(),
         }
     }
     fn text(&mut self, ids: &[u32], token_start: u32, events: &mut EventSink) -> Result<(), Error> {
@@ -75,10 +86,12 @@ impl<G: Grammar> Parser<G> {
         let mut start = 0;
         for (index, &id) in ids.iter().enumerate() {
             if self.grammar.ended() {
+                // The model kept generating past EOS. That is its behaviour, not a reason to fail
+                // the request: the turn already ended, so the rest is dropped and reported.
                 if G::STRICT_END {
-                    return Err(Error::new("response contains tokens after EOS"));
+                    events.warn("response contains tokens after EOS");
                 }
-                return Ok(events.0);
+                break;
             }
             if self.grammar.is_control(id) {
                 self.text(&ids[start..index], base + start as u32, &mut events)?;
@@ -90,7 +103,7 @@ impl<G: Grammar> Parser<G> {
         if !self.grammar.ended() {
             self.text(&ids[start..], base + start as u32, &mut events)?;
         }
-        Ok(events.0)
+        self.collect(events)
     }
     fn finish_events(&mut self, reason: FinishReason) -> Result<Vec<AttributedEvent>, Error> {
         let mut events = EventSink::default();
@@ -101,7 +114,11 @@ impl<G: Grammar> Parser<G> {
             self.grammar.finish(reason, &mut events)?;
             self.finished = true;
         }
-        Ok(events.0)
+        self.collect(events)
+    }
+    fn collect(&mut self, mut events: EventSink) -> Result<Vec<AttributedEvent>, Error> {
+        self.warnings.append(&mut events.warnings);
+        Ok(events.events)
     }
 }
 
@@ -120,6 +137,9 @@ impl<G: Grammar> ResponseParser for Parser<G> {
     }
     fn finish(&mut self, reason: FinishReason) -> Result<Vec<AttributedEvent>, Error> {
         self.finish_events(reason)
+    }
+    fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
     }
 }
 
