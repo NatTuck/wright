@@ -1445,13 +1445,13 @@ class DeepSeekV41Gaudi:
                 # IX_CHAIN_G tiles into ONE launch carrying the running top-512 device-resident; recipe 0 starts
                 # fresh (carry=False), later recipes fold the incoming running set (carry=True). One slot per
                 # query block (s.blocks); the record stride is ix_rec_stride for 256-aligned section bases.
-                if IX_SELECT == "rows":
-                    # the rows arm: the chain's own per-tile score body, G=IX_CHAIN_G tiles per recipe (dep-
-                    # chained, each tile's qacc_o writing a graph-local (C, T) that ix_tile_place copies into
-                    # its row range of the full (kvis, T) slab), then ONE candidate-pruned selection over the
-                    # slab (prefilter=512: 17.45 us/col at 400k vs the plain 84.75). Launches per layer:
-                    # ceil(ntiles/G) + 1 -- the chain's count. No running set, no merge, no row chunks.
-                    graphs.update(self.rows_arm_graphs(dev, d, s, r, nb, qb))
+                    if IX_SELECT == "rows":
+                        # the rows arm: the chain's own per-tile score body, G=IX_CHAIN_G tiles per recipe (dep-
+                        # chained, each tile's qacc_o writing a graph-local (C, T) that ix_tile_place copies into
+                        # its row range of the full (kvis, T) slab), then ONE candidate-pruned selection over the
+                        # slab (prefilter=512: 17.45 us/col at 400k vs the plain 84.75). Launches per layer:
+                        # ceil(ntiles/G) + 1 -- the chain's count. No running set, no merge, no row chunks.
+                        graphs.update(self.rows_arm_graphs(dev, d, s, r, nb, qb))
                 for kind in ("plain", "bmax", "mask"):
                     for carry in (False, True):
                         graphs["ixchain", s, kind, carry] = L.index_chain_graph(
