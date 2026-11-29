@@ -45,7 +45,9 @@ use crate::{BatchPhase, BatchPlan};
 const R_SPARSE: usize = 0;
 const R_CAND: usize = 1;
 const R_IXC: usize = 2;
-const R_RADIX: [usize; 2] = [3, 4];
+// the prefilter choice per ratio (was the dead radix flag: nothing ever wrote it, and the step program never
+// read it -- the candidate-pruned selection takes it, `Counts::pfsel`)
+const R_PFSEL: [usize; 2] = [3, 4];
 const R_IX: [usize; 2] = [5, 6];
 const R_COLUMN: usize = 7;
 const R_DENSE: [usize; 2] = [8, 9];
@@ -972,7 +974,7 @@ impl Ds41Executor {
         r[R_CAND] = u64::from(counts.cand);
         r[R_IXC] = if counts.sparse { counts.ixc as u64 } else { 0 };
         for ratio in 0..2 {
-            r[R_RADIX[ratio]] = u64::from(counts.radix[ratio]);
+            r[R_PFSEL[ratio]] = u64::from(counts.pfsel[ratio]);
             r[R_IX[ratio]] = counts.ix[ratio] as u64;
             r[R_PF[ratio]] = counts.pf[ratio] as u64;
             r[R_DENSE[ratio]] = u64::from(counts.dense[ratio]);
@@ -981,7 +983,7 @@ impl Ds41Executor {
             eprintln!(
                 "[counts] sparse={} cand={} ixc={} ix=[{},{}] pf=[{},{}] radix={:?} dense={:?} | regs SPARSE={} CAND={} IXC={} IX0={} IX1={} PF0={} PF1={}",
                 counts.sparse, counts.cand, counts.ixc, counts.ix[0], counts.ix[1],
-                counts.pf[0], counts.pf[1], counts.radix, counts.dense,
+                counts.pf[0], counts.pf[1], counts.pfsel, counts.dense,
                 r[R_SPARSE], r[R_CAND], r[R_IXC], r[R_IX[0]], r[R_IX[1]], r[R_PF[0]], r[R_PF[1]]
             );
         }

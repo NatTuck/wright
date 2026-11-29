@@ -324,13 +324,20 @@ impl Rows<'_> {
     }
 }
 
+/// visible index-key tiles from which the candidate-pruned selection is cheaper than the plain one-pass
+/// selection (16 x INDEX_KEYS = 32768 keys; measured, see `test_ds41_prefilter.py`).
+pub const PREFILTER_MIN_CHUNKS: i64 = 16;
+
 /// Which op variants a step needs (`counts` in the Python fill).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     pub sparse: bool,
     pub cand: bool,
     pub ixc: usize,
-    pub radix: [bool; 2],
+    /// per ratio: this step's top-512 selection is the candidate-pruned (prefilter) one. It pays from ~32k
+    /// visible index keys up (measured: 0.48x at 4k, 0.85x at 16k, 2.64x at 64k, 4.67x at 400k), so a short
+    /// step keeps the plain one-pass selection and a long one takes the prefilter.
+    pub pfsel: [bool; 2],
     /// per ratio: the ops a step's plain and candidate index arms take (their groups' launches and merges)
     pub ix: [usize; 2],
     pub pf: [usize; 2],
@@ -965,6 +972,10 @@ fn fill_impl(
         let used = ((chunks + g - 1) / g) as usize;
         counts.ix[ri] = used;
         counts.pf[ri] = used;
+        // the prefilter's break-even, measured on one card at T=2048 columns (test_ds41_prefilter.py):
+        // 4096 keys 0.48x, 16384 0.85x, 65536 2.64x, 93184 3.20x, 400000 4.67x. Sixteen tiles (32768 keys) is
+        // the first rung that is a win; below it the plain selection is cheaper and the prefilter is skipped.
+        counts.pfsel[ri] = chunks >= PREFILTER_MIN_CHUNKS;
         if std::env::var("RESIN_DS41_DEBUG_COUNTS").is_ok() {
             eprintln!(
                 "[fill ri={}] chunks={} chain_g={} used={} => counts.ix={} counts.pf={}",
