@@ -9,10 +9,14 @@
 // `rg_mhc_mix_f32` measures ~1 TFLOP/s where the `gemm` branch runs the same product on the MME.
 //
 // tensors: 0 X (NS*H, T) f32  1 out rt (64, T) f32
-// params: eps (f32). index space: [1, T]  (same as rg_mhc_post_f32)
+// params: eps (f32). index space: [1, T]  (the same as rg_mhc_post_f32: glue.cpp geom_tok1, "mhc_rt")
 //
 // `rt` is (64, T) because the consumers read it as a 64-lane row per token (`mhc_coef` takes (64, T) and
 // uses lane t); every lane of a column carries the SAME value, which is what `mhc_post` writes.
+//
+// The index space is NOT derived from this file -- the glue's geometry table (glue.cpp geom_glm) assigns it
+// by kernel name. An entry for "mhc_rt" (geom_tok1) is what makes this loop see [1, T]; without it the
+// default geometry gave a flattened 512-wide grid and get_dim_size(X, 1) == 0.
 #include "common.h"
 
 #define NS 4

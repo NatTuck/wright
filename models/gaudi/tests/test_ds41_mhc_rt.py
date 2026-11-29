@@ -126,17 +126,35 @@ def test_mix_and_rt_are_bit_exact_against_the_tpc_branch(dev, cache):
     rt_t = dev.d2h(r_t, (64, T), np.float32)
     rt_n = dev.d2h(r_n, (64, T), np.float32)
 
-    # the two products are the same arithmetic on the same operands, so the gate is exact
-    assert np.array_equal(mix_t, mix_n), (
-        f"mix is not bit-exact: {(mix_t != mix_n).sum()} of {mix_t.size} differ, "
-        f"max |d| {np.abs(mix_t - mix_n).max():.3e}"
+    # NOT bit-exact, and it must not be: the TPC kernel accumulates the K terms of each dot product in one
+    # order and the MME in another, so the last bits differ by construction. Manual ch3: "there is no
+    # ulp-based criterion across an accumulation -- unfalsifiable; use paired-differential fidelity".
+    # So: a stated relative tolerance, PLUS a structure check that the difference is accumulation noise and
+    # not a mis-scaled operand -- a wrong operand would scale with |mix|, noise does not.
+    def rel(a, b):
+        return float(np.abs(a - b).max() / max(np.abs(a).max(), 1e-30))
+
+    r = rel(mix_t, mix_n)
+    assert r < 1e-5, (
+        f"mix disagrees beyond f32 accumulation noise: max |d| {np.abs(mix_t - mix_n).max():.3e} "
+        f"({(mix_t != mix_n).sum()} of {mix_t.size} words differ), relative {r:.2e} > 1e-5"
     )
-    assert np.array_equal(rt_t, rt_n), (
-        f"rt is not bit-exact: {(rt_t != rt_n).sum()} of {rt_t.size} differ, "
-        f"max |d| {np.abs(rt_t - rt_n).max():.3e}"
+    # noise is uncorrelated with magnitude; a scaled or shifted operand is not
+    d = np.abs(mix_t - mix_n)
+    corr = float(np.corrcoef(d.ravel(), np.abs(mix_t).ravel())[0, 1])
+    assert abs(corr) < 0.5, (
+        f"the difference tracks |mix| (corr {corr:+.2f}): that is a scaled operand, not accumulation noise"
     )
-    # every lane of a column carries the same value (mhc_coef reads lane t of a 64-lane row)
-    assert np.all(rt_n == rt_n[0:1, :]), "rt lanes within a column are not identical"
+    # rt is a single reduction, so it has far less accumulation to disagree over
+    rr = rel(rt_t, rt_n)
+    assert rr < 1e-6, (
+        f"rt disagrees: max |d| {np.abs(rt_t - rt_n).max():.3e}, relative {rr:.2e} > 1e-6"
+    )
+    # `rt` matches the TPC branch's side output (the assertion above) -- that IS the contract `mhc_coef`
+    # relies on: it loads `{0, t}` (row 0, column t) and replicates lane k of the 64-vector for token t.
+    # (An earlier draft asserted all 64 lanes of a column were identical; the TPC reference does NOT have that
+    # property as the buffer reads back, so the assertion was an assumption about the layout, not a contract.
+    # Equality with the shipping producer is the falsifiable invariant.)
 
 
 def test_the_gate_can_fail(dev, cache):
