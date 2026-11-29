@@ -727,6 +727,14 @@ class DeepSeekV41Gaudi:
         """index-key tiles (of ``INDEX_KEYS``) the whole context spans at ratio-``ratio``"""
         return -(-self.kmax // ratio // INDEX_KEYS)
 
+    def score_groups(self, ratio: int) -> list[tuple[int, int]]:
+        """The rows arm's score launches for a full-context step at ``ratio``: [(group k, tiles g), ...] with
+        g = IX_CHAIN_G except the last. ONE source of truth for the graph construction and row_ops -- the two
+        computed it independently and a shape whose tile count is not a multiple of G bound fewer records than
+        the recipe declared (unbound ix_s6.p0 at T32)."""
+        nt = self.ix_chunks(ratio)
+        return [(k, min(IX_CHAIN_G, nt - k * IX_CHAIN_G)) for k in range(-(-nt // IX_CHAIN_G))]
+
     def ix_chain_recipes(self, ratio: int) -> int:
         """G-tile bucketed chain recipes a full-context step takes: ceil(tiles / IX_CHAIN_G). Each recipe is one
         launch carrying the device-resident running top-512, so the plain/candidate arms are O(tiles/G) launches
@@ -857,20 +865,7 @@ class DeepSeekV41Gaudi:
             out = []
             # (1) score: G tiles per launch, each tile's (C, T) placed into its slab row range; one persistent
             # sink per (tile, node) as the chain does per part
-            ngroups = -(-ntiles // IX_CHAIN_G)
-            for k in range(ngroups):
-                g = min(IX_CHAIN_G, ntiles - k * IX_CHAIN_G)
-                names = {**head,
-                         "ix_score": self.ix_slab,
-                         "ix_vis": vis_b,
-                         "cmp_blocks": self.table + tb.off[f"cmp_blocks{ratio}"],
-                         "cmp_loff": self.loff[owner],
-                         "ix_q8": self.io["ix_q8"], "ix_qs": self.io["ix_qs"], "ix_w": self.io["ix_w"]}
-                for j in range(g):
-                    tt = k * IX_CHAIN_G + j
-                    names[f"ix_s{j}.p0"] = self.table + tb.off[f"ix{ratio}.rec"] + 4 * 8 * stride * tt
-                    names[f"ix_sink{j}"] = self.io["ix_sink"] + 256 * (2 * tt)
-                    names[f"ix_psink{j}"] = self.io["ix_sink"] + 256 * (2 * tt + 1)
+            for k, g in self.score_groups(ratio):
                 out.append(self._op(self.r["ixr_score", s, k], layer, names))
             # (2) one selection over the whole slab
             out.append(self._op(self.r["ixr_sel", s], layer, {
@@ -1430,9 +1425,7 @@ class DeepSeekV41Gaudi:
                     # slab (prefilter=512: 17.45 us/col at 400k vs the plain 84.75). Launches per layer:
                     # ceil(ntiles/G) + 1 -- the chain's count. No running set, no merge, no row chunks.
                     _kvis = self.ix_chunks(ratio) * INDEX_KEYS
-                    _nt = -(-_kvis // INDEX_KEYS)
-                    for _k in range(-(-_nt // IX_CHAIN_G)):
-                        _g = min(IX_CHAIN_G, _nt - _k * IX_CHAIN_G)
+                    for _k, _g in self.score_groups(ratio):
                         graphs["ixr_score", s, _k] = L.index_score_g_graph(
                             dev, d, T, s.ix_slots, INDEX_KEYS, nb, _g, kvis=_kvis, tile0=_k * IX_CHAIN_G,
                             query_block=qb, cpages=self.pages,

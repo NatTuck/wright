@@ -1137,7 +1137,7 @@ def index_score_g_graph(
     d, T, S, C = dims, tokens, slots, keys
     qb = query_block or T
     prefill = qb % 8 == 0 and C % 1024 == 0
-    lg = LayerGraph(device, f"index_scoreg{g}_T{T}_S{S}_C{C}_Q{qb}_A{blocks}_v3", d, T)
+    lg = LayerGraph(device, f"index_scoreg{g}_t{tile0}_T{T}_S{S}_C{C}_Q{qb}_A{blocks}_v4", d, T)
     M = INDEX_HEADS * qb
     W = INDEX_HEADS * T
     q8, qsc = lg.input("ix_q8", (INDEX_DIM, W), F8), lg.input("ix_qs", (W,), F32)
