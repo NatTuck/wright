@@ -55,8 +55,15 @@ def _chain_list(device, recipes, fx):
     return got
 
 
-def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1):
-    """The rows arm: the real _ix_ops on a stub model carrying the fixture's state, every op launched."""
+def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1, mode="all", legacy=False):
+    """The rows arm: the real _ix_ops on a stub model carrying the fixture's state.
+
+    `mode="all"` launches every op in every list (what the gate below checks). `mode="take"` launches what the
+    STEP PROGRAM would: `take(counts.ix[ratio])` = ceil(visible_groups / IX_CHAIN_G) ops of `ops["ixp"]`, then
+    the selection from its own list (`ops["ixsel"]`). That is the semantics that cost three boots and two
+    retracted number sets: a take is a PREFIX, so a selection appended to the score list is truncated away
+    whenever the step needs fewer groups than the plan has. `legacy=True` reproduces that ordering (the
+    selection folded back into `ixp`) so the gate can be shown to fail on it."""
     _sel, M.IX_SELECT = M.IX_SELECT, "rows"  # the module constant the driver gates on (env at import)
     T, S, C, KT, run, qb = fx["T"], fx["S"], fx["C"], fx["KT"], fx["run"], fx["qb"]
     B = fx["B"]
@@ -154,6 +161,20 @@ def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1):
     # the compiled recipe keeps its graph's persistent names; a compiled recipe's `persistent` may be a method
     # on the cache entry -- normalise for the loop below
     recorded = [(r, nm) for r, nm in recorded]
+    if mode == "take":
+        # what the program runs: the taken score prefix, then the selection from its own list
+        ixp = list(ops["ixp"])
+        ixsel = ops.get("ixsel")
+        if legacy:  # b698b9d's ordering: the selection inside the taken list
+            ixp = ixp + ([ixsel] if ixsel is not None else [])
+            ixsel = None
+        take = -(-B // M.IX_CHAIN_G)  # the fill's counts.ix[ratio] for B visible groups
+        wanted = [(r, nm) for r, nm in recorded if any(r is o[1] for o in ixp[:take])]
+        if ixsel is not None:
+            wanted += [(r, nm) for r, nm in recorded if r is ixsel[1]]
+        print(f"DIAG take mode: {len(ixp)} score ops in the plan, take={take}, selection present="
+              f"{ixsel is not None}; launching {len(wanted)}", flush=True)
+        recorded = wanted
     for recipe, names in recorded:
         if not recipe.persistent:
             continue  # the candidate arm's chain ops, never launched by the rows arm
