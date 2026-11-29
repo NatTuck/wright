@@ -93,11 +93,98 @@ def fill(shape, dtype):
     raise SystemExit(f"bench: no fixture for dtype {dtype}")
 
 
+def stages(device, recipes, d, Q, reps):
+    """Which sub-term of the tile the milliseconds are in, at a FIXED total key count (640) and Q.
+
+    The geometry sweep says what a blocking change buys; this says what it cannot touch. Both arms of each
+    pair move the same keys and the same queries, so the difference is the shape of the work, not its size:
+
+      gemm   the QK+PV pair over 640 keys as 1 wide GEMM each (N=640)  vs  5 GEMMs each (N=128)
+      online+acc  the online softmax and the accumulator over 640 keys as 2 blocks vs 5
+      ldec   the fp4 -> bf16 dequant of the SAME 640 keys (this change does not touch it)
+      gather the listed gather of the SAME 640 keys (this change does not touch it)
+
+    ``ldec`` and ``gather`` are the pair that no blocking choice can move, so they are the ceiling on what
+    the block collapse can win -- and the case for (or against) attacking the fp4 store instead.
+    """
+    import struct as _struct
+
+    D, nh = d.head_dim, d.heads
+    out = {}
+
+    def run(label, g, bind):
+        rc = recipes.compile(g)
+        addr = {}
+        try:
+            for name, t in rc.persistent.items():
+                a = fill(t.shape, t.dtype)
+                addr[name] = device.malloc(max(int(a.nbytes), 256))
+                device.h2d(addr[name], np.ascontiguousarray(a))
+                rc.bind(name, addr[name])
+            ms, med = timeit(rc.launch, reps)
+            out[label] = {"min_ms": round(ms, 3), "median_ms": round(med, 3),
+                          "workspace_mib": round(rc.workspace / 2**20, 1)}
+            print(f"  {label:26s} {ms:7.3f} ms", flush=True)
+            return ms
+        finally:
+            for a in addr.values():
+                device.free(a)
+            g.destroy()
+
+    # ---- the QK+PV pair, wide (1 block of 640) against blocked (5 of 128)
+    for label, blocks in (("gemm_wide_1x640", [640]), ("gemm_blocked_5x128", [128] * 5)):
+        lg = L.LayerGraph(device, f"bench_tile_gemm_{label}", d, Q)
+        q_tile = lg.input("q", (D, nh * Q), L.BF16)
+        qt = lg.view(q_tile, (D, nh, Q))
+        for i, b in enumerate(blocks):
+            ks = lg.input(f"ks{i}", (D, b, Q), L.BF16)
+            sc = lg.tensor((b, nh, Q), L.F32)
+            lg.node("batch_gemm", [qt, ks], [sc], L.GEMM_NT)
+            P = lg.tensor((b, nh, Q), L.BF16)
+            lg.node("rg_ds_attn_online_f32",
+                    [sc, lg.tensor((nh, Q), L.F32), lg.tensor((nh, Q), L.F32),
+                     lg.tensor((b, Q), L.I32)],
+                    [P, lg.tensor((nh, Q), L.F32), lg.tensor((nh, Q), L.F32),
+                     lg.tensor((nh, Q), L.F32)],
+                    _struct.pack("fii", d.scale, nh, b))  # fmt: skip
+            pv = lg.tensor((D, nh, Q), L.F32)
+            lg.node("batch_gemm", [P, ks], [pv], L.GEMM_NN)
+            acc = lg.input(f"acc{i}", (D, nh, Q), L.F32)
+            lg.node("rg_ds_attn_acc_f32", [acc, lg.tensor((nh, Q), L.F32), pv],
+                    [lg.input(f"accout{i}", (D, nh, Q), L.F32)])  # fmt: skip
+        run(label, lg.g, {})
+
+    # ---- the dequant alone, over the same 640 keys (one launch, the collapsed shape)
+    lg = L.LayerGraph(device, f"bench_tile_ldec_Q{Q}", d, Q)
+    codes = lg.input("codes", (D // 2, 640 * Q), L.U8)
+    scales = lg.input("scales", (D // 16, 640 * Q), L.U8)
+    ks2 = lg.tensor((D, 640 * Q), L.BF16)
+    lg.node("rg_ds_ldec_f4_f32", [codes, scales], [ks2])
+    lg.node("reshape", [lg.view(ks2, (D * 640 * Q,))], [lg.input("sink", (D * 640 * Q,), L.BF16)])
+    run("ldec_640keys", lg.g, {})
+
+    # ---- the listed gather alone, over the same 640 keys
+    lg = L.LayerGraph(device, f"bench_tile_gather_Q{Q}", d, Q)
+    codes = lg.tensor((D // 2, 640, Q), L.U8)
+    scales = lg.tensor((D // 16, 640, Q), L.U8)
+    idx = lg.tensor((640, Q), L.I32)
+    lg.node("rg_ds_gather_list_blk_f4_f32",
+            [lg.arena(NB), lg.input("ix_list", (L.INDEX_TOP, T), L.I32),
+             lg.input("cmp_blocks", (CPAGES, T), L.I32), lg.input("cmp_loff", (64,), L.I32),
+             lg.input("ix_lslots", (8, T), L.I32), lg.input("tile_off", (1,), L.I32), lg.dep()],
+            [codes, scales, idx], _struct.pack("iii", 0, 640, Q))  # fmt: skip
+    lg.node("reshape", [lg.view(codes, (D // 2 * 640 * Q,))],
+            [lg.input("csink", (D // 2 * 640 * Q,), L.U8)])  # fmt: skip
+    run("gather_640keys", lg.g, {})
+    return out
+
+
 def main() -> None:
     global _device_sync
     ap = argparse.ArgumentParser()
     ap.add_argument("--reps", type=int, default=9)
     ap.add_argument("--json", default="")
+    ap.add_argument("--stages", action="store_true", help="also run the fixed-key-count stage ablation")
     args = ap.parse_args()
 
     card = os.environ.get("RESIN_GAUDI_CARD")
@@ -159,6 +246,18 @@ def main() -> None:
         print(f"  {label:16s} out_tile {r['out_tile_ms_per_chunk']:7.1f} ms/chunk "
               f"({100 * (r['out_tile_ms_per_chunk'] / base - 1):+5.1f}%)  -> wall {wall:7.0f} ms  "
               f"= {TOK_4K / wall * 1e3:5.0f} tok/s")
+
+    if args.stages:
+        print("\n=== stage ablation at a fixed 640 keys/tile (what a blocking change cannot touch) ===")
+        st = stages(device, recipes, d, 256, args.reps)
+        out["_stages"] = st
+        wide, blocked = st["gemm_wide_1x640"]["min_ms"], st["gemm_blocked_5x128"]["min_ms"]
+        print(f"  -> blocking the GEMM pair alone costs {blocked - wide:+.3f} ms/launch "
+              f"({100 * (wide / blocked - 1):+.1f}% for the wide form)")
+        print(f"  -> the dequant ({st['ldec_640keys']['min_ms']:.3f} ms) and the gather "
+              f"({st['gather_640keys']['min_ms']:.3f} ms) are geometry-independent: "
+              f"{st['ldec_640keys']['min_ms'] + st['gather_640keys']['min_ms']:.3f} ms of every launch "
+              f"that no blocking choice removes")
 
     if args.json:
         open(args.json, "w").write(json.dumps(out, indent=1) + "\n")
