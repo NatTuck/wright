@@ -368,6 +368,28 @@ fn debug() -> &'static Debug {
     })
 }
 
+/// One `PROF` line per launch. `RESIN_STEP_PROF_DIR=<dir>` writes `prof.<pid>.tsv` per rank instead of stderr:
+/// four ranks sharing one stderr interleave their lines, and a reader that keeps only whole lines loses ~85% of
+/// them, which is why the first decode decompositions could not be trusted. Per-rank files have no such loss.
+fn prof_line(recipe: i32, us: f64) {
+    use std::io::Write;
+    static SINK: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let sink = SINK.get_or_init(|| {
+        let dir = std::env::var("RESIN_STEP_PROF_DIR").ok()?;
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = format!("{dir}/prof.{}.tsv", std::process::id());
+        std::fs::File::create(path).ok().map(std::sync::Mutex::new)
+    });
+    match sink {
+        Some(file) => {
+            if let Ok(mut f) = file.lock() {
+                let _ = writeln!(f, "PROF\t{recipe}\t{us:.1}");
+            }
+        }
+        None => eprintln!("PROF\t{recipe}\t{us:.1}"),
+    }
+}
+
 const FENCE_SLOT: c_int = 63;
 
 fn fence_sides() -> u8 {
@@ -463,7 +485,7 @@ impl Stream for CardStream<'_> {
         if let Some(t0) = t0 {
             // the sync waits for this (and only this, since the stream is empty before t0) launch: the device time
             self.glue.sync()?;
-            eprintln!("PROF\t{recipe}\t{:.1}", t0.elapsed().as_secs_f64() * 1e6);
+            prof_line(recipe, t0.elapsed().as_secs_f64() * 1e6);
         }
         if self.debug.recipes.contains(&recipe) {
             self.glue.sync()?;
