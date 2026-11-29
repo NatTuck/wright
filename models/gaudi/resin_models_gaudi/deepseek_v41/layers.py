@@ -1690,6 +1690,10 @@ def index_select_plain_graph(device: Device, dims: Dims, tokens: int, scores: in
     score, vis = lg.input("ix_score", (scores, T), F32), lg.input("ix_vis", (T,), I32)
     thr = lg.tensor((64, T), I32)
     lg.node("rg_ix_thr_f32", [score, vis], [thr], struct.pack("ii", INDEX_TOP, 32))
+    # ALSO publish the threshold: the dense prefill attention's mask reads `ix_thr`, and with nothing writing it
+    # the mask was inert (a zero threshold admits every entry). The graph-local stays (so a missing threshold is
+    # impossible for the selection), and this copy is what the dense arm reads.
+    lg.node("reshape", [thr], [lg.input("ix_thr_out", (64, T), I32)])
     groups = -(-scores // 4096)
     cnt, gsum = lg.tensor((64 * groups, T), I32), lg.tensor((groups, T), I32)
     lg.node("rg_ix_bcnt_f32", [score, vis, thr], [cnt, gsum])

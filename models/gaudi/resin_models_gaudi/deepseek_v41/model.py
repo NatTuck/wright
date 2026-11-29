@@ -119,7 +119,7 @@ PREFILTER_MIN = 10240
 # sparse/tiled path is the one every gate verifies, so prefill takes it unconditionally until the dense arm has
 # real inputs (see GOAL-STATUS.md). This also removes the 8.7 % of a 4k chunk the index path spent computing a
 # list and a threshold that the inert mask never used.
-DENSE_KEYS = 0
+DENSE_KEYS = 2048
 DSPARK_ROWS = (
     2  # rows per speculative step: (block + 1) columns each fit the decode buckets
 )
@@ -780,6 +780,17 @@ class DeepSeekV41Gaudi:
         # the cut (NBL >= INDEX_TOP: a dropped block carrying an above-cut key would need 513 keys above the
         # 512th), and measured 4.67x at 400k / 0.48x at 4k -- the fill picks per step (Counts::pfsel).
         out["ixr_selpf", s, r] = L.index_select_graph(dev, d, T, kvis, prefilter=PREFILTER_BLOCKS)
+        # THE DENSE ARM'S MASK, for real. `attention_out_graph(dense=...)` masks on `ix_tile` (the visible
+        # range's scores), `ix_thr` and `ix_lslots`; nothing ever wrote the first two, so the mask was inert and
+        # the arm attended over ~4x the keys the reference specifies -- measured: disabling it costs 23% at 4k,
+        # so it is worth keeping, with real inputs. A dense step's columns see at most DENSE_KEYS = 2048 entries,
+        # i.e. exactly one tile, so one score launch at kvis = INDEX_KEYS fills `ix_tile` and `index_thr_graph`
+        # over that tile fills `ix_thr`.
+        out["ixr_dscore", s, r] = L.index_score_g_graph(
+            dev, d, T, self.ix_arm_slots(s), INDEX_KEYS, nb, 1, kvis=INDEX_KEYS, tile0=0,
+            query_block=qb, cpages=self.pages,
+        )  # fmt: skip
+        out["ixr_dthr", s, r] = L.index_thr_graph(dev, d, T, INDEX_KEYS)
         return out
 
     def score_groups(self, ratio: int) -> list[tuple[int, int]]:
@@ -935,14 +946,30 @@ class DeepSeekV41Gaudi:
                 out.append(self._op(self.r["ixr_score", s, ratio, k], layer, names))
             # (2) one selection over the whole slab -- plain, or candidate-pruned; the step program picks one by
             # the fill's `Counts::pfsel` register, so both are bound here and only one launch runs
+            # `ix_thr_out` publishes the selection's own threshold: the dense prefill attention's mask reads it
+            # and nothing wrote it before, which is why the mask was inert
             sel = {**head, "ix_score": self.ix_slab, "ix_vis": vis_b,
-                   "ix_list": self.io["ix_list"], "ix_lslots": self.io["ix_lslots"]}
+                   "ix_list": self.io["ix_list"], "ix_lslots": self.io["ix_lslots"],
+                   "ix_thr_out": self.io["ix_thr"]}
             plain_sel = self._op(self.r["ixr_sel", s, ratio], layer, sel)
             # ix_visb is the column's BLOCK count (its own table region), NOT the key count `ix_vis` holds:
             # binding both to one address is two persistent inputs aliasing, which Synapse rejects as status 30
             pf = {**sel, "ix_visb": self.table + tb.off["ix_visb"], "ix_visc": self.ix_visc}
             pf_sel = self._op(self.r["ixr_selpf", s, ratio], layer, pf)
-            return out, plain_sel, pf_sel
+            # the dense arm's mask inputs: tile 0's scores into ix_tile, their threshold into ix_thr. Only a
+            # dense step launches them (the step program selects on the fill's Counts::dense register), so a
+            # long-context step pays nothing for them.
+            dsc = {**head, "ix_score": self.ix_tile, "ix_vis": vis_b,
+                   "cmp_blocks": self.table + tb.off[f"cmp_blocks{ratio}"],
+                   "cmp_loff": self.loff[owner], "ix_q8": self.io["ix_q8"],
+                   "ix_qs": self.io["ix_qs"], "ix_w": self.io["ix_w"],
+                   "ix_s0.p0": self.table + tb.off[f"ix{ratio}.rec"],
+                   "ix_sink0": self.io["ix_sink"], "ix_psink0": self.io["ix_sink"] + 256}
+            ops_dense = [self._op(self.r["ixr_dscore", s, ratio], layer, dsc),
+                         self._op(self.r["ixr_dthr", s, ratio], layer,
+                                  {"ix_score": self.ix_tile, "ix_vis": vis_b,
+                                   "ix_thr": self.io["ix_thr"]})]
+            return out, plain_sel, pf_sel, ops_dense
 
         # the rows arm is PREFILL only: decode keeps the chain (its merge / radix selection is decode-tuned,
         # and the rows arm's record layout is the prefill one -- running it on T=1 lost the needle at 4k while
@@ -965,14 +992,14 @@ class DeepSeekV41Gaudi:
         # rows arm consumes `cand_list`: with `ixsp` gone its only consumer is gone too.
         rows_arm = IX_SELECT == "rows" and s.prefill
         if rows_arm:
-            scores, plain_sel, pf_sel = row_ops()
+            scores, plain_sel, pf_sel, ops_dense = row_ops()
             # THREE lists, not two: `ixp` is the score launches and ONLY those, because the step program TAKES
             # `counts.ix[ratio]` of them (the step's visible tile groups) and a take is a prefix -- with the
             # selection appended to that list it was truncated away whenever the take was smaller than the
             # score count, which is every step of more than one tile group. `ixsel` is the plain one-pass
             # selection, `ixpf` the candidate-pruned one; the program launches one of them by `Counts::pfsel`.
             ops: dict = {"ixp": scores, "ixsel": plain_sel,
-                         "ixpf": pf_sel if IX_PREFILTER else None}
+                         "ixpf": pf_sel if IX_PREFILTER else None, "ixdense": ops_dense}
             return ops
         ixp, ixpf = chain_ops("plain"), []
         ops: dict = {"ixp": ixp, "ixpf": ixpf, "ixc2": chain_ops("mask" if cand == "user" else "bmax")}
@@ -2475,6 +2502,17 @@ class DeepSeekV41Gaudi:
                 for op in tail:
                     launch(op)
             native.end()
+            # the dense arm's mask inputs, when this step is dense (the fill's `Counts::dense`: every column of
+            # the chunk sees at most DENSE_KEYS entries). Arm 0 is empty for a sparse step, so long context pays
+            # nothing.
+            ixd = ops.get("ixdense") or []
+            if ixd and ratio in _R_DENSE:
+                native.select([(_R_DENSE[ratio], 2)], [0, 1])
+                native.arm()
+                for op in ixd:
+                    launch(op)
+                native.arm()
+                native.end()
             # one selection over the slab -- the plain one-pass, or the candidate-pruned one, by the step's
             # counts. It is NOT part of the taken list: `take` truncates a prefix, so a selection appended to
             # the score launches is dropped as soon as the step needs fewer groups than the plan has.
