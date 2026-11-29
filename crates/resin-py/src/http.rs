@@ -159,6 +159,7 @@ pub(crate) fn model_metadata(engine: &Engine, capabilities: Capabilities) -> Mod
     let context = NonZeroU32::new(engine.context_length());
     ModelMetadata {
         max_context_tokens: context,
+        max_model_len: context,
         max_output_tokens: context,
         supports_vision: capabilities
             .input_modalities

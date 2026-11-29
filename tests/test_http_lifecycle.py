@@ -138,6 +138,7 @@ def test_models_lists_engine_limits_without_capabilities():
                 "created": 0,
                 "owned_by": "resin",
                 "max_context_tokens": 2048,
+                "max_model_len": 2048,
                 "max_output_tokens": 2048,
                 "supports_prompt_caching": False,
             }
@@ -178,6 +179,7 @@ def test_models_lists_given_capabilities_and_prefix_cache():
         "created": 0,
         "owned_by": "resin",
         "max_context_tokens": 4096,
+        "max_model_len": 4096,
         "max_output_tokens": 4096,
         "supports_vision": False,
         "supports_function_calling": True,

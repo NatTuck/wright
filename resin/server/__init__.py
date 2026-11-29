@@ -129,8 +129,9 @@ class HttpServer:
     engine's remaining context budget after rendering and tokenizing the prompt.
 
     ``GET /v1/models`` gives the engine's context length as the context and output
-    limits, and tells whether the engine has a prefix cache. capabilities adds what
-    the engine cannot tell.
+    limits -- under ``max_context_tokens`` and, as vLLM names it, ``max_model_len`` --
+    and tells whether the engine has a prefix cache. capabilities adds what the engine
+    cannot tell.
     """
 
     def __init__(
