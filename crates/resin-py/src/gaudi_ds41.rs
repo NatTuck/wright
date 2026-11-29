@@ -755,6 +755,38 @@ impl Ds41Executor {
         }
     }
 
+    /// The host copy for this chunk: the one `launch_prep` prepared, or the next free one. A prepared copy
+    /// that is not the one the alternation expects is dropped (the chunking changed) and the fill runs inline.
+    fn image_for(&mut self, py: Python<'_>, prepared: Option<usize>) -> PyResult<usize> {
+        match prepared {
+            Some(k) if k == self.image.next => {
+                self.image.next ^= 1;
+                Ok(k)
+            }
+            Some(k) => {
+                self.image.used[k] = false;
+                self.take_image(py)
+            }
+            None => self.take_image(py),
+        }
+    }
+
+    /// The next prefill chunk's position-only spec, when `RESIN_DS41_PREP=1` and there is a next chunk.
+    /// `launch_prep` reads only `pos0`/`n`/`t`; the Engram fields belong to `launch_prefetch`.
+    fn prep_spec(&self, ids: &[i64], s: usize, n: usize, p: i64) -> PyResult<Option<PrefetchSpec>> {
+        if !self.pf_prep_on || s + n >= ids.len() {
+            return Ok(None);
+        }
+        let n2 = (ids.len() - (s + n)).min(self.tmax);
+        Ok(Some(PrefetchSpec {
+            pos0: p + n as i64,
+            n: n2,
+            t: self.bucket(n2, true)?,
+            before: Vec::new(),
+            tokens: Vec::new(),
+        }))
+    }
+
     /// The next host copy of the table image, once its last upload is done.
     fn take_image(&mut self, py: Python<'_>) -> PyResult<usize> {
         let k = self.image.next;
@@ -774,7 +806,6 @@ impl Ds41Executor {
     /// host copy `k` -- the copy that chunk's fill will take -- so its `fill` skips them
     /// (`fill_prepped`). The copy's last upload is waited for here (it is the full-chunk pass of the chunk
     /// before last, done long ago), never by the worker: the worker only touches host memory.
-    #[allow(dead_code)] // inert RESIN_DS41_PREP scaffolding; see `PrepFill`
     fn launch_prep(
         &mut self,
         py: Python<'_>,
@@ -829,7 +860,6 @@ impl Ds41Executor {
     /// Take the prepared tables of this step when they are its own (same sequence, pos0, n and bucket):
     /// joins the worker; the step's `fill` then skips the prepared sections (into the same copy `k`).
     /// Any other slot is joined and dropped (the chunking changed): the step fills inline.
-    #[allow(dead_code)] // inert RESIN_DS41_PREP scaffolding; see `PrepFill`
     fn take_prep(&mut self, sequence: u64, pos0: i64, n: usize, t: usize) -> PyResult<Option<usize>> {
         let prep = match self.pf_prep.take() {
             Some(prep) => prep,
@@ -1654,11 +1684,14 @@ impl Ds41Executor {
             let positions: Vec<i64> = (0..n as i64).map(|j| p + j).collect();
             // Predict the next chunk's Engram gather so it can overlap this chunk's device submit.
             let next_spec = self.prefetch_spec(py, plan, r, p + n as i64);
+            // and its position-only tables (RESIN_DS41_PREP=1), into the copy that chunk will take
+            let mut prep_spec = self.prep_spec(&ids, s, n, p)?;
             if replay {
                 let kept = (n as i64).min((p + n as i64 - p.max(floor)).max(0)) as usize;
                 let logits = (last && kept > 0).then(|| kept - 1);
                 let t = self.replay_chunk(
-                    py, chunk, &positions, &rows, &before, kept, floor, logits, next_spec,
+                    py, sequence, chunk, &positions, &rows, &before, kept, floor, logits, next_spec,
+                    prep_spec.take(),
                 )?;
                 self.seen(py, sequence, p, chunk)?;
                 if last {
@@ -1678,12 +1711,20 @@ impl Ds41Executor {
                 }
             } else {
                 let t = self.bucket(n, true)?;
-                let k = self.take_image(py)?;
-                let counts = self.fill(py, k, (t, true), &rows, &positions, Some(chunk), None)?;
+                let prepared = self.take_prep(sequence, p, n, t)?;
+                let k = self.image_for(py, prepared)?;
+                let counts = self.fill_with(
+                    py, k, (t, true), &rows, &positions, Some(chunk), true, None,
+                    prepared.is_some(),
+                )?;
                 self.set_counts(&counts);
                 // Launch the next chunk's gather now so it runs under this chunk's blocking submit.
                 if let Some(spec) = next_spec {
                     self.launch_prefetch(py, spec)?;
+                }
+                // and the next chunk's position-only tables, into the copy it will take
+                if let Some(spec) = prep_spec.take() {
+                    self.launch_prep(py, self.image.next, &spec, sequence)?;
                 }
                 // the chunk's scored positions (`_Scorer.columns`): their columns need every column's logits
                 let which: Vec<usize> = request.map_or(Vec::new(), |req| {
@@ -1727,6 +1768,7 @@ impl Ds41Executor {
     fn replay_chunk(
         &mut self,
         py: Python<'_>,
+        sequence: u64,
         tokens: &[i64],
         positions: &[i64],
         rows: &StepRows,
@@ -1735,19 +1777,27 @@ impl Ds41Executor {
         floor: i64,
         logits: Option<usize>,
         next_spec: Option<PrefetchSpec>,
+        mut prep_spec: Option<PrefetchSpec>,
     ) -> PyResult<Option<usize>> {
         let cut = self
             .cut
             .ok_or_else(|| PyValueError::new_err("bounded replay is off"))?;
         let n = positions.len();
         let t = self.bucket(n, true)?;
-        let k = self.take_image(py)?;
-        let counts = self.fill(py, k, (t, true), rows, positions, Some(tokens), None)?;
+        let prepared = self.take_prep(sequence, positions[0], n, t)?;
+        let k = self.image_for(py, prepared)?;
+        let counts = self.fill_with(
+            py, k, (t, true), rows, positions, Some(tokens), true, None, prepared.is_some(),
+        )?;
         self.set_counts(&counts);
         // The full-chunk fill consumed this chunk's prefetch; launch the next chunk's gather to overlap
         // the replay passes' blocking submits (the small kept-span fill below gathers normally).
         if let Some(spec) = next_spec {
             self.launch_prefetch(py, spec)?;
+        }
+        // and the next chunk's position-only tables, into the copy it will take
+        if let Some(spec) = prep_spec.take() {
+            self.launch_prep(py, self.image.next, &spec, sequence)?;
         }
         self.registers[R_COLUMN] = 0;
         let mut sections = self.sections(0, cut, None);
@@ -1816,6 +1866,11 @@ impl Drop for Ds41Executor {
         // Join any in-flight prefetch worker before the ring buffer and mmap views it reads are freed.
         if let Some(slot) = self.eg_prefetch.take()
             && let Some(handle) = slot.handle
+        {
+            let _ = handle.join();
+        }
+        if let Some(prep) = self.pf_prep.take()
+            && let Some(handle) = prep.handle
         {
             let _ = handle.join();
         }
