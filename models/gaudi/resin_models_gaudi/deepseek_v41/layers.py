@@ -1668,6 +1668,32 @@ def index_chain_graph(
     return lg.g
 
 
+def index_select_plain_graph(device: Device, dims: Dims, tokens: int, scores: int) -> Graph:
+    """The plain one-pass selection with its threshold computed INSIDE the graph: ``ix_thr`` -> ``ix_bcnt`` ->
+    ``ix_list`` over the ``(scores, T)`` slab.
+
+    ``index_select_graph`` *reads* ``ix_thr`` as an input (only the prefilter path computes a cut for itself, as
+    ``cand_thr``), so across a recipe boundary the threshold's provenance is not structural -- the rows arm bound
+    a shared buffer that nothing on its path wrote, and the listing then ran on a zero threshold, which lists the
+    first KS keys in row order instead of the top KS. Here the threshold is a graph-local, so a missing threshold
+    is impossible rather than merely unlikely."""
+    d, T = dims, tokens
+    lg = LayerGraph(device, f"ix_selp_T{T}_K{scores}", d, T)
+    score, vis = lg.input("ix_score", (scores, T), F32), lg.input("ix_vis", (T,), I32)
+    thr = lg.tensor((64, T), I32)
+    lg.node("rg_ix_thr_f32", [score, vis], [thr], struct.pack("ii", INDEX_TOP, 32))
+    groups = -(-scores // 4096)
+    cnt, gsum = lg.tensor((64 * groups, T), I32), lg.tensor((groups, T), I32)
+    lg.node("rg_ix_bcnt_f32", [score, vis, thr], [cnt, gsum])
+    lg.node(
+        "rg_ix_list_f32",
+        [score, vis, thr, cnt, gsum],
+        [lg.input("ix_list", (INDEX_TOP, T), I32), lg.input("ix_lslots", (8, T), I32)],
+        struct.pack("iii", max(1, 48 // T), INDEX_TOP, d.heads),
+    )
+    return lg.g
+
+
 def index_thr_graph(device: Device, dims: Dims, tokens: int, scores: int) -> Graph:
     """The one-pass selection's threshold step on its own, for the row-chunked arm: ``ix_thr`` over the whole
     ``(scores, T)`` slab -> ``ix_thr`` (64, T). ``index_select_graph`` reads ``ix_thr`` as an input, so the rows

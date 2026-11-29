@@ -744,8 +744,9 @@ class DeepSeekV41Gaudi:
         # prefilter's 4.9x is a later optimisation gated by the tool, not a blocker on the number.
         # index_select_graph READS ix_thr as an input, so the rows arm computes it here (the prefilter path
         # got its cut for free as cand_thr; the plain path does not)
-        out["ixr_thr", s, r] = L.index_thr_graph(dev, d, T, kvis)
-        out["ixr_sel", s, r] = L.index_select_graph(dev, d, T, kvis)
+        # the threshold is computed INSIDE this graph: index_select_graph reads ix_thr as an input, and across
+        # a recipe boundary nothing guarantees it was written
+        out["ixr_sel", s, r] = L.index_select_plain_graph(dev, d, T, kvis)
         return out
 
     def score_groups(self, ratio: int) -> list[tuple[int, int]]:
@@ -900,10 +901,8 @@ class DeepSeekV41Gaudi:
                     names[f"ix_psink{j}"] = self.io["ix_sink"] + 256 * (2 * tt + 1)
                 out.append(self._op(self.r["ixr_score", s, ratio, k], layer, names))
             # (2) one selection over the whole slab
-            out.append(self._op(self.r["ixr_thr", s, ratio], layer, {
-                **head, "ix_score": self.ix_slab, "ix_vis": vis_b, "ix_thr": self.io["ix_thr"]}))
             out.append(self._op(self.r["ixr_sel", s, ratio], layer, {
-                **head, "ix_score": self.ix_slab, "ix_vis": vis_b, "ix_thr": self.io["ix_thr"],
+                **head, "ix_score": self.ix_slab, "ix_vis": vis_b,
                 "ix_list": self.io["ix_list"], "ix_lslots": self.io["ix_lslots"]}))
             return out
 

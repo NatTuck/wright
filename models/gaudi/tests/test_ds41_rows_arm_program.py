@@ -137,6 +137,7 @@ def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1):
             raise KeyError(f"table name the driver needs but the stub lacks: {name} (have {list(m.tables[s].off)})")
         return m.tables[s].off[name]
     # the engine's `head` carries the step-wide persistent tensors (arena, dep, ...); row_ops spreads it
+    _nosync = bool(__import__('os').environ.get('ARMS_NOSYNC'))
     head = {"arena": fx["addr"]["arena"], "dep": fx["addr"]["dep"]}
     ops = m._ix_ops(s, RATIO, 0, 0, head, None, _t)
     if corrupt_record:
@@ -154,7 +155,9 @@ def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1):
         for n in recipe.persistent:
             recipe.bind(n, names[n])  # KeyError here = an unbound name: the bug class that cost five boots
         recipe.launch()
-        device.sync()
+        if not _nosync:  # EXPERIMENT: without the per-op sync the selection may read an unwritten slab
+            device.sync()
+    device.sync()
     got = device.d2h(m.io["ix_list"], (T, run), np.int32)
     slab_np = device.d2h(slab, (T, KT), np.float32)
     M.IX_SELECT = _sel
