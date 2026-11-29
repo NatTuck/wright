@@ -83,6 +83,7 @@ def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1):
     m.tables[None]._extra = [visb]
     m.loff = {0: fx["addr"]["cmp_loff"]}
     m.io = {"ix_q8": fx["addr"]["ix_q8"], "ix_qs": fx["addr"]["ix_qs"], "ix_w": fx["addr"]["ix_w"],
+            "ix_thr": fx["addr"].get("ix_thr") or _malloc_upload(device, np.zeros((64, T), np.int32)),
             "ix_list": fx["addr"].get("ix_list"), "ix_lslots": fx["addr"].get("ix_lslots")}
     # every other io name _ix_ops reads belongs to the candidate arm (ixc2), which the rows arm never launches
     class _IO(dict):
