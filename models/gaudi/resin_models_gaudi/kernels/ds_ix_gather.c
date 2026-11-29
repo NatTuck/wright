@@ -19,7 +19,7 @@
 #define ROW(r) (r) & pm, (r) >> psh
 
 void main(tensor arena, tensor pages, tensor slots, tensor after, tensor loff, tensor out, tensor scales,
-          int page_rows)
+          int page_rows, int shared)
 {
     const int5 off = get_index_space_offset();
     const int5 end = off + get_index_space_size();
@@ -45,7 +45,7 @@ void main(tensor arena, tensor pages, tensor slots, tensor after, tensor loff, t
         const int pbase = s_i32_ld_g(gen_addr(kc, slots));
         for (int j = off[1]; j < end[1]; j++) {
             const int page = j / (128 / KEYS);
-            int5 pc = {pbase + page, col, 0, 0, 0};
+            int5 pc = {pbase + page, shared ? 0 : col, 0, 0, 0};
             const int row = s_i32_ld_g(gen_addr(pc, pages));
             const int row0 = row >= 0 ? row + ioff : -1;
             const int cnt = row0 >= 0 ? klen - key0 - page * 128 : 0;  // live keys of the page

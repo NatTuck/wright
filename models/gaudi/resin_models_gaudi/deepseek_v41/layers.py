@@ -1073,7 +1073,7 @@ def index_score_graph(
                     lg.input("cmp_loff", (64,), I32),
                 ],
                 [codes, scales, sk, ktab, ids],
-                struct.pack("i", CMP_PAGE_ROWS),
+                struct.pack("ii", CMP_PAGE_ROWS, 0),  # shared=0
             )
         # fp4 -> fp8 NORMALIZED by the per-key tensor scale k (mx4_decs, per-row k from ktab): the fp8
         # code is code*2^(S-127-k) (< 240), and qacc restores 2^k via sk.  k=0 would saturate large scales.
@@ -1165,7 +1165,7 @@ def index_score_g_graph(
             "rg_ds_ix_gather_f4_f32",
             [arena, pages, table, lg.dep(), loff],
             [codes, scales, sk, ktab, ids],
-            struct.pack("i", CMP_PAGE_ROWS),
+            struct.pack("ii", CMP_PAGE_ROWS, 0),  # shared=0
         )
         if prev >= 0:  # tile i's gather waits for tile i-1's qacc: the staging is reused
             lg.g.dep(prev, nq)
@@ -1508,7 +1508,7 @@ def index_chain_graph(
                     "rg_ds_ix_gather_tile_f32",
                     [lg.arena(blocks), pages, table, lg.dep(), loff],
                     [c1, s1, k1, t1, i1],
-                    struct.pack("i", CMP_PAGE_ROWS),
+                    struct.pack("ii", CMP_PAGE_ROWS, 0),  # shared=0
                 )
                 first_nodes.append(ng)
                 if stop == "gather":  # CHAIN_BREAKDOWN: the gather alone
@@ -1544,7 +1544,7 @@ def index_chain_graph(
                 "rg_ds_ix_gather_f4_f32",
                 [lg.arena(blocks), pages, table, lg.dep(), loff],
                 [codes, scales, sk, ktab, ids],
-                struct.pack("i", CMP_PAGE_ROWS),
+                struct.pack("ii", CMP_PAGE_ROWS, 0),  # shared=0
             )
             first_nodes += [nq, ng]
             lg.node("reshape", [codes], [codes2])
@@ -1776,7 +1776,9 @@ def index_sparse_chain_graph(
             "rg_ix_cgather_f4_local_f32",
             [lg.arena(blocks), cand, cslots, pagesT, loff, table, lg.dep()],
             [codes, scales, sk, ktab, ids, cpos],
-            struct.pack("i", CMP_PAGE_ROWS),
+            # ix_cgather_f4_local.c is `#define CPOS_LOCAL` + `#include "ix_cgather_f4.c"`, so it inherits the
+            # `shared` param from that file -- a short buffer here would leave it uninitialised
+            struct.pack("ii", CMP_PAGE_ROWS, 0),
         )
         if prev >= 0:
             lg.g.dep(prev, nq)
