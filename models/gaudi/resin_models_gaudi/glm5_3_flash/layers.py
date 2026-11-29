@@ -15,6 +15,8 @@ Its residual is one stream ``x``; the collapse runs on 4 equal streams with the 
 
 from __future__ import annotations
 
+import os
+
 import struct
 from dataclasses import dataclass
 
@@ -107,6 +109,14 @@ class Dims:
 
     def gathered(self, tokens: int) -> bool:
         return self.ranks > 1 and tokens <= self.gather_tokens
+
+
+# The mHC site's `rt` from its own reduction, so the mixT product can take the MME `gemm` branch at the sites
+# that never call `residual()` (`residual=False`). Those sites take the TPC `rg_mhc_mix_f32` ONLY because that
+# kernel produces `rt` as a side output; `rg_mhc_mix_f32` measures ~1 TFLOP/s where the gemm branch runs the
+# same product on the MME. OFF by default until the three-arm gate has run on a device.
+# `RESIN_DS41_MHC_RT=1` turns it on.
+MHC_RT_SEPARATE = os.environ.get("RESIN_DS41_MHC_RT", "0") == "1"
 
 
 class LayerGraph:
@@ -247,6 +257,11 @@ class LayerGraph:
         mix = self.tensor((T, 32), F32)
         if self._rt is not None:
             rt = self._rt
+            self.node("gemm", [fn, X], [mix], GEMM_NT)
+        elif MHC_RT_SEPARATE:
+            # rt from its own reduction, then the MME gemm -- the branch the `_rt is not None` sites use
+            rt = self.tensor((64, T), F32)
+            self.node("rg_mhc_rt_f32", [X], [rt], struct.pack("f", self.d.eps))
             self.node("gemm", [fn, X], [mix], GEMM_NT)
         else:
             rt = self.tensor((64, T), F32)
