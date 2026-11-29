@@ -727,6 +727,20 @@ class DeepSeekV41Gaudi:
         """index-key tiles (of ``INDEX_KEYS``) the whole context spans at ratio-``ratio``"""
         return -(-self.kmax // ratio // INDEX_KEYS)
 
+    def ix_arm_slots(self, shape: Shape) -> int:
+        """The slots the rows arm's score recipe declares per key tile: ONE PER QUERY BLOCK.
+
+        A tile's slot-record region in ``ix{r}.rec`` is ``ix_rec_stride(shape)`` slots wide (8 records per
+        slot), and ``row_ops`` binds tile ``tt``'s table at ``rec + 32*stride*tt``. A recipe that declares more
+        slots than that region holds makes tile tt's persistent section overlap tile tt+1's -- two sections at
+        one address range is ``status=30`` ("Sections' validation failure"), so the launch never happens. That
+        is exactly what the rows arm did by passing ``shape.ix_slots`` (16) at T=512/1024, where ``blocks`` is
+        4/8: every prefill with a 512- or 1024-column chunk died at the first index layer, while T=2048
+        (blocks=16=stride) and T=32/128 (blocks=1, section 256 B = the stride's own spacing) launched.
+        The fill (``ixg``, ``index_gslot_graph``) writes one slot per block too, so the extra declared slots
+        also read unwritten padding."""
+        return shape.blocks
+
     def rows_arm_graphs(self, dev, d, s: Shape, r: int, nb: int, qb: int) -> dict:
         """The rows arm's recipes for shape ``s`` at ratio ``r``, keyed exactly as ``row_ops`` asks for them.
         ONE function both the program build and the test tools call: registration once used a stale outer
@@ -737,7 +751,7 @@ class DeepSeekV41Gaudi:
         out = {}
         for k, g in self.score_groups(r):
             out["ixr_score", s, r, k] = L.index_score_g_graph(
-                dev, d, T, s.ix_slots, INDEX_KEYS, nb, g, kvis=kvis, tile0=k * IX_CHAIN_G,
+                dev, d, T, self.ix_arm_slots(s), INDEX_KEYS, nb, g, kvis=kvis, tile0=k * IX_CHAIN_G,
                 query_block=qb, cpages=self.pages,
             )  # fmt: skip
         # the PLAIN one-pass selection: the chain's own production code, exact by construction. The
@@ -1450,7 +1464,7 @@ class DeepSeekV41Gaudi:
                 # IX_CHAIN_G tiles into ONE launch carrying the running top-512 device-resident; recipe 0 starts
                 # fresh (carry=False), later recipes fold the incoming running set (carry=True). One slot per
                 # query block (s.blocks); the record stride is ix_rec_stride for 256-aligned section bases.
-                    if IX_SELECT == "rows":
+                    if IX_SELECT == "rows" and s.prefill:
                         # the rows arm: the chain's own per-tile score body, G=IX_CHAIN_G tiles per recipe (dep-
                         # chained, each tile's qacc_o writing a graph-local (C, T) that ix_tile_place copies into
                         # its row range of the full (kvis, T) slab), then ONE candidate-pruned selection over the
