@@ -16,7 +16,7 @@
 #define ROW(r) (r) & pm, (r) >> psh
 
 void main(tensor arena, tensor list, tensor blocks, tensor loff, tensor slots, tensor after,
-          tensor out)
+          tensor out, int shared)
 {
     const int5 off = get_index_space_offset();
     const int5 end = off + get_index_space_size();
@@ -44,7 +44,7 @@ void main(tensor arena, tensor list, tensor blocks, tensor loff, tensor slots, t
                 if (k < cnt) {
                     int5 pc = {k, s, 0, 0, 0};
                     const int p = s_i32_ld_g(gen_addr(pc, list));
-                    int5 bc = {p >> 7, s, 0, 0, 0};
+                    int5 bc = {p >> 7, shared ? 0 : s, 0, 0, 0};
                     const int blk = s_i32_ld_g(gen_addr(bc, blocks));
                     const int r = p & 127, lat0 = blk + lat_off;
                     int5 sc = {4 * r, ROW(lat0 + 128), 0, 0};

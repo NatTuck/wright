@@ -14,7 +14,7 @@
 #define KEYS 16
 #define ROW(r) (r) & pm, (r) >> psh
 
-void main(tensor arena, tensor list, tensor blocks, tensor loff, tensor slots, tensor after, tensor out)
+void main(tensor arena, tensor list, tensor blocks, tensor loff, tensor slots, tensor after, tensor out, int shared)
 {
     const int5 off = get_index_space_offset();
     const int5 end = off + get_index_space_size();
@@ -42,7 +42,7 @@ void main(tensor arena, tensor list, tensor blocks, tensor loff, tensor slots, t
             }
             #pragma unroll
             for (int u = 0; u < KEYS; u++) {
-                int5 bc = {p[u] >> 7, s, 0, 0, 0};
+                int5 bc = {p[u] >> 7, shared ? 0 : s, 0, 0, 0};
                 lat[u] = s_i32_ld_g(gen_addr(bc, blocks)) + lat_off;
             }
             #pragma unroll

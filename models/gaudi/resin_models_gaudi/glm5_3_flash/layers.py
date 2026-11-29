@@ -729,6 +729,7 @@ def attn_sparse_graph(device: Device, dims: Dims, tokens: int, blocks: int, page
             lg.dep(),
         ],
         [ks],
+        struct.pack("i", 0),  # shared=0: the page table is (P, T), this column's own row
     )
     sc = lg.tensor((C, M, T), F32)
     lg.node("batch_gemm", [q, ks], [sc], GEMM_NT)

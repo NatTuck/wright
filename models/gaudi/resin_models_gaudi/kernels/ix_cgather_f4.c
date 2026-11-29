@@ -17,7 +17,7 @@
 #define ROW(r) (r) & pm, (r) >> psh
 
 void main(tensor arena, tensor cand, tensor cslots, tensor blocks, tensor loff, tensor slots, tensor after,
-          tensor codes, tensor scales, tensor sk, tensor ktab, tensor ids, tensor cpos, int page_rows)
+          tensor codes, tensor scales, tensor sk, tensor ktab, tensor ids, tensor cpos, int page_rows, int shared)
 {
     const int5 off = get_index_space_offset();
     const int5 end = off + get_index_space_size();
@@ -53,7 +53,7 @@ void main(tensor arena, tensor cand, tensor cslots, tensor blocks, tensor loff, 
             }
             #pragma unroll
             for (int u = 0; u < 8; u++) {
-                int5 bc = {p0[u] >> 7, c, 0, 0, 0};
+                int5 bc = {p0[u] >> 7, shared ? 0 : c, 0, 0, 0};
                 r0[u] = s_i32_ld_g(gen_addr(bc, blocks)) + ioff;
             }
             int64 pv = 0;

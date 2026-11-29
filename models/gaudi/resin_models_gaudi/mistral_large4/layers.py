@@ -732,7 +732,7 @@ def attn_sparse(
         after if after is not None else lg.dep(),
     ]
     ks = lg.tensor((D, C, T), BF16)
-    lg.node("rg_mla_gather_list_f32", ins, [ks])
+    lg.node("rg_mla_gather_list_f32", ins, [ks], struct.pack("i", 0))  # shared=0
     sc = lg.tensor((C, M, T), F32)
     lg.node("batch_gemm", [q, ks], [sc], GEMM_NT)
     P = lg.tensor((C, M, T), BF16)

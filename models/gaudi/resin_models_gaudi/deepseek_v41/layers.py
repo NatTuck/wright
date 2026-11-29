@@ -1060,7 +1060,7 @@ def index_score_graph(
                 [lg.arena(blocks), lg.input("cand_list", (cand_top, T), I32), lg.input("cand_slots", (8, T), I32),
                  lg.input("cmp_blocks", (pages, T), I32), lg.input("cmp_loff", (64,), I32), table, lg.dep()],
                 [codes, scales, sk, ktab, ids, lg.input("ix_cpos", (scores, T), I32)],
-                struct.pack("i", CMP_PAGE_ROWS),
+                struct.pack("ii", CMP_PAGE_ROWS, 0),  # shared=0
             )  # fmt: skip
         else:
             lg.node(
@@ -1913,6 +1913,7 @@ def _gather_listed(lg: LayerGraph, arena_blocks: int, blocks: int) -> Tensor:
         [lg.arena(arena_blocks), lg.input("ix_list", (K, T), I32), lg.input("cmp_blocks", (blocks, T), I32),
          lg.input("cmp_loff", (64,), I32), lg.input("ix_lslots", (8, T), I32), lg.dep()],
         [codes, scales],
+        struct.pack("i", 0),  # shared=0: the page table is (P, T), this column's own row
     )  # fmt: skip
     codes2 = lg.tensor((D // 2, K * T), U8)
     scales2 = lg.tensor((D // 16, K * T), U8)
