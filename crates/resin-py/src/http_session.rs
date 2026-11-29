@@ -76,6 +76,15 @@ impl Parser {
         }
     }
 
+    /// Anomalies the grammar worked around. They never reach the client; the caller logs them
+    /// against the request so a model misbehaving is still visible in the logs.
+    fn take_warnings(&self) -> Vec<String> {
+        match self {
+            Self::Native(parser) => recipe::take_warnings(parser),
+            Self::Python { .. } => Vec::new(),
+        }
+    }
+
     fn finish(&self, reason: ParserFinishReason) -> PyResult<Vec<AttributedEvent>> {
         match self {
             Self::Native(parser) => recipe::finish(parser, reason),
@@ -735,6 +744,11 @@ fn process(
             }
             Ok(output)
         })();
+        // The parser never fails on what the model emitted; it records what it had to work around.
+        // Log it against the request, then carry on: the client still gets a response.
+        for warning in request.parser.take_warnings() {
+            log::warn!(target: HTTP, "{}: {warning}", request.log_id);
+        }
         let delivered = match parsed {
             Ok(events) => {
                 request.stream.events = events;

@@ -100,4 +100,11 @@ pub trait ResponseParser: Send {
 
     fn feed(&mut self, ids: &[u32]) -> Result<Vec<AttributedEvent>, Error>;
     fn finish(&mut self, reason: FinishReason) -> Result<Vec<AttributedEvent>, Error>;
+
+    /// Anomalies in what the model emitted that the grammar had to work around. The response is
+    /// produced regardless; the caller logs these against the request. Drained: each call returns
+    /// only what is new, and they never become client-visible events.
+    fn take_warnings(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
