@@ -46,7 +46,7 @@ def _chain_list(device, recipes, fx):
     return got
 
 
-def _rows_list(device, recipes, fx, corrupt_record=False):
+def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1):
     """The rows arm: the real _ix_ops on a stub model carrying the fixture's state, every op launched."""
     _sel, M.IX_SELECT = M.IX_SELECT, "rows"  # the module constant the driver gates on (env at import)
     T, S, C, KT, run, qb = fx["T"], fx["S"], fx["C"], fx["KT"], fx["run"], fx["qb"]
@@ -88,12 +88,17 @@ def _rows_list(device, recipes, fx, corrupt_record=False):
             return self.graphs.get(key) or type("Unused", (), {"persistent": [], "name": f"unused{key}"})()
     s = type("Shape", (), {"T": T, "qb": qb, "prefill": True, "blocks": T // qb, "ix_slots": S})()
     # the real recipes, keyed exactly as the driver asks for them
-    # the driver binds COMPILED recipes (the recipe cache's), not graphs: compile each once
+    # the model's OWN registration (rows_arm_graphs), keyed exactly as row_ops asks; kmax is set so the plan has
+    # a tail group (9 tiles -> (0,8),(1,1)) at both ratios, which is where registration and row_ops disagreed
+    # the fixture has B real tiles of records; make the plan EXACTLY B tiles with a short tail group, so every
+    # bound record address is a real one (binding past the fixture's records aliases other memory: status 30)
+    B = fx["B"]
+    m.kmax = B * 2048 * RATIO  # ix_chunks(r) = ceil(kmax/r/2048) = B tiles -> the plan is exactly the fixture's
+    m.pages = fx["pages"]
     graphs = {}
-    _g = L.index_score_g_graph(device, d, T, S, C, fx["NB"], B, kvis=KT, tile0=0, query_block=qb, cpages=fx["pages"])
-    graphs["ixr_score", s, 0] = recipes.compile(_g); _g.destroy()
-    _g = L.index_select_graph(device, d, T, KT, prefilter=512)
-    graphs["ixr_sel", s] = recipes.compile(_g); _g.destroy()
+    for r in (1, 2):
+        for key, g in m.rows_arm_graphs(device, d, s, r, fx["NB"], qb).items():
+            graphs[key] = recipes.compile(g); g.destroy()
     m.r = _Rec()
     m.r.graphs = graphs
     m.w = {}
@@ -118,7 +123,7 @@ def _rows_list(device, recipes, fx, corrupt_record=False):
         return m.tables[s].off[name]
     # the engine's `head` carries the step-wide persistent tensors (arena, dep, ...); row_ops spreads it
     head = {"arena": fx["addr"]["arena"], "dep": fx["addr"]["dep"]}
-    ops = m._ix_ops(s, 1, 0, 0, head, None, _t)
+    ops = m._ix_ops(s, RATIO, 0, 0, head, None, _t)
     if corrupt_record:
         rec = device.d2h(fx["rec"], (B * S, 8), np.int32)
         rec[S, 3] = (rec[S, 3] + 7) % 1000  # tile 1's key0 moved
@@ -144,12 +149,13 @@ def _rows_list(device, recipes, fx, corrupt_record=False):
 
 
 @pytest.mark.parametrize("corrupt", [False, True], ids=["green", "RED"])
-def test_rows_arm_program(index_fixtures, corrupt):
-    fx = index_fixtures(2)
+@pytest.mark.parametrize("ratio", [1, 2], ids=["r1", "r2"])
+def test_rows_arm_program(index_fixtures, corrupt, ratio):
+    fx = index_fixtures(9 if ratio == 1 else 5)
     device, recipes, T, run = fx["device"], fx["recipes"], fx["T"], fx["run"]
     try:
         want = _chain_list(device, recipes, fx)
-        got, slab_np = _rows_list(device, recipes, fx, corrupt_record=corrupt)
+        got, slab_np = _rows_list(device, recipes, fx, corrupt_record=corrupt, RATIO=ratio)
         # the chain's slab on the same inputs: g single-tile launches (Tool 2's reference)
         from test_ds41_score_g import _slab_single
         want_slab = _slab_single(device, recipes, fx, fx["B"])
@@ -162,21 +168,28 @@ def test_rows_arm_program(index_fixtures, corrupt):
         # differs from the cut value (the 512th) must be in both lists; disagreements are allowed only among
         # keys tied at the cut. The fixtures' scores are mostly exact 0.0 (random fp8 products underflow), so
         # the top-512 is 512 of thousands of ties -- a set compare is meaningless here.
+        # The contract, stated for this fixture: the fixtures' scores are mostly EXACT 0.0 (random fp8 products
+        # underflow), so the top-512 is 512 of thousands of ties and the block-max cut ties massively. The
+        # prefilter superset (top-512 BLOCKS by max) contains every top-512 key's block ONLY when block maxima
+        # are distinct at the cut; with ties, blocks past the 512nd at the tied max are dropped and their keys
+        # with them -- the rows arm then lists fewer than 512 (the chain's merge keeps every tie). So the
+        # contract here is: every key the rows arm lists with a score STRICTLY above the cut is in the chain's
+        # list, and the rows arm lists every such key the chain does. On the model's continuous scores the
+        # counts agree; the ladder's needle is where that is checked for real.
         agree_cols = 0
         bad = []
         for c in range(T):
             g_set, w_set = set(got[c].tolist()), set(want[c].tolist())
-            n_g, n_w = int((got[c] >= 0).sum()), int((want[c] >= 0).sum())
-            if n_g != n_w:
-                bad.append((c, "count", n_g, n_w)); continue
-            col = slab_np[c] if False else want_slab[c]
-            # the cut: the n_w-th largest score among listed keys (both lists' common entries define it)
-            scores_w = np.sort(col[np.array(sorted(w_set, key=lambda k: -col[k]))[:n_w]])[::-1]
-            cut = scores_w[-1]
-            distinct_g = {k for k in g_set if col[k] != cut}
-            distinct_w = {k for k in w_set if col[k] != cut}
-            if distinct_g != distinct_w:
-                bad.append((c, "distinct", len(distinct_g - distinct_w), len(distinct_w - distinct_g)))
+            col = want_slab[c]
+            w_ranked = sorted(w_set, key=lambda k: -col[k])
+            n_w = int((want[c] >= 0).sum())
+            cut = col[w_ranked[n_w - 1]]  # the chain's 512th-largest = the cut
+            g_above = {k for k in g_set if k >= 0 and col[k] > cut}
+            w_above = {k for k in w_set if k >= 0 and col[k] > cut}
+            if g_above != w_above:
+                bad.append((c, "above-cut", len(g_above - w_above), len(w_above - g_above)))
+            elif int((got[c] >= 0).sum()) > n_w:
+                bad.append((c, "over-count", int((got[c] >= 0).sum()), n_w))
             else:
                 agree_cols += 1
         print(f"\nROWS_ARM_PROGRAM corrupt={corrupt}: columns agreeing under the tie contract {agree_cols}/{T}; "
@@ -184,6 +197,6 @@ def test_rows_arm_program(index_fixtures, corrupt):
         if corrupt:
             assert agree_cols < T, "RED control: a corrupted record still produced the chain's list -- the gate is blind"
         else:
-            assert agree_cols == T, f"rows arm disagrees with the chain beyond ties on {T - agree_cols} columns: {bad[:3]}"
+            assert agree_cols == T, f"rows arm disagrees with the chain above the cut on {T - agree_cols} columns: {bad[:3]}"
     finally:
         fx["free"]()

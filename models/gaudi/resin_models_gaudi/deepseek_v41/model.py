@@ -727,6 +727,22 @@ class DeepSeekV41Gaudi:
         """index-key tiles (of ``INDEX_KEYS``) the whole context spans at ratio-``ratio``"""
         return -(-self.kmax // ratio // INDEX_KEYS)
 
+    def rows_arm_graphs(self, dev, d, s: Shape, r: int, nb: int, qb: int) -> dict:
+        """The rows arm's recipes for shape ``s`` at ratio ``r``, keyed exactly as ``row_ops`` asks for them.
+        ONE function both the program build and the test tools call: registration once used a stale outer
+        ``ratio`` inside the ``for r in (1, 2)`` loop, so its plan (and kvis) disagreed with row_ops' at one
+        ratio -- a recipe with g=8 at tile0=120 against row_ops' g=7 (unbound ix_s6.p0, six boots)."""
+        T = s.T
+        kvis = self.ix_chunks(r) * INDEX_KEYS
+        out = {}
+        for k, g in self.score_groups(r):
+            out["ixr_score", s, r, k] = L.index_score_g_graph(
+                dev, d, T, s.ix_slots, INDEX_KEYS, nb, g, kvis=kvis, tile0=k * IX_CHAIN_G,
+                query_block=qb, cpages=self.pages,
+            )  # fmt: skip
+        out["ixr_sel", s, r] = L.index_select_graph(dev, d, T, kvis, prefilter=512)
+        return out
+
     def score_groups(self, ratio: int) -> list[tuple[int, int]]:
         """The rows arm's score launches for a full-context step at ``ratio``: [(group k, tiles g), ...] with
         g = IX_CHAIN_G except the last. ONE source of truth for the graph construction and row_ops -- the two
@@ -877,9 +893,9 @@ class DeepSeekV41Gaudi:
                     names[f"ix_s{j}.p0"] = self.table + tb.off[f"ix{ratio}.rec"] + 4 * 8 * stride * tt
                     names[f"ix_sink{j}"] = self.io["ix_sink"] + 256 * (2 * tt)
                     names[f"ix_psink{j}"] = self.io["ix_sink"] + 256 * (2 * tt + 1)
-                out.append(self._op(self.r["ixr_score", s, k], layer, names))
+                out.append(self._op(self.r["ixr_score", s, ratio, k], layer, names))
             # (2) one selection over the whole slab
-            out.append(self._op(self.r["ixr_sel", s], layer, {
+            out.append(self._op(self.r["ixr_sel", s, ratio], layer, {
                 **head, "ix_score": self.ix_slab, "ix_vis": vis_b,
                 "ix_visb": self.table + tb.off[self._visb(ratio)], "ix_visc": self.ix_visc,
                 "ix_list": self.io["ix_list"], "ix_lslots": self.io["ix_lslots"]}))
@@ -1435,13 +1451,7 @@ class DeepSeekV41Gaudi:
                     # its row range of the full (kvis, T) slab), then ONE candidate-pruned selection over the
                     # slab (prefilter=512: 17.45 us/col at 400k vs the plain 84.75). Launches per layer:
                     # ceil(ntiles/G) + 1 -- the chain's count. No running set, no merge, no row chunks.
-                    _kvis = self.ix_chunks(ratio) * INDEX_KEYS
-                    for _k, _g in self.score_groups(ratio):
-                        graphs["ixr_score", s, _k] = L.index_score_g_graph(
-                            dev, d, T, s.ix_slots, INDEX_KEYS, nb, _g, kvis=_kvis, tile0=_k * IX_CHAIN_G,
-                            query_block=qb, cpages=self.pages,
-                        )  # fmt: skip
-                    graphs["ixr_sel", s] = L.index_select_graph(dev, d, T, _kvis, prefilter=512)
+                    graphs.update(self.rows_arm_graphs(dev, d, s, r, nb, qb))
                 for kind in ("plain", "bmax", "mask"):
                     for carry in (False, True):
                         graphs["ixchain", s, kind, carry] = L.index_chain_graph(
