@@ -109,7 +109,7 @@ def main() -> None:
     # the headline: what the best observed rate is worth per chunk and per 4k wall
     best = max(v["gb_s"] for v in out["grid"].values())
     print(f"\nbest observed aggregate: {best:.2f} GB/s")
-    for mb, label in ((178.0, "the T=2048 image")):
+    for mb in (178.0,):
         print(f"  {label}: {mb * 1e6 / best / 1e9 * 1e3:6.2f} ms/chunk -> "
               f"{2 * mb * 1e6 / best / 1e9 * 1e3:6.2f} ms of the 4k wall")
         print(f"  at 9.72 GB/s (measured single copy): {mb * 1e6 / 9.72e9 * 1e3:6.2f} ms/chunk -> "
