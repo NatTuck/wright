@@ -110,7 +110,16 @@ PREFILTER_BLOCKS = (
 PREFILTER_MIN = 10240
 # a prefill step whose columns see at most DENSE_KEYS compressed entries attends over every visible entry of each
 # query block, with the lists as masks (attention_out_graph's dense part), instead of gathering each column's list
-DENSE_KEYS = 2048
+# The dense prefill compressed attention (`attention_out_graph(dense=...)`, one launch per layer over every
+# visible entry of a query block) is DISABLED: its mask is computed from `ix_tile` and `ix_thr`, and neither is
+# written by any arm -- `ix_tile`'s only binder (`_ix_group_names`, kind "b") has no callers, and `ix_thr` is 0
+# in both the tiled and the rows arm (dumped from two capture boots). The kernel's KEPT rule is "visible AND
+# index score above the column's threshold", so the mask has been inert (a zero tile admits every entry) and
+# the arm has been attending over every visible entry -- which is what the design wants, but by accident. The
+# sparse/tiled path is the one every gate verifies, so prefill takes it unconditionally until the dense arm has
+# real inputs (see GOAL-STATUS.md). This also removes the 8.7 % of a 4k chunk the index path spent computing a
+# list and a threshold that the inert mask never used.
+DENSE_KEYS = 0
 DSPARK_ROWS = (
     2  # rows per speculative step: (block + 1) columns each fit the decode buckets
 )
