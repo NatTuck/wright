@@ -43,6 +43,14 @@ LAYERS = 38  # compressed layers that run out_tile per chunk (compress_ratios 2.
 WALL_4K = 1234.0  # ms, f20406e ladder: 4037 tokens at 3272 tok/s
 TOK_4K = 4037
 CHUNKS_4K = 2  # 4037 tokens at prefill_chunk_size 2048
+# The production out_tile milliseconds per chunk at 4k. THIS is the number a ratio must be applied to --
+# the bench's own ms/launch cannot be used directly, because `timeit` syncs after every launch and so
+# inflates the ABSOLUTE by ~2.4x (see the deflation print below). Two independent derivations agree:
+# ATTRIBUTION.md's per-chunk shares deflated by 1.64 give 351 ms/chunk, and the 32k device trace's
+# uninstrumented TPC union normalised against the ladder's fitted per-chunk floor gives ~279. The
+# 2026-11-29 4k boot settled it: -25.4% of 260 ms/chunk x 2 chunks = -132 ms, and the wall moved
+# 1234 -> 1100 ms (-134), i.e. 3 222 -> 3 686 tok/s.
+REAL_OUT_TILE = 260.0  # ms/chunk at 4k
 
 _device_sync = None
 
@@ -238,19 +246,24 @@ def main() -> None:
             g.destroy()
 
     # ---- the projection. Everything except out_tile is unchanged, so the wall moves by CHUNKS_4K times the
-    # per-chunk delta. (Subtracting the delta once instead of twice halves the predicted win -- the first run
-    # of this bench did exactly that and printed 3 757 where the answer is 4 411.)
-    # The control is the production geometry at production Q; the absolute is inflated by the per-launch sync
-    # in timeit, which is identical in every arm, so the DELTA is device work removed.
+    # per-chunk delta.
+    #
+    # THE RATIO TRANSFERS, THE MILLISECONDS DO NOT. `timeit` syncs after every launch, so every absolute here
+    # carries the same multiplicative inflation f, and the bench's own delta carries f too. Projecting with the
+    # bench's milliseconds therefore overstates the win by f -- which is exactly what this bench did on its
+    # first run (it predicted 4 410 tok/s and the 4k boot delivered 3 686, a factor 2.4 that is f). Use
+    # ratio x REAL_OUT_TILE. f is printed so the inflation is visible rather than assumed away.
     base = out["5blk_128_Q256"]["out_tile_ms_per_chunk"]
-    print(f"\n4k projection (wall {WALL_4K:.0f} ms = {CHUNKS_4K} chunks, production out_tile "
-          f"{base:.1f} ms/chunk; delta x {CHUNKS_4K}):")
+    f = base / REAL_OUT_TILE
+    print(f"\n4k projection (wall {WALL_4K:.0f} ms = {CHUNKS_4K} chunks; production out_tile "
+          f"{REAL_OUT_TILE:.0f} ms/chunk; bench inflation f = {f:.2f}x):")
     for label, r in out.items():
-        wall = WALL_4K - CHUNKS_4K * (base - r["out_tile_ms_per_chunk"])
+        ratio = r["out_tile_ms_per_chunk"] / base
+        wall = WALL_4K - CHUNKS_4K * REAL_OUT_TILE * (1.0 - ratio)
         out[label]["projected_4k_tok_s"] = round(TOK_4K / wall * 1e3)
-        print(f"  {label:16s} out_tile {r['out_tile_ms_per_chunk']:7.1f} ms/chunk "
-              f"({100 * (r['out_tile_ms_per_chunk'] / base - 1):+5.1f}% vs production)  "
-              f"ws {r['workspace_mib']:6.1f} MiB  -> wall {wall:7.0f} ms = {TOK_4K / wall * 1e3:5.0f} tok/s")
+        out[label]["ratio_vs_production"] = round(ratio, 4)
+        print(f"  {label:16s} {100 * (ratio - 1):+5.1f}% vs production  ws {r['workspace_mib']:6.1f} MiB"
+              f"  -> wall {wall:7.0f} ms = {TOK_4K / wall * 1e3:5.0f} tok/s")
 
     if args.stages:
         print("\n=== stage ablation at a fixed 640 keys/tile (what a blocking change cannot touch) ===")

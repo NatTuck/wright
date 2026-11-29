@@ -84,6 +84,9 @@ INDEX_KEYS = 2048  # index keys per index slot
 # instead of one merge per key tile. MEASURED at the production width: tiled whole index path 7.61 us/col
 # (merge 7.58, every other stage 0.02), rows one-pass selection 3.68 us/col at R=512 / 4.31 at R=128.
 IX_SELECT = os.environ.get("RESIN_IX_SELECT", "tiled")
+# the candidate-pruned selection is gated per step by the fill (Counts::pfsel, above 32768 visible keys);
+# RESIN_IX_PREFILTER=0 forces the plain one-pass selection everywhere (measured a wash end to end)
+IX_PREFILTER = os.environ.get("RESIN_IX_PREFILTER", "1") != "0"
 
 
 def ix_row_chunk(keys: int, budget_mb: int | None = None) -> int:
@@ -940,10 +943,25 @@ class DeepSeekV41Gaudi:
         # both use kvis = ix_chunks(2)*INDEX_KEYS = kmax/2 (kmax is a 4096 multiple), the score recipe and the
         # selection declare the same (kvis, T) view of the one (kmax, TMAX) slab, and each layer's score
         # launches rewrite [0, kvis) before its selection reads it.
-        if IX_SELECT == "rows" and s.prefill:
+        # THE ROWS ARM REPLACES THE TILED INDEX PATH, so it emits ONLY its own ops. It scores every visible
+        # key into the slab and selects once; the candidate chain's merge and running set are exactly what it
+        # removes, and the sparse reindex (`ixsp`) is a speed path for the chain's own selection. Emitting them
+        # anyway was not harmless: the step program's arm select maps (sparse, cand) to ONE arm, and the fill
+        # sets `cand` for every step whose visibility exceeds `candidate_topk_blocks * 8` = 16384 keys -- so at
+        # 64k and above the program took arm 1 (the chain) and the rows score never ran, then the selection ran
+        # anyway (it sits outside the arm select) on a slab the rows arm had not written, overwriting the
+        # chain's correct list with one computed from stale scores. Measured: 848 fills with cand=true, the
+        # chain at 43% of device time and one launch per index layer, and `ixr_score` at 0.2% over a whole 93k
+        # rung (measurements/prefill-pipeline/rows-ladder-f20406e.md has the inventory). Nothing else in the
+        # rows arm consumes `cand_list`: with `ixsp` gone its only consumer is gone too.
+        rows_arm = IX_SELECT == "rows" and s.prefill
+        if rows_arm:
             ixp, ixpf = row_ops()
-        else:
-            ixp, ixpf = chain_ops("plain"), []
+            if not IX_PREFILTER:  # a wash end to end (it is 5% of device time, and slower per launch in situ)
+                ixp, ixpf = ixp + ixpf, []
+            ops: dict = {"ixp": ixp, "ixpf": ixpf}
+            return ops
+        ixp, ixpf = chain_ops("plain"), []
         ops: dict = {"ixp": ixp, "ixpf": ixpf, "ixc2": chain_ops("mask" if cand == "user" else "bmax")}
         # the running block merge lists cand_list itself (last tile), so no separate ixbl selection tail.
         ops["ixc_tail"] = []
@@ -2412,14 +2430,18 @@ class DeepSeekV41Gaudi:
                 (ops.get("ixc2", plain), _R_PF[ratio], ops.get("ixc_tail", [])),
                 (ops.get("ixsp", plain), _R_IXC, ops.get("ixsp_tail", [])),
             )
-            # a step that needs an arm the layer does not have is an error, not a silent fallback
+            # A step that needs an arm the layer does not have falls back to the PLAIN arm, which is the only
+            # arm the rows arm emits -- so every (sparse, cand) combination resolves to 0 there, and the rows
+            # score is what runs whatever the fill's flags say. (It used to map (0,1) to arm 1 whenever `ixc2`
+            # was present, and the rows arm emitted `ixc2`, so `cand` -- which the fill sets above 16384 visible
+            # keys -- silently swapped the chain in for the rows score above 16k.)
             native.select(
                 [(_R_SPARSE, 2), (_R_CAND, 2)],
                 [
                     0,
-                    1 if "ixc2" in ops else -1,
+                    1 if "ixc2" in ops else 0,
                     2 if "ixsp" in ops else 0,
-                    2 if "ixsp" in ops else 1,
+                    2 if "ixsp" in ops else (1 if "ixc2" in ops else 0),
                 ],
             )
             for arm, register, tail in arms:

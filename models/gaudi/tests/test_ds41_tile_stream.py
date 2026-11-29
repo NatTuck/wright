@@ -459,8 +459,9 @@ def test_tile_stream_vs_official(device, recipes):
 
 
 def test_tile_stream_working_set_bounded(device, recipes):
-    """The bounded tile recipe's compile workspace is ~21-31 MiB vs the full-T listed attention_out_graph
-    (~1.3 GiB) at T=2048: the query-tile x key-block stream never materializes the (D,512,T) gathered slab."""
+    """The bounded tile recipe's compile workspace is ~289 MiB vs the full-T listed attention_out_graph
+    (1856 MiB) at T=2048: the query-tile x key-block stream never materializes the (D,512,T) gathered slab,
+    and its workspace is O(1) in CONTEXT (it scales with the query tile, not with the visible prefix)."""
     from resin.models.deepseek_v41 import DeepSeekV41Config
     from resin_models_gaudi.deepseek_v41 import layers as L
 
@@ -476,12 +477,19 @@ def test_tile_stream_working_set_bounded(device, recipes):
     g_tile.destroy()
     print(f"  WORKSPACE full-T listed: {ws_full / 2**20:.1f} MiB   tile stream: {ws_tile / 2**20:.1f} MiB")
     assert ws_full > 512 << 20, f"full-T listed workspace unexpectedly small: {ws_full}"
-    # the tile workspace is per-query-tile and scales with Q (the SSA acc_o chain is (D,nh,Q) f32, so it grows
-    # with the tile's columns), against the full-T (D,512,T) slab ~1.8 GiB. The bound below is therefore in
-    # MiB per tile column: Q=128 measured ~65 MiB (0.51 MiB/col) and Q=256 ~207 MiB (0.81 MiB/col), so 1 MiB
-    # per column holds both with room. The assertion that matters is the >=8x-smaller one after it: that is
-    # what "the stream never materializes the slab" means. On a 96 GiB card a 207 MiB workspace is 0.2 %.
-    assert ws_tile < L.ATTN_TILE_Q * (1 << 20), (
-        f"tile stream workspace not bounded: {ws_tile / 2**20:.1f} MiB for Q={L.ATTN_TILE_Q}"
+    # The tile workspace is per-query-tile and scales with Q, against the full-T (D,512,T) slab (~1.8 GiB), so
+    # the bound is in MiB per tile column. It GREW when the stream went from 5 blocks of 128 to 2 blocks
+    # (128-key window + 512-key listed): a block's staging is one contiguous operand tile, so a 512-key block
+    # at Q columns needs ks (D,512,Q) bf16 = 0.50 MiB/col + its fp4 staging 0.19 + sc/P/pv 0.08 + the
+    # (D,nh,Q) f32 state, i.e. the wide GEMM buys its N=512 with a bigger operand tile. MEASURED at T=2048:
+    # 5 blocks of 128 = 207.2 MiB (0.81 MiB/col, 9.0x smaller than the slab); 2 blocks = 288.9 MiB
+    # (1.13 MiB/col, 6.4x smaller). That is 0.3 % of a 96 GiB card and it bought -25.4 % of the recipe's time
+    # on one card (bench_ds41_out_tile.py), so the bound is 1.5 MiB/col and the ratio gate is 5x. Both are
+    # still O(1) in CONTEXT -- that is what "the stream never materializes the slab" means, and it is what the
+    # second assertion defends.
+    per_column = ws_tile / (L.ATTN_TILE_Q << 20)
+    assert per_column < 1.5, (
+        f"tile stream workspace not bounded: {ws_tile / 2**20:.1f} MiB = {per_column:.2f} MiB/col "
+        f"for Q={L.ATTN_TILE_Q}"
     )
-    assert ws_tile * 8 < ws_full, f"tile stream not >=8x smaller: {ws_full / max(ws_tile, 1):.1f}x"
+    assert ws_tile * 5 < ws_full, f"tile stream not >=5x smaller: {ws_full / max(ws_tile, 1):.1f}x"
