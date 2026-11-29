@@ -487,6 +487,8 @@ static GeomFn geom_glm(const char* n) {
     if (is("ds_ix_qacc")) return geom_ix_qacc;
     if (is("ds_gather_win_blk")) return geom_mla_gather;
     if (is("ds_gather_list_blk_f4")) return geom_gather16;  // (prefix: before ds_gather_list)
+    // the fused variant: same 16-keys-a-member grid, its own name so it does not fall to the default
+    if (is("ds_gather_list_blk_bf16")) return geom_gather16;
     if (is("ds_gather_list")) return geom_gather16;
     if (is("ds_ldec_f4")) return geom_ldec_f4;
     if (is("ds_gather_dense_f4")) return geom_mla_gather;
@@ -706,6 +708,17 @@ static void ap_gather_list_blk_f4(const HabanaKernelParams* p, HabanaKernelInsta
     x.allRequired = 0;
     amap(x, 0, 1, 16, 0, 15); amap(x, 1, 2, 1, 0, 0);
 }
+// ds_gather_list_blk_bf16: the fp4 listed gather WITH the dequant fused -- outputs ks (D, B, Q) bf16 and
+// idx (B, Q) i32, TWO of them (blk_f4 writes codes + scales + idx), 16 keys a member like blk_f4's grid.
+static void ap_gather_list_blk_bf16(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) {
+    const int D = int(sz(p, true, 0, 0));
+    TensorAccessPattern& o = inst->outputTensorAccessPattern[0];
+    o.allRequired = 0;
+    amap(o, 0, 0, D, 0, D - 1); amap(o, 1, 1, 16, 0, 15); amap(o, 2, 2, 1, 0, 0);
+    TensorAccessPattern& x = inst->outputTensorAccessPattern[1];
+    x.allRequired = 0;
+    amap(x, 0, 1, 16, 0, 15); amap(x, 1, 2, 1, 0, 0);
+}
 // ds_gather_win_blk: ks_blk (D, B, Q) bf16 + idx (B, Q) i32, 32 keys a member (mla_gather layout)
 static void ap_gather_win_blk(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) {
     const int D = int(sz(p, true, 0, 0));
@@ -794,6 +807,7 @@ static ApFn ap_for(const char* n) {
     if (strcmp(n, "ds_gather_list") == 0) return ap_gather8;
     if (strcmp(n, "ds_gather_list_f4") == 0) return ap_gather_list_f4;
     if (strcmp(n, "ds_gather_list_blk_f4") == 0) return ap_gather_list_blk_f4;
+    if (strcmp(n, "ds_gather_list_blk_bf16") == 0) return ap_gather_list_blk_bf16;
     if (strcmp(n, "ds_gather_win_blk") == 0) return ap_gather_win_blk;
     if (strcmp(n, "ds_ldec_f4") == 0) return ap_ldec_f4;
     if (strcmp(n, "attn_slot_q") == 0) return ap_slot_q;
