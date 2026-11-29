@@ -64,6 +64,16 @@ pub struct ModelMetadata {
     /// The maximum number of prompt and generated tokens in one request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_context_tokens: Option<NonZeroU32>,
+    /// The same limit as `max_context_tokens`, under vLLM's name for it.
+    ///
+    /// Clients do not agree on what to call this. `nest` probes `max_model_len`, then
+    /// `context_length`, then `context_window`, then `olla.max_context_length`, then
+    /// `meta.n_ctx`/`n_ctx_train`, and falls back to 128 000 when it finds none of them. `olla`
+    /// reads `max_model_len` from its upstream for both its vLLM and OpenAI-compatible profiles.
+    /// Publishing the name they already look for is what makes the limit visible, and it is cheaper
+    /// than asking every client to learn a field that only this server emits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_model_len: Option<NonZeroU32>,
     /// The maximum number of generated tokens in one request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<NonZeroU32>,

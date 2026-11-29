@@ -720,6 +720,7 @@ async fn models_lists_the_metadata_that_is_known() {
         "test-model",
         ModelMetadata {
             max_context_tokens: 131_072.try_into().ok(),
+            max_model_len: 131_072.try_into().ok(),
             max_output_tokens: 131_072.try_into().ok(),
             supports_vision: Some(false),
             supports_reasoning: Some(true),
@@ -743,6 +744,7 @@ async fn models_lists_the_metadata_that_is_known() {
             "created": 0,
             "owned_by": "resin",
             "max_context_tokens": 131_072,
+            "max_model_len": 131_072,
             "max_output_tokens": 131_072,
             "supports_vision": false,
             "supports_reasoning": true,
