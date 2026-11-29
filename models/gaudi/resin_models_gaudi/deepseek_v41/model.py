@@ -740,7 +740,9 @@ class DeepSeekV41Gaudi:
                 dev, d, T, s.ix_slots, INDEX_KEYS, nb, g, kvis=kvis, tile0=k * IX_CHAIN_G,
                 query_block=qb, cpages=self.pages,
             )  # fmt: skip
-        out["ixr_sel", s, r] = L.index_select_graph(dev, d, T, kvis, prefilter=512)
+        # the PLAIN one-pass selection: the chain's own production code, exact by construction. The
+        # prefilter's 4.9x is a later optimisation gated by the tool, not a blocker on the number.
+        out["ixr_sel", s, r] = L.index_select_graph(dev, d, T, kvis)
         return out
 
     def score_groups(self, ratio: int) -> list[tuple[int, int]]:
@@ -896,8 +898,7 @@ class DeepSeekV41Gaudi:
                 out.append(self._op(self.r["ixr_score", s, ratio, k], layer, names))
             # (2) one selection over the whole slab
             out.append(self._op(self.r["ixr_sel", s, ratio], layer, {
-                **head, "ix_score": self.ix_slab, "ix_vis": vis_b,
-                "ix_visb": self.table + tb.off[self._visb(ratio)], "ix_visc": self.ix_visc,
+                **head, "ix_score": self.ix_slab, "ix_vis": vis_b, "ix_thr": self.io["ix_thr"],
                 "ix_list": self.io["ix_list"], "ix_lslots": self.io["ix_lslots"]}))
             return out
 
