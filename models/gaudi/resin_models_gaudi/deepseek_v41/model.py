@@ -910,7 +910,7 @@ class DeepSeekV41Gaudi:
         # the rows arm is PREFILL only: decode keeps the chain (its merge / radix selection is decode-tuned,
         # and the rows arm's record layout is the prefill one -- running it on T=1 lost the needle at 4k while
         # every prefill index buffer matched the tiled arm bit for bit)
-        ops: dict = {"ixp": row_ops() if (IX_SELECT == "rows" and s.prefill) else chain_ops("plain"), "ixc2": chain_ops("mask" if cand == "user" else "bmax")}
+        ops: dict = {"ixp": row_ops() if (IX_SELECT == "rows" and s.prefill and ratio == 1) else chain_ops("plain"), "ixc2": chain_ops("mask" if cand == "user" else "bmax")}
         # the running block merge lists cand_list itself (last tile), so no separate ixbl selection tail.
         ops["ixc_tail"] = []
         if cand == "user" and self.ixc_launches(s):
