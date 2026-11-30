@@ -90,6 +90,15 @@ pub struct Engram {
     pub offsets: Vec<i64>,
 }
 
+impl Engram {
+    /// What a record may hold: the map's token count, and the pad token a token outside it is recorded as. The
+    /// record's vocabulary, not the hash's -- a record holds the model's own tokens, and this is the map they
+    /// have to be in.
+    pub fn vocabulary(&self) -> context::Vocabulary {
+        context::Vocabulary::new(self.token_map.len(), self.pad_token)
+    }
+}
+
 /// One Engram layer's host-resident lookup table, in checkpoint format: `weight` is `rows x 256`
 /// E4M3 codes and `scale` is `rows x 8` E8M0 bytes (one scale per 32 codes). Borrowed from the mmap
 /// numpy views the fill holds for the step; never owned by the (cloned) `Model`, which would copy
@@ -1483,12 +1492,6 @@ pub fn fill_draft(
 /// `_engram_ids`: every column's hash ids, (t, layers, (n - 1) heads) (padding columns: row 0). Each column hashes
 /// its token and the n - 1 before it (a row's `before`, then its own tokens), newest first, `pad_id` before
 /// the sequence's start.
-/// Whether `token` has an id in the Engram map: the check a committed token must pass before it is
-/// recorded, because a record outlives the step that wrote it.
-pub fn in_vocabulary(engram: &Engram, token: i64) -> bool {
-    compressed(engram, token).is_some()
-}
-
 /// The Engram map's compressed id for `token`, or `None` when the token is not in the vocabulary.
 fn compressed(engram: &Engram, token: i64) -> Option<i64> {
     usize::try_from(token)
@@ -1537,39 +1540,6 @@ fn hash_token(
             engram.token_map.len()
         ))
     }
-}
-
-/// A step's committed tokens with any token outside the vocabulary replaced by the pad token, or `None` when
-/// every token is in the vocabulary (the caller then records the step's own slice).
-///
-/// A token outside the vocabulary has to be replaced at the step that produced it. A record outlives its step:
-/// a block's tail is inherited, for the life of the block, by every later sequence that restores it, and
-/// `Context::restore` only rejects negative tokens. So a bad value left in the record is inherited by
-/// sequences that did nothing wrong, and the warning would name a victim instead of the producer.
-///
-/// The substitution is `pad_token`, not `pad_id`: a record holds the model's own token ids (the values
-/// `Context::before` returns, which `hash_token` compresses), so the replacement has to be a token the model
-/// could have emitted -- in the vocabulary, and compressed to the pad id when the hash reads it.
-pub fn committed(engram: &Engram, sequence: u64, pos0: i64, tokens: &[i64]) -> Option<Vec<i64>> {
-    if tokens.iter().all(|&token| in_vocabulary(engram, token)) {
-        return None;
-    }
-    let mut fixed = tokens.to_vec();
-    for (at, token) in fixed.iter_mut().enumerate() {
-        if !in_vocabulary(engram, *token) {
-            log::warn!(
-                target: "resin::engram",
-                "engram: sequence {sequence} committed token {} at position {} with no such \
-                 token in the vocabulary of {}; recorded as the pad token instead. This is the \
-                 step that produced it.",
-                *token,
-                pos0 + at as i64,
-                engram.token_map.len()
-            );
-            *token = engram.pad_token;
-        }
-    }
-    Some(fixed)
 }
 
 fn engram_ids(
@@ -2385,6 +2355,22 @@ mod tests {
         assert!(error.contains("position 7"), "{error}");
     }
 
+    /// The record's vocabulary is the map's: every token the map holds, and the pad token -- which is a token the
+    /// map holds -- as the substitute for one it does not.
+    #[test]
+    fn an_engram_s_vocabulary_is_its_map_and_its_pad_token() {
+        let (mut engram, _data, _prompt) = hashing_fixture(1, 64, 3);
+        engram.pad_token = 7;
+        let vocabulary = engram.vocabulary();
+        assert_eq!(vocabulary.tokens(), engram.token_map.len());
+        assert_eq!(vocabulary.pad_token(), 7);
+        assert!(vocabulary.holds(0));
+        assert!(vocabulary.holds(engram.token_map.len() as i64 - 1));
+        assert!(!vocabulary.holds(engram.token_map.len() as i64));
+        assert!(!vocabulary.holds(-1));
+        assert!(!vocabulary.holds(i64::from(i32::MAX)));
+    }
+
     /// The production failure was `token 2147483647 is outside the Engram map`, which failed the step and
     /// took the whole server down. With a pad id that is not zero, so that a clamp to 0 would be visible.
     #[test]
@@ -2430,13 +2416,20 @@ mod tests {
 
     /// Capture the `resin::engram` warnings a closure logs. A clamped record token's whole observable is its
     /// warning: the hash returns a value either way, so only the message can say which token and position it
-    /// was clamped at. `log`'s logger is process-global and can be set once, and the tests that capture run
-    /// one at a time, so the buffer is the closure's own.
-    struct Capture;
+    /// was clamped at. `pub(super)`: `context.rs`'s tests use it too.
+    ///
+    /// `log`'s logger is process-global, so it records only what the CALLING thread logs inside
+    /// `capture_warnings` (another test's warning is not this test's evidence), and the tests that capture run
+    /// one at a time so the buffer is the closure's own.
+    pub(super) struct Capture;
 
-    static WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    static CAPTURING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    static CAPTURE: Capture = Capture;
+    pub(super) static WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static ONE_CAPTURE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static CAPTURE: Capture = Capture;
+
+    thread_local! {
+        static CAPTURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     impl log::Log for Capture {
         fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
@@ -2444,7 +2437,7 @@ mod tests {
         }
 
         fn log(&self, record: &log::Record<'_>) {
-            if self.enabled(record.metadata()) {
+            if self.enabled(record.metadata()) && CAPTURING.with(|capturing| capturing.get()) {
                 WARNINGS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2455,16 +2448,18 @@ mod tests {
         fn flush(&self) {}
     }
 
-    fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    pub(super) fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             let _ = log::set_logger(&CAPTURE);
             log::set_max_level(log::LevelFilter::Warn);
         });
-        let _one_at_a_time = CAPTURING.lock().unwrap_or_else(|e| e.into_inner());
+        let _one_at_a_time = ONE_CAPTURE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        CAPTURING.with(|capturing| capturing.set(true));
         WARNINGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let out = f();
         let warnings = std::mem::take(&mut *WARNINGS.lock().unwrap_or_else(|e| e.into_inner()));
+        CAPTURING.with(|capturing| capturing.set(false));
         (out, warnings)
     }
 
@@ -2809,32 +2804,6 @@ mod tests {
                 "{warning}"
             );
         }
-    }
-
-    /// A token committed by a step is recorded by the runner and then read back by later steps (`before`), so
-    /// it has to be a token the model could have emitted: the pad TOKEN (in the vocabulary), not the pad ID
-    /// (the compressed id the hash multiplies in). A step whose tokens are all in the vocabulary is recorded
-    /// as its own slice, without a copy.
-    #[test]
-    fn a_committed_token_outside_the_vocabulary_is_recorded_as_the_pad_token() {
-        let (mut engram, _data, prompt) = hashing_fixture(1, 64, 3);
-        engram.pad_id = 5;
-        engram.pad_token = 7;
-        assert_ne!(engram.pad_id, engram.pad_token, "a clamp to pad_id would be visible");
-        // every token in the vocabulary: the caller records the step's own slice
-        assert!(committed(&engram, 9, 100, &prompt[..4]).is_none());
-        let bad = i64::from(i32::MAX);
-        let (got, warnings) = capture_warnings(|| committed(&engram, 9, 100, &[prompt[0], bad, prompt[1]]));
-        let got = got.expect("a bad token must be replaced, not passed through");
-        assert_eq!(got, vec![prompt[0], 7, prompt[1]]);
-        assert!(
-            got.iter().all(|&token| in_vocabulary(&engram, token)),
-            "the record must hold tokens the model could emit"
-        );
-        // the warning names the producer: this sequence, and the position the token was committed at
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("sequence 9"), "{}", warnings[0]);
-        assert!(warnings[0].contains("position 101"), "{}", warnings[0]);
     }
 
     /// The prefetch gather is bit-identical to the production step gather on the required case class —
