@@ -592,10 +592,18 @@ pub(crate) struct Ds41Context {
 
 #[pymethods]
 impl Ds41Context {
+    /// `vocabulary`: (the Engram map's token count, its pad token) -- a record holds only tokens the map holds,
+    /// and a token outside it is recorded as the pad token -- or `None` for a context that hashes no Engram, which
+    /// records the tokens it is given. Required, not defaulted: a context is never built without saying which it
+    /// is, so a record cannot be written unguarded.
     #[new]
-    fn new(n: usize, window_blocks: usize) -> PyResult<Self> {
+    fn new(n: usize, window_blocks: usize, vocabulary: Option<(usize, i64)>) -> PyResult<Self> {
+        let vocabulary = match vocabulary {
+            Some((tokens, pad_token)) => ds41::context::Vocabulary::engram(tokens, pad_token),
+            None => ds41::context::Vocabulary::Unhashed,
+        };
         Ok(Self {
-            context: ds41::context::Context::new(n, window_blocks)
+            context: ds41::context::Context::new(n, window_blocks, vocabulary)
                 .map_err(PyValueError::new_err)?,
         })
     }

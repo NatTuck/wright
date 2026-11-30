@@ -476,7 +476,12 @@ class Ds41Context:
     """
     DeepSeek-V4.1's Engram context (`resin_gaudi::ds41::context`): the tokens before each row's first position.
     """
-    def __new__(cls, /, n: int, window_blocks: int) -> Ds41Context: ...
+    def __new__(cls, /, n: int, window_blocks: int, vocabulary: tuple[int, int] |None) -> Ds41Context:
+        """
+        `vocabulary`: (the Engram map's token count, its pad token) -- a record holds only tokens the map
+        holds, and a token outside it is recorded as the pad token -- or `None` for a context that hashes no
+        Engram, which records the tokens it is given. Required, not defaulted.
+        """
     def before(self, /, sequence: int, pos0: int, first: int, ids: Sequence[int]) -> Incomplete:
         """
         The tokens at positions `pos0 - n` .. `pos0 - 1` that Engram hashes, for a row whose WINDOW table starts at
@@ -494,7 +499,8 @@ class Ds41Context:
         """
     def seen(self, /, sequence: int, pos0: int, tokens: Sequence[int]) -> None:
         """
-        Record `tokens`, committed at positions `pos0` and after, in place of any recorded there and after.
+        Record `tokens`, committed at positions `pos0` and after, in place of any recorded there and after. A
+        token the Engram's map does not hold is recorded as the pad token.
         """
 
 @final
@@ -604,7 +610,7 @@ class Ds41Fill:
     The native step fill of one DeepSeek-V4.1 model: constructed once with what the tables depend on, then
     `add_shape` per step shape (table offsets) and `fill` per step.
     """
-    def __new__(cls, /, *, heads: int, index_heads: int, sliding_window: int, layer_rows: Sequence[int], owners: Sequence[tuple[int, int, int]], pending: Sequence[int], pages: int, kmax: int, kc: int, candidate: tuple[int, int] |None, engram: tuple[Sequence[int], int, Sequence[int], int, int, int, Sequence[int], Sequence[int]] |None, cs0: Incomplete, cs1: Incomplete, radix_min: int, prefilter: tuple[int, int], dense_keys: int, geometry: tuple[int, int, int, int, int, int], engram_host: Sequence[tuple[Incomplete, Incomplete]] |None = None) -> Ds41Fill: ...
+    def __new__(cls, /, *, heads: int, index_heads: int, sliding_window: int, layer_rows: Sequence[int], owners: Sequence[tuple[int, int, int]], pending: Sequence[int], pages: int, kmax: int, kc: int, candidate: tuple[int, int] |None, engram: tuple[Sequence[int], int, int, Sequence[int], int, int, int, Sequence[int], Sequence[int]] |None, cs0: Incomplete, cs1: Incomplete, radix_min: int, prefilter: tuple[int, int], dense_keys: int, geometry: tuple[int, int, int, int, int, int], engram_host: Sequence[tuple[Incomplete, Incomplete]] |None = None) -> Ds41Fill: ...
     def _engram_gather(self, /, layer: int, ids: Incomplete) -> Incomplete:
         """
         Gather + dequantize global row `ids` from host Engram table `layer` (verification surface for
