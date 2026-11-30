@@ -536,29 +536,18 @@ impl Ds41Executor {
         // A token outside the vocabulary would be recorded here and then inherited, for the life of the
         // block, by every later sequence that restores it: `Context::restore` copies a block's tail into a
         // fresh record and only rejects negative tokens. Replace it at the step that committed it, so the
-        // record is never poisoned and the warning names the producer instead of a victim.
+        // record is never poisoned and the warning names the producer instead of a victim. The decision is
+        // `ds41::committed`'s, next to the hash that reads the record, so a test can reach it.
         let sanitized;
         let tokens = match self.model.engram.as_ref() {
-            Some(engram) if tokens.iter().any(|&token| !ds41::in_vocabulary(engram, token)) => {
-                let mut fixed = tokens.to_vec();
-                for (at, token) in fixed.iter_mut().enumerate() {
-                    if !ds41::in_vocabulary(engram, *token) {
-                        log::warn!(
-                            target: "resin::engram",
-                            "engram: sequence {sequence} committed token {} at position {} with no such \
-                             token in the vocabulary of {}; recorded as the pad token instead. This is the \
-                             step that produced it.",
-                            *token,
-                            pos0 + at as i64,
-                            engram.token_map.len()
-                        );
-                        *token = engram.pad_token;
-                    }
+            Some(engram) => match ds41::committed(engram, sequence, pos0, tokens) {
+                Some(fixed) => {
+                    sanitized = fixed;
+                    &sanitized[..]
                 }
-                sanitized = fixed;
-                &sanitized[..]
-            }
-            _ => tokens,
+                None => tokens,
+            },
+            None => tokens,
         };
         self.context
             .borrow_mut(py)
