@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from resin_models_gaudi.qwen3_5.checkpoint import rope_table
+from resin_models_gaudi.loading.convert import rope_table
 from resin_models_gaudi.qwen3_5.mrope import (
     STREAMS,
     inverse_frequencies,
@@ -121,7 +121,7 @@ def test_decode_positions_are_offset_by_the_mrope_delta() -> None:
     delta = int(position_ids.max()) + 1 - tokens
     assert delta == merged - image_tokens == -56
 
-    row = RowCache(84, np.zeros(0, np.int64), -1, 0, None, 0, (), delta)
+    row = RowCache(84, np.zeros(0, np.int64), -1, 0, None, 0, (), pos_delta=delta)
     assert row.pos0 == 84          # the cache's index, uncompressed
     assert row.rope_at == 84 - 56  # the position the model rotates as
     # a row with no delta is its own rope position, which is every text prompt

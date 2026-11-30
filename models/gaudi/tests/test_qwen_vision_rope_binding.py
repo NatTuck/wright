@@ -170,7 +170,7 @@ def test_different_rope_rows_change_the_logits(engine, prompt, seq):
     Two materially different row sets, everything else identical, must give different
     outputs. A permuted or ignored table gives the same answer for all of them.
     """
-    from resin_models_gaudi.qwen3_5.checkpoint import rope_table
+    from resin_models_gaudi.loading.convert import rope_table
 
     T = len(prompt.ids)
     rows = {
@@ -208,7 +208,7 @@ def test_the_media_plan_binds_the_media_rope_buffer(engine, prompt, seq):
 
 def test_the_two_rope_buffers_hold_what_they_should(engine, prompt, seq):
     """The media buffer holds this prompt's rows; the text table is left as it was."""
-    from resin_models_gaudi.qwen3_5.checkpoint import rope_table
+    from resin_models_gaudi.loading.convert import rope_table
 
     prefill_media(engine, prompt, prompt.prepared.rope, seq)
     T = len(prompt.ids)

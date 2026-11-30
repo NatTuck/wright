@@ -29,7 +29,7 @@ from __future__ import annotations
 import os
 import struct
 
-from resin_models_gaudi.qwen3_5.layers import F32, GEMM_NN, LayerGraph
+from resin_models_gaudi.common.layers import F32, GEMM_NN, LayerGraph
 
 HEAD_DIM = 72  # the checkpoint's head width
 PADDED = 128  # head width padded to a multiple of 64 for our 64-lane kernels; the padding
