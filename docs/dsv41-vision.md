@@ -21,6 +21,7 @@ the measurement and that one is the plan.
 | `tests/test_dsv41_vision.py` | 25 tests: the gates, the RED control, the span layout, the rope, the payload integration, the multi-image packing, the runner's mask on every step, the batched-row splice. |
 | `tests/test_splice_multi.py` | the splice kernel on two spans, a span at the edge, one column, none. |
 | `tests/test_softmax_rows_n.py` | the ragged-key softmax against numpy, and RED on the plain kernel. |
+| `tools/dsv41_vision_accuracy_cases.py` | 14 images chosen to exercise every branch of the release's processor - including **1024x1024** flat red and gradient (74x74 patches, the largest grid the tower runs), added because the served flat-red "White" had no case of its size. All 14 bit-exact (`0.000e+00`) against the checkpoint's `inference/vision.py`. |
 | `crates/resin-gaudi/tests/image_mask.rs` | the Engram mask, executed: every image DEAD, the text between live, a later chunk's look-back, and one row's mask not blanking another's. An **integration** test on purpose - this crate's lib test module does not build (see below), and a mask test that never executes is not a test. |
 
 ## The CPU gate
@@ -340,6 +341,7 @@ python tools/dsv41_vision_reference.py            # 16 stages, bit-exact
 python tools/dsv41_vision_reference.py --red      # the control must fail
 python tools/dsv41_vision_device.py --grid 6x6    # the card, 13 stages, two oracles, rms-gated
 python tools/dsv41_vision_device.py --image IMG   # a real image; run the 1024x1024 flat red too
+python tools/dsv41_vision_accuracy_cases.py       # 14 images, all bit-exact against the reference
 python -m pytest tests/test_dsv41_vision.py tests/test_splice_multi.py tests/test_softmax_rows_n.py -q
                                                 # 25 + 3 (the splice kernel) + 2 (the ragged softmax)
 cargo test -p resin-gaudi --test image_mask     # 3, the Engram mask (an integration test)

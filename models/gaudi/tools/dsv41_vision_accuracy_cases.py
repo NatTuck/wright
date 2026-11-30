@@ -1,11 +1,11 @@
 """The DeepSeek-V4.1 vision accuracy set: our tower against the reference, case by case.
 
-The Qwen branch's set (``tools/vision_accuracy_cases.py``) asks 19 image questions of the served
-model and compares answers. This set cannot: the DSv4.1 runner has no image path yet (the native
-executor refuses ``plan.media``), so there is nothing to ask. What it does instead is the check the
-answers would have depended on - for images chosen to exercise every branch of the release's
-processor, our tower's features against the checkpoint's own ``inference/vision.py``, stage by
-stage, at the same tolerance.
+The Qwen branch's set (``tools/vision_accuracy_cases.py``) asks image questions of the served
+model and compares answers. This set asks the check the answers depend on: for images chosen to
+exercise every branch of the release's processor, our tower's features against the checkpoint's
+own ``inference/vision.py``, stage by stage, at the same tolerance. The served answers are
+measured separately (``docs/dsv41-vision.md``), and this set is what says the tower is right on an
+image whose *answer* looks wrong - which is how the 1024x1024 flat red was resolved.
 
 A case is green when every stage of ``tools/dsv41_vision_reference.py`` is inside 1e-4 relative.
 That is a weaker claim than "the model answers correctly" and a much stronger one than "the shapes
@@ -63,12 +63,16 @@ def _image(case: Case):
     pixels = np.zeros((h, w, 3), np.uint8)
     if case.kind == "solid":
         pixels[...] = np.array([200, 30, 90], np.uint8)
+    elif case.kind == "flat-red":
+        # the served case that answered "White": a pure red field at 1024x1024, whose patch grid
+        # is 74x74 - the largest the tower sees, and larger than any case here had run
+        pixels[...] = np.array([255, 0, 0], np.uint8)
     else:
         pixels[..., 0] = ramp[None, :]
         pixels[..., 1] = rise[:, None]
         pixels[..., 2] = ramp[None, :] // 2 + rise[:, None] // 2
     image = Image.fromarray(pixels)
-    if case.kind != "solid":
+    if case.kind not in ("solid", "flat-red"):
         draw = ImageDraw.Draw(image)
         draw.ellipse((w // 6, h // 6, w // 2, h // 2), fill=(255, 255, 0))
         draw.rectangle((w // 2, h // 2, w * 5 // 6, h * 5 // 6), fill=(0, 0, 0))
@@ -101,6 +105,20 @@ def cases() -> list[Case]:
             640,
             480,
             "a flat image: every patch the same, so only the rope differs",
+        ),
+        Case(
+            "flat-red-1024",
+            1024,
+            1024,
+            "the served case that answered \"White\": 74x74 patches, the largest grid the tower "
+            "runs, and a field whose every patch is identical",
+            kind="flat-red",
+        ),
+        Case(
+            "large-gradient-1024",
+            1024,
+            1024,
+            "74x74 patches of real content: the large square with something in it",
         ),
     ]
 

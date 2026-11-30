@@ -724,6 +724,33 @@ def test_a_batched_prefill_splices_the_image_into_its_own_row():
     assert all(row == 1 for row, _, _ in r.executor.spans)
 
 
+def test_the_enqueue_path_prepares_media_too():
+    """`_wrap_enqueue` runs `_prepare_media` before the original enqueue.
+
+    The distributed server (`enqueue_distributed`) never calls `forward`, so without this the
+    first step of a plan would run with whatever mask the previous plan left in the executor -
+    and an image prompt's first step would splice nothing.
+    """
+    r, uploaded = _media_runner()
+    prompt = _prompt([(2, 4)], hidden=4)
+    payload = SimpleNamespace(digest="d")
+    r._prepared["d"] = prompt
+    calls = []
+
+    def enqueue(plan, *args, **kwargs):
+        calls.append((r.executor.spans, args, kwargs))
+        return "ran"
+
+    wrapped = r._wrap_enqueue(enqueue)
+    plan = SimpleNamespace(
+        media=[payload], phase="PREFILL", context_lengths=[0], token_indptr=[0, 64]
+    )
+    assert wrapped(plan, feedback="f") == "ran"
+    # prepared before the enqueue, and the arguments pass through untouched
+    assert calls == [([(0, 2, 4)], (), {"feedback": "f"})]
+    assert 2 in uploaded  # the splice table went up
+
+
 def test_two_image_rows_in_one_step_are_refused_not_silently_dropped():
     r, _ = _media_runner()
     a, b = _prompt([(2, 4)], hidden=4), _prompt([(3, 4)], hidden=4)
