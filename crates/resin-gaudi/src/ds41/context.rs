@@ -53,7 +53,15 @@ pub enum Vocabulary {
 
 impl Vocabulary {
     /// The vocabulary of an Engram map of `tokens` entries whose pad token is `pad_token`.
+    ///
+    /// # Panics
+    /// If `pad_token` is not one of the map's tokens (debug builds). A record would then be written with a token
+    /// outside the vocabulary, which is the one thing `seen` promises not to do.
     pub fn engram(tokens: usize, pad_token: i64) -> Self {
+        debug_assert!(
+            usize::try_from(pad_token).is_ok_and(|token| token < tokens),
+            "the pad token {pad_token} is not one of the map's {tokens} tokens"
+        );
         Self::Engram { tokens, pad_token }
     }
 
@@ -74,6 +82,8 @@ impl Vocabulary {
     /// sequence and the position: the step that produced the token, not a later sequence that restores its block.
     fn committed(&self, sequence: u64, pos0: i64, tokens: &[i64]) -> Vec<i64> {
         let mut fixed = tokens.to_vec();
+        // `seen` calls this only after `holds_all` rejected a token, and `Unhashed` holds every token -- so this
+        // arm is the total form of the function, not a path: it hands the tokens back as they came.
         let Self::Engram { tokens: held, pad_token } = *self else {
             return fixed;
         };
