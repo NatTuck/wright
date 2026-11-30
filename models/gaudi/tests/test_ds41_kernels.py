@@ -993,7 +993,7 @@ def test_engram_hash_on_device(device, recipes):
         [rng.integers(0, bound, n, dtype=np.int64) * 2 + 1 for _ in range(layers)]
     )
     token_map = rng.integers(0, vocab, V).astype(np.int64)
-    eh = EngramHash(token_map, int(token_map[2]), mult, primes, offsets)
+    eh = EngramHash(token_map, int(token_map[2]), 2, mult, primes, offsets)
     T = 200
     tok = rng.integers(0, V, T).astype(np.int32)
     older = token_map[rng.integers(0, V, (T, n - 1))]
