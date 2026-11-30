@@ -1032,16 +1032,28 @@ pub fn fill_tokens(
                 );
             }
             let mut seen: Vec<i64> = Rows::part(rows.before, rows.before_indptr, k).to_vec();
+            let before_len = seen.len();
             for j in 0..real {
                 if j > 0 {
                     seen.push(tokens.expect("checked above")[column + j - 1]);
                 }
                 for (i, &token) in seen.iter().rev().take(older_n).enumerate() {
-                    let id = usize::try_from(token)
-                        .ok()
-                        .and_then(|token| engram.token_map.get(token))
-                        .ok_or_else(|| format!("token {token} is outside the Engram map"))?;
-                    older[(column + j) * older_n + i] = *id;
+                    let at = seen.len() - 1 - i;
+                    let id = compressed(engram, token).unwrap_or_else(|| {
+                        out_of_vocabulary(
+                            engram,
+                            token,
+                            column,
+                            rows.pos0[k] + j as i64 - 1 - i as i64,
+                            if at < before_len {
+                                "the row's recorded tokens"
+                            } else {
+                                "the chunk's tokens"
+                            },
+                        );
+                        engram.pad_id
+                    });
+                    older[(column + j) * older_n + i] = id;
                 }
             }
         }
@@ -1476,6 +1488,29 @@ pub fn fill_draft(
 /// `_engram_ids`: every column's hash ids, (t, layers, (n - 1) heads) (padding columns: row 0). Each column hashes
 /// its token and the n - 1 before it (a row's `before`, then its own tokens), newest first, `pad_id` before
 /// the sequence's start.
+/// The Engram map's compressed id for `token`, or `None` when the token is not in the vocabulary.
+fn compressed(engram: &Engram, token: i64) -> Option<i64> {
+    usize::try_from(token)
+        .ok()
+        .and_then(|token| engram.token_map.get(token))
+        .copied()
+}
+
+/// A token outside the vocabulary reached the Engram hash. The Engram hash is the only reader of a row's
+/// `before`, so such a token cannot be in the model's token stream: it is a stale or uninitialized value in
+/// the Engram record. Hashing it as the pad id leaves that position with no n-gram -- the value the
+/// reference uses where a position has no history -- and the step continues. The alternative was failing
+/// every request that shared the record.
+fn out_of_vocabulary(engram: &Engram, token: i64, column: usize, position: i64, source: &str) {
+    log::warn!(
+        target: "resin::engram",
+        "engram: token {token} is outside the vocabulary of {} tokens, at column {column} position \
+         {position} from {source}; hashed as pad, so that position contributes no n-gram. This is a bad \
+         token in the Engram record, not in the model's token stream.",
+        engram.token_map.len()
+    );
+}
+
 fn engram_ids(
     engram: &Engram,
     rows: &Rows<'_>,
@@ -1485,13 +1520,6 @@ fn engram_ids(
     let (n, heads, layers) = (engram.n, engram.heads, engram.layers);
     let width = (n - 1) * heads;
     let mut out = vec![0i64; t * layers * width];
-    let compressed = |token: i64| {
-        usize::try_from(token)
-            .ok()
-            .and_then(|token| engram.token_map.get(token))
-            .copied()
-            .ok_or_else(|| format!("token {token} is outside the Engram map"))
-    };
     let mut window = vec![0i64; n];
     for k in 0..rows.len() {
         let (column, pos0, real) = (rows.column[k] as usize, rows.pos0[k], rows.real[k] as usize);
@@ -1513,10 +1541,25 @@ fn engram_ids(
         };
         for j in 0..real {
             for (back, slot) in window.iter_mut().enumerate() {
+                let at = before.len() as i64 + j as i64 - back as i64;
                 *slot = if pos0 + (j as i64) < back as i64 {
                     engram.pad_id
                 } else {
-                    compressed(seq(before.len() as i64 + j as i64 - back as i64))?
+                    let token = seq(at);
+                    compressed(engram, token).unwrap_or_else(|| {
+                        out_of_vocabulary(
+                            engram,
+                            token,
+                            column,
+                            pos0 + j as i64 - back as i64,
+                            if at < before.len() as i64 {
+                                "the row's recorded tokens"
+                            } else {
+                                "the chunk's tokens"
+                            },
+                        );
+                        engram.pad_id
+                    })
                 };
             }
             let c = column + j;
@@ -2268,6 +2311,48 @@ mod tests {
             })
             .collect();
         (engram, data, prompt)
+    }
+
+    /// An Engram record can hold a token that is not in the vocabulary: a stale or uninitialized value, not
+    /// something the model emitted. It must hash as pad and let the step finish. The production failure was
+    /// `token 2147483647 is outside the Engram map`, which failed the step and took the whole server down.
+    #[test]
+    fn an_out_of_vocabulary_recorded_token_hashes_as_pad_and_the_step_continues() {
+        let (engram, _data, prompt) = hashing_fixture(1, 64, 3);
+        let (n, t) = (engram.n, 2usize);
+        let tokens = &prompt[..t];
+        let good: Vec<i64> = prompt[..n - 1].to_vec();
+        let mut bad = good.clone();
+        bad.push(i64::from(i32::MAX));
+        let mut padded = good.clone();
+        padded.push(engram.pad_id);
+
+        let ids_for = |before: &[i64]| {
+            let column = [0i64];
+            let pos = [before.len() as i64];
+            let real = [t as i64];
+            let indptr = [0i64, before.len() as i64];
+            let empty = [0i64, 0];
+            let rows = Rows {
+                column: &column,
+                pos0: &pos,
+                real: &real,
+                window_first: &column,
+                window_indptr: &empty,
+                window: &[],
+                window_ids: &[],
+                history_indptr: &empty,
+                history: &[],
+                before_indptr: &indptr,
+                before,
+            };
+            engram_ids(&engram, &rows, tokens, t)
+        };
+
+        // the bad token is in the second position's window, so it must hash exactly as pad would
+        let got = ids_for(&bad).expect("an out-of-vocabulary token must not fail the step");
+        let want = ids_for(&padded).expect("the pad run");
+        assert_eq!(got, want);
     }
 
     /// The prefetch gather is bit-identical to the production step gather on the required case class —
