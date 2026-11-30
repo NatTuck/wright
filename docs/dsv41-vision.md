@@ -382,6 +382,14 @@ ulp from the bf16 oracle).
 step - the executor's media register is the step's, not the row's (`NotImplementedError`) - and
 more than `MAX_SPANS` images in one chunk. A text row beside an image row is fine.
 
+**`--step-transport native` is refused for a media preset**, at argument parse time
+(`deploy/serving.py`, with a test in `tests/test_wright_cli.py`). A follower's replay calls the
+native executor's `forward_step` directly, so it never runs the runner's media preparation: its
+Engram mask is empty and its splice register is clear, so it launches the plain embed graph while
+rank 0 splices - every rank but the first drops the image, silently. The refusal is placed after
+the replicated-layout check so both keep their own message. `socket` (the default on one host) is
+what every measurement in this note used.
+
 **The 1024x1024 flat field: a near-tie in the model, measured - not a wrong span, and not stable.**
 
 A 1024x1024 flat red has answered "White" (the first observation), "Brown", and "Red", on the same
