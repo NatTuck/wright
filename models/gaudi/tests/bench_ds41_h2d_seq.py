@@ -30,7 +30,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import statistics
 import time
 
 import numpy as np
@@ -110,8 +109,8 @@ def main() -> None:
           f"-> {2 * total / best[0] / 1e9 * 1e3:.2f} ms of the 4k wall")
     print(f"  at the measured single-copy 9.73 GB/s: {total / 9.73e9 * 1e3:.2f} ms/chunk "
           f"-> {2 * total / 9.73e9 * 1e3:.2f} ms of the 4k wall")
-    print(f"\nVERDICT RULE: sync_each >= 20 GB/s -> implement K pieces with a drain (no new primitive)."
-          f" ~10 GB/s -> in-flight limit, lever dead without a device-side wait.")
+    print("\nVERDICT RULE: sync_each >= 20 GB/s -> implement K pieces with a drain (no new primitive)."
+          " ~10 GB/s -> in-flight limit, lever dead without a device-side wait.")
     if args.json:
         open(args.json, "w").write(json.dumps(out, indent=1) + "\n")
 

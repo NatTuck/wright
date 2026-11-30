@@ -2629,6 +2629,7 @@ def test_mx4_decs_stack_equals_the_plain_dequant(device, recipes):
     score slab). Every block of D rows h*D..(h+1)*D must equal the plain `rg_mx4_dec_f32` output of the same
     codes and scales; RED control: the plain output must not be zeros."""
     import numpy as np
+
     from resin_models_gaudi.synapse.graph import Graph
     from resin_models_gaudi.synapse.runtime import F8, U8
 

@@ -29,10 +29,10 @@ import time
 
 import numpy as np
 import pytest
+from test_ds41_index_chain import _malloc_upload
 
 from resin_models_gaudi.deepseek_v41 import layers as L
-from resin_models_gaudi.synapse.runtime import F32, I32, open_device
-from test_ds41_index_chain import _malloc_upload
+from resin_models_gaudi.synapse.runtime import open_device
 
 PREFILTER_BLOCKS = 576   # the model's value (model.py: PREFILTER_BLOCKS); the bound needs >= 512
 BOUND_MIN = L.INDEX_TOP  # 512

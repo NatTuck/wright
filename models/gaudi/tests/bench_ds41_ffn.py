@@ -61,7 +61,6 @@ def timeit(fn, reps):
 
 
 def fill(shape, dtype):
-    n = int(np.prod(shape))
     if dtype == F32:
         return np.zeros(shape, np.float32)
     if dtype == I32:
@@ -114,7 +113,7 @@ def main() -> None:
     print(f"\n40 layers x {ms:.3f} ms = {40 * ms:.1f} ms/chunk if each layer's ffn costs this")
     print(f"  the 4k table claims ffn = 36.5% of 423 = 154 ms/chunk  ->  {154 / ms:.1f} launches' worth")
     print(f"  the weight-read floor is ~{FLOOR_MS:.0f} ms/chunk  ->  {40 * ms / FLOOR_MS:.2f}x floor")
-    print(f"  the 93k profile measured ~25 ms/chunk at the same T=2048")
+    print("  the 93k profile measured ~25 ms/chunk at the same T=2048")
     if args.json:
         open(args.json, "w").write(json.dumps(out, indent=1) + "\n")
 
