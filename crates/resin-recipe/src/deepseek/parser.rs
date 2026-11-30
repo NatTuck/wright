@@ -137,6 +137,10 @@ pub struct DeepSeekV41Grammar {
     parameter_name: String,
     parameter_names: HashSet<String>,
     tool_index: usize,
+    /// A `ToolCallStart` went out for the call being parsed and its argument object is still
+    /// open. Nothing may be delivered as arguments until this is true: there is no call for the
+    /// client to attach them to.
+    announced: bool,
     first_parameter: bool,
     /// The parameter being parsed is a repeat of one already emitted; its value is dropped.
     skip_parameter: bool,
@@ -177,6 +181,7 @@ impl DeepSeekV41Parser {
                 parameter_name: String::new(),
                 parameter_names: HashSet::new(),
                 tool_index: 0,
+                announced: false,
                 first_parameter: true,
                 skip_parameter: false,
                 ended: false,
@@ -196,6 +201,37 @@ impl DeepSeekV41Grammar {
         }
     }
 
+    /// Close the argument object an announced call left open, so what the client receives is JSON
+    /// it can parse rather than the half-written `{"q": "abc` a truncated turn would otherwise
+    /// leave it with. Returns the text still to deliver, which always ends the object.
+    ///
+    /// `delta` is what the grammar had buffered but not yet delivered. Inside a string value it is
+    /// the rest of that string, escaped exactly as the normal path escapes it. Anywhere else it is
+    /// half-written markup -- a partial parameter name, a partial `string="true"` attribute, or a
+    /// fragment of a marker -- which is not a value and is dropped.
+    fn close_arguments(&mut self, delta: AttributedText) -> String {
+        let mut tail = String::new();
+        // A duplicate parameter emitted no key and no value, so only the object is open.
+        if !self.skip_parameter {
+            match self.stage {
+                Stage::ParameterValue { string: true } => {
+                    let quoted = serde_json::to_string(&delta.text).unwrap();
+                    tail.push_str(&quoted[1..quoted.len() - 1]);
+                    tail.push('"');
+                }
+                Stage::ParameterValue { string: false } => tail.push_str(&delta.text),
+                // The key went out and the value never started. `null` is the only thing that
+                // closes it and still parses.
+                Stage::ParameterAttribute => tail.push_str("null"),
+                _ => {}
+            }
+        }
+        tail.push('}');
+        self.announced = false;
+        self.skip_parameter = false;
+        tail
+    }
+
     /// A marker the grammar expected but did not find. The tool markup is unusable from here, so
     /// whatever is buffered goes out as content and the turn continues in `Broken`; the response is
     /// still delivered, which is the whole point of not raising here.
@@ -208,6 +244,12 @@ impl DeepSeekV41Grammar {
             Ok(value) => value,
             Err(error) => {
                 events.warn(error.to_string());
+                if self.announced {
+                    // The client already saw this call start, so the object it opened has to be
+                    // closed even though the markup is unusable from here.
+                    let tail = self.close_arguments(AttributedText::default());
+                    self.argument(tail, events);
+                }
                 let text = self.buffer.take(self.buffer.text.len());
                 if !text.is_empty() {
                     events.text(text, false);
@@ -274,6 +316,7 @@ impl DeepSeekV41Grammar {
                         id: format!("call_{}", self.tool_index),
                         name: std::mem::take(&mut self.name),
                     });
+                    self.announced = true;
                     self.argument("{".into(), events);
                     self.parameter_names.clear();
                     self.first_parameter = true;
@@ -292,6 +335,7 @@ impl DeepSeekV41Grammar {
                         }
                         Some(_) => {
                             self.argument("}".into(), events);
+                            self.announced = false;
                             self.tool_index += 1;
                             self.stage = Stage::Calls;
                         }
@@ -385,11 +429,12 @@ impl DeepSeekV41Grammar {
 }
 
 impl Grammar for DeepSeekV41Grammar {
-    const STRICT_END: bool = true;
     fn channel(&self) -> Option<&'static str> {
+        // `Done` and `Broken` deliver their text as content, so labelling their tokens `tool`
+        // would drop the tokens' scores and tell the client the wrong thing.
         (!matches!(
             self.stage,
-            Stage::Content | Stage::Reasoning | Stage::Broken
+            Stage::Content | Stage::Reasoning | Stage::Broken | Stage::Done
         ))
         .then_some("tool")
     }
@@ -421,10 +466,18 @@ impl Grammar for DeepSeekV41Grammar {
                 }
                 _ => {
                     // Mid tool call: what arrived is all there is, so the call is delivered
-                    // truncated -- the same shape a dropped connection leaves the client with.
+                    // truncated -- the same shape a dropped connection leaves the client with,
+                    // except that the arguments are closed and therefore still parse.
                     events.warn("DeepSeek ended its turn inside a tool call");
                     let delta = self.buffer.take(self.buffer.text.len());
-                    self.argument(delta.text, events);
+                    if self.announced {
+                        let tail = self.close_arguments(delta);
+                        self.argument(tail, events);
+                    } else if !delta.is_empty() {
+                        // `Calls` and `Name` have not announced a call yet, so there is nothing
+                        // for arguments to belong to: the half-written markup is content.
+                        events.text(delta, false);
+                    }
                 }
             }
             self.ended = true;
@@ -461,6 +514,12 @@ impl Grammar for DeepSeekV41Grammar {
             match self.stage {
                 Stage::Reasoning if !delta.is_empty() => events.text(delta, true),
                 Stage::Content | Stage::Broken if !delta.is_empty() => events.text(delta, false),
+                // A length stop inside a call. The call was announced, so its arguments have to
+                // be closed or the client cannot execute it.
+                _ if self.announced => {
+                    let tail = self.close_arguments(delta);
+                    self.argument(tail, events);
+                }
                 _ => {}
             }
         }
