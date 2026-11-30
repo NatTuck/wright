@@ -44,6 +44,24 @@ DEFAULT_CKPT = Path(
 )
 
 
+# the stages whose value reaches the language model, gated on an absolute rms bound
+OUTPUT_STAGES = ("norm", "aligner", "full")
+
+
+def passes(stage: str, spread: float, base: float, args) -> bool:
+    """Whether one stage's rms error passes, given the bf16 cost of the same stage.
+
+    A residual-stream tap may pass on the ratio: a bf16 residual cancels, and on a big grid the
+    card is as close to the bf16 reference as bf16 is to f32, so an absolute bound would fail a
+    tower that is right. The stages that feed the language model may not - they take an absolute
+    bound, or at worst **one** times the bf16 cost. (`--ratio 3` used to apply to them too, which
+    licensed 0.39 rms at the aligner's output on a solid image.)
+    """
+    if stage in OUTPUT_STAGES:
+        return spread <= args.tol_output or spread <= args.output_ratio * base
+    return spread <= args.tol or spread <= args.ratio * base
+
+
 def relative(a: np.ndarray, b: np.ndarray) -> float:
     """``max|a - b| / max|b|``: the worst element, relative to the tensor's largest."""
     a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
@@ -180,7 +198,22 @@ def main(argv=None) -> int:
         "--ratio",
         type=float,
         default=3.0,
-        help="pass if rms <= tol, or rms <= ratio * the bf16 cost",
+        help="pass a residual-stream tap if rms <= tol, or rms <= ratio * the bf16 cost",
+    )
+    # the stages whose error reaches the language model: the aligner's output and the norm before
+    # it. Those are gated on an **absolute** bound with no ratio clause, because the ratio clause
+    # is there to forgive a cancelling residual stream, not to license 0.39 rms at the LM's input.
+    parser.add_argument(
+        "--tol-output",
+        type=float,
+        default=5e-2,
+        help="the absolute rms bound for `full`, `aligner` and `norm`",
+    )
+    parser.add_argument(
+        "--output-ratio",
+        type=float,
+        default=1.0,
+        help="...or pass an output stage if rms <= this x the bf16 cost (1: no worse than bf16)",
     )
     args = parser.parse_args(argv)
 
@@ -277,9 +310,12 @@ def main(argv=None) -> int:
         error = relative(got, want[stage])
         spread = rms(got, want[stage])
         base = rms(floor[stage], want[stage])
-        # the gate is on rms: the max is reported beside it because a cancelling lane can
-        # make it large for a tower that is right everywhere else
-        ok = spread <= args.tol or spread <= args.ratio * base
+        # The gate is on rms; the max is reported beside it because a cancelling lane can make it
+        # large for a tower that is right everywhere else. A residual-stream tap may pass on the
+        # ratio (it is as close to the bf16 reference as bf16 is to f32); the stages that feed the
+        # language model may not - those take an absolute bound, or the ratio would license 0.39
+        # rms at the aligner's output on a solid image.
+        ok = passes(stage, spread, base, args)
         bad += not ok
         print(
             f"{stage:10s} {str(tuple(got.shape)):18s} {error:10.3e} {spread:10.3e} {base:12.3e}  "
@@ -287,8 +323,9 @@ def main(argv=None) -> int:
         )
     device_tower.close()
     print(
-        f"\n{len(stages) - bad}/{len(stages)} stages within {args.tol:g} rms, "
-        f"or {args.ratio:g}x the bf16 cost"
+        f"\n{len(stages) - bad}/{len(stages)} stages: residual taps within {args.tol:g} rms or "
+        f"{args.ratio:g}x the bf16 cost, outputs within {args.tol_output:g} or "
+        f"{args.output_ratio:g}x"
     )
     return 0 if not bad else 1
 

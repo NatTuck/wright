@@ -186,7 +186,7 @@ accuracy cases, bf16 oracle against f32, by `rms`:
 | `flat-red-1024` (a flat field) | 74x74 | 3.7e-03 | **5.4e-03** |
 | `large-gradient-1024` | 74x74 | 2.1e-01 | **1.0e-01** |
 | `small-upscale` 240x180 gradient | 34x45 | 1.5e-01 | **5.7e-02** |
-| `solid` 640x480 | 35x46 | 1.3e-01 | **1.3e-01** |
+| `solid` 640x480 | 35x46 | 1.3e-01 | **7.8e-02** |
 
 So the bf16 cost at the language model's input is **5e-03 to 1.3e-01**, a 25x spread. An earlier
 version of this note quoted 1.3e-02 as if it were general; that is the smooth-gradient case, and
@@ -214,12 +214,13 @@ The check is now the family's own; `tests/test_wright_cli.py` pins both directio
 
 | question | image | answer |
 |---|---|---|
-| colour? | flat blue / green / **red** / black / white / orange / purple | correct (7) |
+| colour? | flat blue / green / **red** / black / white / orange / purple, **256x256** | correct (7) |
 | colour? | flat yellow | "Orange" |
 | what colour is the square? | red square on white | "Red" |
 | what colour is the circle? | green circle on white | "Green" |
 | which colour is on the left half? | four colour pairs, 256x256 | correct in 6 of 8; every "left" answer right |
 | what does the image say? | "2+2" rendered | "2+2" |
+| colour? | flat **red, 1024x1024** (74x74 patches, 652-token span) | **"White"** - see below: the tower is bit-exact on that image, so this is the model reading a prompt whose 625 cells are identical, not a wrong span |
 | 2 + 2? | no image | "Four" |
 
 The f32 tower answered flat red as "Brown"; bf16 answers "Red". Yellow as "Orange" is a hue
@@ -237,12 +238,34 @@ recipe cache, same 8k context, plain decode, over the served HTTP API:
 | decode w8 | 142.4 | 132.2-156.4 over 5 runs | within noise |
 
 These are HTTP streaming rates, so they sit below the resident bench's figures; the A/B is the
-same harness on both arms, which is what cancels the overhead. The media arm costs **nothing** on
-the text path: the splice exists only in prefill-shaped programs.
+same harness on both arms, which is what cancels the overhead. A text **prefill** still carries the
+two-arm `select` and its arm (+0.15% in the A/B - the arm is inside the prefill program, so it
+cannot be removed, only made cheap); a text **decode** step pays nothing, because the arm exists
+only in prefill-shaped programs. That distinction is the one the first version of this note
+blurred: it said "costs nothing", which is true of decode and off by 0.15% on prefill.
 
-**512k context with an image.** The preset boots at `-c 512000` and answers an image question
-(see `Running the gates` below for the command). Prefix-cache restore inside an image span is
-believed unreachable (the reference asserts `start_pos == 0`) but is not proved.
+**512k context with an image**, booted at `-c 512000` on the same four cards:
+
+| case | result |
+|---|---|
+| the seven flat colours | **7/7** |
+| a 1024x1024 flat red (the near-tie case below) | "Brown" - the same collapse the 8k boot shows |
+| a prefix-cache hit **over an image span**: the same prompt four times | `352 tokens computed (256 cached)` on requests 2-4, and the answer right every time, for red, blue and green |
+
+That last row is the case this note used to call "believed unreachable but not proved". The store
+needs the prompt's resident tokens at the cache's alignment, so a 207-token prompt is never stored
+(`0 cached`); at ~600 tokens the 256-token prefix - the whole 184-token image span and part of the
+filler - is restored, and the answer is unchanged. A restore that begins **inside** a span is
+impossible: the span is atomic (the planner keeps it in one row) and its cache keys are identical
+across the whole span, so a shared prefix holds either all of it or none.
+
+**One image size does not compile.** A 1280x1280 image (92x92 patches) fails
+`compile ds41_vision_H92W92_f` with a `SynapseError` and takes the serving rank down with it, so
+the request is a 500 and the worker exits. 74x74 (5476 patches) is the largest grid the gates
+cover and it compiles; 8464 patches does not, on this box's memory. Nothing bounds the grid on the
+request path, so a big enough image is a crash rather than an error - recorded as a limitation,
+not fixed: the fix is a size cap at the tower's `_prepare` (refuse with a message instead of
+letting the compile fail), and it needs a measured ceiling per grid to be useful.
 
 ## Several images in one prompt
 
@@ -359,18 +382,41 @@ ulp from the bf16 oracle).
 step - the executor's media register is the step's, not the row's (`NotImplementedError`) - and
 more than `MAX_SPANS` images in one chunk. A text row beside an image row is fine.
 
-**The 1024x1024 flat-red "White".** Not the pipeline - and the production server cannot settle it,
-because the one on this box (modules 0-3, 512k) **serves text only**: an image request is refused
-with `this model serves text only`. Vision is a new capability of this branch, not something the
-production preset already had. The device gate on exactly that image
-(74x74, 5476 tokens) is 13/13 with `full` at 1.4e-03 by `max` (6.1e-03 rms) against the bf16
-oracle, the Rust
-preprocessing matches the release with `max|diff| 0.000e+00`, and bf16 drift at 74x74 is
-2.07e-03 - so the span the language model receives is the reference's own, to bf16. All 625 of
-its cells are identical, and on that degenerate input the model answers "White" (the background
-of its training-time framing, plausibly) while red-on-white shapes and every flat colour at
-128x128 are right. Judgement, stated as one: the discriminating evidence is that the shape cases
-and the smaller flat fields are right and the tower is right on this image.
+**The 1024x1024 flat field: a near-tie in the model, measured - not a wrong span, and not stable.**
+
+A 1024x1024 flat red has answered "White" (the first observation), "Brown", and "Red", on the same
+build, the same weights and greedy decoding. The span is right every time:
+
+* the **features** are the tower's own, to every printed digit: the served log's `|.|1` of the
+  spliced span matches an independent `DeviceTower.span_embeddings` run for that image
+  (`6.231005e+04` for the 74x74 flat red, and likewise for 256, 768 and blue);
+* the **splice** is `1 span(s) at step columns [2]+[652]`, chunk 654 - the whole span, at the
+  right column;
+* the **tower** is 13/13 at 74x74, the Rust preprocessing matches the release with
+  `max|diff| 0.000e+00`, and bf16 drift at that grid is 2.07e-03.
+
+What is not stable is the model's **confidence**, and that is measurable with logprobs on the
+first token:
+
+| image | top colour tokens (logprob) |
+|---|---|
+| flat red, 256x256 | `Red` -0.01, `Brown` -4.45 |
+| flat red, 768x768 | `Red` 0.00, `Brown` -11.35 |
+| **flat red, 1024x1024** | **`Red` -0.41, `Maroon` -1.83, `Brown` -2.70, `Black` -3.19** |
+
+At 74x74 the distribution collapses: the top token is at -0.41 and four colours are within 2.3
+nats, so any per-boot numerical difference flips the argmax. That is why the answer moved between
+"Red" (four observations) and "Brown" (two) and why it is not reproducible. The same collapse
+explains the "White" in the first observation: all 625 cells of a flat field are identical, and
+the model has no signal to prefer one colour token over another.
+
+So the honest statement is not "the LM reads it wrong" but **"the model is undecided on a
+degenerate input, and its answer flips"** - which is a property of the input, and the one case
+where a near-tie is visible. Red-on-white shapes, the 256/512/768 flat fields and a 1024x1024
+image *with content* are all stable and right.
+
+The production server cannot arbitrate: the one on this box (modules 0-3, 512k) **serves text
+only** (`this model serves text only`), so vision is a new capability of this branch.
 
 ## Three scopes, and the one that was conflated
 

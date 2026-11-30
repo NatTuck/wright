@@ -779,6 +779,45 @@ def test_a_chunk_past_the_image_takes_the_plain_embed_graph():
     assert r.executor.splice is False
 
 
+def test_the_tower_runs_once_per_image_payload_not_once_per_step():
+    """The reviewer's measurement: two image payloads in one plan ran the tower twice **per step**.
+
+    The mask used to be built by `prepare_image_prompt`, so it needed the tower, and the one-entry
+    `_prepared` cache missed for both rows of a batched step - 2 launches per step, forever, and a
+    recipe compile mid-decode on a cold grid. The mask now comes off the payload's own `images`
+    (`(start, len(types))`), and the tower runs only for a chunk that splices, once per digest.
+    """
+    r, _ = _media_runner()
+    calls = []
+
+    def fake_prepare(payload, tower):
+        calls.append(payload.digest)
+        return _prompt([(2, 4)], hidden=4)
+
+    import resin_models_gaudi.deepseek_v41.media as media_module
+
+    original = media_module.prepare_image_prompt
+    media_module.prepare_image_prompt = fake_prepare
+    try:
+        # two rows with images in one step, but only row 0's chunk holds its own (row 1's image
+        # is at 5000, outside this chunk): one row splices, both are masked
+        pa, pb = _payload("a", [(2, 4)]), _payload("b", [(5000, 4)])
+        for phase in ("PREFILL", "PREFILL", "DECODE", "DECODE"):
+            plan = SimpleNamespace(
+                media=[pa, pb],
+                phase=phase,
+                context_lengths=[0, 0],
+                token_indptr=[0, 32, 64],
+            )
+            r._prepare_media(plan)
+    finally:
+        media_module.prepare_image_prompt = original
+    # one run, for the one payload whose chunk splices - not one per payload per step
+    assert calls == ["a"], f"the tower ran {len(calls)} times: {calls}"
+    # and the mask is still every image of every row, on every step
+    assert r.executor.spans == [(0, 2, 4), (1, 5000, 4)]
+
+
 def test_the_enqueue_path_prepares_media_too():
     """`_wrap_enqueue` runs `_prepare_media` before the original enqueue.
 

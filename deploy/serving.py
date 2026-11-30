@@ -1137,6 +1137,17 @@ def serve_gaudi_ranks(parser, args, spec, replicated: list[dict] | None = None) 
             "--step-transport native: in layouts of several models, DeepSeek-V4.1 and GLM-5.3-Flash only (their "
             "ranks take the cards' gates)"
         )
+    if args.step_transport == "native" and spec.media:
+        # A follower's replay calls the native executor's `forward_step` directly, so it never runs
+        # the runner's media preparation: its Engram mask is empty and its splice register is clear,
+        # so it launches the plain embed graph while rank 0 splices - the image is dropped on every
+        # rank but the first. Refused rather than silently wrong; the default (`auto`, which is
+        # socket on one host) is what every vision measurement used.
+        parser.error(
+            f"--step-transport native: {spec.name} serves images, and a native rank's replay "
+            "skips the runner's media preparation, so every rank but the first would drop the "
+            "image. Use --step-transport socket (the default on one host)"
+        )
     try:
         checkpoint = require_checkpoint(
             spec,

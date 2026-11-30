@@ -17,8 +17,9 @@ reasons, either of which is disqualifying:
    changes the interpolated positions of the real patches too.
 
 So a new image size is a new compile, not an approximation. If the compile cost ever needs
-bounding, the honest route is a masked or length-aware `rg_softmax_rows_f32`, after which
-padding becomes safe. See docs/vision.md.
+bounding, the honest route is the length-aware softmax the tower now uses
+(`rg_softmax_rows_n_f32`, given the real key count), after which padding becomes safe - it is a
+one-line change at the graph, not a new kernel. See docs/vision.md.
 """
 
 from __future__ import annotations

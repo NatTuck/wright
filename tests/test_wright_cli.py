@@ -399,6 +399,16 @@ def test_multi_card_qwen_checks_its_step_transport(monkeypatch):
     with pytest.raises(SystemExit, match="DeepSeek-V4.1 and GLM-5.3-Flash only"):
         serving.serve_gaudi_ranks(parser, args, get_model(args.model), [dict(name="x", modules=[4])])
 
+    # a media preset refuses native: a follower's replay skips the runner's media preparation, so
+    # every rank but the first would drop the image
+    argv = [
+        "--model", "deepseek_v41-gaudi2-tp4", "--ranks", "4",
+        "--step-transport", "native",
+    ]
+    args = parser.parse_args(argv)
+    with pytest.raises(SystemExit, match="skips the runner's media preparation"):
+        serving.serve_gaudi_ranks(parser, args, get_model(args.model))
+
 
 def test_a_multi_card_qwen_needs_the_native_executor(monkeypatch):
     """A Qwen3.5/3.8 model on several cards stops before the load with the oldqwen feature (the Python executor

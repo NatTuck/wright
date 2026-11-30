@@ -437,11 +437,17 @@ class DeepSeekV41GaudiRunner:
             self.executor.set_splice(False)
             return
         r, spans, features = splices[0]
+        # a checksum of the features, so a gate can tell "the tower produced different features
+        # for the same image" from "the same features were spliced and the model answered
+        # differently" - the two are indistinguishable from the answers alone
+        digest = media[r].digest[:8]
+        checksum = float(np.abs(features).sum())
         __import__("logging").getLogger("wright").info(
             f"[media] row {r}: {len(spans)} span(s) at step columns "
             f"{[s[0] for s in spans]}+{[s[1] for s in spans]} (chunk "
             f"{plan.context_lengths[r]}+{plan.token_indptr[r + 1] - plan.token_indptr[r]}, "
-            f"row at {plan.token_indptr[r]}): {len(mask)} masked"
+            f"row at {plan.token_indptr[r]}): {len(mask)} masked; features {digest} "
+            f"|.|1 {checksum:.6e} max {np.abs(features).max():.4e}"
         )
         # `img` is a (hidden, T) device tensor, so its host array is (T, hidden): the packed
         # features go in the first rows (one per spliced column, in span order) and the kernel
