@@ -150,6 +150,9 @@ def vision_graph(device, config, n_h: int, n_w: int, stage: str = "full") -> Lay
     hidden, heads = config.hidden, config.heads
     # VISION_DEPTH truncates the tower for a gate that wants the error per block count
     depth = int(os.environ.get("VISION_DEPTH", config.depth))
+    # VISION_TAP_BLOCK moves the per-block taps (norm1, attn, mlp, block0) to another block, so a
+    # gate can read an interior block's stages; the tap names stay the same
+    tap = int(os.environ.get("VISION_TAP_BLOCK", 0))
     inter, out_hidden = config.intermediate, config.out_hidden
     head_dim = config.head_dim
     patches = n_h * n_w
@@ -174,7 +177,7 @@ def vision_graph(device, config, n_h: int, n_w: int, stage: str = "full") -> Lay
 
     for i in range(depth):
         a = _rms(lg, x, f"l{i}.norm1", hidden, patches)
-        if stage == "norm1":
+        if i == tap and stage == "norm1":
             _copy(lg, a, (hidden, patches), patches)
             return lg
         qkv = _bias(
@@ -188,12 +191,12 @@ def vision_graph(device, config, n_h: int, n_w: int, stage: str = "full") -> Lay
         k = lg.tensor((hidden, patches), BF16)
         v = lg.tensor((hidden, patches), BF16)
         lg.node("split", [qkv], [q, k, v], struct.pack("I", 0))
-        if stage == "v0":
+        if i == tap and stage == "v0":
             _copy(lg, v, (hidden, patches), patches)
             return lg
         q = _rope(lg, q, cos, sin, hidden, patches)
         k = _rope(lg, k, cos, sin, hidden, patches)
-        if stage in ("q0", "k0"):
+        if i == tap and stage in ("q0", "k0"):
             _copy(lg, q if stage == "q0" else k, (hidden, patches), patches)
             return lg
         # the head axis last, which is `batch_gemm`'s batch: a gather, not a reshape (a row of
@@ -205,12 +208,12 @@ def vision_graph(device, config, n_h: int, n_w: int, stage: str = "full") -> Lay
         lg.node("batch_gemm", [qt, kt], [s], GEMM_NT)
         p = lg.tensor((patches, patches, heads), BF16)
         lg.node("rg_softmax_heads_b16_f32", [s], [p], struct.pack("i", patches))
-        if stage == "scores":
+        if i == tap and stage == "scores":
             _copy(lg, p, (patches, patches, heads), patches)
             return lg
         o = lg.tensor((head_dim, patches, heads), F32)
         lg.node("batch_gemm", [p, vt], [o], GEMM_NN)
-        if stage == "o0":
+        if i == tap and stage == "o0":
             # the batched value product, as the GEMM wrote it: f32 (64, queries, heads)
             _copy(lg, o, (head_dim, patches, heads), patches)
             return lg
@@ -218,7 +221,7 @@ def vision_graph(device, config, n_h: int, n_w: int, stage: str = "full") -> Lay
         # which is the layout `wo` expects (the reference's `out.transpose(0, 1).reshape(n, -1)`)
         concat = _node1(lg, "rg_join_heads_b16_f32", o, (hidden, patches))
         proj = _gemm(lg, concat, f"l{i}.wo", hidden)
-        if stage == "attn":
+        if i == tap and stage == "attn":
             _copy(lg, _round(lg, proj, hidden, patches), (hidden, patches), patches)
             return lg
         x = _resid_bias(lg, x, proj, f"l{i}.wo.bias", hidden, patches)
@@ -230,15 +233,15 @@ def vision_graph(device, config, n_h: int, n_w: int, stage: str = "full") -> Lay
         g = _gemm(lg, m, f"l{i}.mlp.w1", 2 * inter)
         # silu(gate) * up: the reference's `w1(x).chunk(2, -1)`, so the gate is the first half
         a2 = _node1(lg, "rg_silu_mul_b16_f32", g, (inter, patches))
-        if i == 0 and stage == "silu":
+        if i == tap and stage == "silu":
             _copy(lg, a2, (inter, patches), patches)
             return lg
         mlp = _gemm(lg, a2, f"l{i}.mlp.w2", hidden)
-        if i == 0 and stage == "mlp":
+        if i == tap and stage == "mlp":
             _copy(lg, _round(lg, mlp, hidden, patches), (hidden, patches), patches)
             return lg
         x = _add(lg, x, mlp, hidden, patches)
-        if i == 0 and stage == "block0":
+        if i == tap and stage == "block0":
             _copy(lg, x, (hidden, patches), patches)
             return lg
 

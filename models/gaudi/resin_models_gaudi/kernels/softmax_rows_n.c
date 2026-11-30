@@ -14,6 +14,10 @@
 // reads as -3e38, which loses the maximum and contributes exp(-inf) = 0 to the sum. The clamp
 // inside `nl_exp` keeps that finite.
 //
+// The tail store is partial: a column of 36 keys in a (36, T) tensor is followed immediately by
+// the next column, and a full 64-lane store would write 28 lanes of it. (The 2-D kernel this
+// replaced relied on the members running in column order; this one does not.)
+//
 // tensors: 0 x (n, T) f32 | 1 y (n, T) f32
 // params: nkeys (int). index space: [T], one program per column.
 #include "common.h"
@@ -56,7 +60,12 @@ void main(tensor x, tensor y, int nkeys)
             const float64 v =
                 v_f32_ld_tnsr_b(c, x) +
                 v_f32_sel_less_f32_b(lane + (float)i, (float)nkeys, 0.0f, masked);
-            v_f32_st_tnsr(c, y, nl_exp(v - mx) * r);
+            const float64 p = nl_exp(v - mx) * r;
+            const int left = n - i;
+            if (left >= 64)
+                v_f32_st_tnsr(c, y, p);
+            else
+                v_f32_st_tnsr_partial(c, y, p, left - 1, 0);
         }
     }
 }

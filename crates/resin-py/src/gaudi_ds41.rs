@@ -341,12 +341,14 @@ pub(crate) struct Ds41Executor {
     #[allow(dead_code)]
     pf_prep_on: bool,
     context: Py<Ds41Context>,
-    /// The image spans the runner prepared for the next step, each `[first, last)` in absolute
-    /// prompt positions, in prompt order, and whether this runner serves images at all. They are
-    /// what masks the Engram hash (an image takes no part in an n-gram) and what selects the
-    /// splicing embed graph; empty means no image. The splice itself reads its own span table
-    /// from the graph's `img_span` buffer - the executor only has to know the spans are there.
-    media_spans: Vec<(i64, i64)>,
+    /// The image spans the runner prepared for the next step: `(plan row, first, last)` in
+    /// absolute prompt positions, every image of every row's prompt, and whether this runner
+    /// serves images at all. They are what masks the Engram hash (an image takes no part in an
+    /// n-gram) and what selects the splicing embed graph; empty means no image. The row is part
+    /// of the key: the mask is applied by position and two rows of a batched step share the
+    /// position axis. The splice itself reads its own span table from the graph's `img_span`
+    /// buffer - the executor only has to know the spans are there.
+    media_spans: Vec<(usize, i64, i64)>,
     media_ok: bool,
     shapes: HashMap<(usize, bool), Shaped>,
     layout: Py<CacheLayout>,
@@ -1430,7 +1432,7 @@ impl Ds41Executor {
         }
         self.set_counts(&counts);
         self.registers[R_COLUMN] = 0;
-        self.registers[R_MEDIA] = u64::from(self.media_spans.iter().any(|(f, l)| l > f));
+        self.registers[R_MEDIA] = u64::from(self.media_spans.iter().any(|(_, f, l)| l > f));
         let pass = Pass {
             shape: (tv, false),
             sections: self.sections(0, self.n_layers, Some(None)),
@@ -1641,7 +1643,7 @@ impl Ds41Executor {
         let counts = self.fill(py, k, (t, false), &rows, positions, tokens, None)?;
         self.set_counts(&counts);
         self.registers[R_COLUMN] = 0;
-        self.registers[R_MEDIA] = u64::from(self.media_spans.iter().any(|(f, l)| l > f));
+        self.registers[R_MEDIA] = u64::from(self.media_spans.iter().any(|(_, f, l)| l > f));
         let pass = Pass {
             shape: (t, false),
             sections: self.sections(0, self.n_layers, Some(None)),
@@ -1755,7 +1757,7 @@ impl Ds41Executor {
                 };
                 let column = last && !all && self.one_column;
                 self.registers[R_COLUMN] = if column { (n - 1) as u64 } else { 0 };
-                self.registers[R_MEDIA] = u64::from(self.media_spans.iter().any(|(f, l)| l > f));
+                self.registers[R_MEDIA] = u64::from(self.media_spans.iter().any(|(_, f, l)| l > f));
                 let pass = Pass {
                     shape: (t, true),
                     sections: self.sections(0, self.n_layers, logits),
@@ -1816,7 +1818,7 @@ impl Ds41Executor {
             self.launch_prep(py, self.image.next, &spec, sequence)?;
         }
         self.registers[R_COLUMN] = 0;
-        self.registers[R_MEDIA] = u64::from(self.media_spans.iter().any(|(f, l)| l > f));
+        self.registers[R_MEDIA] = u64::from(self.media_spans.iter().any(|(_, f, l)| l > f));
         let mut sections = self.sections(0, cut, None);
         sections.push(self.n_layers + 4); // the owner store
         let pass = Pass {
@@ -1865,7 +1867,7 @@ impl Ds41Executor {
             })?;
             (Arc::clone(&shaped.io), section)
         };
-        self.registers[R_MEDIA] = u64::from(self.media_spans.iter().any(|(f, l)| l > f));
+        self.registers[R_MEDIA] = u64::from(self.media_spans.iter().any(|(_, f, l)| l > f));
         self.registers[R_COLUMN] = match logits {
             Some(c) if self.one_column => c as u64,
             _ => 0,
@@ -2149,13 +2151,16 @@ impl Ds41Executor {
     /// fill masks the Engram n-gram hash over it (an image takes no part in an n-gram). Zero length
     /// clears it. The features themselves are the runner's to upload into the graph's `img` buffer;
     /// the executor only has to know that they are there.
-    /// ``spans`` is ``[(first, count)]`` in absolute prompt positions, one per image the chunk
-    /// holds. Empty clears it.
-    fn set_media(&mut self, spans: Vec<(usize, usize)>) {
+    /// ``spans`` is ``[(row, first, count)]``: the plan's row and the span's absolute prompt
+    /// positions, one per image of every row's prompt - not only the images this chunk splices,
+    /// because a later chunk's look-back reaches the earlier ones through the cache. Empty
+    /// clears it. The same list must be handed to **every** step of the prompt, splicing or
+    /// not, or the mask is dropped for that step.
+    fn set_media(&mut self, spans: Vec<(usize, usize, usize)>) {
         self.media_spans = spans
             .into_iter()
-            .filter(|(_, count)| *count > 0)
-            .map(|(first, count)| (first as i64, (first + count) as i64))
+            .filter(|(_, _, count)| *count > 0)
+            .map(|(row, first, count)| (row, first as i64, (first + count) as i64))
             .collect();
     }
 

@@ -16,11 +16,15 @@ the plan's own table). The investigation that got this working is in
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import numpy as np
 
 from resin_models_gaudi.qwen3_5.mrope import rope_rows
+from resin_models_gaudi.qwen3_5.vision import VisionTower
+
+VISION_SWITCH = "RESIN_GAUDI_VISION"
 
 VISION_SWITCH = "RESIN_GAUDI_VISION"
 
@@ -111,3 +115,22 @@ def prepare_image_prompt(media, tower, config) -> ImagePrompt:
         tokens=tokens,
         delta=delta,
     )
+
+
+def tower_from_checkpoint(path, config, device=None):
+    """The tower `RESIN_GAUDI_VISION` asks for.
+
+    ``device`` runs it on the card (`vision_device.DeviceTower`); ``cpu`` runs the torch
+    oracle in `vision.py`. The default is ``device``: the card path is the one the accuracy
+    set was measured with (19/19), and the CPU oracle is 181-1241 ms per image against
+    19-74 ms on the card. Both return an object with the same ``forward`` and
+    ``config.merge``, which is all `prepare_image_prompt` uses.
+    """
+    which = os.environ.get(VISION_SWITCH, "device").strip().lower()
+    if which == "cpu":
+        return VisionTower.from_checkpoint(path, config)
+    if which == "device":
+        from resin_models_gaudi.qwen3_5.vision_device import DeviceTower
+
+        return DeviceTower.from_checkpoint(path, config, device=device)
+    raise ValueError(f"{VISION_SWITCH}={which!r}: expected 'device' or 'cpu'")

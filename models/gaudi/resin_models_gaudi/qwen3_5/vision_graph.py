@@ -3,7 +3,7 @@
 Companion to `vision.py` (the CPU reference, and the oracle this is diffed against).
 Everything below runs on device: GEMMs on the MME, and the small TPC kernels of ours for
 the operations the stock library would not accept (`rg_ln_pre_f32`, `rg_ln_affine_f32`,
-`rg_softmax_rows_f32`, `rg_gelu_tanh_f32`, `rg_add_f32`, `rg_bias_f32`,
+`rg_softmax_rows_n_f32`, `rg_gelu_tanh_f32`, `rg_add_f32`, `rg_bias_f32`,
 `rg_resid_bias_f32`, `rg_rope_vision_f32`, `rg_merge4_f32`).
 
 Layout, from `layers.py`: activations are (features, tokens) with dim 0 contiguous, so host
@@ -15,7 +15,7 @@ Attention, head by head (the fused qkv weight is split on the host):
     k_h = gemm(a, Wk_h, 72)            (72, tokens)
     v_h = gemm(a, Wv_h, 72)            (72, tokens)
     S   = gemm(q_h, k_h, rows=tokens, nt=True)   y[m, n] = q_n . k_m, so m indexes keys
-    P   = softmax over dim 0 of S      (keys), which is what rg_softmax_rows_f32 does
+    P   = softmax over dim 0 of S      (keys), the real key count given
     O_h = gemm(P, v_h, 72)             (72, queries) = sum_m P[m, q] v[:, m]
     proj = gemm(O_h, Wp_h, hidden)     and the heads are summed, which is the projection
                                        applied to the concatenated heads.
@@ -183,7 +183,11 @@ def vision_graph(device, config, patches: int, merged: int, tokens: int, width: 
             q = _rope(lg, q, cos, sin, (PADDED, tokens))
             k = _rope(lg, k, cos, sin, (PADDED, tokens))
             s = lg.gemm(q, k, tokens, nt=True)  # (keys, queries)
-            p = _node1(lg, "rg_softmax_rows_f32", s, (tokens, tokens))
+            # the real key count: n_h * n_w is a multiple of 64 only by accident, and the plain
+            # `rg_softmax_rows_f32` lets the phantom lanes past the last key into the denominator
+            p = _node1(
+                lg, "rg_softmax_rows_n_f32", s, (tokens, tokens), struct.pack("i", tokens)
+            )
             o = lg.gemm(p, v, PADDED, nt=False)
             if stage.startswith("o") and stage[1:].isdigit() and hd == probe:
                 _copy(lg, o, (PADDED, tokens), tokens)

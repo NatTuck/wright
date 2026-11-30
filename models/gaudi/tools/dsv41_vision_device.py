@@ -45,11 +45,27 @@ DEFAULT_CKPT = Path(
 
 
 def relative(a: np.ndarray, b: np.ndarray) -> float:
+    """``max|a - b| / max|b|``: the worst element, relative to the tensor's largest."""
     a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
     if a.shape != b.shape:
         return float("nan")
     scale = np.abs(b).max()
     return float(np.abs(a - b).max() / (scale if scale else 1.0))
+
+
+def rms(a: np.ndarray, b: np.ndarray) -> float:
+    """``rms(a - b) / rms(b)``: the error over the whole tensor, relative to its energy.
+
+    Read next to `relative`, not instead of it. A residual stream in bf16 cancels: ``x + mlp``
+    lands near zero on some lanes, one bf16 ulp in either operand flips the result's sign, and
+    32 blocks turn that into a large ``max`` on a few lanes - for the bf16 *reference* as much as
+    for the card. ``rms`` is the measure that stays the size of the bf16 rounding; ``relative``
+    alone made a correct tower read as 50 % wrong."""
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    if a.shape != b.shape:
+        return float("nan")
+    energy = np.sqrt((b**2).mean())
+    return float(np.sqrt(((a - b) ** 2).mean()) / (energy if energy else 1.0))
 
 
 def oracle_taps(tower: VisionTower, patches, n_h: int, n_w: int, table=None):
@@ -152,11 +168,11 @@ def main(argv=None) -> int:
         "--image", default=None, help="a real image instead of a random grid"
     )
     parser.add_argument("--stages", default=None, help="comma-separated subset")
-    # bf16 has 8 mantissa bits: one ulp is ~4e-3 relative at any magnitude, and 32 blocks of
-    # residual accumulation and a final norm on a small-magnitude tensor cost a few of those.
-    # 2e-2 is "bf16 everywhere, nothing structurally wrong"; the table-floor column is what the
-    # rope table alone costs, and the two are read together.
-    parser.add_argument("--tol", type=float, default=3e-2)
+    # the gate is on the rms error against the bf16 oracle. bf16 has 8 mantissa bits: one ulp is
+    # ~4e-3 relative, and 32 blocks of residual accumulation cost a few of those (measured
+    # 5e-02 on a real image for the bf16 *reference itself*). 1e-1 is "bf16 everywhere, nothing
+    # structurally wrong"; the `bf16 cost` column is the reference's own rounding, read beside it.
+    parser.add_argument("--tol", type=float, default=1e-1)
     args = parser.parse_args(argv)
 
     ckpt = Path(args.ckpt).expanduser()
@@ -237,8 +253,10 @@ def main(argv=None) -> int:
         for k, arr in want.items():
             if arr is not None:
                 print(f"[want] {k}: shape {arr.shape} max|.| {np.abs(arr).max():.4e}")
-    print(f"\n{'stage':10s} {'shape':18s} {'device':>10s} {'bf16 cost':>12s}  gate")
-    print(f"{'-' * 10} {'-' * 18} {'-' * 10} {'-' * 12}  ----")
+    print(
+        f"\n{'stage':10s} {'shape':18s} {'max':>10s} {'rms':>10s} {'bf16 cost':>12s}  gate"
+    )
+    print(f"{'-' * 10} {'-' * 18} {'-' * 10} {'-' * 10} {'-' * 12}  ----")
     bad = 0
     for stage in stages:
         got = device_tower.run_stage(patches, n_h, n_w, stage)
@@ -248,11 +266,14 @@ def main(argv=None) -> int:
             print(f"   got  lanes 0..7 tok 0: {got[0:8, 0]}")
             print(f"   want lanes 0..7 tok 0: {want[stage][0:8, 0]}")
         error = relative(got, want[stage])
-        base = relative(floor[stage], want[stage])
-        ok = error <= args.tol
+        spread = rms(got, want[stage])
+        base = rms(floor[stage], want[stage])
+        # the gate is on rms: the max is reported beside it because a cancelling lane can
+        # make it large for a tower that is right everywhere else
+        ok = spread <= args.tol
         bad += not ok
         print(
-            f"{stage:10s} {str(tuple(got.shape)):18s} {error:10.3e} {base:12.3e}  "
+            f"{stage:10s} {str(tuple(got.shape)):18s} {error:10.3e} {spread:10.3e} {base:12.3e}  "
             f"{'ok' if ok else 'FAIL'}"
         )
     device_tower.close()

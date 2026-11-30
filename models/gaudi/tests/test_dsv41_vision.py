@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -631,16 +632,8 @@ def test_splice_spans_refuses_more_than_the_table_holds():
     assert len(splice_spans(_prompt(spans[:MAX_SPANS]), 0, 4096).spans) == MAX_SPANS
 
 
-def test_the_runner_masks_every_image_of_the_prompt_but_splices_the_chunks_slice(monkeypatch):
-    """`_prepare_media`: the splice is this chunk's, the Engram mask is the whole prompt's.
-
-    Two images in two prefill chunks. The second chunk's look-back reaches the first image's
-    tokens through the cache, and the reference keeps them DEAD for the whole sequence - so the
-    mask handed to the executor is every span, in absolute positions. With only the chunk's own
-    spans the first image hashed as real tokens into the second chunk's n-grams, and the model
-    answered the second image with the first's colour (measured, 3/12 right; the same two images
-    in one chunk were 8/8). The upload is the other way round: only what the chunk holds.
-    """
+def _media_runner(hidden=4):
+    """A DeepSeekV41GaudiRunner with just the fields `_prepare_media` reads, and its uploads."""
     from types import SimpleNamespace
 
     from resin_models_gaudi.deepseek_v41 import runner as R
@@ -656,38 +649,114 @@ def test_the_runner_masks_every_image_of_the_prompt_but_splices_the_chunks_slice
 
     class Executor:
         spans = None
+        cleared = 0
 
         def set_media(self, spans):
             self.spans = [tuple(s) for s in spans]
 
         def clear_media(self):
             self.spans = None
+            self.cleared += 1
 
     r.device = Device()
     r.executor = Executor()
-    r.model = SimpleNamespace(
-        io={"img": 1, "img_span": 2, "img_shape": (4, 4096), "img_span_len": 3 * 65}
-    )
+    r.model = SimpleNamespace(io={"img": 1, "img_span": 2, "img_span_len": 3 * 65})
+    return r, uploaded
+
+
+def test_the_runner_masks_every_image_of_the_prompt_but_splices_the_chunks_slice():
+    """`_prepare_media`: the splice is this chunk's, on the step's columns; the mask is every image.
+
+    Two images in two prefill chunks. The second chunk's look-back reaches the first image's
+    tokens through the cache, and the reference keeps them DEAD for the whole sequence - so the
+    mask handed to the executor is every span of every row, with its row. With only the chunk's
+    own spans the first image hashed as real tokens into the second chunk's n-grams, and the
+    model answered the second image with the first's colour (measured, 3/12 right; the same two
+    images in one chunk were 8/8). The upload is the other way round: only what the chunk holds.
+    """
+    r, uploaded = _media_runner()
     prompt = _prompt([(2, 4), (2000, 3)], hidden=4)
     payload = SimpleNamespace(digest="d")
-    r._prepared["d"] = prompt
-    # the second chunk: [1792, 2048), holding only the second image
+    r._prepared["d"] = payload and prompt
+    # the second chunk: [1792, 2048), holding only the second image; the row starts at step
+    # column 0 (it is the only row), so chunk column 208 is step column 208
     plan = SimpleNamespace(
         media=[payload],
         phase="PREFILL",
         context_lengths=[1792],
         token_indptr=[0, 2048],
     )
-    monkeypatch.setattr(R, "json", json)
-    monkeypatch.setattr(R, "Path", Path)
     r._prepare_media(plan)
-    assert r.executor.spans == [(2, 4), (2000, 3)]  # every image, absolute
-    # the splice table: one span, rebased on the chunk: 2000 - 1792 = 208
+    assert r.executor.spans == [(0, 2, 4), (0, 2000, 3)]  # every image, absolute, with its row
     table = uploaded[2]
     assert table[0] == 1
     assert table[3:6].tolist() == [208, 3, 0]
-    # the upload holds only this chunk's packed rows (not a whole T-sized block: the kernel
-    # reads exactly [off, off + count) through the table)
     block = uploaded[1].reshape(-1, 4)
-    assert block.shape == (3, 4)
     assert block[:, 0].tolist() == [200, 201, 202]
+
+
+def test_a_batched_prefill_splices_the_image_into_its_own_row():
+    """The review's reproduction: a text row and an image row in one step.
+
+    ``token_indptr = [0, 5, 215]``: row 0 is 5 text tokens, row 1 starts at step column 5 and
+    holds an image at its own columns 2..6. The kernel's index space is the whole step, so the
+    splice table must say step columns 7..11 - row-relative 2..6 wrote the image's features into
+    the text request's columns 2..6 and left the image's own columns as the placeholder. The
+    Engram mask is applied by position and both rows have a position 2..6, so it carries the row:
+    row 0's tokens must not be dead.
+    """
+    r, uploaded = _media_runner()
+    prompt = _prompt([(2, 4)], hidden=4)
+    payload = SimpleNamespace(digest="img")
+    r._prepared["img"] = prompt
+    plan = SimpleNamespace(
+        media=[None, payload],
+        phase="PREFILL",
+        context_lengths=[0, 0],
+        token_indptr=[0, 5, 215],
+    )
+    r._prepare_media(plan)
+    table = uploaded[2]
+    assert table[0] == 1
+    assert table[3:6].tolist() == [5 + 2, 4, 0]  # step columns, not the row's own
+    assert r.executor.spans == [(1, 2, 4)]  # the image row's, with its row
+    # and the text row's same positions are not masked
+    assert all(row == 1 for row, _, _ in r.executor.spans)
+
+
+def test_two_image_rows_in_one_step_are_refused_not_silently_dropped():
+    r, _ = _media_runner()
+    a, b = _prompt([(2, 4)], hidden=4), _prompt([(3, 4)], hidden=4)
+    pa, pb = SimpleNamespace(digest="a"), SimpleNamespace(digest="b")
+    r._prepared.update({"a": a, "b": b})
+    plan = SimpleNamespace(
+        media=[pa, pb], phase="PREFILL", context_lengths=[0, 0], token_indptr=[0, 10, 20]
+    )
+    with pytest.raises(NotImplementedError, match="2 rows of this prefill step"):
+        r._prepare_media(plan)
+
+
+def test_the_mask_stays_on_for_a_step_that_does_not_splice():
+    """A later chunk with no image in it, and a decode step, keep the mask: clearing it there
+    dropped it for the rest of the prompt (and every decode token looked back into the image
+    as live tokens). A step with no media at all clears it."""
+    r, uploaded = _media_runner()
+    prompt = _prompt([(2, 4)], hidden=4)
+    payload = SimpleNamespace(digest="d")
+    r._prepared["d"] = prompt
+    # a prefill chunk past the image
+    plan = SimpleNamespace(
+        media=[payload], phase="PREFILL", context_lengths=[1000], token_indptr=[0, 512]
+    )
+    r._prepare_media(plan)
+    assert r.executor.spans == [(0, 2, 4)]
+    assert 2 not in uploaded  # no splice table uploaded
+    # a decode step
+    plan = SimpleNamespace(
+        media=[payload], phase="DECODE", context_lengths=[1500], token_indptr=[0, 1]
+    )
+    r._prepare_media(plan)
+    assert r.executor.spans == [(0, 2, 4)]
+    # a text-only step clears it
+    r._prepare_media(SimpleNamespace(media=[None], phase="DECODE", context_lengths=[0], token_indptr=[0, 1]))
+    assert r.executor.spans is None

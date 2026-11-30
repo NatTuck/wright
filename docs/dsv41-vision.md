@@ -18,7 +18,9 @@ the measurement and that one is the plan.
 | `resin_models_gaudi/deepseek_v41/weights.py` | `prepare_vision`: the tower's tensors as bf16 bits, feature-major, the attention scale on q's rows, the aligner's K axis in the gather's order. |
 | `tools/dsv41_vision_reference.py` | the CPU gate: the oracle against the checkpoint's own `inference/vision.py`, 16 stages, with a RED control. |
 | `tools/dsv41_vision_device.py` | the card gate: every stage against **two** oracles (bf16 and f32). |
-| `tests/test_dsv41_vision.py` | 22 tests: the gates, the RED control, the span layout, the rope, the payload integration, the multi-image packing and the runner's mask. |
+| `tests/test_dsv41_vision.py` | 25 tests: the gates, the RED control, the span layout, the rope, the payload integration, the multi-image packing, the runner's mask on every step, the batched-row splice. |
+| `tests/test_splice_multi.py` | the splice kernel on two spans, a span at the edge, one column, none. |
+| `tests/test_softmax_rows_n.py` | the ragged-key softmax against numpy, and RED on the plain kernel. |
 
 ## The CPU gate
 
@@ -103,30 +105,63 @@ of the card against **two** oracles, because they answer different questions:
   perfect card, because the reference rounds too. It is the floor of any card-vs-f32 comparison,
   and it is not the kernels' fault.
 
-Measured on a 6x6 grid (`--tol 3e-2`, 13/13 stages):
+Two measures per stage, because they disagree on a residual stream:
 
-| stage | shape | card vs bf16 oracle | bf16 cost |
+* **`max`** - `max|a - b| / max|b|`, the worst element. The honest number for a stage whose
+  error is uniform; a lie when a few lanes cancel.
+* **`rms`** - `rms(a - b) / rms(b)`, the error over the whole tensor. **The gate is on this**
+  (`--tol 1e-1`), because a bf16 residual cancels: `x + mlp` lands near zero on some lanes, one
+  bf16 ulp in either operand flips the result's sign, and 32 blocks turn that into a large `max`
+  on a handful of lanes - for the bf16 *reference* as much as for the card. On the real image
+  below the card's `blocks` read 4.8e-01 by `max` and 5e-02 by `rms`, the same rms as the bf16
+  reference's own drift; the f32 and bf16 oracles agree on the worst lane and the card differs by
+  ~0.013 on a lane of magnitude ~0.01. That is bf16 cancellation, not a structural error, and an
+  earlier version of this note gated on `max` and could not say so.
+
+The residual nodes round the GEMM's f32 accumulator to bf16 **before** the add
+(`resid_bias_b16.c`, `add_b16.c`), exactly where the reference's `Linear` stores its output: the
+reference's `x + attn` is a bf16 add of a bf16 `Linear` output, and feeding the accumulator in
+directly skipped that rounding 64 times per image.
+
+Measured on a 6x6 grid (`--tol 1e-1`, 13/13 stages; `max` / `rms` against the bf16 oracle):
+
+| stage | shape | card vs bf16 oracle | bf16 cost (rms) |
 |---|---|---|---|
-| embed | (1024, 36) | 8.6e-04 | 3.1e-03 |
-| norm1 | (1024, 36) | 1.3e-03 | 4.7e-03 |
+| embed | (1024, 36) | 8.6e-04 / 2.4e-04 | 3.1e-03 |
+| norm1 | (1024, 36) | 1.3e-03 / 3.1e-04 | 4.7e-03 |
 | q0 / k0 / v0 | (1024, 36) | 1.7e-03 / 3.0e-03 / 1.6e-03 | 5.3e-03 / 4.7e-03 / 2.9e-03 |
-| scores | (36, 36, 16) | 2.0e-03 | 5.5e-03 |
-| o0 | (64, 36, 16) | 1.4e-03 | 3.4e-03 |
-| attn | (1024, 36) | 4.4e-03 | 3.6e-03 |
-| block0 | (1024, 36) | 4.3e-03 | 6.3e-03 |
-| blocks (all 32) | (1024, 36) | 6.5e-03 | 7.0e-03 |
-| norm / aligner | (1024, 36) / (9216, 4) | 2.0e-02 | 2.5e-02 |
-| **full** | (5120, 4) | **1.3e-03** | 2.4e-03 |
+| scores | (36, 36, 16) | 2.0e-03 / 4.4e-04 | 5.5e-03 |
+| o0 | (64, 36, 16) | 1.4e-03 / 3.1e-04 | 3.4e-03 |
+| attn | (1024, 36) | 4.4e-03 / 1.1e-03 | 3.6e-03 |
+| block0 | (1024, 36) | 4.3e-03 / 1.1e-03 | 6.3e-03 |
+| blocks (all 32) | (1024, 36) | 6.5e-03 / 1.5e-03 | 7.0e-03 |
+| norm / aligner | (1024, 36) / (9216, 4) | 2.0e-02 / 4.4e-03 | 2.5e-02 |
+| **full** | (5120, 4) | **1.3e-03 / 3.0e-04** | 2.4e-03 |
 
-On a real 240x180 image (34x45 patches, 1530 tokens, 652-token span), 13/13 stages: every stage
-2-6e-03 against the bf16 oracle except the 32-block output at 1.5e-01, whose own bf16 cost is
-5.2e-02 - the bf16 reference drifts too, over 1530 keys of bidirectional attention - and **2.4e-02
-at the aligner's output**, which is what feeds the language model. Per element, block 0's error
-against the bf16 oracle is **one bf16 ulp** (median |err|/ulp 1.04, uniform across tokens and
-lanes), so it is rounding and not a structural error.
+On a **1024x1024 flat red image** (74x74 patches, 5476 tokens, the grid the served path saw
+answer "White" for - and which no gate had run before this one): **13/13**, every stage at or
+under 2e-02 by `max` and `full` at 1.4e-03. The tower is right on exactly that image, which
+moves the "White" to the language model's reading of a prompt whose 625 cells are identical.
 
-The `norm` and `aligner` rows read 2e-02 only because their tensors are small (max 2.4e-2): one
-bf16 ulp there is ~1e-4 absolute, which is the same rounding as everywhere else.
+On a real 240x180 image (34x45 patches, 1530 tokens, a **194-token span**: 12x15 cells, so
+`12 * (15 + 1) + 2`), 13/13 at `--tol 1e-1` on `rms`: every stage 2-6e-03 except the 32-block
+output at 5e-02, the bf16 reference's own drift, and **1.5e-02 at the aligner's output** by
+`max` (2.4e-02 before the residual rounding), which is what feeds the language model. Per
+element, block 0's error against the bf16 oracle is **one bf16 ulp** (median |err|/ulp 1.04).
+
+**What drives the bf16 cost - measured, and not what this note first said.** The bf16 oracle
+against the f32 one on random n x n grids, `blocks` by `max`:
+
+| keys | 36 | 400 | 1156 | 5476 |
+|---|---|---|---|---|
+| bf16 vs f32, `blocks` | 7.0e-03 | 1.0e-02 | 1.2e-02 | 9.3e-03 |
+
+**Flat in key count.** An earlier version of this note blamed "drift over 1530 keys of
+bidirectional attention"; that is not the mechanism. What moves it is the **residual stream's
+magnitude and its cancelling lanes**: on a real image through the release's own processor the
+stream reaches `max|blocks| = 1.5e3` by block 32, where one bf16 ulp is ~8, and the bf16 cost of
+`blocks` is 5.2e-02 by rms on a smooth synthetic gradient and larger on a photo - while the
+`aligned` output stays at 1.3e-02, because the final norm renormalises.
 
 ## The served path
 
@@ -190,7 +225,7 @@ every layer, and each is now plural:
 | `splice.c` | one `[first, count)`, `img[c, t - first]` | a **flat** `(3 * (MAX_SPANS + 1),)` i32 table: `[nspans, 0, 0]`, then `[first, count, off]` per span; `img[c, off + t - first]` |
 | `img` buffer | `(H, T)`, one span's features | the spans' features **packed** in span order; `off` is a running sum of the earlier counts. Only the packed rows are uploaded |
 | `img_span` | `(2,)` | `(3 * (MAX_SPANS + 1),)`, `MAX_SPANS = 64` in `common/layers.py`; the count is a runtime input, so **one compiled graph serves any number of images** |
-| Engram mask (DS) | `Option<(first, last)>` | `Vec<(first, last)>` over **every image of the prompt**, absolute positions |
+| Engram mask (DS) | `Option<(first, last)>` | `Vec<(row, first, last)>` over **every image of every row's prompt**, absolute positions, rebuilt from the plan on **every** step |
 | payload `token_spans` | `[]` for every family | one `(start, length)` per image: the engine's **atomic prefill spans** |
 | Python gates | `splice_span` raised on >1; Qwen asserted one contiguous run | `splice_spans` / `slice_media` return the chunk's spans with their offsets |
 
@@ -205,12 +240,34 @@ declare their spans, so an image is **never split across a chunk boundary** (the
 per-chunk intersection stays as a safety net for a prefix-cache restore, which can begin a chunk
 anywhere. `test_engine_keeps_each_image_whole_in_one_prefill_row` pins both halves.
 
-**The Engram mask is the whole prompt's, not the chunk's.** A later chunk's n-gram look-back
-reaches the earlier images' tokens through the cache, and the reference keeps every image DEAD
-for the whole sequence. With only the chunk's own spans masked, the first of two images hashed as
-real tokens into the chunk that held the second, and the model answered the second image with the
-first's colour (3/12 right; the same two images in one chunk, 8/8). `set_media` now takes every
-span of the prompt; `a_later_chunk_looks_back_into_an_earlier_image_as_dead` pins it.
+**The Engram mask is the whole prompt's, on every step, and scoped to its row.** Three faults,
+one root: the mask is applied by position, and the first version only covered the images the
+chunk itself spliced.
+
+* A later chunk's n-gram look-back reaches the earlier images' tokens through the cache, and the
+  reference keeps every image DEAD for the whole sequence. With only the chunk's own spans
+  masked, the first of two images hashed as real tokens into the chunk that held the second, and
+  the model answered the second image with the first's colour (3/12 right; the same two images in
+  one chunk, 8/8).
+* A step that did not splice called `clear_media()`, which **is** the mask: every later chunk and
+  every decode step ran unmasked. The mask is now rebuilt from the plan's own payloads on every
+  step, prefill or decode, and only a step with no media at all clears it. `enqueue` is wrapped
+  too: the distributed path never calls `forward`, and its first step inherited whatever the last
+  plan left.
+* In a batched step the rows share the position axis, so row 1's image blanked row 0's same
+  positions. The mask carries its row.
+
+`set_media` takes `[(row, first, count)]`; `test_the_mask_stays_on_for_a_step_that_does_not_splice`
+and `a_rows_mask_does_not_blank_another_rows_positions` pin it.
+
+**A batched prefill spliced the image into the wrong row.** The kernel's index space is the
+step's whole token axis, all rows concatenated, and the splice table was built from the row's
+chunk-relative columns. With `token_indptr = [0, 5, 215]` - a 5-token text row, then an image row
+whose image sits at its own columns 2..6 - the table said 2..6 and the kernel wrote the image's
+features into the **text** request's columns 2..6, leaving the image's own columns as the
+placeholder. The table is now `token_indptr[r] + column`; `test_a_batched_prefill_splices_the_
+image_into_its_own_row` is the reproduction. Two image rows in one step are still refused by
+name (the register selects one embed graph for the step).
 
 **Two latent single-image assumptions found on the way**, both in Qwen's `prepare_image_prompt`:
 `expected = prod(grids[:, 1:]).sum()` is right for one image and wrong for two (a product over the
@@ -222,7 +279,8 @@ a prompt, wrong for the second of two. Both are fixed and pinned by `test_two_im
 
 | case | result |
 |---|---|
-| two images, one chunk, asked by shape (square / circle), four colour pairs, both orders | **8/8** |
+| two images, one chunk, asked by shape (square / circle), four colour pairs, both orders | **7/8** (8/8 before the residual rounding; the miss is a yellow square as the second image, below) |
+| a text request and an image request in flight together, batched into one prefill step | **8/8**; the log shows the image row at step column 16, `row at 14` - the batched-row fix in vivo |
 | three images, one chunk, asked in order | **3/3** |
 | two images with a text gap, bisected: 0 / 50 / 150 / 300 / 600 words | both right at every length |
 | the same at 900 / 1300 words | the first image degrades to the background colour |
@@ -237,9 +295,27 @@ packed features on the host, and the upload read back from the card against the 
 "first=, second=" format on flat fields also fails for a **single** image with a short gap, so
 the shape-based questions are the discriminator.
 
-**Still refused, by name:** two rows of one batched prefill step both carrying images - the
-executor's media register is the step's, not the row's (`NotImplementedError`), and more than
-`MAX_SPANS` images in one chunk.
+**The one two-image miss is a model confusion, stated as such.** With a **yellow square as the
+second image**, the model answers the first image's colour for it whatever the first is
+(`blue circle + yellow square -> square "Blue"`), while the same pair reversed is right and
+`purple + orange` is right both ways. It was right before the residual nodes took the
+reference's bf16 store, so that rounding moved a borderline case: the features are the
+reference's own at that point (the 6x6 and 74x74 gates are one ulp from the bf16 oracle), and a
+yellow square on white at 128x128 is the confusable shape. The splice is not the cause: every
+other pair is symmetric under reversal.
+
+**Still refused, by name:** two rows of one batched prefill step **both** splicing in the same
+step - the executor's media register is the step's, not the row's (`NotImplementedError`) - and
+more than `MAX_SPANS` images in one chunk. A text row beside an image row is fine.
+
+**The 1024x1024 flat-red "White".** Not the pipeline. The device gate on exactly that image
+(74x74, 5476 tokens) is 13/13 with `full` at 1.4e-03 against the bf16 oracle, the Rust
+preprocessing matches the release with `max|diff| 0.000e+00`, and bf16 drift at 74x74 is
+2.07e-03 - so the span the language model receives is the reference's own, to bf16. All 625 of
+its cells are identical, and on that degenerate input the model answers "White" (the background
+of its training-time framing, plausibly) while red-on-white shapes and every flat colour at
+128x128 are right. Judgement, stated as one: the discriminating evidence is that the shape cases
+and the smaller flat fields are right and the tower is right on this image.
 
 ## What this branch does not change
 
@@ -258,9 +334,10 @@ cd models/gaudi
 
 python tools/dsv41_vision_reference.py            # 16 stages, bit-exact
 python tools/dsv41_vision_reference.py --red      # the control must fail
-python tools/dsv41_vision_device.py --grid 6x6    # the card, 13 stages, two oracles
-python tools/dsv41_vision_device.py --image IMG   # a real image
-python -m pytest tests/test_dsv41_vision.py tests/test_splice_multi.py -q   # 22 + 3 (the splice kernel)
+python tools/dsv41_vision_device.py --grid 6x6    # the card, 13 stages, two oracles, rms-gated
+python tools/dsv41_vision_device.py --image IMG   # a real image; run the 1024x1024 flat red too
+python -m pytest tests/test_dsv41_vision.py tests/test_splice_multi.py tests/test_softmax_rows_n.py -q
+                                                # 25 + 3 (the splice kernel) + 2 (the ragged softmax)
 ```
 
 The served preset:

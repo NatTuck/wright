@@ -268,6 +268,12 @@ class DeepSeekV41GaudiRunner:
                 return out
             self.forward = _cap_forward
         self.enqueue = self.executor.enqueue
+        if self.media:
+            # `enqueue` is wrapped too: a distributed step (`enqueue_distributed`) never calls
+            # `forward`, and an unwrapped enqueue would run its first step with whatever mask the
+            # last step of the previous plan left in the executor. Wrapped on the runner, because
+            # the executor's own attribute is read-only.
+            self.enqueue = self._wrap_enqueue(self.enqueue)
         self.release = self.executor.release
         self.metrics_snapshot = self.executor.metrics_snapshot  # the Engine's metrics, no Python
         self._speculation = _NativeStats(self.executor, self._speculation)
@@ -345,33 +351,35 @@ class DeepSeekV41GaudiRunner:
         )
 
     def _prepare_media(self, plan) -> None:
-        """Upload this step's image spans, or clear them.
+        """Set this step's image mask, and upload its splice if the step carries one.
 
-        A prefill chunk that holds image spans gets their features, packed in span order, in the
-        embed graph's ``img`` buffer and the ``[first, count, off]`` rows in ``img_span``; the
-        executor's media register then makes the step program launch the splicing embed graph.
-        Every other step clears it, so a text step takes the arm it always took.
+        Two separate things, with different scopes:
 
-        The spans are stated in prompt positions and the splice reads chunk columns, so each is
-        rebased on the chunk that holds it. Every span is declared to the engine as an atomic
-        prefill span, so the planner keeps each one whole inside one row; the per-chunk
-        intersection is still done, because a prefix-cache restore can begin a chunk anywhere.
+        * the **mask** is every image of every row's prompt, rebuilt from the plan's own payloads
+          on **every** step - splicing or not, prefill or decode. A later chunk's n-gram look-back
+          reaches the earlier images' tokens through the cache, and every decode step after an
+          image looks back into it; the reference keeps all of them DEAD for the whole sequence.
+          Clearing the mask on a step that did not itself splice dropped it for every later chunk
+          and every decode token. A step whose rows carry no media clears it.
+        * the **splice** is the one row whose prefill chunk holds part of an image, its columns
+          rebased on the step's token axis (``token_indptr[r]``), because the kernel's index space
+          is the whole step, all rows concatenated. In a batched step the rows share that axis, so
+          a row-relative column lands on row 0's tokens: with ``token_indptr = [0, 5, 215]`` the
+          image row's span at its own column 2 was written to the text row's columns 2..6, and
+          the image's own columns kept the placeholder.
+
+        One row per step may splice: the executor's register selects one embed graph for the
+        whole step, so two rows with images in one step are refused by name rather than splicing
+        the first and silently dropping the rest. Every span is declared to the engine as an
+        atomic prefill span, so the planner keeps each whole inside one row; the per-chunk
+        intersection is a safety net for a prefix-cache restore, which can begin a chunk anywhere.
         The reference requires an image span inside one chunk (``assert start_pos == 0``).
-
-        One row per step. The executor's register is the step's, not the row's, so a batched
-        prefill with images in two different rows cannot say which row's spans these are; that is
-        refused rather than splicing the first row's and silently dropping the rest. A row whose
-        prompt carries images but whose chunk holds none of them is fine: it contributes no span.
         """
         import numpy as np
 
-        media = getattr(plan, "media", None)
-        phase = str(getattr(plan, "phase", "")).upper()
-        if not media or "PREFILL" not in phase or not any(m is not None for m in media):
-            if media and any(m is not None for m in media):
-                __import__("logging").getLogger("wright").warning(
-                    f"[media] a step with media in phase {phase!r} did not splice"
-                )
+        media = getattr(plan, "media", None) or []
+        rows = [r for r, m in enumerate(media) if m is not None]
+        if not rows:
             self.executor.clear_media()
             return
         from resin_models_gaudi.deepseek_v41.media import (
@@ -382,63 +390,71 @@ class DeepSeekV41GaudiRunner:
 
         if self._tower is None:
             raw = json.loads((Path(self.checkpoint) / "config.json").read_text())
-            self._tower = tower_from_checkpoint(
-                self.checkpoint, raw, device=self.device
-            )
-        splices = []  # (row, its ImagePrompt, its Splice) per row whose chunk holds part of an image
-        for r, payload in enumerate(media):
-            if payload is None:
-                continue
-            prompt = self._prepared.get(payload.digest)
+            self._tower = tower_from_checkpoint(self.checkpoint, raw, device=self.device)
+        prefill = "PREFILL" in str(getattr(plan, "phase", "")).upper()
+        mask, splices = [], []
+        for r in rows:
+            prompt = self._prepared.get(media[r].digest)
             if prompt is None:
-                prompt = prepare_image_prompt(payload, self._tower)
-                self._prepared = {payload.digest: prompt}
+                prompt = prepare_image_prompt(media[r], self._tower)
+                self._prepared = {media[r].digest: prompt}
+            for span in prompt.spans:
+                mask.append((r, span.first, span.count))
+            if not prefill:
+                continue
             start = int(plan.context_lengths[r])
             chunk = int(plan.token_indptr[r + 1] - plan.token_indptr[r])
             piece = splice_spans(prompt, start, chunk)
             if not piece.empty:
-                splices.append((r, prompt, piece))
+                column0 = int(plan.token_indptr[r])
+                splices.append(
+                    (r, [(column0 + s[0], s[1], s[2]) for s in piece.spans], piece.features)
+                )
         if len(splices) > 1:
             raise NotImplementedError(
                 f"{len(splices)} rows of this prefill step carry image spans (rows "
                 f"{[r for r, _, _ in splices]}): the executor's media register is the step's, not "
                 "the row's, so one step cannot splice two rows' images"
             )
+        self.executor.set_media(mask)
         if not splices:
-            self.executor.clear_media()
             return
-        r, prompt, piece = splices[0]
-        start = int(plan.context_lengths[r])
-        chunk = int(plan.token_indptr[r + 1] - plan.token_indptr[r])
+        r, spans, features = splices[0]
         __import__("logging").getLogger("wright").info(
-            f"[media] row {r}: {len(piece.spans)} span(s) in chunk {start}+{chunk}: "
-            f"columns {[s[0] for s in piece.spans]}+{[s[1] for s in piece.spans]}"
+            f"[media] row {r}: {len(spans)} span(s) at step columns "
+            f"{[s[0] for s in spans]}+{[s[1] for s in spans]} (chunk "
+            f"{plan.context_lengths[r]}+{plan.token_indptr[r + 1] - plan.token_indptr[r]}, "
+            f"row at {plan.token_indptr[r]}): {len(mask)} masked"
         )
         # `img` is a (hidden, T) device tensor, so its host array is (T, hidden): the packed
         # features go in the first rows (one per spliced column, in span order) and the kernel
-        # reads exactly those rows - through the table's [off, off + count) - so the rest of the
-        # buffer is never read and only the packed rows are uploaded, not a whole T-sized block.
-        # The span table is flat [nspans, 0, 0, first, count, off, ...], zero-padded.
+        # reads exactly those rows - through the table's [off, off + count) - so only the packed
+        # rows are uploaded, not a whole T-sized block. The span table is flat
+        # [nspans, 0, 0, first, count, off, ...], zero-padded, in step columns.
         self.device.h2d(
             self.model.io["img"],
-            np.ascontiguousarray(piece.features.reshape(-1), np.float32),
+            np.ascontiguousarray(features.reshape(-1), np.float32),
         )
         table = np.zeros(self.model.io["img_span_len"], np.int32)
-        table[0] = len(piece.spans)
-        for i, span in enumerate(piece.spans):
+        table[0] = len(spans)
+        for i, span in enumerate(spans):
             table[3 * (i + 1) : 3 * (i + 2)] = span
         self.device.h2d(self.model.io["img_span"], table)
-        # the Engram mask is stated in absolute prompt positions and covers **every** image of the
-        # prompt, not only this chunk's: a later chunk's look-back reaches the earlier images'
-        # tokens through the cache, and the reference keeps those DEAD for the whole sequence. With
-        # only the chunk's spans, the second of two images in two chunks was hashed as real tokens
-        # into the n-grams of the chunk that holds it - and answered as the first image's colour.
-        self.executor.set_media([(s.first, s.count) for s in prompt.spans])
 
     def _forward_media(self, plan, *args, **kwargs):
-        """``executor.forward`` with the step's image span uploaded first."""
+        """``executor.forward`` with this step's mask set and its splice, if any, uploaded first."""
         self._prepare_media(plan)
         return self.executor.forward(plan, *args, **kwargs)
+
+    def _wrap_enqueue(self, enqueue):
+        """``executor.enqueue`` with the same preparation: the distributed path never calls
+        ``forward``, and its first step would otherwise inherit the previous plan's mask."""
+
+        def enqueue_media(plan, *args, **kwargs):
+            self._prepare_media(plan)
+            return enqueue(plan, *args, **kwargs)
+
+        return enqueue_media
 
     def bind_resources(self, resources) -> None:
         self._binding.bind_resources(resources)

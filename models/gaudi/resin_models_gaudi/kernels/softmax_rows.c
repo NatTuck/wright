@@ -10,9 +10,9 @@
 // WARNING for callers whose key count is not a multiple of 64: the reduction runs over the
 // tensor's whole dim 0, and a 64-lane load past the last key reads zeroes, so the phantom lanes
 // join both the maximum and the denominator (they add 28 * exp(-max) for 36 keys, say). That is
-// invisible while the real logits are large and positive and wrong when they are not. The
-// DeepSeek vision tower hit it and uses `softmax_rows_n.c`, which takes the real key count and
-// masks the tail; any new caller with a ragged key count should use that one.
+// invisible while the real logits are large and positive and wrong when they are not. Both
+// vision towers hit it and use `softmax_rows_n.c`, which takes the real key count and masks the
+// tail; any new caller with a ragged key count should use that one.
 //
 // Same pass structure as ln_affine: two 64-lane loads per 128 rows, a horizontal reduce
 // per pass, and a final scaled store. Dim 0 is the feature dim, so with feature-major

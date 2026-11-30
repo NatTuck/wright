@@ -420,7 +420,12 @@ class VisionTower:
         cos, sin = self._rope_tables(n_h, n_w)
         if taps is not None:
             taps["cos"], taps["sin"] = cos, sin
-        for index in range(c.depth):
+        # VISION_DEPTH truncates the tower, for a gate that wants the error per block count; the
+        # card graph reads the same variable
+        import os
+
+        depth = int(os.environ.get("VISION_DEPTH", c.depth))
+        for index in range(depth):
             x = self._block(x, index, cos, sin, taps if index == 0 else None)
             if taps is not None and index == 0:
                 taps["block0"] = x

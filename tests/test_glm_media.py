@@ -72,7 +72,17 @@ def test_image_order_cache_identity_and_distributed_transport(backend):
         media.token_ids[p] == media.image_token_id for p in media.image_positions
     )
     assert media.image_positions[2] - media.image_positions[1] == 3
-    assert not media.token_spans  # Chunked prefill can cross image boundaries.
+    # one atomic prefill span per image (two images here), so the planner never crosses an image
+    # boundary; the runner's per-chunk slice stays as the safety net for a prefix-cache restore
+    spans = [(s.position, s.length) for s in media.token_spans]
+    assert len(spans) == len(media.image_grid_thw)
+    assert sum(length for _, length in spans) == len(media.image_positions)
+    assert all(a + la <= b for (a, la), (b, _) in zip(spans, spans[1:]))
+    assert all(
+        media.token_ids[p] == media.image_token_id
+        for start, length in spans
+        for p in range(start, start + length)
+    )
     stored = media.pixel_values.copy()
     first.fill(0.5)
     second.fill(0.25)

@@ -398,7 +398,7 @@ pub fn fill(
     floor: Option<i64>,
     cs_all: [&[f32]; 2],
     host_tables: &[HostTable],
-    media: &[(i64, i64)],
+    media: &[(usize, i64, i64)],
 ) -> Result<Counts, String> {
     fill_impl(
         model,
@@ -465,7 +465,7 @@ pub fn fill_prepped(
     floor: Option<i64>,
     cs_all: [&[f32]; 2],
     host_tables: &[HostTable],
-    media: &[(i64, i64)],
+    media: &[(usize, i64, i64)],
 ) -> Result<Counts, String> {
     fill_impl(
         model,
@@ -525,16 +525,20 @@ fn prep_tables(
 
 /// Whether a position takes no part in an Engram n-gram: it is inside an image span.
 ///
-/// `media` is the image spans as absolute prompt positions, `[first, last)` each, in prompt
-/// order. The reference marks these positions DEAD, which both gives them an all-pad n-gram and
-/// stops any later position's look-back at them; `fill_tokens` does the same thing with the pad
-/// token. Several spans, because a prompt can carry several images; a step with none passes `&[]`.
-/// The scan is over the step's own spans, which is one or two in practice, and empty on every
-/// text step - so it costs what the one-span `Option` did.
-fn dead_at(media: &[(i64, i64)], position: i64) -> bool {
+/// `media` is the image spans as `(row, first, last)`: the plan's row, and absolute prompt
+/// positions `[first, last)` - every image of every row's prompt, not only this chunk's. The
+/// reference marks these positions DEAD, which both gives them an all-pad n-gram and stops any
+/// later position's look-back at them; `fill_tokens` does the same thing with the pad token.
+///
+/// The row is part of the key because the mask is applied by position, and in a batched step two
+/// rows share the position axis: a span of row 1 must not blank row 0's same positions. (It did,
+/// and a text row's tokens hashed as pad.) Several spans, because a prompt can carry several
+/// images; a step with none passes `&[]`. The scan is over the step's own spans, one or two in
+/// practice and empty on every text step - so it costs what the one-span `Option` did.
+fn dead_at(media: &[(usize, i64, i64)], row: usize, position: i64) -> bool {
     media
         .iter()
-        .any(|&(first, last)| position >= first && position < last)
+        .any(|&(r, first, last)| r == row && position >= first && position < last)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -550,7 +554,7 @@ fn fill_impl(
     cs_all: [&[f32]; 2],
     host_tables: &[HostTable],
     prepped: bool,
-    media: &[(i64, i64)],
+    media: &[(usize, i64, i64)],
 ) -> Result<Counts, String> {
     rows.validate()?;
     let t = tables.t;
@@ -1017,6 +1021,7 @@ fn fill_impl(
 
 /// `_fill_tokens`: the tables of a host copy that need the step's `n` tokens (None: the device copies the
 /// previous step's samples), the tokens and their Engram rows.
+#[allow(clippy::too_many_arguments)]
 pub fn fill_tokens(
     model: &Model,
     tables: &Tables,
@@ -1025,7 +1030,7 @@ pub fn fill_tokens(
     n: usize,
     tokens: Option<&[i64]>,
     host_tables: &[HostTable],
-    media: &[(i64, i64)],
+    media: &[(usize, i64, i64)],
 ) -> Result<(), String> {
     rows.validate()?;
     let t = tables.t;
@@ -1037,11 +1042,14 @@ pub fn fill_tokens(
     // each column's absolute prompt position, from its row: the Engram mask is stated in prompt
     // positions and this function only gets the step's token columns
     let mut pos_of_column = vec![0i64; n];
+    // the plan row each column belongs to; usize::MAX for a column no row holds
+    let mut row_of_column = vec![usize::MAX; n];
     for k in 0..r_count {
         let (column, real) = (rows.column[k] as usize, rows.real[k] as usize);
         for j in 0..real {
             if column + j < n {
                 pos_of_column[column + j] = rows.pos0[k] + j as i64;
+                row_of_column[column + j] = k;
             }
         }
     }
@@ -1057,7 +1065,11 @@ pub fn fill_tokens(
             w.set(
                 tables.tok,
                 c,
-                if dead_at(media, pos_of_column[c]) { pad } else { token },
+                if dead_at(media, row_of_column[c], pos_of_column[c]) {
+                    pad
+                } else {
+                    token
+                },
             );
         }
     }
@@ -1082,9 +1094,9 @@ pub fn fill_tokens(
                 // the reference blocks the look-back at a dead token and keeps it blocked for every
                 // older slot (`blocked = blocked | (source == DEAD)`), so an n-gram never spans an
                 // image, and a dead position's own n-gram is all pad
-                let mut blocked = dead_at(media, pos0 + j as i64);
+                let mut blocked = dead_at(media, k, pos0 + j as i64);
                 for (i, &token) in seen.iter().rev().take(older_n).enumerate() {
-                    blocked |= dead_at(media, pos0 + j as i64 - 1 - i as i64);
+                    blocked |= dead_at(media, k, pos0 + j as i64 - 1 - i as i64);
                     let id = if blocked {
                         engram.pad_id
                     } else {
@@ -1618,17 +1630,17 @@ mod tests {
 
     #[test]
     fn every_image_span_is_dead_and_the_text_between_is_not() {
-        // two images with text between them: both intervals are DEAD (they hash as pad and block
-        // look-back), the columns between and around them are not
-        let media = [(10, 14), (30, 33)];
-        assert!(dead_at(&media, 10) && dead_at(&media, 13));
-        assert!(!dead_at(&media, 14) && !dead_at(&media, 29));
-        assert!(dead_at(&media, 30) && dead_at(&media, 32));
-        assert!(!dead_at(&media, 33) && !dead_at(&media, 5));
+        // two images with text between them, in the one row of the step: both intervals are DEAD
+        // (they hash as pad and block look-back), the columns between and around them are not
+        let media = [(0, 10, 14), (0, 30, 33)];
+        assert!(dead_at(&media, 0, 10) && dead_at(&media, 0, 13));
+        assert!(!dead_at(&media, 0, 14) && !dead_at(&media, 0, 29));
+        assert!(dead_at(&media, 0, 30) && dead_at(&media, 0, 32));
+        assert!(!dead_at(&media, 0, 33) && !dead_at(&media, 0, 5));
         // a step with no image: nothing is dead
-        assert!(!dead_at(&[], 10));
+        assert!(!dead_at(&[], 0, 10));
         // a zero-length span (a chunk that holds no part of it) is not an interval
-        assert!(!dead_at(&[(10, 10)], 10));
+        assert!(!dead_at(&[(0, 10, 10)], 0, 10));
     }
 
     #[test]
@@ -1639,12 +1651,23 @@ mod tests {
         // with just the second span, position 100 (inside the first image) hashed as a real
         // token into the second image's n-grams, and the model answered the second image with
         // the first's colour.
-        let first_chunk = [(2, 186), (1988, 2172)]; // both spans, absolute
-        assert!(dead_at(&first_chunk, 100));
-        assert!(dead_at(&first_chunk, 2000));
-        let only_own = [(1988, 2172)]; // the bug: only this chunk's span
-        assert!(!dead_at(&only_own, 100));
-        assert!(dead_at(&only_own, 2000));
+        let both = [(0, 2, 186), (0, 1988, 2172)];
+        assert!(dead_at(&both, 0, 100));
+        assert!(dead_at(&both, 0, 2000));
+        let only_own = [(0, 1988, 2172)]; // the bug: only this chunk's span
+        assert!(!dead_at(&only_own, 0, 100));
+        assert!(dead_at(&only_own, 0, 2000));
+    }
+
+    #[test]
+    fn a_rows_mask_does_not_blank_another_rows_positions() {
+        // a batched step: row 0 is text, row 1 carries an image at its positions 10..14. The mask
+        // is applied by position, and both rows have a position 10: row 0's must stay live.
+        let media = [(1, 10, 14)];
+        assert!(dead_at(&media, 1, 12));
+        assert!(!dead_at(&media, 0, 12));
+        // a column no row holds is never dead
+        assert!(!dead_at(&media, usize::MAX, 12));
     }
 
     #[test]
@@ -1725,7 +1748,7 @@ mod tests {
             None,
             [&cs, &cs],
             &[],
-            None,
+            &[],
         );
         assert!(error.is_err());
     }
@@ -1799,7 +1822,7 @@ mod tests {
         let cs = vec![0f32; 32 * 128];
         let mut host = vec![0xABu8; 200000];
         fill(&model, &tables, &mut host, &rows, &(0..32).collect::<Vec<i64>>(), None, false, None,
-             [&cs, &cs], &[], None).unwrap();
+             [&cs, &cs], &[], &[]).unwrap();
         // the range the device clears is left exactly as it was (or cleared, on the host-zero arm)
         if host_zeroing {
             assert!(host[150000..160000].iter().all(|&b| b == 0));
@@ -1875,7 +1898,7 @@ mod tests {
         let cs = vec![0f32; 32 * 128];
         let mut host = vec![0u8; 200000];
         fill(&model, &tables, &mut host, &rows, &(0..32).collect::<Vec<i64>>(), None, false, None,
-             [&cs, &cs], &[], None).unwrap();
+             [&cs, &cs], &[], &[]).unwrap();
         let word = |off: usize| i32::from_le_bytes(host[off..off + 4].try_into().unwrap());
         // block 0: lane 0 the first position (0), lane 1 the entries its last column sees
         assert_eq!(word(tables.blk[0]), 0);

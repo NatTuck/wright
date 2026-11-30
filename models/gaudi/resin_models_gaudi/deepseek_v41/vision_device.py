@@ -211,6 +211,7 @@ class DeviceTower:
                 heads,
             ),  # f32: the value product before its rounding
             "attn": (c.hidden, patches),
+            "mlp": (c.hidden, patches),  # the block's MLP output, before its residual add
             "block0": (c.hidden, patches),
             "blocks": (c.hidden, patches),
             "norm": (c.hidden, patches),

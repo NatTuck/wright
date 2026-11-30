@@ -300,7 +300,7 @@ def test_prepare_image_prompt_rejects_a_mismatched_prompt() -> None:
         image_grid_thw=np.array([[1, 4, 4]]),
         position_ids=np.zeros((3, 6), np.int64),
         token_ids=list(range(5)),  # one short of the six position rows
-        image_positions=[1, 2, 3, 4],
+        token_spans=[(1, 4)],
     )
     rope_config = SimpleNamespace(
         rotary_dim=64, rope_theta=1e7, mrope_section=(11, 11, 10)
