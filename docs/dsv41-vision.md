@@ -114,9 +114,10 @@ Two measures per stage, because they disagree on a residual stream:
   (`--tol 1e-1`), because a bf16 residual cancels: `x + mlp` lands near zero on some lanes, one
   bf16 ulp in either operand flips the result's sign, and 32 blocks turn that into a large `max`
   on a handful of lanes - for the bf16 *reference* as much as for the card. On the real image
-  below the card's `blocks` read 4.8e-01 by `max` and 5e-02 by `rms`, the same rms as the bf16
-  reference's own drift; the f32 and bf16 oracles agree on the worst lane and the card differs by
-  ~0.013 on a lane of magnitude ~0.01. That is bf16 cancellation, not a structural error, and an
+  below the card's `blocks` read 4.8e-01 by `max` and 5.2e-02 by `rms`, against a bf16 cost of
+  2.5e-02 - twice the reference's own rounding, not a different order of magnitude; the f32 and
+  bf16 oracles agree on the worst lane and the card differs by ~0.013 on a lane of magnitude
+  0.01. That is bf16 cancellation, not a structural error, and an
   earlier version of this note gated on `max` and could not say so.
 
 The residual nodes round the GEMM's f32 accumulator to bf16 **before** the add
@@ -126,23 +127,25 @@ directly skipped that rounding 64 times per image.
 
 Measured on a 6x6 grid (`--tol 1e-1`, 13/13 stages; `max` / `rms` against the bf16 oracle):
 
-| stage | shape | card vs bf16 oracle | bf16 cost (rms) |
+| stage | shape | card vs bf16: max / rms | bf16 cost (rms) |
 |---|---|---|---|
-| embed | (1024, 36) | 8.6e-04 / 2.4e-04 | 3.1e-03 |
-| norm1 | (1024, 36) | 1.3e-03 / 3.1e-04 | 4.7e-03 |
-| q0 / k0 / v0 | (1024, 36) | 1.7e-03 / 3.0e-03 / 1.6e-03 | 5.3e-03 / 4.7e-03 / 2.9e-03 |
-| scores | (36, 36, 16) | 2.0e-03 / 4.4e-04 | 5.5e-03 |
-| o0 | (64, 36, 16) | 1.4e-03 / 3.1e-04 | 3.4e-03 |
-| attn | (1024, 36) | 4.4e-03 / 1.1e-03 | 3.6e-03 |
-| block0 | (1024, 36) | 4.3e-03 / 1.1e-03 | 6.3e-03 |
-| blocks (all 32) | (1024, 36) | 6.5e-03 / 1.5e-03 | 7.0e-03 |
-| norm / aligner | (1024, 36) / (9216, 4) | 2.0e-02 / 4.4e-03 | 2.5e-02 |
-| **full** | (5120, 4) | **1.3e-03 / 3.0e-04** | 2.4e-03 |
+| embed | (1024, 36) | 8.6e-04 / 3.9e-05 | 2.3e-03 |
+| norm1 | (1024, 36) | 1.3e-03 / 5.3e-05 | 2.9e-03 |
+| q0 / k0 / v0 | (1024, 36) | 1.7e-03 / 9.1e-05, 3.0e-03 / 1.1e-04, 1.6e-03 / 1.5e-04 | 2.6e-03 / 2.4e-03 / 2.7e-03 |
+| scores | (36, 36, 16) | 2.0e-03 / 1.6e-03 | 3.2e-03 |
+| o0 | (64, 36, 16) | 1.4e-03 / 1.4e-03 | 3.4e-03 |
+| attn | (1024, 36) | 4.4e-03 / 2.6e-03 | 2.9e-03 |
+| block0 | (1024, 36) | 4.3e-03 / 2.1e-03 | 3.5e-03 |
+| blocks (all 32) | (1024, 36) | 6.5e-03 / 4.0e-03 | 3.4e-03 |
+| norm / aligner | (1024, 36) / (9216, 4) | 2.0e-02 / 1.1e-02 | 9.1e-03 |
+| **full** | (5120, 4) | **1.3e-03 / 4.9e-03** | 4.3e-03 |
 
 On a **1024x1024 flat red image** (74x74 patches, 5476 tokens, the grid the served path saw
-answer "White" for - and which no gate had run before this one): **13/13**, every stage at or
-under 2e-02 by `max` and `full` at 1.4e-03. The tower is right on exactly that image, which
-moves the "White" to the language model's reading of a prompt whose 625 cells are identical.
+answer "White" for - and which no gate had run before this one): **13/13**, and the projections
+are **bit-exact** (`0.000e+00` on embed, norm1, q0 and k0, because every patch of a flat field is
+identical), `blocks` at 4.5e-03 rms and `full` at 6.1e-03. The tower is right on exactly that
+image, which moves the "White" to the language model's reading of a prompt whose 625 cells are
+identical.
 
 On a real 240x180 image (34x45 patches, 1530 tokens, a **194-token span**: 12x15 cells, so
 `12 * (15 + 1) + 2`), 13/13 at `--tol 1e-1` on `rms`: every stage 2-6e-03 except the 32-block
