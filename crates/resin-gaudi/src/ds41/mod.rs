@@ -1539,6 +1539,39 @@ fn hash_token(
     }
 }
 
+/// A step's committed tokens with any token outside the vocabulary replaced by the pad token, or `None` when
+/// every token is in the vocabulary (the caller then records the step's own slice).
+///
+/// A token outside the vocabulary has to be replaced at the step that produced it. A record outlives its step:
+/// a block's tail is inherited, for the life of the block, by every later sequence that restores it, and
+/// `Context::restore` only rejects negative tokens. So a bad value left in the record is inherited by
+/// sequences that did nothing wrong, and the warning would name a victim instead of the producer.
+///
+/// The substitution is `pad_token`, not `pad_id`: a record holds the model's own token ids (the values
+/// `Context::before` returns, which `hash_token` compresses), so the replacement has to be a token the model
+/// could have emitted -- in the vocabulary, and compressed to the pad id when the hash reads it.
+pub fn committed(engram: &Engram, sequence: u64, pos0: i64, tokens: &[i64]) -> Option<Vec<i64>> {
+    if tokens.iter().all(|&token| in_vocabulary(engram, token)) {
+        return None;
+    }
+    let mut fixed = tokens.to_vec();
+    for (at, token) in fixed.iter_mut().enumerate() {
+        if !in_vocabulary(engram, *token) {
+            log::warn!(
+                target: "resin::engram",
+                "engram: sequence {sequence} committed token {} at position {} with no such \
+                 token in the vocabulary of {}; recorded as the pad token instead. This is the \
+                 step that produced it.",
+                *token,
+                pos0 + at as i64,
+                engram.token_map.len()
+            );
+            *token = engram.pad_token;
+        }
+    }
+    Some(fixed)
+}
+
 fn engram_ids(
     engram: &Engram,
     rows: &Rows<'_>,
@@ -2393,6 +2426,415 @@ mod tests {
         let got = ids_for(&bad).expect("an out-of-vocabulary token must not fail the step");
         let want = ids_for(&padded).expect("the pad run");
         assert_eq!(got, want);
+    }
+
+    /// Capture the `resin::engram` warnings a closure logs. A clamped record token's whole observable is its
+    /// warning: the hash returns a value either way, so only the message can say which token and position it
+    /// was clamped at. `log`'s logger is process-global and can be set once, and the tests that capture run
+    /// one at a time, so the buffer is the closure's own.
+    struct Capture;
+
+    static WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static CAPTURING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static CAPTURE: Capture = Capture;
+
+    impl log::Log for Capture {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.target().starts_with("resin::engram")
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                WARNINGS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(record.args().to_string());
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = log::set_logger(&CAPTURE);
+            log::set_max_level(log::LevelFilter::Warn);
+        });
+        let _one_at_a_time = CAPTURING.lock().unwrap_or_else(|e| e.into_inner());
+        WARNINGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let out = f();
+        let warnings = std::mem::take(&mut *WARNINGS.lock().unwrap_or_else(|e| e.into_inner()));
+        (out, warnings)
+    }
+
+    /// A model whose only Engram is `engram`: `fill_tokens` reads nothing else of it.
+    fn engram_model(engram: Engram) -> Model {
+        Model {
+            heads: 8,
+            index_heads: 32,
+            sliding_window: 128,
+            layer_rows: vec![],
+            owners: vec![],
+            pending: vec![],
+            pages: 1,
+            kmax: 4096,
+            kc: 0,
+            candidate: None,
+            engram: Some(engram),
+            radix_min: 20480,
+            prefilter_blocks: 0,
+            prefilter_min: 0,
+            dense_keys: 0,
+        }
+    }
+
+    /// The tables of a hashing step's host copy with ONE Engram layer: the step's tokens first, then the
+    /// layer's (hi, lo) hash tables. Returns the tables and the two tables' byte offsets.
+    fn engram_tables(t: usize) -> (Tables, usize, usize) {
+        let (tok, hi) = (0usize, 256usize);
+        let lo = hi + t * 64 * 4;
+        let nbytes = lo + t * 64 * 4;
+        let tables = Tables {
+            t,
+            tok,
+            engram: vec![(hi, lo, 0)],
+            nbytes,
+            ..Tables::default()
+        };
+        (tables, hi, lo)
+    }
+
+    /// The 64-bit accumulator a hashing step wrote for column `c`, lane `lane`: the high word from the `hi`
+    /// table and the low word from the `lo` table.
+    fn acc_at(host: &[u8], hi: usize, lo: usize, c: usize, lane: usize) -> u64 {
+        let word = |table: usize| -> u64 {
+            let at = table + 4 * (c * 64 + lane);
+            u64::from(u32::from_le_bytes(host[at..at + 4].try_into().unwrap()))
+        };
+        (word(hi) << 32) | word(lo)
+    }
+
+    /// A token's id in the fixtures' map, which is the identity (`hashing_fixture`): the token itself, and
+    /// `pad_id` for a token the map does not hold. Written from the map's shape, not through `compressed`, so
+    /// the oracle does not share the decision it is checking.
+    fn fixture_id(engram: &Engram, token: i64) -> i64 {
+        if token >= 0 && (token as usize) < engram.token_map.len() {
+            token
+        } else {
+            engram.pad_id
+        }
+    }
+
+    /// The `older` ids `fill_tokens` must hash for one row, per column: the newest `n - 1` tokens of the
+    /// column's window (the record, then the row's earlier columns of the step), newest first, `pad_id` where
+    /// the window is shorter than that. Transcribed from `_engram_older` (`tests/ds41_reference.py`).
+    fn older_ids(
+        engram: &Engram,
+        before: &[i64],
+        tokens: &[i64],
+        column: usize,
+        real: usize,
+    ) -> Vec<Vec<i64>> {
+        let older_n = engram.n - 1;
+        let mut seen: Vec<i64> = before.to_vec();
+        (0..real)
+            .map(|j| {
+                if j > 0 {
+                    seen.push(tokens[column + j - 1]);
+                }
+                let mut ids = vec![engram.pad_id; older_n];
+                for (i, &token) in seen.iter().rev().take(older_n).enumerate() {
+                    ids[i] = fixture_id(engram, token);
+                }
+                ids
+            })
+            .collect()
+    }
+
+    /// The accumulator chain the recipe writes per column and lane: `acc_i = acc_{i-1} ^ id_i * m[i + 1]`,
+    /// the reference's `EngramHash.older`.
+    fn older_accs(engram: &Engram, ids: &[i64]) -> Vec<u64> {
+        let mut acc = 0u64;
+        ids.iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                acc ^= (id as u64).wrapping_mul(engram.multipliers[i + 1] as u64);
+                acc
+            })
+            .collect()
+    }
+
+    /// `_engram_ids` (`tests/ds41_reference.py`) transcribed: every column's window (its own token and the
+    /// `n - 1` before it, newest first, from the record then the chunk), `pad_id` before the sequence's
+    /// start, hashed per layer and lane as `rolling.rem_euclid(prime) + offset`.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_ids(
+        engram: &Engram,
+        before: &[i64],
+        tokens: &[i64],
+        column: usize,
+        pos0: i64,
+        real: usize,
+        t: usize,
+    ) -> Vec<i64> {
+        let (n, heads, layers) = (engram.n, engram.heads, engram.layers);
+        let width = (n - 1) * heads;
+        let mut out = vec![0i64; t * layers * width];
+        for j in 0..real {
+            let c = column + j;
+            let mut window = vec![engram.pad_id; n];
+            for (back, slot) in window.iter_mut().enumerate() {
+                if pos0 + j as i64 >= back as i64 {
+                    let at = (before.len() as i64 + j as i64 - back as i64).max(0) as usize;
+                    let token = if at < before.len() {
+                        before[at]
+                    } else {
+                        tokens[column + at - before.len()]
+                    };
+                    *slot = fixture_id(engram, token);
+                }
+            }
+            for e in 0..layers {
+                let multipliers = &engram.multipliers[e * n..(e + 1) * n];
+                let mut rolling = window[0].wrapping_mul(multipliers[0]);
+                for i in 1..n {
+                    rolling ^= window[i].wrapping_mul(multipliers[i]);
+                    for head in 0..heads {
+                        let prime = engram.primes[(e * (n - 1) + i - 1) * heads + head];
+                        let lane = (i - 1) * heads + head;
+                        out[(c * layers + e) * width + lane] =
+                            rolling.rem_euclid(prime) + engram.offsets[e * width + lane];
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The `older` site (`fill_tokens`) hashes a row's recorded tokens and its own chunk's tokens through one
+    /// call. A recorded token outside the vocabulary is clamped to the pad id -- the record is the runner's
+    /// memory and this hash is its only reader -- while one of the chunk's own tokens keeps the hard error,
+    /// because it is in the model's token stream. The accumulators are checked against `_engram_older`, so
+    /// which token goes in which lane, in which order, is pinned as well as the clamp.
+    #[test]
+    fn fill_tokens_hashes_the_older_window_from_the_record_then_the_chunk() {
+        let (mut engram, _data, prompt) = hashing_fixture(1, 64, 3);
+        engram.pad_id = 5;
+        engram.pad_token = 7;
+        let (t, heads) = (4usize, engram.heads);
+        let (tables, hi, lo) = engram_tables(t);
+        let model = engram_model(engram.clone());
+        let before = [prompt[0], prompt[1]];
+        let tokens = [prompt[2], prompt[3], prompt[4], prompt[5]];
+        let fill = |tokens: &[i64], before: &[i64]| -> Result<Vec<u8>, String> {
+            let column = [0i64];
+            let pos = [100i64];
+            let real = [t as i64];
+            let indptr = [0i64, before.len() as i64];
+            let empty = [0i64, 0];
+            let rows = Rows {
+                column: &column,
+                pos0: &pos,
+                real: &real,
+                window_first: &column,
+                window_indptr: &empty,
+                window: &[],
+                window_ids: &[],
+                history_indptr: &empty,
+                history: &[],
+                before_indptr: &indptr,
+                before,
+            };
+            let mut host = vec![0u8; tables.nbytes];
+            fill_tokens(&model, &tables, &mut host, &rows, t, Some(tokens), &[])?;
+            Ok(host)
+        };
+        let check = |host: &[u8], before: &[i64], tokens: &[i64], case: &str| {
+            for (c, ids) in older_ids(&engram, before, tokens, 0, t).iter().enumerate() {
+                for (i, &acc) in older_accs(&engram, ids).iter().enumerate() {
+                    // every head of a lane reads the same accumulator
+                    for head in 0..heads {
+                        assert_eq!(
+                            acc_at(host, hi, lo, c, i * heads + head),
+                            acc,
+                            "{case}: column {c} lane {i} head {head}"
+                        );
+                    }
+                }
+            }
+        };
+        // the window spans both sources from column 1 on: the record's tokens, then the chunk's
+        let host = fill(&tokens, &before).expect("the fill");
+        check(&host, &before, &tokens, "in vocabulary");
+        // a recorded token outside the vocabulary is clamped to the pad id, and the step continues
+        let mut bad_before = before.to_vec();
+        bad_before.push(i64::from(i32::MAX));
+        let host = fill(&tokens, &bad_before).expect("a recorded token must not fail the step");
+        check(&host, &bad_before, &tokens, "clamped");
+        // one of the chunk's own tokens: in the model's token stream, so it keeps the hard error
+        let mut bad_tokens = tokens;
+        bad_tokens[1] = i64::from(i32::MAX);
+        let error = fill(&bad_tokens, &before).expect_err("a chunk token must fail the step");
+        assert!(error.contains("chunk's own tokens"), "{error}");
+        // the column that hashes it, and the token's own position (pos0 + 1)
+        assert!(error.contains("at column 2 position 101"), "{error}");
+    }
+
+    /// A clamped token's warning must name the token's OWN position. The older site hashes one token at up to
+    /// `n - 1` distances back (`i`), and the position is `pos0 + j - 1 - i` for every one of them, so dropping
+    /// the `- i` makes every column but the first report a position the token never occupied.
+    #[test]
+    fn a_clamped_record_token_is_reported_at_its_own_position() {
+        let (mut engram, _data, prompt) = hashing_fixture(1, 64, 3);
+        engram.pad_id = 5;
+        engram.pad_token = 7;
+        let (t, older_n) = (4usize, engram.n - 1);
+        let (tables, _hi, _lo) = engram_tables(t);
+        let model = engram_model(engram.clone());
+        // the newest of the record's tokens, so every column that reaches back to it hashes it: at i = j
+        let before = [prompt[0], prompt[1], i64::from(i32::MAX)];
+        let tokens = [prompt[2], prompt[3], prompt[4], prompt[5]];
+        let column = [0i64];
+        let pos = [100i64];
+        let real = [t as i64];
+        let indptr = [0i64, before.len() as i64];
+        let empty = [0i64, 0];
+        let rows = Rows {
+            column: &column,
+            pos0: &pos,
+            real: &real,
+            window_first: &column,
+            window_indptr: &empty,
+            window: &[],
+            window_ids: &[],
+            history_indptr: &empty,
+            history: &[],
+            before_indptr: &indptr,
+            before: &before,
+        };
+        let (result, warnings) = capture_warnings(|| {
+            let mut host = vec![0u8; tables.nbytes];
+            fill_tokens(&model, &tables, &mut host, &rows, t, Some(&tokens), &[])
+        });
+        result.expect("a recorded token must not fail the step");
+        assert_eq!(warnings.len(), older_n, "{warnings:?}");
+        for (j, warning) in warnings.iter().enumerate() {
+            assert!(
+                warning.contains(&format!("at column {j} position 99")),
+                "{warning}"
+            );
+        }
+    }
+
+    /// `engram_ids` takes a column's window from the row's record and then from the chunk, switching source at
+    /// exactly `at == before.len()`. The ids are checked against `_engram_ids`, so the switch, the order the
+    /// window is read in and the padding before the sequence's start are pinned; the token AT the boundary is
+    /// then made out of vocabulary, and it must still be the chunk's -- the clamp is for the record only.
+    #[test]
+    fn engram_ids_reads_the_record_then_the_chunk_at_the_boundary() {
+        let (mut engram, _data, prompt) = hashing_fixture(1, 64, 3);
+        engram.pad_id = 5;
+        engram.pad_token = 7;
+        let (t, pos0) = (4usize, 100i64);
+        let before = [prompt[0], prompt[1], prompt[2]];
+        let tokens = [prompt[3], prompt[4], prompt[5], prompt[6]];
+        let ids_for = |tokens: &[i64]| {
+            let column = [0i64];
+            let pos = [pos0];
+            let real = [t as i64];
+            let indptr = [0i64, before.len() as i64];
+            let empty = [0i64, 0];
+            let rows = Rows {
+                column: &column,
+                pos0: &pos,
+                real: &real,
+                window_first: &column,
+                window_indptr: &empty,
+                window: &[],
+                window_ids: &[],
+                history_indptr: &empty,
+                history: &[],
+                before_indptr: &indptr,
+                before: &before,
+            };
+            engram_ids(&engram, &rows, tokens, t)
+        };
+        let want = reference_ids(&engram, &before, &tokens, 0, pos0, t, t);
+        assert_eq!(ids_for(&tokens).expect("the ids"), want);
+        // the first token of the chunk is at `at == before.len()`: the chunk's, not the record's
+        let mut bad = tokens;
+        bad[0] = i64::from(i32::MAX);
+        let error = ids_for(&bad).expect_err("a chunk token must fail the step");
+        assert!(error.contains("chunk's own tokens"), "{error}");
+        assert!(error.contains("at column 0 position 100"), "{error}");
+    }
+
+    /// A clamped token's warning from `engram_ids` must name its own position too: the window is read newest
+    /// first (`back` back), and the position is `pos0 + j - back`. Dropping the `- back` makes every column but
+    /// the first report a position the token never occupied.
+    #[test]
+    fn engram_ids_reports_a_clamped_token_at_its_own_position() {
+        let (mut engram, _data, prompt) = hashing_fixture(1, 64, 3);
+        engram.pad_id = 5;
+        engram.pad_token = 7;
+        let (t, pos0) = (4usize, 100i64);
+        // the newest of the record's tokens, so each column reaches it at `back = j + 1`
+        let before = [prompt[0], prompt[1], i64::from(i32::MAX)];
+        let tokens = [prompt[2], prompt[3], prompt[4], prompt[5]];
+        let column = [0i64];
+        let pos = [pos0];
+        let real = [t as i64];
+        let indptr = [0i64, before.len() as i64];
+        let empty = [0i64, 0];
+        let rows = Rows {
+            column: &column,
+            pos0: &pos,
+            real: &real,
+            window_first: &column,
+            window_indptr: &empty,
+            window: &[],
+            window_ids: &[],
+            history_indptr: &empty,
+            history: &[],
+            before_indptr: &indptr,
+            before: &before,
+        };
+        let (result, warnings) = capture_warnings(|| engram_ids(&engram, &rows, &tokens, t));
+        result.expect("a recorded token must not fail the step");
+        assert_eq!(warnings.len(), engram.n - 1, "{warnings:?}");
+        for (j, warning) in warnings.iter().enumerate() {
+            assert!(
+                warning.contains(&format!("at column {j} position 99")),
+                "{warning}"
+            );
+        }
+    }
+
+    /// A token committed by a step is recorded by the runner and then read back by later steps (`before`), so
+    /// it has to be a token the model could have emitted: the pad TOKEN (in the vocabulary), not the pad ID
+    /// (the compressed id the hash multiplies in). A step whose tokens are all in the vocabulary is recorded
+    /// as its own slice, without a copy.
+    #[test]
+    fn a_committed_token_outside_the_vocabulary_is_recorded_as_the_pad_token() {
+        let (mut engram, _data, prompt) = hashing_fixture(1, 64, 3);
+        engram.pad_id = 5;
+        engram.pad_token = 7;
+        assert_ne!(engram.pad_id, engram.pad_token, "a clamp to pad_id would be visible");
+        // every token in the vocabulary: the caller records the step's own slice
+        assert!(committed(&engram, 9, 100, &prompt[..4]).is_none());
+        let bad = i64::from(i32::MAX);
+        let (got, warnings) = capture_warnings(|| committed(&engram, 9, 100, &[prompt[0], bad, prompt[1]]));
+        let got = got.expect("a bad token must be replaced, not passed through");
+        assert_eq!(got, vec![prompt[0], 7, prompt[1]]);
+        assert!(
+            got.iter().all(|&token| in_vocabulary(&engram, token)),
+            "the record must hold tokens the model could emit"
+        );
+        // the warning names the producer: this sequence, and the position the token was committed at
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("sequence 9"), "{}", warnings[0]);
+        assert!(warnings[0].contains("position 101"), "{}", warnings[0]);
     }
 
     /// The prefetch gather is bit-identical to the production step gather on the required case class —
