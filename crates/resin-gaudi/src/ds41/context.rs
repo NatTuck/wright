@@ -39,7 +39,8 @@ impl Record {
     }
 }
 
-/// What a record may hold. A context is built with one, so a record is never written without it.
+/// What a record may hold. `Context::new` requires one, so a caller states it instead of relying on a default --
+/// `Unhashed` is a statement that nothing reads the record back, not an omission.
 #[derive(Clone, Copy, Debug)]
 pub enum Vocabulary {
     /// A model with no Engram layers: nothing hashes a record, so it holds the tokens it is given. Spelled out

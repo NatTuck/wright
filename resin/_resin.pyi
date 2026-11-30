@@ -480,7 +480,8 @@ class Ds41Context:
         """
         `vocabulary`: (the Engram map's token count, its pad token) -- a record holds only tokens the map
         holds, and a token outside it is recorded as the pad token -- or `None` for a context that hashes no
-        Engram, which records the tokens it is given. Required, not defaulted.
+        Engram, which records the tokens it is given. Required, not defaulted: a context that hashes must say
+        which map it hashes against, and `None` is the statement that it hashes none.
         """
     def before(self, /, sequence: int, pos0: int, first: int, ids: Sequence[int]) -> Incomplete:
         """
