@@ -2057,16 +2057,6 @@ impl Ds41Executor {
                 "the engram_host flag and the host Engram tables must agree",
             ));
         }
-        // The record holds only tokens the Engram can compress, and the Engram is what says which: the context
-        // is configured here, from the model whose hash reads the record back, so every path into
-        // `Context::seen` -- this executor's commits, a completion's samples, a draft verification's tokens --
-        // gets the substitution without asking for it. A model without an Engram records what it is given.
-        if let Some(engram) = fill_model.engram.as_ref() {
-            context
-                .borrow_mut(py)
-                .context
-                .set_vocabulary(engram.vocabulary());
-        }
         Ok(Self {
             glue,
             model: fill_model,

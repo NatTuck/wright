@@ -127,13 +127,6 @@ impl Context {
         self.n
     }
 
-    /// Record only tokens `vocabulary` holds from here on: a token outside it is recorded as the pad token. The
-    /// runner's executor sets this once, from the Engram whose hash reads the record back, on the context it was
-    /// handed; a context that hashes no Engram keeps recording the tokens it is given.
-    pub fn set_vocabulary(&mut self, vocabulary: Vocabulary) {
-        self.vocabulary = vocabulary;
-    }
-
     /// Whether the sequence has a record (it is not released).
     pub fn has(&self, sequence: u64) -> bool {
         self.last.contains_key(&sequence)
