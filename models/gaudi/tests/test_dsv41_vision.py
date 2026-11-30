@@ -332,17 +332,24 @@ def test_the_head_permutation_puts_the_checkpoint_rows_in_the_kernel_lanes() -> 
     wqkv = bf16_to_f32(
         src.raw("vision.blocks.0.attn.wqkv.weight")[0]
     ).T  # (hidden, 3*hidden)
-    q = weights.tensors["l0.q"]
-    assert q.shape == (c.hidden, c.heads * 128)
     for h in range(c.heads):
-        block = q[:, h * 128 : (h + 1) * 128]
+        q = weights.tensors[f"l0.q{h}"]
+        assert q.shape == (c.hidden, 128)
         source = wqkv[:, h * c.head_dim : (h + 1) * c.head_dim]
-        assert np.array_equal(block[:, : c.rope_dim], source[:, : c.rope_dim])
-        assert np.array_equal(block[:, 64 : 64 + c.rope_dim], source[:, c.rope_dim :])
-        assert not block[:, c.rope_dim : 64].any()
-        assert not block[:, 64 + c.rope_dim :].any()
-    # v is untouched: it never sees the rope
-    assert np.array_equal(weights.tensors["l0.v"], wqkv[:, 2 * c.hidden :].copy())
+        assert np.array_equal(q[:, : c.rope_dim], source[:, : c.rope_dim])
+        assert np.array_equal(q[:, 64 : 64 + c.rope_dim], source[:, c.rope_dim :])
+        assert not q[:, c.rope_dim : 64].any()
+        assert not q[:, 64 + c.rope_dim :].any()
+        # v never sees the rope, so its head slice is the checkpoint's, untouched
+        lo = 2 * c.hidden + h * c.head_dim
+        assert np.array_equal(
+            weights.tensors[f"l0.v{h}"], wqkv[:, lo : lo + c.head_dim]
+        )
+    # the aligner's K axis is permuted into the gather kernel's patch-major order
+    from resin_models_gaudi.deepseek_v41.vision import merge9_rows
+
+    w1 = bf16_to_f32(src.raw("aligner.w1.weight")[0]).T
+    assert np.array_equal(weights.tensors["aligner.w1"], w1[merge9_rows(c)])
 
 
 def test_the_padded_rope_preserves_the_scores() -> None:
