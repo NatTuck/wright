@@ -108,6 +108,10 @@ PREFILTER_BLOCKS = (
     576  # 512, the newest block (ix_bmax keeps it), in whole groups of 64
 )
 PREFILTER_MIN = 10240
+# the same gate in the fill's units: the prefilter pays only from PREFILTER_MIN_CHUNKS visible key tiles (16 x
+# INDEX_KEYS = 32768 keys) up -- `Counts::pfsel` (crates/resin-gaudi/src/ds41/mod.rs), which the step program's
+# `_R_PFSEL` register selects between the plain and the candidate-pruned selection on
+PREFILTER_MIN_CHUNKS = 16
 # a prefill step whose columns see at most DENSE_KEYS compressed entries attends over every visible entry of each
 # query block, with the lists as masks (attention_out_graph's dense part), instead of gathering each column's list
 # The dense prefill compressed attention (`attention_out_graph(dense=...)`, one launch per layer over every
