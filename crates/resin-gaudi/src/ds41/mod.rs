@@ -1489,9 +1489,6 @@ pub fn fill_draft(
     Ok(())
 }
 
-/// `_engram_ids`: every column's hash ids, (t, layers, (n - 1) heads) (padding columns: row 0). Each column hashes
-/// its token and the n - 1 before it (a row's `before`, then its own tokens), newest first, `pad_id` before
-/// the sequence's start.
 /// The Engram map's compressed id for `token`, or `None` when the token is not in the vocabulary.
 fn compressed(engram: &Engram, token: i64) -> Option<i64> {
     usize::try_from(token)
@@ -1526,8 +1523,8 @@ fn hash_token(
     if from_record {
         log::warn!(
             target: "resin::engram",
-            "engram: token {token} is outside the vocabulary of {} tokens, at column {column} position \
-             {position}, in the row's recorded tokens; hashed as the pad token, so that position hashes as \
+            "engram: token {token} is outside the vocabulary of {} tokens: reached from column {column} at \
+             position {position}, in the row's recorded tokens; hashed as the pad token, so that position hashes as \
              if its history were pad. The Engram hash is the only reader of the record, so this is a stale \
              value in the record rather than a token the model emitted.",
             engram.token_map.len()
@@ -1535,13 +1532,16 @@ fn hash_token(
         Ok(engram.pad_id)
     } else {
         Err(format!(
-            "token {token} is outside the vocabulary of {} tokens, at column {column} position {position}, \
-             in the chunk's own tokens",
+            "token {token} is outside the vocabulary of {} tokens: reached from column {column} at position \
+             {position}, in the chunk's own tokens",
             engram.token_map.len()
         ))
     }
 }
 
+/// `_engram_ids`: every column's hash ids, (t, layers, (n - 1) heads) (padding columns: row 0). Each column hashes
+/// its token and the n - 1 before it (a row's `before`, then its own tokens), newest first, `pad_id` before
+/// the sequence's start.
 fn engram_ids(
     engram: &Engram,
     rows: &Rows<'_>,
@@ -2676,7 +2676,10 @@ mod tests {
         let error = fill(&bad_tokens, &before).expect_err("a chunk token must fail the step");
         assert!(error.contains("chunk's own tokens"), "{error}");
         // the column that hashes it, and the token's own position (pos0 + 1)
-        assert!(error.contains("at column 2 position 101"), "{error}");
+        assert!(
+            error.contains("reached from column 2 at position 101"),
+            "{error}"
+        );
     }
 
     /// A clamped token's warning must name the token's OWN position. The older site hashes one token at up to
@@ -2719,7 +2722,7 @@ mod tests {
         assert_eq!(warnings.len(), older_n, "{warnings:?}");
         for (j, warning) in warnings.iter().enumerate() {
             assert!(
-                warning.contains(&format!("at column {j} position 99")),
+                warning.contains(&format!("reached from column {j} at position 99")),
                 "{warning}"
             );
         }
@@ -2765,7 +2768,10 @@ mod tests {
         bad[0] = i64::from(i32::MAX);
         let error = ids_for(&bad).expect_err("a chunk token must fail the step");
         assert!(error.contains("chunk's own tokens"), "{error}");
-        assert!(error.contains("at column 0 position 100"), "{error}");
+        assert!(
+            error.contains("reached from column 0 at position 100"),
+            "{error}"
+        );
     }
 
     /// A clamped token's warning from `engram_ids` must name its own position too: the window is read newest
@@ -2803,7 +2809,7 @@ mod tests {
         assert_eq!(warnings.len(), engram.n - 1, "{warnings:?}");
         for (j, warning) in warnings.iter().enumerate() {
             assert!(
-                warning.contains(&format!("at column {j} position 99")),
+                warning.contains(&format!("reached from column {j} at position 99")),
                 "{warning}"
             );
         }

@@ -106,16 +106,19 @@ class Reference(_Model):
             else:
                 for op in plain[: counts[ratio]]:
                     op.run(lib)
-            # the rows arm's dense-index launches, and its selection: the program launches `ixdense` when the
-            # step's `dense` register is set, and `ixsel` or `ixpf` by `pfsel` (`_R_PFSEL`), so the loop does too
-            if ops.get("ixdense") and dense:
+            # The rows arm's dense-index launches and its selection, transcribed from `_step_program.index`.
+            # `ixsel`/`ixpf` are one launch each, chosen by `Counts::pfsel` (`_R_PFSEL`). `ixdense` runs when the
+            # step is NOT dense: the program puts those launches in arm 0 of the `_R_DENSE` select and leaves arm 1
+            # empty, which is the opposite of `row_ops`'s docstring ("only a dense step launches them") and of the
+            # attention's own dense select -- see the PR report; transcribed as the program has it, because this
+            # loop's job is to make the same calls.
+            if ops.get("ixdense") and not dense:
                 for op in ops["ixdense"]:
                     op.run(lib)
-            ixsel, ixpf = ops.get("ixsel"), ops.get("ixpf") or []
+            ixsel, ixpf = ops.get("ixsel"), ops.get("ixpf")
             if ixsel is not None and ixpf:
                 if counts.get(("pfsel", ratio)):
-                    for op in ixpf:
-                        op.run(lib)
+                    ixpf.run(lib)
                 else:
                     ixsel.run(lib)
             elif ixsel is not None:
