@@ -63,6 +63,7 @@ def model(max_seq_len: int = 40_000):
     m._hash = EngramHash(
         token_map=rng.integers(0, 100_000, cfg.vocab_size, dtype=np.int64),
         pad_id=7,
+        pad_token=0,  # any token the map holds; only the runner's record reads it
         multipliers=rng.integers(1, 1 << 62, (layers, n), dtype=np.int64),
         primes=rng.integers(1000, 1 << 20, (layers, n - 1, cfg.engram_n_heads), dtype=np.int64),
         offsets=rng.integers(0, 1 << 20, (layers, (n - 1) * cfg.engram_n_heads), dtype=np.int64),
@@ -152,12 +153,12 @@ def native_fill(m, k: int, tb, tokens, positions, rows, with_tokens: bool, floor
         tb.shape.T, m.host[k], *_native_rows(rows), np.asarray(positions, np.int64),
         None if tokens is None else np.asarray(tokens, np.int64), with_tokens, tb.shape.prefill, floor,
     )  # fmt: skip
-    sparse, cand, ixc, radix1, radix2, ix1, ix2, pf1, pf2, dense1, dense2 = out
+    sparse, cand, ixc, pfsel1, pfsel2, ix1, ix2, pf1, pf2, dense1, dense2 = out
     counts = {"sparse": sparse, "cand": cand, 1: ix1, 2: ix2}
     if sparse:
         counts["ixc"] = ixc
-    for ratio, radix, pf, dense in ((1, radix1, pf1, dense1), (2, radix2, pf2, dense2)):
-        counts["radix", ratio], counts["pf", ratio], counts["dense", ratio] = radix, pf, dense
+    for ratio, pfsel, pf, dense in ((1, pfsel1, pf1, dense1), (2, pfsel2, pf2, dense2)):
+        counts["pfsel", ratio], counts["pf", ratio], counts["dense", ratio] = pfsel, pf, dense
     return counts
 
 
@@ -171,7 +172,7 @@ def same(m, tb, case: str) -> None:
 
 def same_counts(want: dict, got: dict) -> None:
     keys = {"sparse", "cand", 1, 2} | {
-        (kind, r) for kind in ("radix", "pf", "dense") for r in (1, 2)
+        (kind, r) for kind in ("pfsel", "pf", "dense") for r in (1, 2)
     }
     if want["sparse"]:
         keys.add("ixc")

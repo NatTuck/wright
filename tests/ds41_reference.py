@@ -24,7 +24,7 @@ from resin_models_gaudi.deepseek_v41.model import (
     _R_IX,
     _R_IXC,
     _R_PF,
-    _R_RADIX,
+    _R_PFSEL,
     _R_SPARSE,
     DENSE_KEYS,
     INDEX_KEYS,
@@ -240,7 +240,7 @@ class Reference(_Model):
         r[_R_CAND] = counts["cand"]
         r[_R_IXC] = counts.get("ixc", 0)
         for ratio in (1, 2):
-            r[_R_RADIX[ratio]] = counts["radix", ratio]
+            r[_R_PFSEL[ratio]] = counts["pfsel", ratio]
             r[_R_IX[ratio]] = counts.get(ratio, 0)
             r[_R_PF[ratio]] = counts.get(("pf", ratio), False)
             r[_R_DENSE[ratio]] = counts.get(("dense", ratio), False)
@@ -399,7 +399,7 @@ class Reference(_Model):
         for ratio in (1, 2):
             v[f"ix_vis{ratio}"][:] = np.where(live, (pos + 1) // ratio, 0)
             vis = v[f"ix_vis{ratio}"]
-            counts["radix", ratio] = False
+            counts["pfsel", ratio] = False
             # each query block: its row, first column, position and visible keys (its last column's)
             nblk = s.T // s.qb
             blk: list = [None] * nblk
