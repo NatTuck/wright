@@ -1366,7 +1366,7 @@ mod tests {
                 out.extend(ix.get(..counts.ix[ri]).ok_or(())?);
                 out.push(match all {
                     Some(all) if !counts.cand => all,
-                    _ => radix[usize::from(counts.radix[ri])].ok_or(())?,
+                    _ => radix[usize::from(counts.pfsel[ri])].ok_or(())?,
                 });
             }
             out.push(-1);
@@ -1461,7 +1461,7 @@ mod tests {
                                             sparse: bits & 1 != 0,
                                             cand: bits & 2 != 0,
                                             ixc: n_ixc,
-                                            radix: [bits & 4 != 0, bits & 4 == 0],
+                                            pfsel: [bits & 4 != 0, bits & 4 == 0],
                                             ix: [n_ix, 4 - n_ix],
                                             ..Counts::default()
                                         };
@@ -1469,8 +1469,8 @@ mod tests {
                                             u64::from(counts.sparse),
                                             u64::from(counts.cand),
                                             counts.ixc as u64,
-                                            u64::from(counts.radix[0]),
-                                            u64::from(counts.radix[1]),
+                                            u64::from(counts.pfsel[0]),
+                                            u64::from(counts.pfsel[1]),
                                             counts.ix[0] as u64,
                                             counts.ix[1] as u64,
                                         ];
