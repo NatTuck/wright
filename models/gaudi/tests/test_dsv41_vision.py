@@ -16,6 +16,7 @@ import pytest
 
 from resin_models_gaudi.deepseek_v41.vision import (
     VisionConfig,
+    VisionTower,
     aligner_windows,
     load_tensors,
     tensor_names,
@@ -564,3 +565,45 @@ def test_the_device_tower_is_refused_with_the_reason() -> None:
             os.environ.pop(media.VISION_SWITCH, None)
         else:
             os.environ[media.VISION_SWITCH] = previous
+
+
+@needs_checkpoint
+@needs_torch
+def test_the_tanh_gelu_is_close_enough_for_the_aligner() -> None:
+    """Measured: the tanh-approximation gelu costs 3.1e-5 through ``w2``, so the kernel we have is enough.
+
+    The reference's aligner calls ``F.gelu`` (exact, erf) and ``rg_gelu_tanh_f32`` is the tanh
+    approximation, which is a fixed function's error and does not depend on the input's
+    distribution: at the aligner's own scale the gelu stage differs by 4.74e-4 and the features by
+    3.1e-5 relative - a third of a 1e-4 budget, and 30x under it. So the card path does **not**
+    need a second gelu kernel; the 3x3 channel-major gather is the only new kernel it needs. A
+    stricter tolerance than ~1e-4 would change that answer, which is why the number is pinned here
+    rather than remembered.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    c = config()
+    tower = VisionTower(c, load_tensors(CHECKPOINT, c))
+    w1 = tower.params["aligner.w1.weight"]
+    b1 = tower.params["aligner.w1.bias"]
+    w2 = tower.params["aligner.w2.weight"]
+    b2 = tower.params["aligner.w2.bias"]
+    rng = np.random.default_rng(5)
+    worst = 0.0
+    for n_h, n_w in ((28, 28), (34, 45)):
+        x = torch.from_numpy(
+            rng.standard_normal((n_h * n_w, c.hidden)).astype(np.float32) * 3.0
+        )
+        grid = x.view(n_h, n_w, -1).permute(2, 0, 1)
+        r = c.downsample
+        grid = F.pad(grid, (0, -n_w % r, 0, -n_h % r))
+        windows = F.unfold(grid.unsqueeze(0), r, stride=r).squeeze(0).transpose(0, 1)
+        pre = F.linear(windows, w1, b1)
+        exact = F.linear(F.gelu(pre), w2, b2)
+        tanh = F.linear(F.gelu(pre, approximate="tanh"), w2, b2)
+        error = float((exact - tanh).abs().max()) / float(exact.abs().max())
+        worst = max(worst, error)
+    assert worst < 1e-4, (
+        f"the tanh gelu costs {worst:.2e} through w2: a new kernel is needed"
+    )

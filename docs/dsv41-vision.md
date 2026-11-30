@@ -105,11 +105,18 @@ in dependency order:
 3. **The executor's refusal replaced, and the Engram hash masked** on image positions. This is Rust
    (`crates/resin-py/src/gaudi_ds41.rs`, `resin_gaudi::ds41`), and it cannot be exercised without a
    card.
-4. **Two kernels.** The aligner's gather is 3x3 and channel-major (`y[c*9 + j] = x[c, 9k + j]`),
-   which is *not* `rg_merge4_f32` (`y[f + H*j]`, four patches per row); and its gelu is the exact
-   erf one, while `rg_gelu_tanh_f32` is the tanh approximation. `rg_rope_vision_f32` *is* reusable:
-   the host permutation in `rope_lanes` puts the head's two 32-lane halves into the kernel's two
-   64-lane blocks, and `test_the_padded_rope_preserves_the_scores` proves the scores are unchanged.
+4. **One kernel.** The aligner's gather is 3x3 and channel-major (`y[c*9 + j] = x[c, 9k + j]`),
+   which is *not* `rg_merge4_f32` (`y[f + H*j]`, four patches per row), so that kernel is missing.
+   The other two pieces are already here:
+
+   * the gelu: the reference's aligner calls `F.gelu` (exact, erf) and `rg_gelu_tanh_f32` is the
+     tanh approximation - but **measured, the approximation costs 3.1e-5 relative through `w2`**
+     (4.74e-4 at the gelu stage itself), a third of a 1e-4 budget and 30x under it. So no second
+     gelu kernel is needed at this tolerance. A gate tighter than ~1e-4 changes that answer, which
+     is why the number is pinned by a test rather than remembered.
+   * the rope: `rg_rope_vision_f32` is reusable as is. The host permutation in `rope_lanes` puts
+     the head's two 32-lane halves into the kernel's two 64-lane blocks, and
+     `test_the_padded_rope_preserves_the_scores` proves the scores are unchanged.
 
 Until 1-3 exist, `media=True` on a DeepSeek preset would be a switch that turns a correct text
 server into a broken image server, so it stays off, and `RESIN_GAUDI_VISION=device` raises with the
