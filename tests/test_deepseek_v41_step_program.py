@@ -90,7 +90,7 @@ def model(nranks: int):
     def layer(
         ix: int = 0,
         ixc: int = 0,
-        sel=(),
+        rows: bool = False,
         engram: bool = False,
         out: bool = True,
         dense: bool = False,
@@ -113,6 +113,15 @@ def model(nranks: int):
             layer["ixp"] = ops(ix)
             layer["ixc2"] = ops(ix + 1)
             layer["ixc_tail"] = [op("s")]
+            if rows:
+                # the rows arm's lists: ONE selection, the plain one-pass (`ixsel`) or the candidate-pruned one
+                # (`ixpf`), picked by `Counts::pfsel` (`_R_PFSEL`), and the dense index launches (`ixdense`),
+                # picked by `Counts::dense` (`_R_DENSE`). Distinct recipes, so the flag has to be read for the
+                # calls to match.
+                # one launch each (`_step_program.index` launches `ixsel` and `ixpf` singly); `ixdense` is a list
+                layer["ixsel"] = op("sel", "plain")
+                layer["ixpf"] = op("sel", "pf")
+                layer["ixdense"] = [op("x", "d")]
         if ixc:  # the sparse reindex path
             layer["ixsp"] = ops(ixc)
             layer["ixsp_tail"] = [op("s")]
@@ -121,15 +130,10 @@ def model(nranks: int):
     prog = SimpleNamespace(
         layers=[
             layer(engram=True),
-            layer(
-                ix=3,
-                ixc=2,
-                sel=("sparse", "all", False, True, "pf", "pf_all"),
-                dense=True,
-            ),
-            layer(ix=2, sel=(False, True, "pf"), out=False, dense=True),
-            layer(ix=3, sel=("all", False, True)),
-            layer(ix=2, ixc=2, sel=("sparse", False, True)),
+            layer(ix=3, ixc=2, dense=True),
+            layer(ix=2, rows=True, out=False, dense=True),
+            layer(ix=3, rows=True),
+            layer(ix=2, ixc=2),
         ],
         inject=op("i", "j"),
         embed=op("tok", "emb"),
@@ -255,6 +259,30 @@ def test_bounded_replay_makes_the_launch_loops_calls():
     r = registers(M, m, counts, None)
     assert program.calls(r, [*m._sections(0, cut, None), n + 4]) == first
     assert program.calls(r, m._sections(cut, n, "all")) == second
+
+
+def test_the_selection_and_dense_flags_are_read():
+    """`_R_PFSEL` and `_R_DENSE` are reached, not inert: the fixture's `ixsel`/`ixpf` are different recipes, so the
+    same counts with the flag clear and set must make different calls, each of them the launch loop's; and the
+    dense index launches must appear with one value of `dense` and not the other. Before the fixture emitted
+    `ixsel`/`ixpf`/`ixdense`, both sides ignored the flags and this fails -- which is what makes the comparison in
+    `test_the_step_program_makes_the_launch_loops_calls` coverage rather than decoration."""
+    M, m, prog = model(1)
+    s = M.Shape(1, False)
+    program = m._step_program(s, prog)
+    base = {flag: False for flag in FLAGS} | {1: 1, 2: 1}
+
+    def calls(flags: dict) -> list:
+        counts = {**base, **flags}
+        got = program.calls(registers(M, m, counts, None), m._sections(0, m.n_layers, None))
+        assert got == legacy(m, prog, s, counts)
+        return got
+
+    plain = calls({("pfsel", 1): False, ("pfsel", 2): False})
+    pf = calls({("pfsel", 1): True, ("pfsel", 2): True})
+    assert plain != pf, "the selection lists must differ, or `pfsel` is inert"
+    dense = calls({("dense", 1): True, ("dense", 2): True})
+    assert dense != plain, "the dense index launches must be reached, or `ixdense` is inert"
 
 
 def test_a_missing_arm_falls_back_to_the_plain_one():
