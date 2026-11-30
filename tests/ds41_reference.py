@@ -29,6 +29,7 @@ from resin_models_gaudi.deepseek_v41.model import (
     DENSE_KEYS,
     INDEX_KEYS,
     IX_CHAIN_G,
+    PREFILTER_MIN_CHUNKS,
     DeepSeekV41Gaudi,
     J,
     Row,
@@ -105,6 +106,20 @@ class Reference(_Model):
             else:
                 for op in plain[: counts[ratio]]:
                     op.run(lib)
+            # the rows arm's dense-index launches, and its selection: the program launches `ixdense` when the
+            # step's `dense` register is set, and `ixsel` or `ixpf` by `pfsel` (`_R_PFSEL`), so the loop does too
+            if ops.get("ixdense") and dense:
+                for op in ops["ixdense"]:
+                    op.run(lib)
+            ixsel, ixpf = ops.get("ixsel"), ops.get("ixpf") or []
+            if ixsel is not None and ixpf:
+                if counts.get(("pfsel", ratio)):
+                    for op in ixpf:
+                        op.run(lib)
+                else:
+                    ixsel.run(lib)
+            elif ixsel is not None:
+                ixsel.run(lib)
         if "out" in ops:
             (ops["out_dense"] if dense and "out_dense" in ops else ops["out"]).run(lib)
         if ccl:
@@ -399,7 +414,6 @@ class Reference(_Model):
         for ratio in (1, 2):
             v[f"ix_vis{ratio}"][:] = np.where(live, (pos + 1) // ratio, 0)
             vis = v[f"ix_vis{ratio}"]
-            counts["pfsel", ratio] = False
             # each query block: its row, first column, position and visible keys (its last column's)
             nblk = s.T // s.qb
             blk: list = [None] * nblk
@@ -501,6 +515,10 @@ class Reference(_Model):
             used = -(-chunks // IX_CHAIN_G)
             counts[ratio] = used
             counts["pf", ratio] = used
+            # the fill's prefilter gate: the candidate-pruned selection pays only from PREFILTER_MIN_CHUNKS
+            # visible key tiles (32768 keys) up, and below that the plain one-pass selection is cheaper
+            # (`Counts::pfsel`, the step program's `_R_PFSEL`)
+            counts["pfsel", ratio] = chunks >= PREFILTER_MIN_CHUNKS
         return counts
 
     def _engram_ids(
