@@ -17,30 +17,26 @@ apart, and only the ``IMAGE`` positions take aligner rows. The other three take 
 learned ``image_start`` / ``image_end`` / ``image_newline`` vectors - three tensors that are easy
 to miss, because they are not under ``vision.*`` and they are not the tower's output.
 
-**What this module does not do, and why.** It produces the span; it does not inject it. The
-DeepSeek-V4.1 runner has no image path: ``resin._resin.Ds41Executor`` refuses ``plan.media``
-outright (``"this runner has no vision tower; text prompts only"``), every step of the model is
-built and run by that executor, and its per-step tables are filled by ``resin._resin.Ds41Fill``.
-Injecting host-produced features into the embedding stream therefore needs, in order:
+**What this module does, and what it does not.** It produces the span and says where it goes; it
+does not inject it. The injection is the runner's (`runner._prepare_media`): a prefill chunk that
+holds part of an image uploads that slice's features into the embed graph's `img` buffer and the
+spans into `img_span`, and sets the executor's splice register - which is what selects the
+splicing embed graph. `splice_spans` below is the chunk arithmetic; `MAX_SPANS` is the kernel's
+span table, so one compiled graph serves any number of images.
 
-1. an embedding graph variant with a splice (the Qwen branch's ``embed_graph(..., media=True)``
-   is the pattern, and its ``rg_splice_f32`` is the kernel);
-2. a per-step host tensor the fill writes the features into (the shape of the Engram path's
-   ``eg_emb`` table);
-3. the executor's refusal replaced by a validated path, and the Engram hash masked off the image
-   positions - ``inference/model.py`` excludes image tokens from the n-gram hash
-   (``engram_mask = ~image_mask``), and the Engram layer reads the three tokens before each
-   position;
-4. the aligner's 3x3 gather as a device kernel. ``rg_merge4_f32`` merges 4 consecutive patch
-   columns per row (``y[f + H*j]``); the aligner needs 9, and in ``F.unfold``'s channel-major
-   order (``y[c*9 + j]``), which is a different permutation of the same gather. It also needs the
-   exact (erf) gelu: ``rg_gelu_tanh_f32`` is the tanh approximation, and the reference's aligner
-   calls ``F.gelu`` with no ``approximate`` argument.
+Three things about that path are easy to get wrong and are stated here because each cost a
+debugging round:
 
-None of that is in this commit. So ``media=True`` stays off for the DeepSeek presets, and
-``tower_from_checkpoint`` runs the CPU oracle. The span this module builds is what a device path
-will upload, so the part that is verifiable today - the geometry, the ordering, the delimiters and
-the prompt bookkeeping - is verified today, and the part that is not is named rather than stubbed.
+* the kernel's index space is the **step's** whole token axis, all rows concatenated, so a span's
+  columns are `token_indptr[row] + column` - not the row's own columns;
+* the Engram mask and the splice are **different** things with different scopes: the mask is every
+  image of every row's prompt on every step (a later chunk's look-back reaches the earlier images
+  through the cache), while the splice is only the chunk that holds part of an image. Selecting
+  the splicing graph on the mask re-splices the previous chunk's features;
+* the reference excludes image tokens from the n-gram hash (`engram_mask = ~image_mask` in
+  `inference/model.py`), which is the mask above, and it requires a span inside one prefill chunk
+  (`assert start_pos == 0`), which is why every span is declared to the engine as an atomic
+  prefill span.
 """
 
 from __future__ import annotations

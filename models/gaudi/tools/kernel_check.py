@@ -35,10 +35,14 @@ def main() -> int:
     which = sys.argv[1] if len(sys.argv) > 1 else "ln"
     g = Graph(device, f"{which}_{C}x{T}")
     if which == "softmax":
+        # the length-aware one, with a ragged key count: `rg_softmax_rows_f32` lets the phantom
+        # lanes past the last key into the denominator, and C = 1152 here is a multiple of 64, so
+        # this check could never have caught it. `tests/test_softmax_rows_n.py` is the real gate.
         g.node(
-            "rg_softmax_rows_f32",
+            "rg_softmax_rows_n_f32",
             [g.input("x", (C, T), F32)],
             [g.input("y", (C, T), F32)],
+            struct.pack("i", C - 20),
         )
     else:
         g.node(

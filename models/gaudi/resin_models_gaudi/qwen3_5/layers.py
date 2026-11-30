@@ -17,6 +17,7 @@ import struct
 from resin_models_gaudi.common.layers import (
     GDN_CHUNK,
     GEMM_NT,
+    MAX_SPANS,
     Dims,
     LayerGraph,
     kv_arena,
@@ -114,7 +115,14 @@ def embed_graph(device: Device, dims: Dims, tokens: int, media: bool = False) ->
         spliced = lg.tensor((H, T), F32)
         lg.node(
             "rg_splice_f32",
-            [x0, lg.input("img", (H, T), F32), lg.input("img_span", (2,), I32)],
+            # the flat (3 * (MAX_SPANS + 1),) span table `rg_splice_f32` reads: [nspans, 0, 0],
+            # then [first, count, off] per image. It was (2,) before multi-image, which is too
+            # small even for one image's three words.
+            [
+                x0,
+                lg.input("img", (H, T), F32),
+                lg.input("img_span", (3 * (MAX_SPANS + 1),), I32),
+            ],
             [spliced],
         )
         x0 = spliced

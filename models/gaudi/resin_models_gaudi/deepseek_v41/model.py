@@ -1346,10 +1346,18 @@ class DeepSeekV41Gaudi:
             # text step never launches the graph that reads them. One table, any count: the
             # kernel reads its count at run time, so one compiled graph serves any number of
             # images.
-            "img": buf(4 * H * T),
-            "img_span": buf(12 * (L.MAX_SPANS + 1)),
-            "img_shape": (H, T),
-            "img_span_len": 3 * (L.MAX_SPANS + 1),
+            # only when this runner serves images: the buffers are 42 MB a rank, and the 8-card
+            # preset has `media=False`, so it should not pay for them
+            **(
+                {
+                    "img": buf(4 * H * T),
+                    "img_span": buf(12 * (L.MAX_SPANS + 1)),
+                    "img_shape": (H, T),
+                    "img_span_len": 3 * (L.MAX_SPANS + 1),
+                }
+                if self.media
+                else {}
+            ),
             "q_all": buf(2 * D * W),
             "o_out": buf(4 * D * W),
             "win_stored": buf(256),  # window store marker (persistent output keeps the store alive when the
@@ -1379,6 +1387,12 @@ class DeepSeekV41Gaudi:
             "eg_kv": buf(4 * self.eg_rows_r * MAX_T),
             "eg_kv_all": buf(4 * self.eg_rows_r * MAX_T * d.ranks),
         }
+        # the span table is zeroed: `rg_splice_f32` reads its span count out of the buffer, and
+        # `synDeviceMalloc` does not zero (the arena and the state are memset for the same reason).
+        # With the count at 0 the kernel is a plain copy, so a splice arm that is selected by
+        # mistake copies rather than reading whatever the allocation held.
+        if self.media:
+            dev.memset32(self.io["img_span"], 0, self.io["img_span_len"] // 4)
         # eg_emb is the card-engram embedding scratch; host-engram keeps embeddings in the step table, so the
         # (256*J, T) f32 buffer is unused there — drop it (design §3.2).
         if self.engram == "card":

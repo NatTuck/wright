@@ -766,9 +766,16 @@ class Qwen35Gaudi:
             "tok": buf(T * 4),
             "pos": buf(T * 4),
             # the image rows of an embed splice, packed per span, and its flat
-            # (3 * (MAX_SPANS + 1),) span table: [nspans, 0, 0], then [first, count, off] per image
-            "img": buf(H * T * 4),
-            "img_span": buf(12 * (MAX_SPANS + 1)),
+            # (3 * (MAX_SPANS + 1),) span table: [nspans, 0, 0], then [first, count, off] per
+            # image. Only when this runner serves images: H * T * 4 is tens of MB a rank.
+            **(
+                {
+                    "img": buf(H * T * 4),
+                    "img_span": buf(12 * (MAX_SPANS + 1)),
+                }
+                if self.media
+                else {}
+            ),
             "logits": buf(V * T * 4),
             "tok_out": buf(T * 4),
             "lp_out": buf(T * 4),
@@ -788,6 +795,10 @@ class Qwen35Gaudi:
             "cs_tab_media": buf(self.max_positions * 512),
             "hidden_table": buf(2 * B * 4),
         }
+        # `rg_splice_f32` reads its span count out of the table, and `synDeviceMalloc` does not
+        # zero: with the count at 0 a splice arm selected by mistake is a plain copy
+        if self.media:
+            dev.memset32(self.buf["img_span"], 0, 3 * (MAX_SPANS + 1) // 4)
         for name in (
             "meta",
             "one",

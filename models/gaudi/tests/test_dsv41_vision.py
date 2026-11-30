@@ -632,6 +632,19 @@ def test_splice_spans_refuses_more_than_the_table_holds():
     assert len(splice_spans(_prompt(spans[:MAX_SPANS]), 0, 4096).spans) == MAX_SPANS
 
 
+def _payload(digest, spans):
+    """A stand-in for the recipe's media payload: a digest and its images' spans.
+
+    The runner reads the Engram mask off `payload.images` - `(start, len(types))` - so the mask
+    never needs the tower, and the tower runs only for a chunk that actually splices.
+    """
+    images = [
+        SimpleNamespace(start=first, types=[1] * count, n_vit_h=1, n_vit_w=count)
+        for first, count in spans
+    ]
+    return SimpleNamespace(digest=digest, images=images)
+
+
 def _media_runner(hidden=4):
     """A DeepSeekV41GaudiRunner with just the fields `_prepare_media` reads, and its uploads."""
     from types import SimpleNamespace
@@ -649,13 +662,18 @@ def _media_runner(hidden=4):
 
     class Executor:
         spans = None
+        splice = None
         cleared = 0
 
         def set_media(self, spans):
             self.spans = [tuple(s) for s in spans]
 
+        def set_splice(self, uploaded):
+            self.splice = uploaded
+
         def clear_media(self):
             self.spans = None
+            self.splice = False
             self.cleared += 1
 
     r.device = Device()
@@ -676,8 +694,8 @@ def test_the_runner_masks_every_image_of_the_prompt_but_splices_the_chunks_slice
     """
     r, uploaded = _media_runner()
     prompt = _prompt([(2, 4), (2000, 3)], hidden=4)
-    payload = SimpleNamespace(digest="d")
-    r._prepared["d"] = payload and prompt
+    payload = _payload("d", [(2, 4), (2000, 3)])
+    r._prepared["d"] = prompt
     # the second chunk: [1792, 2048), holding only the second image; the row starts at step
     # column 0 (it is the only row), so chunk column 208 is step column 208
     plan = SimpleNamespace(
@@ -707,7 +725,7 @@ def test_a_batched_prefill_splices_the_image_into_its_own_row():
     """
     r, uploaded = _media_runner()
     prompt = _prompt([(2, 4)], hidden=4)
-    payload = SimpleNamespace(digest="img")
+    payload = _payload("img", [(2, 4)])
     r._prepared["img"] = prompt
     plan = SimpleNamespace(
         media=[None, payload],
@@ -724,6 +742,43 @@ def test_a_batched_prefill_splices_the_image_into_its_own_row():
     assert all(row == 1 for row, _, _ in r.executor.spans)
 
 
+def test_a_chunk_past_the_image_takes_the_plain_embed_graph():
+    """The register that selects the splicing graph is the *splice*, not the mask.
+
+    A 4000-token prompt with its image at `[100, 752)`: chunk 0 splices, chunk 1 holds no part of
+    it. Both steps carry the mask (the Engram hash must stay masked for the whole sequence), so a
+    register derived from the mask launches the splicing graph on chunk 1 too - with chunk 0's
+    table still in `img_span`, which writes the image's 652 features into chunk 1's columns
+    100..751. On the first such step the table is uninitialised instead. So the two must be
+    separate: `set_media` is the mask, `set_splice` is what the step program selects on.
+    """
+    r, uploaded = _media_runner()
+    prompt = _prompt([(100, 652)], hidden=4)
+    payload = _payload("d", [(100, 652)])
+    r._prepared["d"] = prompt
+    # chunk 0 holds the image: the mask is on and the splice is uploaded
+    plan = SimpleNamespace(
+        media=[payload], phase="PREFILL", context_lengths=[0], token_indptr=[0, 2048]
+    )
+    r._prepare_media(plan)
+    assert r.executor.spans == [(0, 100, 652)]  # masked for the whole sequence
+    assert r.executor.splice is True
+    assert 2 in uploaded
+    # chunk 1 does not: the mask stays, the splice must not
+    plan = SimpleNamespace(
+        media=[payload], phase="PREFILL", context_lengths=[2048], token_indptr=[0, 1952]
+    )
+    r._prepare_media(plan)
+    assert r.executor.spans == [(0, 100, 652)]  # still masked
+    assert r.executor.splice is False, "chunk 1 would splice chunk 0's features into its columns"
+    # and a decode step after it likewise
+    plan = SimpleNamespace(
+        media=[payload], phase="DECODE", context_lengths=[4000], token_indptr=[0, 1]
+    )
+    r._prepare_media(plan)
+    assert r.executor.splice is False
+
+
 def test_the_enqueue_path_prepares_media_too():
     """`_wrap_enqueue` runs `_prepare_media` before the original enqueue.
 
@@ -733,7 +788,7 @@ def test_the_enqueue_path_prepares_media_too():
     """
     r, uploaded = _media_runner()
     prompt = _prompt([(2, 4)], hidden=4)
-    payload = SimpleNamespace(digest="d")
+    payload = _payload("d", [(2, 4)])
     r._prepared["d"] = prompt
     calls = []
 
@@ -754,7 +809,7 @@ def test_the_enqueue_path_prepares_media_too():
 def test_two_image_rows_in_one_step_are_refused_not_silently_dropped():
     r, _ = _media_runner()
     a, b = _prompt([(2, 4)], hidden=4), _prompt([(3, 4)], hidden=4)
-    pa, pb = SimpleNamespace(digest="a"), SimpleNamespace(digest="b")
+    pa, pb = _payload("a", [(2, 4)]), _payload("b", [(3, 4)])
     r._prepared.update({"a": a, "b": b})
     plan = SimpleNamespace(
         media=[pa, pb], phase="PREFILL", context_lengths=[0, 0], token_indptr=[0, 10, 20]
@@ -769,7 +824,7 @@ def test_the_mask_stays_on_for_a_step_that_does_not_splice():
     as live tokens). A step with no media at all clears it."""
     r, uploaded = _media_runner()
     prompt = _prompt([(2, 4)], hidden=4)
-    payload = SimpleNamespace(digest="d")
+    payload = _payload("d", [(2, 4)])
     r._prepared["d"] = prompt
     # a prefill chunk past the image
     plan = SimpleNamespace(
@@ -777,6 +832,7 @@ def test_the_mask_stays_on_for_a_step_that_does_not_splice():
     )
     r._prepare_media(plan)
     assert r.executor.spans == [(0, 2, 4)]
+    assert r.executor.splice is False  # nothing uploaded, so the plain embed graph
     assert 2 not in uploaded  # no splice table uploaded
     # a decode step
     plan = SimpleNamespace(
@@ -784,6 +840,8 @@ def test_the_mask_stays_on_for_a_step_that_does_not_splice():
     )
     r._prepare_media(plan)
     assert r.executor.spans == [(0, 2, 4)]
+    assert r.executor.splice is False
     # a text-only step clears it
     r._prepare_media(SimpleNamespace(media=[None], phase="DECODE", context_lengths=[0], token_indptr=[0, 1]))
     assert r.executor.spans is None
+    assert r.executor.splice is False

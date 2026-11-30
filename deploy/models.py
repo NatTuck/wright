@@ -284,7 +284,12 @@ MODEL_SPECS = {
         )
         for name, ranks in (("qwen4_exp-gaudi2", 8), ("qwen4_exp-gaudi2-tp4", 4))
     },
-    # Text only: no vision tower. 8 cards; DSpark drafting with --draft-tokens 1..5.
+    # 8 cards; DSpark drafting with --draft-tokens 1..5. `media=False`: vision is on the 4-card
+    # preset only. Turning it on here needs the same four pieces the 4-card preset has - the
+    # splicing embed graph for this model's chunk buckets (it is per-bucket, so eight more recipes
+    # compile), `img`/`img_span` in its io (42 MB a rank), the runner's `_prepare_media` wired to
+    # this preset's executor, and the tower's recipe cache sized for it - plus a gate run on eight
+    # cards, which has not been done. See docs/dsv41-vision.md.
     "deepseek_v41-gaudi2": ModelSpec(
         name="deepseek_v41-gaudi2",
         family="deepseek_v41",
@@ -311,7 +316,8 @@ MODEL_SPECS = {
     # 4 cards, 512k context, batch 1-8: the 188.8 GiB Engram tables do not fit on 4 cards (47.2 GiB/card
     # of table crowds out the KV arena), so they stay in host RAM (a shared mmap of the checkpoint
     # shards) and the native fill gathers/dequantizes the rows per step. Host-only; prewarm makes the
-    # gather RAM-resident. Text only (no vision tower).
+    # gather RAM-resident. This preset carries the vision tower (`media=True`): an image prompt's
+    # prefill chunk runs the tower and splices its span into the embedding stream.
     "deepseek_v41-gaudi2-tp4": ModelSpec(
         name="deepseek_v41-gaudi2-tp4",
         family="deepseek_v41",

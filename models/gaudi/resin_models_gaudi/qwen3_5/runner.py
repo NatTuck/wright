@@ -666,7 +666,12 @@ class Qwen3_5GaudiRunner:
         prompt = self._prepared.get(key)
         if prompt is None:
             prompt = prepare_image_prompt(media, self._tower, self.model.config)
-            self._prepared = {key: prompt}
+            # a prompt's chunks are consecutive, so one or two entries cover the prompt in
+            # flight; keeping one entry made a step with two image rows miss for both of them,
+            # and the tower is 5-15 s a run. More than two is a previous request's features.
+            self._prepared[key] = prompt
+            while len(self._prepared) > 2:
+                self._prepared.pop(next(iter(self._prepared)))
         return (
             prompt.features,
             prompt.spans,

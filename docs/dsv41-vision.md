@@ -4,8 +4,8 @@ Status: **the tower runs in bf16 on the card, gated stage by stage against two o
 served preset answers image questions at 8k and 512k context.** This note says what is built,
 what is measured, and what each number means - in that order.
 
-The design record this implements is `notes/dsv41+vision.md`; where the two disagree, this file is
-the measurement and that one is the plan.
+The design record this implements was a planning note that is not in the tree; this file is the
+measurement and the plan both.
 
 ## What landed
 
@@ -18,7 +18,7 @@ the measurement and that one is the plan.
 | `resin_models_gaudi/deepseek_v41/weights.py` | `prepare_vision`: the tower's tensors as bf16 bits, feature-major, the attention scale on q's rows, the aligner's K axis in the gather's order. |
 | `tools/dsv41_vision_reference.py` | the CPU gate: the oracle against the checkpoint's own `inference/vision.py`, 16 stages, with a RED control. |
 | `tools/dsv41_vision_device.py` | the card gate: every stage against **two** oracles (bf16 and f32). |
-| `tests/test_dsv41_vision.py` | 25 tests: the gates, the RED control, the span layout, the rope, the payload integration, the multi-image packing, the runner's mask on every step, the batched-row splice. |
+| `tests/test_dsv41_vision.py` | 27 tests: the gates, the RED control, the span layout, the rope, the payload integration, the multi-image packing, the runner's mask on every step, the batched-row splice. |
 | `tests/test_splice_multi.py` | the splice kernel on two spans, a span at the edge, one column, none. |
 | `tests/test_softmax_rows_n.py` | the ragged-key softmax against numpy, and RED on the plain kernel. |
 | `tools/dsv41_vision_accuracy_cases.py` | 14 images chosen to exercise every branch of the release's processor - including **1024x1024** flat red and gradient (74x74 patches, the largest grid the tower runs), added because the served flat-red "White" had no case of its size. All 14 bit-exact (`0.000e+00`) against the checkpoint's `inference/vision.py`. |
@@ -33,8 +33,8 @@ the measurement and that one is the plan.
 `scaled_dot_product_attention` against a manual `softmax(q k^T / sqrt(d)) v` from its own q/k/v -
 and they agree to `0.000e+00`, so the bidirectional formula is proved, not assumed.
 
-The RED control (`--red`) permutes the rope's frequency layout and must fail: it turns 12 of 13
-stages red, up to `1.9` on q, while `norm1` and `v` - which never see the rope - stay green.
+The RED control (`--red`) permutes the rope's frequency layout and must fail: it turns **11 of 13**
+stages red, up to `1.93` on q, while `norm1` and `v` - which never see the rope - stay green.
 
 ## The card path
 
@@ -144,7 +144,8 @@ Measured on a 6x6 grid (`--tol 1e-1`, 13/13 stages; `max` / `rms` against the bf
 On a **1024x1024 flat red image** (74x74 patches, 5476 tokens, the grid the served path saw
 answer "White" for - and which no gate had run before this one): **13/13**, and the projections
 are **bit-exact** (`0.000e+00` on embed, norm1, q0 and k0, because every patch of a flat field is
-identical), `blocks` at 4.5e-03 rms and `full` at 6.1e-03. The tower is right on exactly that
+identical), `blocks` at 4.5e-03 rms and `full` at 6.1e-03 rms (1.4e-03 by `max` - the same run,
+the two measures). The tower is right on exactly that
 image, which moves the "White" to the language model's reading of a prompt whose 625 cells are
 identical.
 
@@ -164,9 +165,22 @@ against the f32 one on random n x n grids, `blocks` by `max`:
 **Flat in key count.** An earlier version of this note blamed "drift over 1530 keys of
 bidirectional attention"; that is not the mechanism. What moves it is the **residual stream's
 magnitude and its cancelling lanes**: on a real image through the release's own processor the
-stream reaches `max|blocks| = 1.5e3` by block 32, where one bf16 ulp is ~8, and the bf16 cost of
-`blocks` is 5.2e-02 by rms on a smooth synthetic gradient and larger on a photo - while the
-`aligned` output stays at 1.3e-02, because the final norm renormalises.
+stream reaches `max|blocks| = 1.5e3` by block 32, where one bf16 ulp is ~8.
+
+How big it is **depends on the image**, so the numbers are given per image - the repo's own
+accuracy cases, bf16 oracle against f32, by `rms`:
+
+| case | vit grid | `blocks` | `aligned` (the LM's input) |
+|---|---|---|---|
+| `flat-red-1024` (a flat field) | 74x74 | 3.7e-03 | **5.4e-03** |
+| `large-gradient-1024` | 74x74 | 2.1e-01 | **1.0e-01** |
+| `small-upscale` 240x180 gradient | 34x45 | 1.5e-01 | **5.7e-02** |
+| `solid` 640x480 | 35x46 | 1.3e-01 | **1.3e-01** |
+
+So the bf16 cost at the language model's input is **5e-03 to 1.3e-01**, a 25x spread. An earlier
+version of this note quoted 1.3e-02 as if it were general; that is the smooth-gradient case, and
+the flat field is the best case, not the typical one. Reproduce with
+`tools/dsv41_vision_accuracy_cases.py`'s image generator, which is what the table's cases are.
 
 ## The served path
 
@@ -262,8 +276,12 @@ chunk itself spliced.
 * In a batched step the rows share the position axis, so row 1's image blanked row 0's same
   positions. The mask carries its row.
 
-`set_media` takes `[(row, first, count)]`; `test_the_mask_stays_on_for_a_step_that_does_not_splice`
-and `a_rows_mask_does_not_blank_another_rows_positions` pin it.
+`set_media` takes `[(row, first, count)]` and is the mask **only**; `set_splice(uploaded)` is what
+selects the splicing embed graph (see "Three scopes" below - deriving that register from the mask
+was a blocker).
+`test_the_mask_stays_on_for_a_step_that_does_not_splice`,
+`test_a_chunk_past_the_image_takes_the_plain_embed_graph` and
+`a_rows_mask_does_not_blank_another_rows_positions` pin it.
 
 **A batched prefill spliced the image into the wrong row.** The kernel's index space is the
 step's whole token axis, all rows concatenated, and the splice table was built from the row's
@@ -291,14 +309,28 @@ a prompt, wrong for the second of two. Both are fixed and pinned by `test_two_im
 | the same at 900 / 1300 words | the first image degrades to the background colour |
 | **text-only control**: two statements with the same gaps | right through 900 words, the first lost at 1300 |
 
-The degradation at long gaps is the model's recall over meaningless filler, not the splice: the
-text-only control shows the same cliff a few hundred tokens later (the vision prompts are ~370
-tokens longer at the same word count - two 184-token images), and at every length the splice is
-verified at the device: the kernel on two spans (3 tests), the real `embed_img` graph in
-isolation with two spans (both columns get distinct features, text columns untouched), the
-packed features on the host, and the upload read back from the card against the host array. The
-"first=, second=" format on flat fields also fails for a **single** image with a short gap, so
-the shape-based questions are the discriminator.
+The degradation at long gaps is the model's recall over meaningless filler, not the splice. Two
+matched controls settle it, both through the same server:
+
+| prompt | one chunk (~1.6k tokens) | two chunks (~2.6k tokens) |
+|---|---|---|
+| image + filler + "The secret word is X." + question | reads X | **fails** |
+| the same text, no image | reads X | **fails identically** |
+
+The text arm fails the same way at two chunks, so the image is not implicated; the filler is
+`alpha123456`-style random tokens, which is close to incompressible noise. And at every length the
+splice is verified at the device: the kernel on two spans (3 tests), the real `embed_img` graph in
+isolation with two spans (both columns get distinct features, text columns untouched), the packed
+features on the host, and the upload read back from the card. The "first=, second=" format on
+flat fields also fails for a **single** image with a short gap, so the shape-based questions are
+the discriminator.
+
+**And the chunk that holds no image takes the plain graph** - verified on the served path, not
+argued: a ~2.6k-token prompt with its image at `[2, 186)` logs **one** splice line
+(`row 0: 1 span(s) at step columns [2]+[184] (chunk 0+2048)`) and none for chunk 1, and the colour
+questions about that image still answer correctly at that length (3/3). Before the `set_splice`
+fix the same run would have logged the mask on chunk 1 and re-spliced chunk 0's 652 features over
+chunk 1's columns 2..653.
 
 **The one two-image miss is contrast, and the control settles it.** A **yellow square on white**
 as the second image is answered with the first image's colour (`purple circle + yellow square ->
@@ -320,13 +352,63 @@ more than `MAX_SPANS` images in one chunk. A text row beside an image row is fin
 because the one on this box (modules 0-3, 512k) **serves text only**: an image request is refused
 with `this model serves text only`. Vision is a new capability of this branch, not something the
 production preset already had. The device gate on exactly that image
-(74x74, 5476 tokens) is 13/13 with `full` at 1.4e-03 against the bf16 oracle, the Rust
+(74x74, 5476 tokens) is 13/13 with `full` at 1.4e-03 by `max` (6.1e-03 rms) against the bf16
+oracle, the Rust
 preprocessing matches the release with `max|diff| 0.000e+00`, and bf16 drift at 74x74 is
 2.07e-03 - so the span the language model receives is the reference's own, to bf16. All 625 of
 its cells are identical, and on that degenerate input the model answers "White" (the background
 of its training-time framing, plausibly) while red-on-white shapes and every flat colour at
 128x128 are right. Judgement, stated as one: the discriminating evidence is that the shape cases
 and the smaller flat fields are right and the tower is right on this image.
+
+## Three scopes, and the one that was conflated
+
+The image path has three things that must stay separate, and the fault that cost the most was
+merging two of them:
+
+| | scope | what selects it |
+|---|---|---|
+| the **mask** (Engram n-gram hash) | every image of every row's prompt, **every** step, prefill or decode | nothing: it is applied per position at fill time |
+| the **splice** | the one prefill chunk that holds part of an image | `set_splice(uploaded)`, which is what the step program's embed section selects on |
+| the **tower** | a chunk that splices | `prepare_image_prompt`, cached per payload digest (two entries) |
+
+Deriving the splice register from the mask - which the first version did, because the mask was
+the only image state the executor had - launches the splicing embed graph on a chunk that holds
+no part of an image. It then re-splices the previous chunk's features into this chunk's columns:
+a 4000-token prompt with its image at `[100, 752)` writes those 652 features into chunk 1's
+columns 100..751. On the *first* such step the table is uninitialised (`synDeviceMalloc` does not
+zero, which is why the arena and the state are memset), so the kernel reads a garbage span count
+and scans past the 780-byte table. `test_a_chunk_past_the_image_takes_the_plain_embed_graph` is
+the regression test and is RED on the merged version; the span table is zeroed at allocation as
+well, so a mistaken selection is a copy rather than a garbage read.
+
+The mask comes from the payload's own `images` (`(start, len(types))`), so it costs nothing and
+never runs the tower - which matters because a decode step of an image prompt carries the mask
+too, and building it from `prepare_image_prompt` would put a tower launch on every decode step of
+every image request.
+
+## The 8-card preset: `media=False`, and what turning it on takes
+
+Vision is on `deepseek_v41-gaudi2-tp4` (4 cards) only. The 8-card preset is a different model
+shape - DSpark drafting, `world_size=8` - and enabling images there is not a flag flip:
+
+1. **the splicing embed graph per chunk bucket.** `embed_graph(..., media=True)` is a separate
+   graph per `T`; the 4-card preset compiles 12 of them. The 8-card preset's buckets are its own,
+   so it is another set of recipes compiled and cached per host.
+2. **`img` / `img_span` in its `io`.** 42 MB a rank at `T = 2048` - allocated only when
+   `media=True` (this branch does gate it), so the cost is a real 42 MB against a KV pool that is
+   already tight at 8 cards.
+3. **the runner's `_prepare_media` wired to that preset's executor.** The 4-card path is
+   `DeepSeekV41GaudiRunner.forward`/`enqueue`; the 8-card preset runs the distributed path
+   (`enqueue_distributed`), which this branch wraps but has **not** been exercised with an image.
+4. **the tower's recipe cache and warmup.** A new grid is a new tower recipe, compiled on first
+   sight; the 4-card warmup primes the common grids at startup, and the 8-card preset has no such
+   warmup.
+5. **a gate run on eight cards.** Nothing here has been measured on eight: not the tower, not the
+   splice, not the text A/B.
+
+The first two are work; the third is the risk (an untested distributed path); the fifth is what
+would make it a claim rather than a hope.
 
 ## What this branch does not change
 
@@ -346,10 +428,12 @@ cd models/gaudi
 python tools/dsv41_vision_reference.py            # 16 stages, bit-exact
 python tools/dsv41_vision_reference.py --red      # the control must fail
 python tools/dsv41_vision_device.py --grid 6x6    # the card, 13 stages, two oracles, rms-gated
-python tools/dsv41_vision_device.py --image IMG   # a real image; run the 1024x1024 flat red too
+python tools/dsv41_vision_device.py --image IMG   # a real image; run a 1024x1024 (74x74) too -
+                                                 # and prefer one with content to a flat field, which
+                                                 # exercises the 5476-key attention far less
 python tools/dsv41_vision_accuracy_cases.py       # 14 images, all bit-exact against the reference
 python -m pytest tests/test_dsv41_vision.py tests/test_splice_multi.py tests/test_softmax_rows_n.py -q
-                                                # 25 + 3 (the splice kernel) + 2 (the ragged softmax)
+                                                # 27 + 3 (the splice kernel) + 2 (the ragged softmax)
 cargo test -p resin-gaudi --test image_mask     # 3, the Engram mask (an integration test)
 
 # `cargo test -p resin-gaudi --lib` does NOT build: `step.rs` has a test for a register layout

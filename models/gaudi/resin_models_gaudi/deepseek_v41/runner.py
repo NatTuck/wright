@@ -353,27 +353,27 @@ class DeepSeekV41GaudiRunner:
     def _prepare_media(self, plan) -> None:
         """Set this step's image mask, and upload its splice if the step carries one.
 
-        Two separate things, with different scopes:
+        Three separate things, with three different scopes - the fault this replaced was
+        conflating them, which made a chunk that holds no image splice the previous chunk's
+        features into its own columns:
 
-        * the **mask** is every image of every row's prompt, rebuilt from the plan's own payloads
-          on **every** step - splicing or not, prefill or decode. A later chunk's n-gram look-back
-          reaches the earlier images' tokens through the cache, and every decode step after an
-          image looks back into it; the reference keeps all of them DEAD for the whole sequence.
-          Clearing the mask on a step that did not itself splice dropped it for every later chunk
-          and every decode token. A step whose rows carry no media clears it.
+        * the **mask** is every image of every row's prompt, on **every** step, prefill or decode.
+          A later chunk's n-gram look-back reaches the earlier images' tokens through the cache,
+          and every decode step after an image looks back into it. It comes from the payload's own
+          `images` - `(start, len(types))` - so it costs nothing and never runs the tower.
         * the **splice** is the one row whose prefill chunk holds part of an image, its columns
-          rebased on the step's token axis (``token_indptr[r]``), because the kernel's index space
-          is the whole step, all rows concatenated. In a batched step the rows share that axis, so
-          a row-relative column lands on row 0's tokens: with ``token_indptr = [0, 5, 215]`` the
-          image row's span at its own column 2 was written to the text row's columns 2..6, and
-          the image's own columns kept the placeholder.
+          rebased on the step's token axis (`token_indptr[r]`), because the kernel's index space is
+          the whole step, all rows concatenated. A chunk that holds no part of an image uploads
+          nothing and takes the plain embed graph - `set_splice(False)`, which is what selects it.
+        * the **tower** runs only for a chunk that splices, cached per payload digest. Running it
+          to build the mask would put a launch on every decode step of every image prompt.
 
-        One row per step may splice: the executor's register selects one embed graph for the
-        whole step, so two rows with images in one step are refused by name rather than splicing
-        the first and silently dropping the rest. Every span is declared to the engine as an
-        atomic prefill span, so the planner keeps each whole inside one row; the per-chunk
-        intersection is a safety net for a prefix-cache restore, which can begin a chunk anywhere.
-        The reference requires an image span inside one chunk (``assert start_pos == 0``).
+        One row per step may splice: the executor's register is the step's, so two rows with
+        images in one step are refused by name rather than splicing the first and dropping the
+        rest. Every span is declared to the engine as an atomic prefill span, so the planner keeps
+        each whole inside one row; the per-chunk intersection is a safety net for a prefix-cache
+        restore, which can begin a chunk anywhere. The reference requires an image span inside one
+        chunk (``assert start_pos == 0``).
         """
         import numpy as np
 
@@ -382,33 +382,49 @@ class DeepSeekV41GaudiRunner:
         if not rows:
             self.executor.clear_media()
             return
+        prefill = "PREFILL" in str(getattr(plan, "phase", "")).upper()
+        # the mask, from the payload: no tower, no recipe, nothing that can compile mid-decode
+        mask = [
+            (r, int(image.start), len(image.types))
+            for r in rows
+            for image in media[r].images
+        ]
+        self.executor.set_media(mask)
+        if not prefill:
+            self.executor.set_splice(False)
+            return
         from resin_models_gaudi.deepseek_v41.media import (
             prepare_image_prompt,
             splice_spans,
             tower_from_checkpoint,
         )
 
-        if self._tower is None:
-            raw = json.loads((Path(self.checkpoint) / "config.json").read_text())
-            self._tower = tower_from_checkpoint(self.checkpoint, raw, device=self.device)
-        prefill = "PREFILL" in str(getattr(plan, "phase", "")).upper()
-        mask, splices = [], []
+        splices = []
         for r in rows:
-            prompt = self._prepared.get(media[r].digest)
-            if prompt is None:
-                prompt = prepare_image_prompt(media[r], self._tower)
-                self._prepared = {media[r].digest: prompt}
-            for span in prompt.spans:
-                mask.append((r, span.first, span.count))
-            if not prefill:
-                continue
             start = int(plan.context_lengths[r])
             chunk = int(plan.token_indptr[r + 1] - plan.token_indptr[r])
+            # does this chunk hold any part of any of the row's images? decidable from the payload
+            if not any(
+                max(image.start, start) < min(image.start + len(image.types), start + chunk)
+                for image in media[r].images
+            ):
+                continue
+            prompt = self._prepared.get(media[r].digest)
+            if prompt is None:
+                if self._tower is None:
+                    raw = json.loads((Path(self.checkpoint) / "config.json").read_text())
+                    self._tower = tower_from_checkpoint(self.checkpoint, raw, device=self.device)
+                prompt = prepare_image_prompt(media[r], self._tower)
+                # a prompt's chunks are consecutive, so one or two entries cover the prompt in
+                # flight; more than that is a previous request's 13 MB of features
+                self._prepared[media[r].digest] = prompt
+                while len(self._prepared) > 2:
+                    self._prepared.pop(next(iter(self._prepared)))
             piece = splice_spans(prompt, start, chunk)
             if not piece.empty:
                 column0 = int(plan.token_indptr[r])
                 splices.append(
-                    (r, [(column0 + s[0], s[1], s[2]) for s in piece.spans], piece.features)
+                    (r, [(column0 + sp[0], sp[1], sp[2]) for sp in piece.spans], piece.features)
                 )
         if len(splices) > 1:
             raise NotImplementedError(
@@ -416,8 +432,9 @@ class DeepSeekV41GaudiRunner:
                 f"{[r for r, _, _ in splices]}): the executor's media register is the step's, not "
                 "the row's, so one step cannot splice two rows' images"
             )
-        self.executor.set_media(mask)
         if not splices:
+            # nothing to splice in this chunk: the plain embed graph, which is a copy
+            self.executor.set_splice(False)
             return
         r, spans, features = splices[0]
         __import__("logging").getLogger("wright").info(
@@ -440,6 +457,7 @@ class DeepSeekV41GaudiRunner:
         for i, span in enumerate(spans):
             table[3 * (i + 1) : 3 * (i + 2)] = span
         self.device.h2d(self.model.io["img_span"], table)
+        self.executor.set_splice(True)
 
     def _forward_media(self, plan, *args, **kwargs):
         """``executor.forward`` with this step's mask set and its splice, if any, uploaded first."""

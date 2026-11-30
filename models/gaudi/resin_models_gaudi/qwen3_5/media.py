@@ -26,8 +26,6 @@ from resin_models_gaudi.qwen3_5.vision import VisionTower
 
 VISION_SWITCH = "RESIN_GAUDI_VISION"
 
-VISION_SWITCH = "RESIN_GAUDI_VISION"
-
 
 @dataclass(frozen=True, slots=True)
 class ImagePrompt:

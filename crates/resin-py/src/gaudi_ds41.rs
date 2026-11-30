@@ -342,13 +342,16 @@ pub(crate) struct Ds41Executor {
     pf_prep_on: bool,
     context: Py<Ds41Context>,
     /// The image spans the runner prepared for the next step: `(plan row, first, last)` in
-    /// absolute prompt positions, every image of every row's prompt, and whether this runner
-    /// serves images at all. They are what masks the Engram hash (an image takes no part in an
-    /// n-gram) and what selects the splicing embed graph; empty means no image. The row is part
-    /// of the key: the mask is applied by position and two rows of a batched step share the
-    /// position axis. The splice itself reads its own span table from the graph's `img_span`
-    /// buffer - the executor only has to know the spans are there.
+    /// absolute prompt positions, every image of every row's prompt. They are what masks the
+    /// Engram hash (an image takes no part in an n-gram). The row is part of the key: the mask is
+    /// applied by position and two rows of a batched step share the position axis.
     media_spans: Vec<(usize, i64, i64)>,
+    /// Whether the runner uploaded this step's splice table and features - which is what selects
+    /// the splicing embed graph, **not** the mask. The mask is on for every step of a prompt that
+    /// has an image, including the chunks that hold none of it; those must take the plain graph,
+    /// or the kernel re-splices the previous chunk's features into this one's columns. Zeroed at
+    /// allocation too, so a mistaken selection copies rather than reads a garbage table.
+    media_splice: bool,
     media_ok: bool,
     shapes: HashMap<(usize, bool), Shaped>,
     layout: Py<CacheLayout>,
@@ -1432,7 +1435,7 @@ impl Ds41Executor {
         }
         self.set_counts(&counts);
         self.registers[R_COLUMN] = 0;
-        self.registers[R_MEDIA] = u64::from(self.media_spans.iter().any(|(_, f, l)| l > f));
+        self.registers[R_MEDIA] = u64::from(self.media_splice);
         let pass = Pass {
             shape: (tv, false),
             sections: self.sections(0, self.n_layers, Some(None)),
@@ -1643,7 +1646,7 @@ impl Ds41Executor {
         let counts = self.fill(py, k, (t, false), &rows, positions, tokens, None)?;
         self.set_counts(&counts);
         self.registers[R_COLUMN] = 0;
-        self.registers[R_MEDIA] = u64::from(self.media_spans.iter().any(|(_, f, l)| l > f));
+        self.registers[R_MEDIA] = u64::from(self.media_splice);
         let pass = Pass {
             shape: (t, false),
             sections: self.sections(0, self.n_layers, Some(None)),
@@ -1757,7 +1760,7 @@ impl Ds41Executor {
                 };
                 let column = last && !all && self.one_column;
                 self.registers[R_COLUMN] = if column { (n - 1) as u64 } else { 0 };
-                self.registers[R_MEDIA] = u64::from(self.media_spans.iter().any(|(_, f, l)| l > f));
+                self.registers[R_MEDIA] = u64::from(self.media_splice);
                 let pass = Pass {
                     shape: (t, true),
                     sections: self.sections(0, self.n_layers, logits),
@@ -1818,7 +1821,7 @@ impl Ds41Executor {
             self.launch_prep(py, self.image.next, &spec, sequence)?;
         }
         self.registers[R_COLUMN] = 0;
-        self.registers[R_MEDIA] = u64::from(self.media_spans.iter().any(|(_, f, l)| l > f));
+        self.registers[R_MEDIA] = u64::from(self.media_splice);
         let mut sections = self.sections(0, cut, None);
         sections.push(self.n_layers + 4); // the owner store
         let pass = Pass {
@@ -1867,7 +1870,7 @@ impl Ds41Executor {
             })?;
             (Arc::clone(&shaped.io), section)
         };
-        self.registers[R_MEDIA] = u64::from(self.media_spans.iter().any(|(_, f, l)| l > f));
+        self.registers[R_MEDIA] = u64::from(self.media_splice);
         self.registers[R_COLUMN] = match logits {
             Some(c) if self.one_column => c as u64,
             _ => 0,
@@ -2089,6 +2092,7 @@ impl Ds41Executor {
             pf_prep_on: std::env::var("RESIN_DS41_PREP").map(|v| v == "1").unwrap_or(false),
             context,
             media_spans: Vec::new(),
+            media_splice: false,
             media_ok: media,
             shapes: built,
             layout,
@@ -2146,16 +2150,11 @@ impl Ds41Executor {
         })
     }
 
-    /// Tell the executor the next step's prompt carries an image span, as absolute prompt
-    /// positions `[first, last)`: the step program selects its splicing embed graph on it, and the
-    /// fill masks the Engram n-gram hash over it (an image takes no part in an n-gram). Zero length
-    /// clears it. The features themselves are the runner's to upload into the graph's `img` buffer;
-    /// the executor only has to know that they are there.
-    /// ``spans`` is ``[(row, first, count)]``: the plan's row and the span's absolute prompt
-    /// positions, one per image of every row's prompt - not only the images this chunk splices,
-    /// because a later chunk's look-back reaches the earlier ones through the cache. Empty
-    /// clears it. The same list must be handed to **every** step of the prompt, splicing or
-    /// not, or the mask is dropped for that step.
+    /// The Engram mask: ``spans`` is ``[(row, first, count)]``, the plan's row and the span's
+    /// absolute prompt positions, one per image of **every** row's prompt - not only the images
+    /// this chunk splices, because a later chunk's look-back reaches the earlier ones through the
+    /// cache. The same list must be handed to every step of the prompt. This does **not** select
+    /// the splicing embed graph; `set_splice` does.
     fn set_media(&mut self, spans: Vec<(usize, usize, usize)>) {
         self.media_spans = spans
             .into_iter()
@@ -2164,8 +2163,17 @@ impl Ds41Executor {
             .collect();
     }
 
+    /// Whether this step's splice table and features are in the graph's `img`/`img_span` buffers.
+    /// The step program launches the splicing embed graph on this alone: a chunk that holds no
+    /// part of an image must take the plain graph even though the mask is on, or it splices the
+    /// previous chunk's features into its own columns.
+    fn set_splice(&mut self, uploaded: bool) {
+        self.media_splice = uploaded;
+    }
+
     fn clear_media(&mut self) {
         self.media_spans.clear();
+        self.media_splice = false;
     }
 
     /// Runs of the native step programs so far.

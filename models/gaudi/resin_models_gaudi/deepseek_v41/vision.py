@@ -257,7 +257,7 @@ def apply_rotary_np(x: np.ndarray, cos: np.ndarray, sin: np.ndarray) -> np.ndarr
 def merge9_rows(config: "VisionConfig") -> np.ndarray:
     """The aligner's input permutation: patch-major row -> the reference's channel-major lane.
 
-    `rg_merge9_f32` writes its window index *outside* the channel (``j*C + c``) because a 64-lane
+    `rg_merge9_b16_f32` writes its window index *outside* the channel (``j*C + c``) because a 64-lane
     vector store cannot scatter to rows 9 apart; the reference's ``F.unfold`` puts it inside
     (``c*9 + j``). ``merge9_rows(config)[j*C + c] = c*9 + j``, so permuting the aligner's w1 rows
     by it once at load makes the two orders the same thing. Applied in ``weights.prepare_vision``.
@@ -420,14 +420,16 @@ class VisionTower:
         cos, sin = self._rope_tables(n_h, n_w)
         if taps is not None:
             taps["cos"], taps["sin"] = cos, sin
-        # VISION_DEPTH truncates the tower, for a gate that wants the error per block count; the
-        # card graph reads the same variable
+        # VISION_DEPTH truncates the tower and VISION_TAP_BLOCK moves the per-block taps, for a
+        # gate that wants one interior block's stages; the card graph reads the same two variables,
+        # so the two sides always compare the same block
         import os
 
         depth = int(os.environ.get("VISION_DEPTH", c.depth))
+        tap = int(os.environ.get("VISION_TAP_BLOCK", 0))
         for index in range(depth):
-            x = self._block(x, index, cos, sin, taps if index == 0 else None)
-            if taps is not None and index == 0:
+            x = self._block(x, index, cos, sin, taps if index == tap else None)
+            if taps is not None and index == tap:
                 taps["block0"] = x
         if taps is not None:
             taps["blocks"] = x
