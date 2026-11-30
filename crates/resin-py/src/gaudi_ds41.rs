@@ -532,23 +532,11 @@ impl Ds41Executor {
             .map_err(PyRuntimeError::new_err)
     }
 
+    /// Record a step's committed tokens. The record's own invariant holds what may be recorded (a token the
+    /// Engram's map does not hold is the pad token), so this is the whole adapter: there is no check here for a
+    /// caller to skip, and every path into `Context::seen` -- this one, the completion's samples and the draft
+    /// verification's -- is covered by the same rule.
     fn seen(&self, py: Python<'_>, sequence: u64, pos0: i64, tokens: &[i64]) -> PyResult<()> {
-        // A token outside the vocabulary would be recorded here and then inherited, for the life of the
-        // block, by every later sequence that restores it: `Context::restore` copies a block's tail into a
-        // fresh record and only rejects negative tokens. Replace it at the step that committed it, so the
-        // record is never poisoned and the warning names the producer instead of a victim. The decision is
-        // `ds41::committed`'s, next to the hash that reads the record, so a test can reach it.
-        let sanitized;
-        let tokens = match self.model.engram.as_ref() {
-            Some(engram) => match ds41::committed(engram, sequence, pos0, tokens) {
-                Some(fixed) => {
-                    sanitized = fixed;
-                    &sanitized[..]
-                }
-                None => tokens,
-            },
-            None => tokens,
-        };
         self.context
             .borrow_mut(py)
             .context
@@ -2068,6 +2056,16 @@ impl Ds41Executor {
             return Err(PyValueError::new_err(
                 "the engram_host flag and the host Engram tables must agree",
             ));
+        }
+        // The record holds only tokens the Engram can compress, and the Engram is what says which: the context
+        // is configured here, from the model whose hash reads the record back, so every path into
+        // `Context::seen` -- this executor's commits, a completion's samples, a draft verification's tokens --
+        // gets the substitution without asking for it. A model without an Engram records what it is given.
+        if let Some(engram) = fill_model.engram.as_ref() {
+            context
+                .borrow_mut(py)
+                .context
+                .set_vocabulary(engram.vocabulary());
         }
         Ok(Self {
             glue,

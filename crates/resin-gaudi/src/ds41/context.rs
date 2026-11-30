@@ -15,6 +15,11 @@
 //!
 //! The Engine does not change a shared block, and the new owner of a free block writes it again before the block
 //! can be shared. Thus the record of a block that a plan names is the record of that block's tokens.
+//!
+//! A record holds only tokens the Engram can compress: `seen` replaces a token outside the vocabulary with the pad
+//! token as it writes it. That is the record's own invariant, not a step a caller takes -- a record outlives the
+//! step that wrote it (a block's tail is inherited by every later sequence that restores it, and `restore` only
+//! rejects negative tokens), so a value left in it would be inherited for the life of the block.
 
 use std::collections::HashMap;
 
@@ -34,9 +39,62 @@ impl Record {
     }
 }
 
+/// The tokens a record may hold: the Engram's token vocabulary, and the pad token -- a token the vocabulary
+/// does hold -- which is what a token outside it is recorded as.
+#[derive(Clone, Copy, Debug)]
+pub struct Vocabulary {
+    tokens: usize,
+    pad_token: i64,
+}
+
+impl Vocabulary {
+    /// The vocabulary of an Engram map of `tokens` entries whose pad token is `pad_token`.
+    pub fn new(tokens: usize, pad_token: i64) -> Self {
+        Self { tokens, pad_token }
+    }
+
+    /// How many tokens the Engram's map holds.
+    pub fn tokens(&self) -> usize {
+        self.tokens
+    }
+
+    /// The pad token's own id: what a token outside the vocabulary is recorded as.
+    pub fn pad_token(&self) -> i64 {
+        self.pad_token
+    }
+
+    /// Whether the Engram's map holds `token`.
+    pub fn holds(&self, token: i64) -> bool {
+        usize::try_from(token).is_ok_and(|token| token < self.tokens)
+    }
+
+    /// `tokens` with every token the vocabulary does not hold replaced by the pad token. The warning names the
+    /// sequence and the position: the step that produced the token, not a later sequence that restores its block.
+    fn committed(&self, sequence: u64, pos0: i64, tokens: &[i64]) -> Vec<i64> {
+        let mut fixed = tokens.to_vec();
+        for (at, token) in fixed.iter_mut().enumerate() {
+            if !self.holds(*token) {
+                log::warn!(
+                    target: "resin::engram",
+                    "engram: sequence {sequence} committed token {} at position {} with no such \
+                     token in the vocabulary of {}; recorded as the pad token instead. This is the \
+                     step that produced it.",
+                    *token,
+                    pos0 + at as i64,
+                    self.tokens
+                );
+                *token = self.pad_token;
+            }
+        }
+        fixed
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Context {
     n: usize,
+    /// what a record may hold, or `None` while the context hashes no Engram (`seen` then records what it is given)
+    vocabulary: Option<Vocabulary>,
     /// sequence id -> its last `n + 1` recorded tokens
     last: HashMap<u64, Record>,
     /// sequence id -> its WINDOW table of the latest plan: first logical block and the window block ids
@@ -52,6 +110,7 @@ impl Context {
         }
         Ok(Self {
             n,
+            vocabulary: None,
             last: HashMap::new(),
             windows: HashMap::new(),
             tails: vec![-1; window_blocks * n],
@@ -60,6 +119,13 @@ impl Context {
 
     pub fn n(&self) -> usize {
         self.n
+    }
+
+    /// Record only tokens `vocabulary` holds from here on: a token outside it is recorded as the pad token. The
+    /// runner sets this once, from the Engram whose hash reads the record back; a context that hashes no Engram
+    /// keeps recording the tokens it is given.
+    pub fn set_vocabulary(&mut self, vocabulary: Vocabulary) {
+        self.vocabulary = Some(vocabulary);
     }
 
     /// Whether the sequence has a record (it is not released).
@@ -123,6 +189,16 @@ impl Context {
     /// Record `tokens`, committed at positions `pos0` and after, in place of any tokens the record holds at
     /// `pos0` and after. Call after `before` for a row of this sequence whose WINDOW table covers those positions.
     pub fn seen(&mut self, sequence: u64, pos0: i64, tokens: &[i64]) -> Result<(), String> {
+        // every token this writes is one the Engram can compress: a token outside the vocabulary is the pad
+        // token, and the warning names the step that produced it
+        let fixed;
+        let tokens = match self.vocabulary {
+            Some(vocabulary) if !tokens.iter().all(|&token| vocabulary.holds(token)) => {
+                fixed = vocabulary.committed(sequence, pos0, tokens);
+                &fixed[..]
+            }
+            _ => tokens,
+        };
         // the recorded tokens before pos0, when the record reaches pos0
         let mut full = match self.last.get(&sequence) {
             Some(record) if pos0 > 0 && record.start() <= pos0 && pos0 <= record.end => {
@@ -170,6 +246,7 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::capture_warnings;
     use super::*;
 
     #[test]
@@ -252,5 +329,49 @@ mod tests {
                 vec![125, 126, 127]
             );
         }
+    }
+
+    /// A record holds only tokens the Engram can compress, and `seen` is where that is enforced: a token outside
+    /// the vocabulary is recorded as the pad token, at the step that committed it (the warning names that step,
+    /// not a later sequence that restores the block). The pad TOKEN is a token the model could have emitted; the
+    /// pad id is the compressed id the hash multiplies in, and a record holding one would be a record `before`
+    /// hands to `hash_token` as a token.
+    #[test]
+    fn a_committed_token_outside_the_vocabulary_is_recorded_as_the_pad_token() {
+        let mut context = Context::new(3, 4).unwrap();
+        context.set_vocabulary(Vocabulary::new(4096, 7));
+        let ids = [2, 0];
+        assert_eq!(context.before(1, 0, 0, &ids).unwrap(), Vec::<i64>::new());
+        // a token the model could not have emitted, committed at position 1
+        let bad = i64::from(i32::MAX);
+        let (result, warnings) = capture_warnings(|| context.seen(1, 0, &[5, bad, 6]));
+        result.expect("a bad token must not fail the step");
+        assert_eq!(context.before(1, 3, 0, &ids).unwrap(), vec![5, 7, 6]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("sequence 1"), "{}", warnings[0]);
+        assert!(warnings[0].contains("position 1"), "{}", warnings[0]);
+        // a commit of tokens the vocabulary holds is recorded as it is, and warns about nothing
+        let (result, warnings) = capture_warnings(|| context.seen(1, 3, &[8, 9]));
+        result.expect("the commit");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(context.before(1, 5, 0, &ids).unwrap(), vec![6, 8, 9]);
+    }
+
+    /// The reason the substitution is the record's own: a block's tail outlives the step that wrote it, and every
+    /// later sequence that restores the block inherits it. A bad token recorded at position 126 must be the pad
+    /// token in the tail that a sequence starting at 128 reads back.
+    #[test]
+    fn a_block_tail_inherits_the_pad_token_not_the_bad_one() {
+        let mut context = Context::new(3, 4).unwrap();
+        context.set_vocabulary(Vocabulary::new(4096, 7));
+        assert_eq!(context.before(1, 0, 0, &[2, 0]).unwrap(), Vec::<i64>::new());
+        let mut tokens: Vec<i64> = (0..200).collect();
+        tokens[126] = i64::from(i32::MAX);
+        context.seen(1, 0, &tokens).unwrap();
+        // sequence 2 starts at 128 from block 2's record: the tail of the block sequence 1 filled
+        assert_eq!(
+            context.before(2, 128, 0, &[2, 3]).unwrap(),
+            vec![125, 7, 127]
+        );
     }
 }
