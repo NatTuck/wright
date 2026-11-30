@@ -76,7 +76,10 @@ pub struct Owner {
 #[derive(Clone, Debug)]
 pub struct Engram {
     pub token_map: Vec<i64>,
+    /// the compressed id of the pad token: what the hash multiplies in for a position with no history
     pub pad_id: i64,
+    /// the pad token's own id, which is in the vocabulary: what a record replaces a bad token with
+    pub pad_token: i64,
     pub multipliers: Vec<i64>,
     pub n: usize,
     pub heads: usize,
@@ -1039,21 +1042,13 @@ pub fn fill_tokens(
                 }
                 for (i, &token) in seen.iter().rev().take(older_n).enumerate() {
                     let at = seen.len() - 1 - i;
-                    let id = compressed(engram, token).unwrap_or_else(|| {
-                        out_of_vocabulary(
-                            engram,
-                            token,
-                            column,
-                            rows.pos0[k] + j as i64 - 1 - i as i64,
-                            if at < before_len {
-                                "the row's recorded tokens"
-                            } else {
-                                "the chunk's tokens"
-                            },
-                        );
-                        engram.pad_id
-                    });
-                    older[(column + j) * older_n + i] = id;
+                    older[(column + j) * older_n + i] = hash_token(
+                        engram,
+                        token,
+                        column + j,
+                        rows.pos0[k] + j as i64 - 1 - i as i64,
+                        at < before_len,
+                    )?;
                 }
             }
         }
@@ -1488,6 +1483,12 @@ pub fn fill_draft(
 /// `_engram_ids`: every column's hash ids, (t, layers, (n - 1) heads) (padding columns: row 0). Each column hashes
 /// its token and the n - 1 before it (a row's `before`, then its own tokens), newest first, `pad_id` before
 /// the sequence's start.
+/// Whether `token` has an id in the Engram map: the check a committed token must pass before it is
+/// recorded, because a record outlives the step that wrote it.
+pub fn in_vocabulary(engram: &Engram, token: i64) -> bool {
+    compressed(engram, token).is_some()
+}
+
 /// The Engram map's compressed id for `token`, or `None` when the token is not in the vocabulary.
 fn compressed(engram: &Engram, token: i64) -> Option<i64> {
     usize::try_from(token)
@@ -1496,19 +1497,46 @@ fn compressed(engram: &Engram, token: i64) -> Option<i64> {
         .copied()
 }
 
-/// A token outside the vocabulary reached the Engram hash. The Engram hash is the only reader of a row's
-/// `before`, so such a token cannot be in the model's token stream: it is a stale or uninitialized value in
-/// the Engram record. Hashing it as the pad id leaves that position with no n-gram -- the value the
-/// reference uses where a position has no history -- and the step continues. The alternative was failing
-/// every request that shared the record.
-fn out_of_vocabulary(engram: &Engram, token: i64, column: usize, position: i64, source: &str) {
-    log::warn!(
-        target: "resin::engram",
-        "engram: token {token} is outside the vocabulary of {} tokens, at column {column} position \
-         {position} from {source}; hashed as pad, so that position contributes no n-gram. This is a bad \
-         token in the Engram record, not in the model's token stream.",
-        engram.token_map.len()
-    );
+/// What the hash uses for `token`, or the error a token in the model's own stream must keep.
+///
+/// A token outside the vocabulary that came from a row's *recorded* tokens is hashed as the pad id. The
+/// record is the runner's own memory of committed tokens and the hash is its only reader, so a stale value
+/// there should cost one position its history rather than the whole step -- which is what the production
+/// failure cost, all the way up to the server process. Note what that buys: the position hashes as if its
+/// history were pad, which is a definite, lane-dependent id (a real table row) and not "no contribution".
+/// That is the convention the reference uses for a blocked position, and for a token it cannot compress the
+/// reference has no value at all.
+///
+/// A token outside the vocabulary that came from the chunk itself is different: it is in the model's token
+/// stream and the embed gather consumes it, so it keeps the hard error. Clamping that one would turn a loud
+/// crash into a silent garbage embedding row.
+fn hash_token(
+    engram: &Engram,
+    token: i64,
+    column: usize,
+    position: i64,
+    from_record: bool,
+) -> Result<i64, String> {
+    if let Some(id) = compressed(engram, token) {
+        return Ok(id);
+    }
+    if from_record {
+        log::warn!(
+            target: "resin::engram",
+            "engram: token {token} is outside the vocabulary of {} tokens, at column {column} position \
+             {position}, in the row's recorded tokens; hashed as the pad token, so that position hashes as \
+             if its history were pad. The Engram hash is the only reader of the record, so this is a stale \
+             value in the record rather than a token the model emitted.",
+            engram.token_map.len()
+        );
+        Ok(engram.pad_id)
+    } else {
+        Err(format!(
+            "token {token} is outside the vocabulary of {} tokens, at column {column} position {position}, \
+             in the chunk's own tokens",
+            engram.token_map.len()
+        ))
+    }
 }
 
 fn engram_ids(
@@ -1545,21 +1573,13 @@ fn engram_ids(
                 *slot = if pos0 + (j as i64) < back as i64 {
                     engram.pad_id
                 } else {
-                    let token = seq(at);
-                    compressed(engram, token).unwrap_or_else(|| {
-                        out_of_vocabulary(
-                            engram,
-                            token,
-                            column,
-                            pos0 + j as i64 - back as i64,
-                            if at < before.len() as i64 {
-                                "the row's recorded tokens"
-                            } else {
-                                "the chunk's tokens"
-                            },
-                        );
-                        engram.pad_id
-                    })
+                    hash_token(
+                        engram,
+                        seq(at),
+                        column + j,
+                        pos0 + j as i64 - back as i64,
+                        at < before.len() as i64,
+                    )?
                 };
             }
             let c = column + j;
@@ -1984,6 +2004,7 @@ mod tests {
         let engram = Engram {
             token_map: vec![],
             pad_id: 0,
+            pad_token: 0,
             multipliers: vec![],
             n,
             heads,
@@ -2034,6 +2055,7 @@ mod tests {
         let engram = Engram {
             token_map: vec![],
             pad_id: 0,
+            pad_token: 0,
             multipliers: vec![],
             n: 4,
             heads: 8,
@@ -2110,6 +2132,7 @@ mod tests {
         let engram = Engram {
             token_map: vec![],
             pad_id: 0,
+            pad_token: 0,
             multipliers: vec![],
             n,
             heads,
@@ -2290,6 +2313,7 @@ mod tests {
         let engram = Engram {
             token_map,
             pad_id: 0,
+            pad_token: 0,
             multipliers,
             n,
             heads,
@@ -2313,19 +2337,35 @@ mod tests {
         (engram, data, prompt)
     }
 
-    /// An Engram record can hold a token that is not in the vocabulary: a stale or uninitialized value, not
-    /// something the model emitted. It must hash as pad and let the step finish. The production failure was
-    /// `token 2147483647 is outside the Engram map`, which failed the step and took the whole server down.
+    /// A token outside the vocabulary is tolerated only when it came from the row's *record*, whose only
+    /// reader is this hash. From the chunk it is in the model's token stream, the embed gather will consume
+    /// it, and the step must still fail.
+    #[test]
+    fn a_record_token_outside_the_vocabulary_hashes_as_pad_and_a_chunk_token_does_not() {
+        let (mut engram, _data, prompt) = hashing_fixture(1, 64, 3);
+        engram.pad_id = 5;
+        engram.pad_token = 5;
+        assert_eq!(hash_token(&engram, prompt[0], 0, 0, false), Ok(prompt[0]));
+        assert_eq!(hash_token(&engram, i64::from(i32::MAX), 2, 7, true), Ok(5));
+        let error = hash_token(&engram, i64::from(i32::MAX), 2, 7, false).unwrap_err();
+        assert!(error.contains("chunk's own tokens"), "{error}");
+        assert!(error.contains("position 7"), "{error}");
+    }
+
+    /// The production failure was `token 2147483647 is outside the Engram map`, which failed the step and
+    /// took the whole server down. With a pad id that is not zero, so that a clamp to 0 would be visible.
     #[test]
     fn an_out_of_vocabulary_recorded_token_hashes_as_pad_and_the_step_continues() {
-        let (engram, _data, prompt) = hashing_fixture(1, 64, 3);
+        let (mut engram, _data, prompt) = hashing_fixture(1, 64, 3);
+        engram.pad_id = 5;
+        engram.pad_token = 5;
         let (n, t) = (engram.n, 2usize);
         let tokens = &prompt[..t];
         let good: Vec<i64> = prompt[..n - 1].to_vec();
         let mut bad = good.clone();
         bad.push(i64::from(i32::MAX));
         let mut padded = good.clone();
-        padded.push(engram.pad_id);
+        padded.push(engram.pad_token);
 
         let ids_for = |before: &[i64]| {
             let column = [0i64];
@@ -2615,6 +2655,7 @@ mod tests {
         let engram = Engram {
             token_map: vec![],
             pad_id: 0,
+            pad_token: 0,
             multipliers: vec![],
             n: 4,
             heads: 8,

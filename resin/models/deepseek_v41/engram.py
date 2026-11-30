@@ -88,6 +88,8 @@ class EngramHash:
 
     token_map: np.ndarray
     pad_id: int
+    pad_token: int
+    """the pad token's own id: in the vocabulary, so a record can hold it in place of a bad token"""
     multipliers: np.ndarray
     """(layers, max_ngram_size) int64"""
     primes: np.ndarray
@@ -133,6 +135,7 @@ class EngramHash:
         return cls(
             token_map,
             int(token_map[cfg.engram_pad_token_id]),
+            int(cfg.engram_pad_token_id),
             multipliers,
             primes,
             offsets,

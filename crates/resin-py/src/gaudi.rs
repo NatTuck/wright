@@ -36,9 +36,10 @@ where
     value.extract().map_err(Into::into)
 }
 
-/// (token_map, pad_id, multipliers (layers x n), n, heads, layers) of the Engram hash.
+/// (token_map, pad_id, pad_token, multipliers (layers x n), n, heads, layers) of the Engram hash.
 type EngramArgs = (
     Vec<i64>,
+    i64,
     i64,
     Vec<i64>,
     usize,
@@ -188,7 +189,7 @@ impl Ds41Fill {
             return Err(PyValueError::new_err("pending owners index the owners"));
         }
         let engram = match engram {
-            Some((token_map, pad_id, multipliers, n, heads, layers, primes, offsets)) => {
+            Some((token_map, pad_id, pad_token, multipliers, n, heads, layers, primes, offsets)) => {
                 if n < 2
                     || multipliers.len() != layers * n
                     || primes.len() != layers * (n - 1) * heads
@@ -201,6 +202,7 @@ impl Ds41Fill {
                 Some(ds41::Engram {
                     token_map,
                     pad_id,
+                    pad_token,
                     multipliers,
                     n,
                     heads,
