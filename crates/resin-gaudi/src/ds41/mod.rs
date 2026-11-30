@@ -77,6 +77,9 @@ pub struct Owner {
 pub struct Engram {
     pub token_map: Vec<i64>,
     pub pad_id: i64,
+    /// the raw pad token id, whose compressed id is `pad_id`: a position that takes no part in an
+    /// n-gram (an image span) hashes as this token, which is what the reference does
+    pub pad_token: i64,
     pub multipliers: Vec<i64>,
     pub n: usize,
     pub heads: usize,
@@ -395,6 +398,7 @@ pub fn fill(
     floor: Option<i64>,
     cs_all: [&[f32]; 2],
     host_tables: &[HostTable],
+    media: Option<(i64, i64)>,
 ) -> Result<Counts, String> {
     fill_impl(
         model,
@@ -408,6 +412,7 @@ pub fn fill(
         cs_all,
         host_tables,
         false,
+        media,
     )
 }
 
@@ -460,6 +465,7 @@ pub fn fill_prepped(
     floor: Option<i64>,
     cs_all: [&[f32]; 2],
     host_tables: &[HostTable],
+    media: Option<(i64, i64)>,
 ) -> Result<Counts, String> {
     fill_impl(
         model,
@@ -473,6 +479,7 @@ pub fn fill_prepped(
         cs_all,
         host_tables,
         true,
+        media,
     )
 }
 
@@ -516,6 +523,15 @@ fn prep_tables(
     Ok(())
 }
 
+/// Whether a position takes no part in an Engram n-gram: it is inside an image span.
+///
+/// `media` is the span as absolute prompt positions, `[first, last)`. The reference marks these
+/// positions DEAD, which both gives them an all-pad n-gram and stops any later position's look-back
+/// at them; `fill_tokens` does the same thing with the pad token.
+fn dead_at(media: Option<(i64, i64)>, position: i64) -> bool {
+    media.is_some_and(|(first, last)| position >= first && position < last)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_impl(
     model: &Model,
@@ -529,6 +545,7 @@ fn fill_impl(
     cs_all: [&[f32]; 2],
     host_tables: &[HostTable],
     prepped: bool,
+    media: Option<(i64, i64)>,
 ) -> Result<Counts, String> {
     rows.validate()?;
     let t = tables.t;
@@ -986,7 +1003,7 @@ fn fill_impl(
 
     prof.mark("index");
     if with_tokens {
-        fill_tokens(model, tables, host, rows, n, tokens, host_tables)?;
+        fill_tokens(model, tables, host, rows, n, tokens, host_tables, media)?;
     }
     prof.mark("tokens");
     prof.report(t, tables.prefill);
@@ -1003,6 +1020,7 @@ pub fn fill_tokens(
     n: usize,
     tokens: Option<&[i64]>,
     host_tables: &[HostTable],
+    media: Option<(i64, i64)>,
 ) -> Result<(), String> {
     rows.validate()?;
     let t = tables.t;
@@ -1011,12 +1029,31 @@ pub fn fill_tokens(
     }
     let mut w = words(host, tables.nbytes)?;
     let r_count = rows.len();
+    // each column's absolute prompt position, from its row: the Engram mask is stated in prompt
+    // positions and this function only gets the step's token columns
+    let mut pos_of_column = vec![0i64; n];
+    for k in 0..r_count {
+        let (column, real) = (rows.column[k] as usize, rows.real[k] as usize);
+        for j in 0..real {
+            if column + j < n {
+                pos_of_column[column + j] = rows.pos0[k] + j as i64;
+            }
+        }
+    }
     if let Some(tokens) = tokens {
         if tokens.len() < n {
             return Err(format!("{} tokens for {n} positions", tokens.len()));
         }
         for (c, &token) in tokens[..n].iter().enumerate() {
-            w.set(tables.tok, c, token);
+            // an image span's positions hash as the pad token: the device's `eg_hash` multiplies
+            // `A0[tok]`, and `A0[pad_token]` is `pad_id * multiplier_0`, which is the reference's
+            // own `tokens[0] = pad_id`
+            let pad = model.engram.as_ref().map_or(token, |e| e.pad_token);
+            w.set(
+                tables.tok,
+                c,
+                if dead_at(media, pos_of_column[c]) { pad } else { token },
+            );
         }
     }
     if let Some(engram) = &model.engram
@@ -1032,16 +1069,27 @@ pub fn fill_tokens(
                 );
             }
             let mut seen: Vec<i64> = Rows::part(rows.before, rows.before_indptr, k).to_vec();
+            let pos0 = rows.pos0[k];
             for j in 0..real {
                 if j > 0 {
                     seen.push(tokens.expect("checked above")[column + j - 1]);
                 }
+                // the reference blocks the look-back at a dead token and keeps it blocked for every
+                // older slot (`blocked = blocked | (source == DEAD)`), so an n-gram never spans an
+                // image, and a dead position's own n-gram is all pad
+                let mut blocked = dead_at(media, pos0 + j as i64);
                 for (i, &token) in seen.iter().rev().take(older_n).enumerate() {
-                    let id = usize::try_from(token)
-                        .ok()
-                        .and_then(|token| engram.token_map.get(token))
-                        .ok_or_else(|| format!("token {token} is outside the Engram map"))?;
-                    older[(column + j) * older_n + i] = *id;
+                    blocked |= dead_at(media, pos0 + j as i64 - 1 - i as i64);
+                    let id = if blocked {
+                        engram.pad_id
+                    } else {
+                        usize::try_from(token)
+                            .ok()
+                            .and_then(|token| engram.token_map.get(token))
+                            .copied()
+                            .ok_or_else(|| format!("token {token} is outside the Engram map"))?
+                    };
+                    older[(column + j) * older_n + i] = id;
                 }
             }
         }
@@ -1641,6 +1689,7 @@ mod tests {
             None,
             [&cs, &cs],
             &[],
+            None,
         );
         assert!(error.is_err());
     }
@@ -1714,7 +1763,7 @@ mod tests {
         let cs = vec![0f32; 32 * 128];
         let mut host = vec![0xABu8; 200000];
         fill(&model, &tables, &mut host, &rows, &(0..32).collect::<Vec<i64>>(), None, false, None,
-             [&cs, &cs], &[]).unwrap();
+             [&cs, &cs], &[], None).unwrap();
         // the range the device clears is left exactly as it was (or cleared, on the host-zero arm)
         if host_zeroing {
             assert!(host[150000..160000].iter().all(|&b| b == 0));
@@ -1790,7 +1839,7 @@ mod tests {
         let cs = vec![0f32; 32 * 128];
         let mut host = vec![0u8; 200000];
         fill(&model, &tables, &mut host, &rows, &(0..32).collect::<Vec<i64>>(), None, false, None,
-             [&cs, &cs], &[]).unwrap();
+             [&cs, &cs], &[], None).unwrap();
         let word = |off: usize| i32::from_le_bytes(host[off..off + 4].try_into().unwrap());
         // block 0: lane 0 the first position (0), lane 1 the entries its last column sees
         assert_eq!(word(tables.blk[0]), 0);
@@ -1941,6 +1990,7 @@ mod tests {
         let engram = Engram {
             token_map: vec![],
             pad_id: 0,
+            pad_token: 2,
             multipliers: vec![],
             n,
             heads,
@@ -1991,6 +2041,7 @@ mod tests {
         let engram = Engram {
             token_map: vec![],
             pad_id: 0,
+            pad_token: 2,
             multipliers: vec![],
             n: 4,
             heads: 8,
@@ -2067,6 +2118,7 @@ mod tests {
         let engram = Engram {
             token_map: vec![],
             pad_id: 0,
+            pad_token: 2,
             multipliers: vec![],
             n,
             heads,
@@ -2247,6 +2299,7 @@ mod tests {
         let engram = Engram {
             token_map,
             pad_id: 0,
+            pad_token: 2,
             multipliers,
             n,
             heads,
@@ -2530,6 +2583,7 @@ mod tests {
         let engram = Engram {
             token_map: vec![],
             pad_id: 0,
+            pad_token: 2,
             multipliers: vec![],
             n: 4,
             heads: 8,

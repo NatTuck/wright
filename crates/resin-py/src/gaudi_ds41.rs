@@ -50,6 +50,10 @@ const R_IXC: usize = 2;
 const R_PFSEL: [usize; 2] = [3, 4];
 const R_IX: [usize; 2] = [5, 6];
 const R_COLUMN: usize = 7;
+/// 1 when this step's prompt carries an image span: the step program's embed section selects the
+/// splicing graph on it, so a text step launches exactly what it launched before. 20 is a new slot:
+/// 0..19 were all taken (13 is `R_BYTES`, the table image's size).
+const R_MEDIA: usize = 20;
 const R_DENSE: [usize; 2] = [8, 9];
 const R_PF: [usize; 2] = [10, 11];
 /// which host copy of the table image the upload reads (0 or 1)
@@ -66,7 +70,7 @@ pub(crate) const R_KEPT: usize = 17;
 /// prompt logprobs: the first scored column of a download, and its bytes per rank
 pub(crate) const R_SCORE_COL: usize = 18;
 pub(crate) const R_SCORE_BYTES: usize = 19;
-pub(crate) const REGISTERS: usize = 20;
+pub(crate) const REGISTERS: usize = 21;
 
 /// The I/O program's sections.
 const IO_SECTIONS: [&str; 8] = [
@@ -337,6 +341,11 @@ pub(crate) struct Ds41Executor {
     #[allow(dead_code)]
     pf_prep_on: bool,
     context: Py<Ds41Context>,
+    /// `[first, last)` of the image span the runner prepared for the next step, in absolute prompt
+    /// positions, and whether this runner serves images at all. The span is what masks the Engram
+    /// hash and what the splice reads; zero-length means no image.
+    media_span: Option<(i64, i64)>,
+    media_ok: bool,
     shapes: HashMap<(usize, bool), Shaped>,
     layout: Py<CacheLayout>,
     geometry: Geometry,
@@ -961,6 +970,7 @@ impl Ds41Executor {
                     floor,
                     cs_all,
                     &host_tables,
+                    self.media_span,
                 )
             } else {
                 ds41::fill(
@@ -974,6 +984,7 @@ impl Ds41Executor {
                     floor,
                     cs_all,
                     &host_tables,
+                    self.media_span,
                 )
             }
         };
@@ -1242,7 +1253,7 @@ impl Ds41Executor {
 
     /// `forward`'s checks.
     fn check_plan(&self, plan: &BatchPlan) -> PyResult<()> {
-        if plan.media.iter().any(Option::is_some) {
+        if plan.media.iter().any(Option::is_some) && !self.media_ok {
             return Err(PyNotImplementedError::new_err(
                 "this runner has no vision tower; text prompts only",
             ));
@@ -1410,13 +1421,14 @@ impl Ds41Executor {
             let host_guards = engram_host_guards(py, &self.engram_host);
             let host_tables = engram_host_slices(&host_guards)?;
             py.detach(|| {
-                ds41::fill_tokens(model, tables, host, &rows, b * width, Some(&tokens), &host_tables)
+                ds41::fill_tokens(model, tables, host, &rows, b * width, Some(&tokens), &host_tables, self.media_span)
             })
             .map_err(|error| post_accept(py, error))?;
             self.timings.fill += since(start);
         }
         self.set_counts(&counts);
         self.registers[R_COLUMN] = 0;
+        self.registers[R_MEDIA] = u64::from(self.media_span.is_some_and(|(f, l)| l > f));
         let pass = Pass {
             shape: (tv, false),
             sections: self.sections(0, self.n_layers, Some(None)),
@@ -1627,6 +1639,7 @@ impl Ds41Executor {
         let counts = self.fill(py, k, (t, false), &rows, positions, tokens, None)?;
         self.set_counts(&counts);
         self.registers[R_COLUMN] = 0;
+        self.registers[R_MEDIA] = u64::from(self.media_span.is_some_and(|(f, l)| l > f));
         let pass = Pass {
             shape: (t, false),
             sections: self.sections(0, self.n_layers, Some(None)),
@@ -1740,6 +1753,7 @@ impl Ds41Executor {
                 };
                 let column = last && !all && self.one_column;
                 self.registers[R_COLUMN] = if column { (n - 1) as u64 } else { 0 };
+                self.registers[R_MEDIA] = u64::from(self.media_span.is_some_and(|(f, l)| l > f));
                 let pass = Pass {
                     shape: (t, true),
                     sections: self.sections(0, self.n_layers, logits),
@@ -1800,6 +1814,7 @@ impl Ds41Executor {
             self.launch_prep(py, self.image.next, &spec, sequence)?;
         }
         self.registers[R_COLUMN] = 0;
+        self.registers[R_MEDIA] = u64::from(self.media_span.is_some_and(|(f, l)| l > f));
         let mut sections = self.sections(0, cut, None);
         sections.push(self.n_layers + 4); // the owner store
         let pass = Pass {
@@ -1848,6 +1863,7 @@ impl Ds41Executor {
             })?;
             (Arc::clone(&shaped.io), section)
         };
+        self.registers[R_MEDIA] = u64::from(self.media_span.is_some_and(|(f, l)| l > f));
         self.registers[R_COLUMN] = match logits {
             Some(c) if self.one_column => c as u64,
             _ => 0,
@@ -1904,7 +1920,7 @@ impl Ds41Executor {
     /// table, offset of its `last`); `geometry`: (slab rows, WINDOW block rows, HISTORY block rows, WINDOW blocks
     /// per slab); `model`: a dict of the model's numbers.
     #[new]
-    #[pyo3(signature = (*, glue, fill, context, layout, shapes, image, staging, sample, geometry, model, draft=None, scoring=None))]
+    #[pyo3(signature = (*, glue, fill, context, layout, shapes, image, staging, sample, geometry, model, draft=None, scoring=None, media=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -1920,6 +1936,7 @@ impl Ds41Executor {
         model: Bound<'_, PyDict>,
         draft: Option<Bound<'_, PyDict>>,
         scoring: Option<Bound<'_, PyDict>>,
+        media: bool,
     ) -> PyResult<Self> {
         let scoring = match scoring {
             Some(d) => {
@@ -2067,6 +2084,8 @@ impl Ds41Executor {
             pf_prep: None,
             pf_prep_on: std::env::var("RESIN_DS41_PREP").map(|v| v == "1").unwrap_or(false),
             context,
+            media_span: None,
+            media_ok: media,
             shapes: built,
             layout,
             geometry: Geometry {
@@ -2121,6 +2140,23 @@ impl Ds41Executor {
             scoring,
             card_gate: None,
         })
+    }
+
+    /// Tell the executor the next step's prompt carries an image span, as absolute prompt
+    /// positions `[first, last)`: the step program selects its splicing embed graph on it, and the
+    /// fill masks the Engram n-gram hash over it (an image takes no part in an n-gram). Zero length
+    /// clears it. The features themselves are the runner's to upload into the graph's `img` buffer;
+    /// the executor only has to know that they are there.
+    fn set_media(&mut self, first: usize, count: usize) {
+        self.media_span = if count == 0 {
+            None
+        } else {
+            Some((first as i64, (first + count) as i64))
+        };
+    }
+
+    fn clear_media(&mut self) {
+        self.media_span = None;
     }
 
     /// Runs of the native step programs so far.

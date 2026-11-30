@@ -333,7 +333,7 @@ MODEL_SPECS = {
         max_batch_size=8,
         draft_tokens=0,
         prefill_chunk_size=2048,
-        media=False,
+        media=True,
         engram="host",
         engram_gather="mmap",
         engram_prewarm=True,
@@ -737,6 +737,7 @@ def _create_gaudi_runner(
             engram=engram,
             engram_prewarm=engram_prewarm,
             prefill_chunk_size=prefill_chunk_size,
+            media=spec.media,
         )
     if spec.family == "qwen4_exp":
         from resin_models_gaudi.qwen4_exp.runner import (

@@ -133,10 +133,13 @@ _R_PFSEL = {1: 3, 2: 4}  # was _R_RADIX: the fill never wrote it and the step pr
 # from the step's visible key tiles (Counts::pfsel, PREFILTER_MIN_CHUNKS = 16 tiles = 32768 keys).
 _R_IX = {1: 5, 2: 6}
 _R_COLUMN = 7  # the column whose logits a one-column head gathers
+# 1 when the step's prompt carries an image span: the embed section launches the splicing graph.
+# 20 is a new slot, past the executor's own 0..19 (13 is `R_BYTES`, the table image's size).
+_R_MEDIA = 20
 # per index ratio, a prefill step's dense attention and its prefiltered selection
 _R_DENSE = {1: 8, 2: 9}
 _R_PF = {1: 10, 2: 11}
-_REGISTERS = 12
+_REGISTERS = 21
 # Bytes kept out of the arena for the step tables and the recipes' workspaces. A recipe compiles with its own
 # workspace on the card and keeps it: after the 281 graphs of this model compile, 6.3 GiB of a card's free memory
 # is gone (measured: 20.2 GiB free at attach, 13.9 GiB left after the compile), and it stays gone for the process.
@@ -401,6 +404,9 @@ class _Program:
 
     def __init__(self) -> None:
         self.embed: _Op | None = None
+        # the embed graph that splices an image span in, launched instead of `embed` when the
+        # step's register says its prompt has one; None on a model without media support
+        self.embed_img: _Op | None = None
         # the tiled index chain's group tables, one launch per ratio, run once per step before the layers
         self.ixg: list[_Op] = []
         self.layers: list[dict] = []
@@ -425,6 +431,7 @@ class DeepSeekV41Gaudi:
         layers: int | None = None,
         recipes: RecipeCache | None = None,
         engram: str = "card",
+        media: bool = False,
         engram_prewarm: bool = True,
         gather: bool = True,
         weights: dict[str, int] | None = None,
@@ -446,6 +453,9 @@ class DeepSeekV41Gaudi:
         self.rank, self.nranks = rank, nranks
         self.n_layers = cfg.num_hidden_layers if layers is None else layers
         self.engram = engram
+        # whether this model builds the image-splicing embed graph and accepts a span. A model
+        # without it has no `embed_img` program and the executor refuses plan.media.
+        self.media = media
         self.engram_prewarm = engram_prewarm
         self.checkpoint = Path(checkpoint)
         self.sl = RankSlices.of(cfg, rank, nranks)
@@ -1329,6 +1339,11 @@ class DeepSeekV41Gaudi:
         ]  # the partials all-gathered
         W = nh * T
         self.io = {
+            # the image span's features, (H, T) f32 in the card's layout (dim 0 contiguous), and
+            # the [first, count] pair `rg_splice_f32` reads. The runner fills them before a step
+            # whose prompt has an image; a text step never launches the graph that reads them.
+            "img": buf(4 * H * T),
+            "img_span": buf(8),
             "q_all": buf(2 * D * W),
             "o_out": buf(4 * D * W),
             "win_stored": buf(256),  # window store marker (persistent output keeps the store alive when the
@@ -1459,6 +1474,8 @@ class DeepSeekV41Gaudi:
         for s in self.shapes:
             T, qb = s.T, s.qb
             graphs["embed", s] = L.embed_graph(dev, d, T, cfg.vocab_size)
+            if self.media:
+                graphs["embed_img", s] = L.embed_graph(dev, d, T, cfg.vocab_size, media=True)
             graphs["ffn", s] = L.ffn_graph(dev, d, T, paged=s.prefill and T >= PAGED_T)
             graphs["head", s] = L.head_graph(dev, d, T)
             if self.cut is not None and s.prefill:
@@ -2124,6 +2141,19 @@ class DeepSeekV41Gaudi:
         prog.embed = self._op(
             self.r["embed", s], None, {**head, "X": x[1], "c": c[1], "X_out": x[0]}
         )
+        if ("embed_img", s) in self.r:
+            prog.embed_img = self._op(
+                self.r["embed_img", s],
+                None,
+                {
+                    **head,
+                    "X": x[1],
+                    "c": c[1],
+                    "X_out": x[0],
+                    "img": self.io["img"],
+                    "img_span": self.io["img_span"],
+                },
+            )
         if ("ixg", s, 1) in self.r:
             prog.ixg = [
                 self._op(
@@ -2528,7 +2558,17 @@ class DeepSeekV41Gaudi:
 
 
         native.section("embed")
-        launch(prog.embed)
+        if prog.embed_img is not None:
+            # a text step takes arm 0 and launches exactly what it launched before: the splicing
+            # graph is a separate arm, not a no-op splice on every prompt
+            native.select([(_R_MEDIA, 2)], [0, 1])
+            native.arm()
+            launch(prog.embed)
+            native.arm()
+            launch(prog.embed_img)
+            native.end()
+        else:
+            launch(prog.embed)
         # the tiled index chain's group tables: one launch per ratio for the whole step, whatever the number of
         # merge groups (ds_ix_gslot derives each group's slot records from the step's positions). These share
         # the embed section: the executor's `_sections` numbering assumes embed=0, layers=1..n, inject=n+1,
@@ -2673,6 +2713,7 @@ class DeepSeekV41Gaudi:
             engram = (
                 np.asarray(h.token_map, np.int64).tolist(),
                 int(h.pad_id),
+                int(cfg.engram_pad_token_id),
                 np.asarray(h.multipliers, np.int64).ravel().tolist(),
                 cfg.engram_max_ngram_size,
                 cfg.engram_n_heads,

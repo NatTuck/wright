@@ -581,20 +581,46 @@ class VisionTower:
         ``[IMAGE_START] + ([IMAGE]*n_w + [IMAGE_NEW_LINE])*n_h + [IMAGE_END]``; the IMAGE slots
         take the aligner's rows in order and the other three take their learned vectors.
         """
-        c = self.config
-        n_h, n_w = c.token_grid(n_vit_h, n_vit_w)
-        types = c.span_types(n_vit_h, n_vit_w)
-        rows = np.asarray(features, np.float32)
-        if rows.shape != (n_h * n_w, c.out_hidden):
-            raise ValueError(
-                f"expected ({n_h * n_w}, {c.out_hidden}) aligner rows, got {rows.shape}"
-            )
-        span = np.empty((types.size, c.out_hidden), np.float32)
-        span[types == 1] = rows
-        span[types == 0] = self.params["image_start"].numpy()
-        span[types == 3] = self.params["image_end"].numpy()
-        span[types == 2] = self.params["image_newline"].numpy()
-        return span
+        return assemble_span(
+            features,
+            n_vit_h,
+            n_vit_w,
+            self.config,
+            self.params["image_start"].numpy(),
+            self.params["image_end"].numpy(),
+            self.params["image_newline"].numpy(),
+        )
+
+
+def assemble_span(
+    features: np.ndarray,
+    n_vit_h: int,
+    n_vit_w: int,
+    config: "VisionConfig",
+    start: np.ndarray,
+    end: np.ndarray,
+    newline: np.ndarray,
+) -> np.ndarray:
+    """The whole prompt span for one image: delimiters in, aligner rows in reading order.
+
+    ``inference/model.py``'s ``merge_image_embeddings``: the span is
+    ``[IMAGE_START] + ([IMAGE]*n_w + [IMAGE_NEW_LINE])*n_h + [IMAGE_END]``; the IMAGE slots take
+    the aligner's rows in order and the other three take their learned vectors. Numpy, so the card
+    tower can call it with the checkpoint's three tensors without a torch dependency.
+    """
+    n_h, n_w = config.token_grid(n_vit_h, n_vit_w)
+    types = config.span_types(n_vit_h, n_vit_w)
+    rows = np.asarray(features, np.float32)
+    if rows.shape != (n_h * n_w, config.out_hidden):
+        raise ValueError(
+            f"expected ({n_h * n_w}, {config.out_hidden}) aligner rows, got {rows.shape}"
+        )
+    span = np.empty((types.size, config.out_hidden), np.float32)
+    span[types == 1] = rows
+    span[types == 0] = np.asarray(start, np.float32)
+    span[types == 3] = np.asarray(end, np.float32)
+    span[types == 2] = np.asarray(newline, np.float32)
+    return span
 
 
 def manual_attention(q, k, v):

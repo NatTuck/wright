@@ -238,11 +238,49 @@ class LayerGraph(GlmLayerGraph):
         return self.input("arena", (ROW_BYTES, ARENA_BLOCK_ROWS, blocks), U8)
 
 
-def embed_graph(device: Device, dims: Dims, tokens: int, vocab: int) -> Graph:
-    """The embedding as 4 identical streams."""
-    from resin_models_gaudi.glm5_3_flash.layers import embed_graph as glm_embed
+def embed_graph(device: Device, dims: Dims, tokens: int, vocab: int, media: bool = False) -> Graph:
+    """The embedding as 4 identical streams.
 
-    return glm_embed(device, dims, tokens, vocab)  # type: ignore[arg-type]
+    ``media`` splices an image span into the embedding before the hyper-connections read it: the
+    tower's features replace the embedding of the image placeholder tokens, and they have to be in
+    place before ``rg_mhc_post_f32`` collapses the streams, so the splice sits between the cast and
+    the post. ``rg_splice_f32`` is out of place (Synapse will not take one tensor as both an input
+    and an output of a node), so this is a second graph rather than an early return: a text step
+    builds and launches the one it has always launched, with no extra pass.
+
+    ``img`` is (hidden, tokens) and ``img_span`` is [first, count]; ``count == 0`` splices
+    nothing, which is what a step with no image in it would pass if it ever took this graph.
+    """
+    if not media:
+        from resin_models_gaudi.glm5_3_flash.layers import embed_graph as glm_embed
+
+        return glm_embed(device, dims, tokens, vocab)  # type: ignore[arg-type]
+    # the same graph as glm5_3_flash's, with the splice inserted
+    lg = GlmLayerGraph(device, f"embed_img_T{tokens}", dims, tokens)
+    H, T = dims.hidden, tokens
+    e = lg.tensor((H, T), BF16)
+    lg.node(
+        "gather_fwd_bf16",
+        [lg.input("emb", (H, vocab), BF16), lg.input("tok", (T,), I32)],
+        [e],
+        struct.pack("i", 1),
+    )
+    e32 = lg.tensor((H, T), F32)
+    lg.node("cast_bf16_to_f32", [e], [e32])
+    spliced = lg.tensor((H, T), F32)
+    lg.node(
+        "rg_splice_f32",
+        [e32, lg.input("img", (H, T), F32), lg.input("img_span", (2,), I32)],
+        [spliced],
+    )
+    rt = lg.tensor((64, T), F32)
+    lg.node(
+        "rg_mhc_post_f32",
+        [lg.input("X", (NS * H, T), F32), lg.view(spliced, (H, T, 1)), lg.input("c", (T, 24), F32)],
+        [lg.input("X_out", (NS * H, T), F32), rt],
+        struct.pack("fi", dims.eps, 1),
+    )
+    return lg.g
 
 
 def engram_graph(device: Device, dims: Dims, tokens: int, part: str = "") -> Graph:

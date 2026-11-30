@@ -40,6 +40,7 @@ where
 type EngramArgs = (
     Vec<i64>,
     i64,
+    i64, // the raw pad token id: a position inside an image span hashes as this
     Vec<i64>,
     usize,
     usize,
@@ -188,7 +189,7 @@ impl Ds41Fill {
             return Err(PyValueError::new_err("pending owners index the owners"));
         }
         let engram = match engram {
-            Some((token_map, pad_id, multipliers, n, heads, layers, primes, offsets)) => {
+            Some((token_map, pad_id, pad_token, multipliers, n, heads, layers, primes, offsets)) => {
                 if n < 2
                     || multipliers.len() != layers * n
                     || primes.len() != layers * (n - 1) * heads
@@ -201,6 +202,7 @@ impl Ds41Fill {
                 Some(ds41::Engram {
                     token_map,
                     pad_id,
+                    pad_token,
                     multipliers,
                     n,
                     heads,
@@ -452,6 +454,7 @@ impl Ds41Fill {
                     floor,
                     cs_all,
                     &host_tables,
+                    None,
                 )
             })
             .map_err(PyValueError::new_err)?;
@@ -518,7 +521,7 @@ impl Ds41Fill {
         let model = &self.model;
         let host_guards = engram_host_guards(py, &self.engram_host);
         let host_tables = engram_host_slices(&host_guards)?;
-        py.detach(|| ds41::fill_tokens(model, tables, host, &rows, n, tokens, &host_tables))
+        py.detach(|| ds41::fill_tokens(model, tables, host, &rows, n, tokens, &host_tables, None))
             .map_err(PyValueError::new_err)
     }
 

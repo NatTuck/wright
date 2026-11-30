@@ -63,6 +63,7 @@ class DeepSeekV41GaudiRunner:
         parent_capacity: int | None = None,
         num_layers: int | None = None,
         engram: str = "card",
+        media: bool = False,
         engram_prewarm: bool = True,
         draft_tokens: int = 0,
         replay: int | None = None,
@@ -145,7 +146,12 @@ class DeepSeekV41GaudiRunner:
             self.device, checkpoint, cfg, capacity=self._fit, max_seq_len=max_seq_len, rank=rank, nranks=nranks,
             layers=num_layers, engram=engram, barrier=barrier, log=log if rank == 0 else (lambda *_: None),
             dspark=speculative, replay=replay, defer_cache=True, engram_prewarm=engram_prewarm,
+            media=media,
         )  # fmt: skip
+        self.media = media
+        self.checkpoint = str(checkpoint)  # the tower loads its weights from here, on first use
+        self._tower = None  # built on the first image, so a text server never loads it
+        self._prepared = {}  # media digest -> ImagePrompt, so a chunked prompt runs the tower once
         if barrier is not None:
             barrier()
         self.vocab_size = cfg.vocab_size
@@ -228,6 +234,9 @@ class DeepSeekV41GaudiRunner:
         # release
         self.executor = build_executor(self)
         self.forward = self.executor.forward
+        if self.media:
+            # innermost, so the diagnostic wrappers below still see one call
+            self.forward = self._forward_media
         if __import__("os").environ.get("RESIN_DS41_TIMINGS"):
             import time as _t
             _fwd = self.forward
@@ -334,6 +343,64 @@ class DeepSeekV41GaudiRunner:
             spec_accepted_tokens=self._speculation.accepted,
             spec_verify_rows=self._speculation.blocks,
         )
+
+    def _prepare_media(self, plan) -> None:
+        """Upload this step's image span, or clear it.
+
+        A prefill chunk that holds an image span gets the tower's features in the embed graph's
+        ``img`` buffer and the span in ``img_span``; the executor's media register then makes the
+        step program launch the splicing embed graph. Every other step clears it, so a text step
+        takes the arm it always took.
+
+        The span is stated in prompt positions and the splice reads chunk columns, so it is
+        rebased on the chunk that holds it; a chunk without it uploads nothing. The reference
+        requires an image span inside one chunk (``assert start_pos == 0``), and the Engine's
+        atomic prefill spans keep it in one row.
+        """
+        import numpy as np
+
+        media = getattr(plan, "media", None)
+        phase = str(getattr(plan, "phase", "")).upper()
+        if not media or "PREFILL" not in phase or not any(m is not None for m in media):
+            self.executor.clear_media()
+            return
+        from resin_models_gaudi.deepseek_v41.media import (
+            prepare_image_prompt,
+            splice_span,
+            tower_from_checkpoint,
+        )
+
+        for r, payload in enumerate(media):
+            if payload is None:
+                continue
+            if self._tower is None:
+                raw = json.loads((Path(self.checkpoint) / "config.json").read_text())
+                self._tower = tower_from_checkpoint(self.checkpoint, raw, device=self.device)
+            prompt = self._prepared.get(payload.digest)
+            if prompt is None:
+                prompt = prepare_image_prompt(payload, self._tower)
+                self._prepared = {payload.digest: prompt}
+            first, count = splice_span(prompt)
+            start = int(plan.context_lengths[r])
+            chunk = int(plan.token_indptr[r + 1] - plan.token_indptr[r])
+            rel = first - start
+            if rel < 0 or rel + count > chunk:
+                continue  # this chunk does not hold the span
+            self.device.h2d(
+                self.model.io["img"],
+                np.ascontiguousarray(prompt.features, np.float32),
+            )
+            self.device.h2d(
+                self.model.io["img_span"], np.array([rel, count], np.int32)
+            )
+            self.executor.set_media(rel, count)
+            return
+        self.executor.clear_media()
+
+    def _forward_media(self, plan, *args, **kwargs):
+        """``executor.forward`` with the step's image span uploaded first."""
+        self._prepare_media(plan)
+        return self.executor.forward(plan, *args, **kwargs)
 
     def bind_resources(self, resources) -> None:
         self._binding.bind_resources(resources)

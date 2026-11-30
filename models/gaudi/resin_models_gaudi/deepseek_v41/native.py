@@ -159,6 +159,7 @@ def build_executor(runner):
     per = g.slab_rows // g.window_block_rows
     assert layout.groups[WINDOW_GROUP].blocks_per_slab == per
     return Ds41Executor(
+        media=m.media,
         glue=dev.glue,
         fill=m._native,
         context=runner._context,

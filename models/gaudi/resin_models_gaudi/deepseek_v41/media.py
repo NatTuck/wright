@@ -95,25 +95,40 @@ class ImagePrompt:
         return np.ascontiguousarray(self.features, np.float32)
 
 
+def splice_span(prompt: ImagePrompt) -> tuple[int, int]:
+    """The ``[first, count]`` pair ``rg_splice_f32`` takes for this prompt's images.
+
+    One contiguous span, because the recipe refuses anything else: the payload's images are
+    ordered and disjoint and each one's ``types`` covers its whole span, so a single image gives
+    one run. A second image would give a second run, and the kernel takes one - so this raises
+    rather than splicing the first and silently dropping the rest.
+    """
+    if not prompt.spans:
+        raise ValueError("this prompt has no images to splice")
+    first = prompt.spans[0]
+    if len(prompt.spans) > 1 or first.count != prompt.span_tokens:
+        raise ValueError(
+            f"{len(prompt.spans)} image spans: rg_splice_f32 takes one contiguous run, and "
+            "splicing the first would drop the others"
+        )
+    return first.first, first.count
+
+
 def tower_from_checkpoint(path, config, device=None):
     """The tower ``RESIN_GAUDI_VISION`` asks for.
 
-    Only ``cpu`` exists: the DeepSeek tower has no card path yet (see this module's docstring for
-    the four things it needs). ``device`` is accepted and refused with the reason, so a deployment
-    that asks for it fails at startup with an explanation instead of quietly running 40x slower.
+    ``device`` runs it on the card (`vision_device.DeviceTower`), ``cpu`` runs the torch oracle.
+    The card path is the one that serves and the one measured against the oracle stage by stage;
+    the oracle stays reachable because it is what the gate compares against.
     """
-    which = os.environ.get(VISION_SWITCH, "cpu").strip().lower()
+    which = os.environ.get(VISION_SWITCH, "device").strip().lower()
     if which == "cpu":
         return VisionTower.from_checkpoint(path, config)
     if which == "device":
-        raise NotImplementedError(
-            "the DeepSeek-V4.1 vision tower has no card path: the native Ds41 executor refuses "
-            "plan.media, the embedding graph has no splice, and the aligner's 3x3 channel-major "
-            "gather and exact gelu are not kernels yet. Set RESIN_GAUDI_VISION=cpu."
-        )
-    raise ValueError(
-        f"{VISION_SWITCH}={which!r}: expected 'cpu' (the only path there is)"
-    )
+        from resin_models_gaudi.deepseek_v41.vision_device import DeviceTower
+
+        return DeviceTower.from_checkpoint(path, config, device=device)
+    raise ValueError(f"{VISION_SWITCH}={which!r}: expected 'device' or 'cpu'")
 
 
 def prepare_image_prompt(

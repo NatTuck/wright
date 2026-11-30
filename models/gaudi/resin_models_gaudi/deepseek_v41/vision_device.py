@@ -27,6 +27,7 @@ import numpy as np
 
 from resin_models_gaudi.deepseek_v41.vision import (
     VisionConfig,
+    assemble_span,
     pad_rope_tables,
     vision_cos_sin,
 )
@@ -82,6 +83,16 @@ class DeviceTower:
         for name, array in weights.items():
             device.h2d(self._buf[name], array)
         del weights  # the card has them; no reason to hold 2.2 GB of host copies
+        # the span's delimiter vectors stay on the host: the span is assembled there and uploaded
+        files = reader(self.path)
+        from resin_models_gaudi.loading.convert import bf16_to_f32
+
+        self.delimiters = {}
+        for name in ("image_start", "image_end", "image_newline"):
+            array, dtype = files.raw(name)
+            self.delimiters[name] = (
+                bf16_to_f32(array) if dtype == "BF16" else np.array(array, np.float32)
+            )
         self._recipes: dict[tuple[int, int, str], object] = {}
         self._scratch: dict[tuple[int, int, str], dict[str, int]] = {}
         self._names: dict[tuple[int, int, str], tuple[str, ...]] = {}
@@ -89,10 +100,12 @@ class DeviceTower:
 
     @classmethod
     def from_checkpoint(
-        cls, path: str | Path, config: dict, device=None
+        cls, path: str | Path, config: dict | VisionConfig, device=None
     ) -> DeviceTower:
         """Load the tower from a checkpoint directory, as `VisionTower.from_checkpoint` does."""
-        return cls(VisionConfig.from_hugging_face(config), path, device=device)
+        if not isinstance(config, VisionConfig):
+            config = VisionConfig.from_hugging_face(config)
+        return cls(config, path, device=device)
 
     @property
     def cache(self) -> tuple[int, int]:
@@ -201,6 +214,18 @@ class DeviceTower:
         """``pixel_values`` (patches, patch_features) -> (merged, out_hidden)."""
         features = self.run_stage(pixel_values, n_h, n_w, "full")
         return np.ascontiguousarray(features.T, np.float32)
+
+    def span_embeddings(self, features: np.ndarray, n_vit_h: int, n_vit_w: int) -> np.ndarray:
+        """The whole prompt span for one image, as `VisionTower.span_embeddings` builds it."""
+        return assemble_span(
+            features,
+            n_vit_h,
+            n_vit_w,
+            self.config,
+            self.delimiters["image_start"],
+            self.delimiters["image_end"],
+            self.delimiters["image_newline"],
+        )
 
     def close(self) -> None:
         for address in self._buf.values():
