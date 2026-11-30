@@ -198,7 +198,6 @@ def test_the_tower_matches_the_reference_stage_by_stage() -> None:
 
     c = config()
     tensors = load_tensors(CHECKPOINT, c)
-    from resin_models_gaudi.deepseek_v41.vision import VisionTower
 
     tower = VisionTower(c, tensors)
     raw = json.loads((CHECKPOINT / "config.json").read_text())
@@ -225,7 +224,6 @@ def test_the_red_control_fails() -> None:
 
     c = config()
     tensors = load_tensors(CHECKPOINT, c)
-    from resin_models_gaudi.deepseek_v41.vision import VisionTower
 
     tower = VisionTower(c, tensors)
     raw = json.loads((CHECKPOINT / "config.json").read_text())
@@ -246,7 +244,6 @@ def test_the_span_puts_the_delimiters_where_the_reference_does() -> None:
     """``span_embeddings`` against ``merge_image_embeddings``' type layout, on a real grid."""
     c = config()
     tensors = load_tensors(CHECKPOINT, c)
-    from resin_models_gaudi.deepseek_v41.vision import VisionTower
 
     tower = VisionTower(c, tensors)
     n_vit_h, n_vit_w = 27, 42
@@ -269,7 +266,6 @@ def test_the_span_puts_the_delimiters_where_the_reference_does() -> None:
 def test_the_span_rejects_the_wrong_row_count() -> None:
     c = config()
     tensors = load_tensors(CHECKPOINT, c)
-    from resin_models_gaudi.deepseek_v41.vision import VisionTower
 
     tower = VisionTower(c, tensors)
     with pytest.raises(ValueError, match="aligner rows"):
@@ -282,7 +278,6 @@ def test_the_tower_rejects_a_grid_that_does_not_match_the_patches() -> None:
     tower_tensors = {
         name: np.zeros(shape(c, name), np.float32) for name in tensor_names(c)
     }
-    from resin_models_gaudi.deepseek_v41.vision import VisionTower
 
     tower = VisionTower(c, tower_tensors)
     with pytest.raises(ValueError, match="patch grid"):
@@ -320,91 +315,93 @@ def shape(c: VisionConfig, name: str) -> tuple[int, ...]:
 
 # --------------------------------------------------------------------------- the card's layout
 @needs_checkpoint
-def test_the_head_permutation_puts_the_checkpoint_rows_in_the_kernel_lanes() -> None:
-    """``prepare_vision``'s q/k layout: real lanes from the checkpoint, padding lanes zero."""
+def test_prepare_vision_keeps_the_reference_layout_and_scales_q() -> None:
+    """``prepare_vision``: the fused projection as the checkpoint has it, the scale on q's rows.
+
+    The card's attention is batched over the head axis, so there is no per-head slicing and no
+    lane permutation to get wrong: ``wqkv`` is the checkpoint's own (out, in) transposed to (in,
+    out), with 1/sqrt(head_dim) on the first ``hidden`` rows (q) because the softmax kernel
+    takes no scale. The multiply is exact - 1/sqrt(64) is a power of two - and is done in float,
+    never on the bf16 bit pattern, which is the bug that made one head's projection come back
+    zero.
+    """
     from resin_models_gaudi.deepseek_v41.weights import prepare_vision, reader
+    from resin_models_gaudi.loading.convert import bf16_rne, bf16_to_f32
 
     c = config()
     src = reader(CHECKPOINT)
     weights = prepare_vision(src, c)
-    from resin_models_gaudi.loading.convert import bf16_to_f32
-
     wqkv = bf16_to_f32(
         src.raw("vision.blocks.0.attn.wqkv.weight")[0]
     ).T  # (hidden, 3*hidden)
-    for h in range(c.heads):
-        q = weights.tensors[f"l0.q{h}"]
-        assert q.shape == (c.hidden, 128)
-        source = wqkv[:, h * c.head_dim : (h + 1) * c.head_dim]
-        assert np.array_equal(q[:, : c.rope_dim], source[:, : c.rope_dim])
-        assert np.array_equal(q[:, 64 : 64 + c.rope_dim], source[:, c.rope_dim :])
-        assert not q[:, c.rope_dim : 64].any()
-        assert not q[:, 64 + c.rope_dim :].any()
-        # v never sees the rope, so its head slice is the checkpoint's, untouched
-        lo = 2 * c.hidden + h * c.head_dim
-        assert np.array_equal(
-            weights.tensors[f"l0.v{h}"], wqkv[:, lo : lo + c.head_dim]
-        )
+    scale = np.float32(1.0 / np.sqrt(c.head_dim))
+    want = wqkv.copy()
+    want[:, : c.hidden] = bf16_to_f32(bf16_rne(wqkv[:, : c.hidden] * scale))
+    assert np.array_equal(weights.tensors["l0.wqkv"], bf16_rne(want))
+    # k and v are untouched
+    assert np.array_equal(
+        bf16_to_f32(weights.tensors["l0.wqkv"][:, c.hidden :]), wqkv[:, c.hidden :]
+    )
+    bqkv = bf16_to_f32(src.raw("vision.blocks.0.attn.wqkv.bias")[0])
+    want_b = bqkv.copy()
+    want_b[: c.hidden] = bf16_to_f32(bf16_rne(bqkv[: c.hidden] * scale))
+    assert np.array_equal(bf16_to_f32(weights.tensors["l0.wqkv.bias"]), want_b)
+    # wo is the checkpoint's transpose, and the bias is as it is
+    wo = bf16_to_f32(src.raw("vision.blocks.0.attn.wo.weight")[0]).T
+    assert np.array_equal(bf16_to_f32(weights.tensors["l0.wo"]), wo)
+    assert np.array_equal(
+        bf16_to_f32(weights.tensors["l0.wo.bias"]),
+        bf16_to_f32(src.raw("vision.blocks.0.attn.wo.bias")[0]),
+    )
     # the aligner's K axis is permuted into the gather kernel's patch-major order
     from resin_models_gaudi.deepseek_v41.vision import merge9_rows
 
     w1 = bf16_to_f32(src.raw("aligner.w1.weight")[0]).T
-    assert np.array_equal(weights.tensors["aligner.w1"], w1[merge9_rows(c)])
+    assert np.array_equal(weights.tensors["aligner.w1"], bf16_rne(w1[merge9_rows(c)]))
 
 
-def test_the_padded_rope_preserves_the_scores() -> None:
-    """The property the card's lane permutation has to have: ``q . k`` is unchanged.
+def test_the_rope_of_a_whole_head_is_the_reference_rotation() -> None:
+    """The property the batched rope has to have: one 64-lane head rotates as the reference does.
 
-    ``rg_rope_vision_f32`` rotates the head's two 64-lane blocks against each other; the
-    reference rotates the head's two ``rope_dim``-lane halves. If the host permutation and the
-    padded angle table are right, the two produce the same scores for the same q and k - which is
-    the whole reason the kernel can be reused instead of written again. A wrong lane map keeps
-    every value and still breaks this: the permutation is a bijection either way.
+    ``rg_rope_heads_b16_f32`` pairs lane ``i`` with ``i ^ 32`` *inside* a head and reads one angle
+    table per token, shared by every head. The reference splits the head into two 32-lane halves
+    and rotates them with the same angles. Same thing iff the partner and the sign are right, and
+    a wrong sign or partner keeps every value and still breaks the scores - which is what this
+    checks, for every head at once.
     """
     c = tiny()
     rng = np.random.default_rng(11)
     n_h, n_w = 3, 4
     tokens = n_h * n_w
-    q = rng.standard_normal((tokens, c.head_dim)).astype(np.float32)
-    k = rng.standard_normal((tokens, c.head_dim)).astype(np.float32)
+    x = rng.standard_normal((tokens, c.heads, c.head_dim)).astype(np.float32)
     cos, sin = vision_cos_sin(np, n_h, n_w, c.rope_dim, c.rope_theta)
-    from resin_models_gaudi.deepseek_v41.vision import (
-        apply_rotary_np,
-        pad_head,
-        pad_rope_tables,
-        rope_swap,
-    )
+    from resin_models_gaudi.deepseek_v41.vision import apply_rotary_np
 
-    reference = apply_rotary_np(q, cos, sin) @ apply_rotary_np(k, cos, sin).T
-    pcos, psin = pad_rope_tables(cos, sin, c)
-    assert pcos.shape == (128, tokens)
-    padded = (
-        rope_swap(pad_head(q.T, c), pcos, psin).T
-        @ rope_swap(pad_head(k.T, c), pcos, psin).T.T
+    # the reference, per head
+    reference = np.stack(
+        [apply_rotary_np(x[:, h], cos, sin) for h in range(c.heads)], 1
     )
+    # the card: every head's lanes in a row, the table duplicated across the two halves
+    table_cos = np.concatenate([cos, cos], -1)  # (tokens, head_dim)
+    table_sin = np.concatenate([sin, sin], -1)
+    flat = x.transpose(1, 2, 0).reshape(c.heads * c.head_dim, tokens)  # (hidden, T)
+    got = np.empty_like(flat)
+    for t in range(tokens):
+        for h in range(c.heads):
+            head = flat[h * c.head_dim : (h + 1) * c.head_dim, t]
+            other = np.concatenate([head[c.rope_dim :], head[: c.rope_dim]])
+            sign = np.concatenate([-np.ones(c.rope_dim), np.ones(c.rope_dim)])
+            got[h * c.head_dim : (h + 1) * c.head_dim, t] = (
+                head * table_cos[t] + other * table_sin[t] * sign
+            )
+    got = got.reshape(c.heads, c.head_dim, tokens).transpose(2, 0, 1)
     scale = np.abs(reference).max()
-    assert np.abs(reference - padded).max() / scale < 1e-5
-
-
-def test_the_lane_map_is_a_bijection_on_the_real_lanes() -> None:
-    c = tiny()
-    from resin_models_gaudi.deepseek_v41.vision import PADDED_HEAD, rope_lanes
-
-    lanes = rope_lanes(c)
-    assert lanes.shape == (PADDED_HEAD,)
-    real = lanes[lanes >= 0]
-    assert np.array_equal(np.sort(real), np.arange(c.head_dim))
-    # the halves land in the two 64-lane blocks the kernel swaps
-    assert np.array_equal(lanes[: c.rope_dim], np.arange(c.rope_dim))
-    assert np.array_equal(
-        lanes[64 : 64 + c.rope_dim], np.arange(c.rope_dim, c.head_dim)
-    )
+    assert np.abs(reference - got).max() / scale < 1e-6
 
 
 # --------------------------------------------------------------------------- the media path
 def _tiny_tower(c: VisionConfig):
     pytest.importorskip("torch")
-    from resin_models_gaudi.deepseek_v41.vision import VisionTower
 
     tensors = {name: np.zeros(shape(c, name), np.float32) for name in tensor_names(c)}
     return VisionTower(c, tensors)
@@ -536,7 +533,6 @@ def test_a_real_payload_from_the_rust_side() -> None:
     media = DeepSeekV41Media(
         token_ids=tokens, images=[image], image_token_id=c.image_token_id
     )
-    from resin_models_gaudi.deepseek_v41.vision import VisionTower
 
     tower = VisionTower(c, load_tensors(CHECKPOINT, c))
     prompt = prepare_image_prompt(media, tower)
@@ -570,5 +566,3 @@ def test_the_tower_switch_offers_the_card_and_the_oracle(monkeypatch) -> None:
         media.tower_from_checkpoint(CHECKPOINT, c)
     monkeypatch.setenv(media.VISION_SWITCH, "cpu")
     assert type(media.tower_from_checkpoint(CHECKPOINT, c)).__name__ == "VisionTower"
-
-

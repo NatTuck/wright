@@ -238,83 +238,11 @@ def vision_cos_sin(module, n_h: int, n_w: int, rope_dim: int, theta: float):
 
 
 # --------------------------------------------------------------------------- the card's layout
-# `rg_rope_vision_f32` pairs lane i with lane i ^ 64 and subtracts in the first block, adds in the
-# second. The reference's `apply_rotary` splits the head into two halves of `rope_dim` and does the
-# same. The two agree iff the head's halves land in the two 64-lane blocks - which is a host-side
-# permutation of the q and k rows, not a kernel change. `vision_device` needs the same mapping, so
-# it lives here, next to the rope it is a mapping for, and `test_dsv41_vision` proves that it
-# leaves the scores alone.
-PADDED_HEAD = 128  # the kernel's head width: two 64-lane blocks
-
-
-def rope_lanes(config: VisionConfig) -> np.ndarray:
-    """Padded lane -> the real head lane it holds, or -1 for a padding lane.
-
-    The head's first ``rope_dim`` lanes go in lanes ``[0, rope_dim)`` and the rest in
-    ``[64, 64 + rope_dim)``. Lanes 32..63 and 96..127 of the padded head are zero, so a zero
-    lane pairs with a zero lane through the rotation and stays zero.
-    """
-    lanes = np.full(PADDED_HEAD, -1, np.int64)
-    lanes[: config.rope_dim] = np.arange(config.rope_dim)
-    lanes[64 : 64 + config.rope_dim] = np.arange(config.rope_dim, config.head_dim)
-    if not np.array_equal(np.sort(lanes[lanes >= 0]), np.arange(config.head_dim)):
-        raise ValueError(f"{config.head_dim} head lanes do not fit {PADDED_HEAD}")
-    return lanes
-
-
-def pad_head(rows: np.ndarray, config: VisionConfig) -> np.ndarray:
-    """One head's ``(head_dim, ...)`` q or k slice into the kernel's ``(128, ...)`` layout."""
-    lanes = rope_lanes(config)
-    out = np.zeros((PADDED_HEAD,) + rows.shape[1:], np.float32)
-    out[lanes >= 0] = np.asarray(rows, np.float32)[lanes[lanes >= 0]]
-    return out
-
-
-def pad_heads(rows: np.ndarray, config: VisionConfig) -> np.ndarray:
-    """Every head's ``(heads * head_dim, ...)`` projection into ``(heads * 128, ...)``.
-
-    The whole projection is permuted at once rather than head by head, so the card runs one GEMM
-    per projection (16 heads of 128 lanes) instead of 16 - the same trick that keeps the tower's
-    launch count at three GEMMs a block for q, k and v. Each head's 128 lanes are contiguous, so
-    a rope launch over the projection sees one 128-lane block per head.
-    """
-    lanes = rope_lanes(config)
-    head = config.head_dim
-    out = np.zeros((config.heads * PADDED_HEAD,) + rows.shape[1:], np.float32)
-    for h in range(config.heads):
-        block = out[h * PADDED_HEAD : (h + 1) * PADDED_HEAD]
-        source = rows[h * head : (h + 1) * head]
-        block[lanes >= 0] = source[lanes[lanes >= 0]]
-    return out
-
-
-def pad_rope_tables(
-    cos: np.ndarray, sin: np.ndarray, config: VisionConfig
-) -> tuple[np.ndarray, np.ndarray]:
-    """``(tokens, rope_dim)`` angles into the kernel's ``(128, tokens)`` tables.
-
-    The reference rotates both of the head's halves with the *same* angles, so the padding lane
-    ``64 + i`` carries the angle of lane ``i``; the padding lanes themselves carry zero.
-    """
-    lanes = rope_lanes(config)
-    source = np.where(lanes >= 0, lanes % config.rope_dim, 0)
-    scale = (lanes >= 0).astype(np.float32)[:, None]
-    return (
-        np.ascontiguousarray(cos.T[source] * scale, np.float32),
-        np.ascontiguousarray(sin.T[source] * scale, np.float32),
-    )
-
-
-def rope_swap(x: np.ndarray, cos: np.ndarray, sin: np.ndarray) -> np.ndarray:
-    """`rg_rope_vision_f32` in numpy: ``y[i] = x[i] * cos[i] + rot(i) * sin[i]``.
-
-    ``rot(i)`` is ``-x[i ^ 64]`` in the first 64-lane block and ``+x[i ^ 64]`` in the second;
-    ``x`` is ``(128, tokens)`` and the tables are ``(128, tokens)``.
-    """
-    lanes = np.arange(PADDED_HEAD)
-    partner = lanes ^ 64
-    sign = np.where(lanes < 64, -1.0, 1.0).astype(np.float32)[:, None]
-    return (x * cos + sign * x[partner] * sin).astype(np.float32)
+# The card batches the attention over the head axis, so a head is one whole 64-lane vector of the
+# fused projection exactly where the reference puts it: there is no lane permutation and no
+# padding. The rope's angle table is (head_dim, tokens) with the head's two halves carrying the
+# same angle, because `apply_rotary` rotates both halves with one table and the kernel pairs lane
+# i with i ^ 32. `vision_device.rope_tables` builds it; `test_dsv41_vision` proves the rotation.
 
 
 def apply_rotary_np(x: np.ndarray, cos: np.ndarray, sin: np.ndarray) -> np.ndarray:
@@ -367,15 +295,30 @@ def aligner_windows(n_h: int, n_w: int, r: int) -> tuple[np.ndarray, np.ndarray]
 
 # --------------------------------------------------------------------------- the tower
 class VisionTower:
-    """The ViT and the aligner: torch, CPU, float32, no gradients."""
+    """The ViT and the aligner: torch, CPU, no gradients.
 
-    def __init__(self, config: VisionConfig, tensors: dict[str, np.ndarray]) -> None:
+    ``dtype`` is ``float32`` (the oracle the port was gated against) or ``bfloat16`` - the
+    dtype the checkpoint ships and the reference runs, which is the honest yardstick for a bf16
+    card: it measures the card's own arithmetic (summation order, kernel approximations) without
+    charging it the rounding bf16 itself costs. The two are reported side by side by
+    ``tools/dsv41_vision_device.py``.
+    """
+
+    def __init__(
+        self,
+        config: VisionConfig,
+        tensors: dict[str, np.ndarray],
+        dtype: str = "float32",
+    ) -> None:
         import torch
 
         self.config = config
         self.torch = torch
+        self.dtype = getattr(torch, dtype)
         self.params = {
-            name: torch.from_numpy(np.ascontiguousarray(value, np.float32))
+            name: torch.from_numpy(np.ascontiguousarray(value, np.float32)).to(
+                self.dtype
+            )
             for name, value in tensors.items()
         }
         missing = [n for n in tensor_names(config) if n not in self.params]
@@ -384,11 +327,11 @@ class VisionTower:
 
     @classmethod
     def from_checkpoint(
-        cls, path: str | Path, config: dict | VisionConfig
+        cls, path: str | Path, config: dict | VisionConfig, dtype: str = "float32"
     ) -> VisionTower:
         if not isinstance(config, VisionConfig):
             config = VisionConfig.from_hugging_face(config)
-        return cls(config, load_tensors(path, config))
+        return cls(config, load_tensors(path, config), dtype)
 
     # ---- pieces
     def _linear(self, x, name: str):
@@ -407,11 +350,12 @@ class VisionTower:
         return self.torch.nn.functional.linear(x, w, b)
 
     def _rms_norm(self, x, name: str):
-        """The reference's RMSNorm: float32, ``eps`` inside the root, weight after."""
+        """The reference's RMSNorm: float32 inside, ``eps`` inside the root, weight after."""
         torch = self.torch
+        dtype = x.dtype
         x = x.float()
         x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.config.eps)
-        return self.params[name + ".weight"] * x
+        return (self.params[name + ".weight"].float() * x).to(dtype)
 
     def _rope_tables(self, n_h: int, n_w: int):
         cos, sin = vision_cos_sin(
@@ -540,7 +484,7 @@ class VisionTower:
         patches = self._as_patches(patches)
         self._check_grid(patches, n_h, n_w)
         with torch.no_grad():
-            return self.aligner(self.vit(patches, n_h, n_w), n_h, n_w).numpy()
+            return self.aligner(self.vit(patches, n_h, n_w), n_h, n_w).float().numpy()
 
     def _as_patches(self, patches):
         """(patches, 3*patch*patch) or (patches, 3, patch, patch) -> a torch tensor, flat.
@@ -551,7 +495,7 @@ class VisionTower:
         array = np.ascontiguousarray(patches, np.float32)
         if not array.flags.writeable:
             array = array.copy()
-        patches = self.torch.from_numpy(array)
+        patches = self.torch.from_numpy(array).to(self.dtype)
         if patches.dim() == 2:
             return patches
         return patches.flatten(1)
@@ -570,7 +514,12 @@ class VisionTower:
             x = self.vit(patches, n_h, n_w, taps)
             taps["attended_manual"] = manual_attention(taps["q"], taps["k"], taps["v"])
             self.aligner(x, n_h, n_w, taps)
-        return {k: (v.numpy() if hasattr(v, "numpy") else v) for k, v in taps.items()}
+        # the taps are widened to f32 on the way out: a bf16 numpy array has no native dtype,
+        # and a gate wants to diff the values, not the storage
+        return {
+            k: (v.float().numpy() if hasattr(v, "numpy") else v)
+            for k, v in taps.items()
+        }
 
     def span_embeddings(
         self, features: np.ndarray, n_vit_h: int, n_vit_w: int
@@ -647,7 +596,7 @@ def apply_rotary(x, cos, sin):
     """
     cos, sin = cos[:, None, :], sin[:, None, :]
     x1, x2 = x.float().chunk(2, dim=-1)
-    return torch_cat(x1 * cos - x2 * sin, x2 * cos + x1 * sin)
+    return torch_cat(x1 * cos - x2 * sin, x2 * cos + x1 * sin).to(x.dtype)
 
 
 def torch_cat(a, b):

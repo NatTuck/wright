@@ -30,6 +30,22 @@ static bool geom_elem(const HabanaKernelParams* p, uint64_t is[5], uint32_t* ran
     uint64_t c = sz(p, true, 0, 0);
     is[0] = (c + 127) / 128; is[1] = sz(p, true, 0, 1); *rank = 2; return true;
 }
+// rope_heads: (n, T) bf16, one member per (token, pair of heads): [T, n/128]
+static bool geom_rope_heads(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = sz(p, true, 0, 1); is[1] = sz(p, true, 0, 0) / 128; *rank = 2; return true;
+}
+// split_heads: (heads*64, T) -> (64, T, heads), one member per (token, head): [T, heads]
+static bool geom_split_heads(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = sz(p, true, 0, 1); is[1] = sz(p, true, 0, 2); *rank = 2; return true;
+}
+// join_heads: (64, T, heads) -> (heads*64, T), one member per (token, head): [T, heads]
+static bool geom_join_heads(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = sz(p, true, 0, 1); is[1] = sz(p, true, 0, 0) / 64; *rank = 2; return true;
+}
+// softmax_heads: (K, T, H) scores, one member per (query, head): [T, H]
+static bool geom_softmax_heads(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = sz(p, true, 0, 1); is[1] = sz(p, true, 0, 2); *rank = 2; return true;
+}
 static bool geom_one(const HabanaKernelParams*, uint64_t is[5], uint32_t* rank) {
     is[0] = 1; *rank = 1; return true;
 }
@@ -584,6 +600,10 @@ static GeomFn geom_for(const char* n) {
     if (is("lq_qdqp_")) return geom_qdqp;
     if (is("lq_")) return geom_param0;
     if (is("ml4_rope")) return geom_out_d12;
+    if (is("rope_heads")) return geom_rope_heads;
+    if (is("split_heads")) return geom_split_heads;
+    if (is("join_heads")) return geom_join_heads;
+    if (is("softmax_heads")) return geom_softmax_heads;
     if (is("ml4_perm")) return geom_perm;
     if (is("ml4_moe_sum") || is("rsum")) return geom_elem;
     if (is("ml4_ix_acc")) return geom_elem64;

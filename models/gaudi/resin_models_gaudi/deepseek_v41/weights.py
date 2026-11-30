@@ -36,7 +36,7 @@ from pathlib import Path
 import numpy as np
 
 from resin.models.deepseek_v41.config import DeepSeekV41Config
-from resin_models_gaudi.loading.convert import POOL, bf16_to_f32, kperm, tperm
+from resin_models_gaudi.loading.convert import POOL, bf16_rne, bf16_to_f32, kperm, tperm
 from resin_models_gaudi.loading.source import Safetensors
 
 logger = logging.getLogger("wright")
@@ -260,7 +260,9 @@ def even_odd_rows(n: int) -> np.ndarray:
     permutation; the block scales (``x2.s``) and the shared expert's row scales do.
     """
     if n % EVEN_ODD_BLOCK:
-        raise ValueError(f"{n} rows is not a whole number of {EVEN_ODD_BLOCK}-row blocks")
+        raise ValueError(
+            f"{n} rows is not a whole number of {EVEN_ODD_BLOCK}-row blocks"
+        )
     off = np.arange(n) % EVEN_ODD_BLOCK
     return np.arange(n) - off + np.where(off % 2 == 0, off // 2, 64 + (off - 1) // 2)
 
@@ -292,7 +294,9 @@ def expert_slots(
         scales2[e] = src.read(f"{name}.w2.scale")[:, s2]
 
     list(POOL.map(one, range(experts)))
-    order = even_odd_rows(hidden)  # the w2 product's rows, in the order its BF16 reader inverts
+    order = even_odd_rows(
+        hidden
+    )  # the w2 product's rows, in the order its BF16 reader inverts
     return ExpertSlots(
         codes13.reshape(experts, -1),
         scales13.reshape(experts, -1),
@@ -412,7 +416,9 @@ def prepare_layer(
         [_mx8(src, f"{sh}.w1", rows=sl.expert), _mx8(src, f"{sh}.w3", rows=sl.expert)],
     )
     down = _mx8(src, f"{sh}.w2", cols=sl.expert)
-    order = even_odd_rows(down.bytes.shape[0])  # the shared expert's product is read the same way as w2's
+    order = even_odd_rows(
+        down.bytes.shape[0]
+    )  # the shared expert's product is read the same way as w2's
     _put_mx8(
         out,
         "sh_w2",
@@ -550,7 +556,9 @@ def _reject_nan_engram_scales(s: np.ndarray) -> None:
     is a deliberate strengthening over the branch gather, which documented the hazard but did not scan.
     """
     if np.any(s == 0xFF):
-        raise ValueError("an Engram scale is 0xFF (e8m0 NaN); reject at load, never substitute")
+        raise ValueError(
+            "an Engram scale is 0xFF (e8m0 NaN); reject at load, never substitute"
+        )
 
 
 def configure_engram_gather(
@@ -620,7 +628,9 @@ def configure_engram_gather(
     )
 
 
-def _engram_residency(checkpoint: Path, shards: dict[int, str], sample: bool = False) -> float:
+def _engram_residency(
+    checkpoint: Path, shards: dict[int, str], sample: bool = False
+) -> float:
     """Share of the Engram shards in page cache, from mincore.
 
     ``sample`` checks four 256 MiB windows per shard instead of the whole file, which is what the
@@ -819,7 +829,9 @@ def engram_rows(src: Safetensors, layer: int, rows: np.ndarray) -> np.ndarray:
     return out
 
 
-def _engram_bytes(src: Safetensors, name: str, rows: np.ndarray, width: int) -> np.ndarray:
+def _engram_bytes(
+    src: Safetensors, name: str, rows: np.ndarray, width: int
+) -> np.ndarray:
     """``rows`` of one Engram tensor as raw bytes: one preadv per row, spread over the thread pool."""
     file, start, _dtype, _shape = src._entry(name)
     fd = src._fd(file)
@@ -828,7 +840,9 @@ def _engram_bytes(src: Safetensors, name: str, rows: np.ndarray, width: int) -> 
 
     def read(bounds: tuple[int, int]) -> None:
         for i in range(*bounds):
-            os.preadv(fd, [view[i * width : (i + 1) * width]], start + int(rows[i]) * width)
+            os.preadv(
+                fd, [view[i * width : (i + 1) * width]], start + int(rows[i]) * width
+            )
 
     if len(rows) >= _ENGRAM_POOL_ROWS:
         step = -(-len(rows) // min(len(rows), _ENGRAM_CHUNKS))
@@ -871,23 +885,45 @@ def prepare_compressed(
 # --------------------------------------------------------------------------- the vision tower
 @dataclass(frozen=True, slots=True)
 class VisionWeights:
-    """The vision tower's weights in the layout a card graph binds, f32 throughout.
+    """The vision tower's weights in the layout a card graph binds: bf16 bits throughout.
 
-    ``tensors`` is keyed by the name the graph uses: ``patch_embed``, ``l<i>.norm1``, ``l<i>.q<h>``
-    (one per head, ``(128, hidden)``: the head's rows in the rope kernel's lane order, zeros in the
-    padding lanes), ``l<i>.attn.wo``, ``l<i>.mlp.w1``, ``aligner.w1``, ... Every 2-D tensor is
-    feature-major (dim 0 contiguous), which is the layout ``layers.py`` binds: a checkpoint weight
-    ``(out, in)`` is transposed, and ``gemm(..., nt=False)`` takes exactly that.
+    ``tensors`` is keyed by the name the graph uses: ``patch_embed``, ``l<i>.norm1``, ``l<i>.wqkv``
+    (``(hidden, 3 * hidden)``, the fused q | k | v projection with the attention scale on the q
+    rows), ``l<i>.wo``, ``l<i>.mlp.w1``, ``aligner.w1``, ... Every 2-D tensor is feature-major
+    (dim 0 contiguous), which is the layout ``layers.py`` binds: a checkpoint weight ``(out, in)``
+    is transposed, and ``_gemm`` takes exactly that. There are no per-head tensors: the attention
+    is batched over the head axis, so a head is one whole 64-lane vector of the fused projection,
+    exactly where the reference puts it.
 
-    ``lanes`` is the 128-lane map the q and k rows were permuted by (``vision.rope_lanes``), kept
-    so a reader can check the permutation instead of trusting it.
+    ``lanes`` is kept for the record and is ``None``: the batched form needs no lane permutation.
     """
 
     tensors: dict[str, np.ndarray]
-    lanes: np.ndarray
+    lanes: np.ndarray | None
     image_start: np.ndarray
     image_end: np.ndarray
     image_newline: np.ndarray
+
+
+def _vision_b16(src: Safetensors, name: str) -> np.ndarray:
+    """One tower tensor as bf16 bits, transposed to the upload layout if it is 2-D.
+
+    The checkpoint stores the tower bf16 and the reference computes with it bf16, so the card keeps
+    it bf16: half the weight bytes of an f32 copy (1.1 GB a rank instead of 2.21 GB) and the MME's
+    bf16 rate. The norm weights and the biases are bf16 too, because a Synapse node takes one dtype
+    for all of its operands - and their values are identical either way, since the reference loads
+    these very bf16 tensors.
+    """
+    array, dtype = src.raw(name)
+    if dtype == "BF16":
+        bits = np.asarray(array, np.uint16)
+    elif dtype == "F32":
+        bits = bf16_rne(np.asarray(array, np.float32))
+    else:
+        raise ValueError(f"{name}: expected bf16 or f32, got {dtype}")
+    if bits.ndim == 2:
+        bits = bits.T
+    return np.ascontiguousarray(bits)
 
 
 def _vision_f32(src: Safetensors, name: str) -> np.ndarray:
@@ -904,84 +940,65 @@ def _vision_f32(src: Safetensors, name: str) -> np.ndarray:
 
 
 def prepare_vision(src: Safetensors, config) -> VisionWeights:
-    """The tower's 266 tensors, ready to upload.
+    """The tower's tensors, ready to upload, in the reference's own dtype: bf16.
 
-    ``config`` is ``vision.VisionConfig`` (not the text config). The q and k projections are split
-    into per-head slices and permuted into ``rg_rope_vision_f32``'s lane order here, on the host:
-    the kernel's half swap pairs lane ``i`` with lane ``i ^ 64``, so the head's two halves have to
-    sit in the two 64-lane blocks. The same permutation goes on both, so ``q . k`` is unchanged -
-    ``test_dsv41_vision`` proves that rather than assuming it.
+    ``config`` is ``vision.VisionConfig`` (not the text config). Two host-side transforms:
+
+    * the attention's 1/sqrt(head_dim) scale is folded into the **q rows** of ``wqkv`` and its
+      bias, because the softmax kernel takes no scale and q feeds only the scores. 1/sqrt(64) is
+      a power of two, so the multiply is exact in bf16 - done in float, never on the bit pattern;
+    * the aligner's K axis is permuted into the gather kernel's patch-major order (``merge9_rows``).
+
+    Everything else is the checkpoint's own bf16, transposed to (in, out). The attention is
+    batched over heads on the card (one ``wqkv`` GEMM, one ``wo`` GEMM), so there are no per-head
+    tensors and no lane permutation: a head is one whole 64-lane vector, exactly as the reference
+    lays it out. The three span delimiters stay f32: they are uploaded into the embedding stream,
+    which is f32 at the splice point.
     """
-    from resin_models_gaudi.deepseek_v41.vision import (
-        merge9_rows,
-        pad_head,
-        rope_lanes,
-        tensor_names,
-    )
+    from resin_models_gaudi.deepseek_v41.vision import merge9_rows, tensor_names
 
-    lanes = rope_lanes(config)
     tensors: dict[str, np.ndarray] = {
-        "patch_embed": _vision_f32(src, "vision.patch_embed.proj.weight"),
-        "patch_embed.bias": np.ascontiguousarray(
-            _vision_f32(src, "vision.patch_embed.proj.bias"), np.float32
-        ),
-        "norm": np.ascontiguousarray(_vision_f32(src, "vision.norm.weight"), np.float32),
-        # the aligner's K axis in the kernel's order: `rg_merge9_f32` writes the window index
-        # outside the channel and `F.unfold` puts it inside, so the rows are permuted once here
-        # rather than scattered on the card at run time
+        "patch_embed": _vision_b16(src, "vision.patch_embed.proj.weight"),
+        "patch_embed.bias": _vision_b16(src, "vision.patch_embed.proj.bias"),
+        "norm": _vision_b16(src, "vision.norm.weight"),
         "aligner.w1": np.ascontiguousarray(
-            _vision_f32(src, "aligner.w1.weight")[merge9_rows(config)], np.float32
+            _vision_b16(src, "aligner.w1.weight")[merge9_rows(config)]
         ),
-        "aligner.w1.bias": np.ascontiguousarray(_vision_f32(src, "aligner.w1.bias"), np.float32),
-        "aligner.w2": _vision_f32(src, "aligner.w2.weight"),
-        "aligner.w2.bias": np.ascontiguousarray(_vision_f32(src, "aligner.w2.bias"), np.float32),
+        "aligner.w1.bias": _vision_b16(src, "aligner.w1.bias"),
+        "aligner.w2": _vision_b16(src, "aligner.w2.weight"),
+        "aligner.w2.bias": _vision_b16(src, "aligner.w2.bias"),
     }
+    scale = np.float32(1.0 / np.sqrt(config.head_dim))
     for layer in range(config.depth):
         prefix = f"vision.blocks.{layer}"
-        wqkv = _vision_f32(src, f"{prefix}.attn.wqkv.weight")  # (hidden, 3 * hidden)
-        bqkv = _vision_f32(src, f"{prefix}.attn.wqkv.bias")
-        # chunk(3, dim=-1) of the reference's output is q | k | v, so the checkpoint's rows are
-        # [q rows | k rows | v rows] and head h owns rows [h*head, (h+1)*head) of each.
-        # Per head, not one projection for all 16: the score product must not sum over heads,
-        # and a graph cannot slice a per-head block out of a whole projection without a copy.
-        # q and k go through the rope kernel's lane layout; v never sees the rope.
-        wo = _vision_f32(src, f"{prefix}.attn.wo.weight")  # (hidden, hidden) feature-major
-        for name, offset in (("q", 0), ("k", 1), ("v", 2)):
-            lo = offset * config.hidden
-            block = wqkv[:, lo : lo + config.hidden]  # (hidden, hidden): [in, out]
-            bias = bqkv[lo : lo + config.hidden]
-            for h in range(config.heads):
-                at = h * config.head_dim
-                rows = block[:, at : at + config.head_dim]
-                b = bias[at : at + config.head_dim]
-                if name in ("q", "k"):
-                    rows = pad_head(rows.T, config).T  # (hidden, 128) in the kernel's lanes
-                    b = pad_head(b, config)
-                tensors[f"l{layer}.{name}{h}"] = np.ascontiguousarray(rows)
-                tensors[f"l{layer}.{name}{h}.bias"] = np.ascontiguousarray(b, np.float32)
-        for h in range(config.heads):
-            at = h * config.head_dim
-            # (head_dim, hidden): the head's input columns, which is K = head_dim
-            tensors[f"l{layer}.wo{h}"] = np.ascontiguousarray(
-                wo[at : at + config.head_dim], np.float32
-            )
-        tensors[f"l{layer}.wo.bias"] = np.ascontiguousarray(
-            _vision_f32(src, f"{prefix}.attn.wo.bias"), np.float32
+        wqkv = _vision_b16(
+            src, f"{prefix}.attn.wqkv.weight"
+        )  # (hidden, 3 * hidden) bits
+        bqkv = _vision_b16(src, f"{prefix}.attn.wqkv.bias")
+        # the reference's output is chunk(3) into q | k | v, so the checkpoint's rows are
+        # [q rows | k rows | v rows] and the scale goes on the first hidden of them only
+        wqkv = wqkv.copy()
+        bqkv = bqkv.copy()
+        wqkv[:, : config.hidden] = bf16_rne(
+            bf16_to_f32(wqkv[:, : config.hidden]) * scale
         )
-        tensors[f"l{layer}.norm1"] = np.ascontiguousarray(
-            _vision_f32(src, f"{prefix}.norm1.weight"), np.float32
-        )
-        tensors[f"l{layer}.norm2"] = np.ascontiguousarray(
-            _vision_f32(src, f"{prefix}.norm2.weight"), np.float32
-        )
-        tensors[f"l{layer}.mlp.w1"] = _vision_f32(src, f"{prefix}.mlp.w1.weight")
-        tensors[f"l{layer}.mlp.w2"] = _vision_f32(src, f"{prefix}.mlp.w2.weight")
+        bqkv[: config.hidden] = bf16_rne(bf16_to_f32(bqkv[: config.hidden]) * scale)
+        tensors[f"l{layer}.wqkv"] = np.ascontiguousarray(wqkv)
+        tensors[f"l{layer}.wqkv.bias"] = np.ascontiguousarray(bqkv)
+        tensors[f"l{layer}.wo"] = _vision_b16(src, f"{prefix}.attn.wo.weight")
+        tensors[f"l{layer}.wo.bias"] = _vision_b16(src, f"{prefix}.attn.wo.bias")
+        tensors[f"l{layer}.norm1"] = _vision_b16(src, f"{prefix}.norm1.weight")
+        tensors[f"l{layer}.norm2"] = _vision_b16(src, f"{prefix}.norm2.weight")
+        tensors[f"l{layer}.mlp.w1"] = _vision_b16(src, f"{prefix}.mlp.w1.weight")
+        tensors[f"l{layer}.mlp.w2"] = _vision_b16(src, f"{prefix}.mlp.w2.weight")
     missing = [n for n in tensor_names(config) if n not in src]
     if missing:
-        raise ValueError(f"the vision tower is missing {len(missing)} tensors: {missing[:8]}")
+        raise ValueError(
+            f"the vision tower is missing {len(missing)} tensors: {missing[:8]}"
+        )
     return VisionWeights(
         tensors=tensors,
-        lanes=lanes,
+        lanes=None,
         image_start=_vision_f32(src, "image_start"),
         image_end=_vision_f32(src, "image_end"),
         image_newline=_vision_f32(src, "image_newline"),

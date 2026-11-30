@@ -21,6 +21,7 @@ causes separately from the kernels' own error.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -28,33 +29,48 @@ import numpy as np
 from resin_models_gaudi.deepseek_v41.vision import (
     VisionConfig,
     assemble_span,
-    pad_rope_tables,
     vision_cos_sin,
 )
 from resin_models_gaudi.deepseek_v41.vision_graph import token_grid, vision_graph
 from resin_models_gaudi.deepseek_v41.weights import prepare_vision, reader
+from resin_models_gaudi.loading.convert import bf16_rne, bf16_to_f32
 from resin_models_gaudi.synapse.graph import RecipeCache
 from resin_models_gaudi.synapse.runtime import SynapseError, open_device
 
 
-def read(device, address: int, shape: tuple[int, ...]) -> np.ndarray:
-    """A logical (d0, d1) device tensor as numpy in the same (d0, d1) order."""
+def read(device, address: int, shape: tuple[int, ...], dtype=np.float32) -> np.ndarray:
+    """A logical device tensor as numpy in the same logical order, bf16 widened to f32.
+
+    A device tensor's dim 0 is contiguous, so a 2-D ``(d0, d1)`` tensor takes a ``(d1, d0)`` host
+    array and comes back transposed; a 3-D ``(d0, d1, d2)`` takes ``(d2, d1, d0)``. The tower is
+    bf16 the way the reference is; the splice point in the embedding stream is f32, so the
+    features widen here, exactly, on the host.
+    """
     if len(shape) == 1:
-        return device.d2h(address, shape, np.float32)
-    return device.d2h(address, (shape[1], shape[0]), np.float32).T
+        return bf16_to_f32(device.d2h(address, shape, np.uint16))
+    if len(shape) == 2:
+        return bf16_to_f32(device.d2h(address, (shape[1], shape[0]), np.uint16)).T
+    if dtype == np.float32:
+        return device.d2h(address, tuple(shape[::-1]), np.float32).transpose(2, 1, 0)
+    return bf16_to_f32(device.d2h(address, tuple(shape[::-1]), np.uint16)).transpose(
+        2, 1, 0
+    )
 
 
 def rope_tables(
     config: VisionConfig, n_h: int, n_w: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Per-token cos/sin for the rope, (128, patches), in the kernel's lane layout.
+    """Per-token cos/sin for the rope, (64, patches): a head's two 32-lane halves share an angle.
 
-    Built from `vision.vision_cos_sin`'s numpy twin and `vision.pad_rope_tables`, the same two
-    functions the tests check against the oracle's table, so the serving path and the gate cannot
-    drift apart.
+    Built from `vision.vision_cos_sin`'s numpy twin (the same function the tests check against the
+    oracle's table), duplicated across the head's two halves because the reference rotates both
+    with the *same* angles: `rg_rope_heads_b16_f32` reads lane ``i`` and lane ``i + 32`` of its
+    table for the head's lanes ``i`` and ``i + 32``, and both carry angle ``i``.
     """
     cos, sin = vision_cos_sin(np, n_h, n_w, config.rope_dim, config.rope_theta)
-    return pad_rope_tables(cos, sin, config)
+    cos = np.concatenate([cos, cos], axis=-1)  # (patches, 64)
+    sin = np.concatenate([sin, sin], axis=-1)
+    return cos.T.copy(), sin.T.copy()
 
 
 class DeviceTower:
@@ -70,18 +86,32 @@ class DeviceTower:
                 raise RuntimeError(f"no card for the vision tower: {error}") from error
         self.device = device
         weights = prepare_vision(reader(self.path), config).tensors
-        # The reference's attention scales the scores by 1/sqrt(head_dim) (SDPA's default), and
-        # `rg_softmax_rows_f32` takes no scale, so the scale is folded into q here - q feeds only
-        # the scores, and 1/sqrt(64) is a power of two, so the multiply is exact. The gate divides
-        # the q stage's expectation by the same factor to compare like for like.
-        scale = np.float32(1.0 / np.sqrt(config.head_dim))
-        for layer in range(config.depth):
-            for h in range(config.heads):
-                for name in (f"l{layer}.q{h}", f"l{layer}.q{h}.bias"):
-                    weights[name] = np.ascontiguousarray(weights[name] * scale)
-        self._buf = {name: device.malloc(a.nbytes) for name, a in weights.items()}
+        # Every weight is placed at a 4 KiB boundary, and the block is oversized so the aligned
+        # address is always inside it. The allocator packs at 256 bytes, so in bf16 - where a
+        # 256-byte bias tensor sits between the big weights - a weight's base lands 256-aligned but
+        # not 4 KiB-aligned, and a GEMM reading it produced garbage for one head and not the next.
+        # The block's own address is kept so `close` can free it.
+        self._buf, self._blocks = {}, {}
+        for name, a in weights.items():
+            base = device.malloc(a.nbytes + 4096)
+            aligned = base + (-base % 4096)
+            self._buf[name] = aligned
+            self._blocks[name] = (base, a.nbytes + 4096)
         for name, array in weights.items():
             device.h2d(self._buf[name], array)
+        # the weights must be on the card before the first launch reads them
+        device.sync()
+        if os.environ.get("RESIN_DS41_VISION_VERIFY"):
+            # read every weight back against the very array that was uploaded
+            bad = []
+            for name, array in weights.items():
+                back = device.d2h(self._buf[name], array.shape, array.dtype)
+                if not np.array_equal(back, array):
+                    bad.append(name)
+            print(
+                f"[verify] {len(bad)} of {len(weights)} weights differ: {bad[:6]}",
+                flush=True,
+            )
         del weights  # the card has them; no reason to hold 2.2 GB of host copies
         # the span's delimiter vectors stay on the host: the span is assembled there and uploaded
         files = reader(self.path)
@@ -134,7 +164,6 @@ class DeviceTower:
             "pix",
             "rope_cos",
             "rope_sin",
-            "zeros",
             "out",
             "outb",
         }
@@ -151,10 +180,6 @@ class DeviceTower:
             cos, sin = rope_tables(c, n_h, n_w)
             self.device.h2d(scratch["rope_cos"], np.ascontiguousarray(cos.T))
             self.device.h2d(scratch["rope_sin"], np.ascontiguousarray(sin.T))
-        if "zeros" in scratch:
-            self.device.h2d(
-                scratch["zeros"], np.zeros(lg._inputs["zeros"].shape, np.float32)
-            )
         recipe = self._cache.compile(lg.g)
         self._recipes[key] = recipe
         self._scratch[key] = scratch
@@ -167,14 +192,24 @@ class DeviceTower:
         """The tap shapes of each stage, so a harness knows what to read back."""
         c = self.config
         patches = n_h * n_w
+        heads = c.heads
         _, _, merged = token_grid(n_h, n_w, c.downsample)
         return {
             "embed": (c.hidden, patches),
             "norm1": (c.hidden, patches),
-            "q0": (128, patches),
-            "k0": (128, patches),
-            "scores": (patches, patches),
-            "o0": (c.head_dim, patches),
+            "q0": (
+                c.hidden,
+                patches,
+            ),  # every head, after the rope, in the projection's layout
+            "k0": (c.hidden, patches),
+            "v0": (c.hidden, patches),
+            # the batched score and value products, as the kernels wrote them: (keys, queries, heads)
+            "scores": (patches, patches, heads),
+            "o0": (
+                c.head_dim,
+                patches,
+                heads,
+            ),  # f32: the value product before its rounding
             "attn": (c.hidden, patches),
             "block0": (c.hidden, patches),
             "blocks": (c.hidden, patches),
@@ -199,7 +234,9 @@ class DeviceTower:
             raise ValueError(
                 f"grid {n_h}x{n_w} does not match {pixels.shape[0]} patches"
             )
-        self.device.h2d(scratch["pix"], pixels)
+        # the patches are bf16-valued already (the recipe rounds them as the reference does); the
+        # tower takes them as bf16 bits, which is the reference's own dtype
+        self.device.h2d(scratch["pix"], np.ascontiguousarray(bf16_rne(pixels)))
         everything = {**self._buf, **scratch}
         recipe.bind_all(
             {name: everything[name] for name in self._names[(n_h, n_w, stage)]}
@@ -208,14 +245,18 @@ class DeviceTower:
         self.device.sync()
         shape = self.shapes(n_h, n_w)[stage]
         address = scratch["outb"] if stage == "full" else scratch["out"]
-        return read(self.device, address, shape)
+        # `o0` is the value product as `batch_gemm` wrote it, in f32; every other tap is bf16
+        dtype = np.float32 if stage == "o0" else None
+        return read(self.device, address, shape, dtype)
 
     def forward(self, pixel_values, n_h: int, n_w: int) -> np.ndarray:
         """``pixel_values`` (patches, patch_features) -> (merged, out_hidden)."""
         features = self.run_stage(pixel_values, n_h, n_w, "full")
         return np.ascontiguousarray(features.T, np.float32)
 
-    def span_embeddings(self, features: np.ndarray, n_vit_h: int, n_vit_w: int) -> np.ndarray:
+    def span_embeddings(
+        self, features: np.ndarray, n_vit_h: int, n_vit_w: int
+    ) -> np.ndarray:
         """The whole prompt span for one image, as `VisionTower.span_embeddings` builds it."""
         return assemble_span(
             features,
@@ -228,8 +269,9 @@ class DeviceTower:
         )
 
     def close(self) -> None:
-        for address in self._buf.values():
-            self.device.free(address)
+        for base, _ in self._blocks.values():
+            self.device.free(base)
+        self._blocks.clear()
         for scratch in self._scratch.values():
             for address in scratch.values():
                 self.device.free(address)
