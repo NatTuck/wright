@@ -154,8 +154,8 @@ def legacy(m, prog, s, counts: dict, logits=None):
 FLAGS = (
     "sparse",
     "cand",
-    ("radix", 1),
-    ("radix", 2),
+    ("pfsel", 1),
+    ("pfsel", 2),
     ("pf", 1),
     ("pf", 2),
     ("dense", 1),
@@ -204,7 +204,8 @@ def test_the_step_program_makes_the_launch_loops_calls(nranks: int, T: int):
             )
         compared += 1
     assert compared == 2 ** len(FLAGS)
-    # a prefiltered step of layer 3 (no pf selection) takes its all or radix selection: every step runs
+    # `_R_PFSEL` picks between a layer's plain and its prefiltered selection, and the plain one is the
+    # fallback, so every combination of the flags runs
     assert failed == 0
 
 
