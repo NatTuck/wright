@@ -362,6 +362,10 @@ class DeepSeekV41GaudiRunner:
         media = getattr(plan, "media", None)
         phase = str(getattr(plan, "phase", "")).upper()
         if not media or "PREFILL" not in phase or not any(m is not None for m in media):
+            if media and any(m is not None for m in media):
+                __import__("logging").getLogger("wright").warning(
+                    f"[media] a step with media in phase {phase!r} did not splice"
+                )
             self.executor.clear_media()
             return
         from resin_models_gaudi.deepseek_v41.media import (
@@ -383,17 +387,26 @@ class DeepSeekV41GaudiRunner:
             first, count = splice_span(prompt)
             start = int(plan.context_lengths[r])
             chunk = int(plan.token_indptr[r + 1] - plan.token_indptr[r])
-            rel = first - start
-            if rel < 0 or rel + count > chunk:
-                continue  # this chunk does not hold the span
+            # A span can straddle a prefill chunk boundary: a 667-token prompt prefills in chunks of
+            # 256 and 411, so a 652-token span lies in both. Each chunk splices its own slice of the
+            # span (the same thing PR #1's `slice_media` does for the Qwen tower), and the executor's
+            # Engram mask is given the absolute overlap. Skipping a chunk that does not *contain* the
+            # span was the first version of this and it silently dropped the image: every flat
+            # colour answered "White" at 1024x1024 because the model was reading the placeholder.
+            abs_lo, abs_hi = max(first, start), min(first + count, start + chunk)
+            if abs_hi <= abs_lo:
+                continue  # this chunk holds no part of the span
+            rel, n = abs_lo - start, abs_hi - abs_lo
+            __import__("logging").getLogger("wright").info(
+                f"[media] row {r}: span {first}+{count} in chunk {start}+{chunk}: "
+                f"columns {rel}+{n}"
+            )
             self.device.h2d(
                 self.model.io["img"],
-                np.ascontiguousarray(prompt.features, np.float32),
+                np.ascontiguousarray(prompt.features[abs_lo - first : abs_hi - first], np.float32),
             )
-            self.device.h2d(
-                self.model.io["img_span"], np.array([rel, count], np.int32)
-            )
-            self.executor.set_media(rel, count)
+            self.device.h2d(self.model.io["img_span"], np.array([rel, n], np.int32))
+            self.executor.set_media(abs_lo, n)
             return
         self.executor.clear_media()
 
