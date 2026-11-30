@@ -219,7 +219,10 @@ impl DeepSeekV41Grammar {
                     tail.push_str(&quoted[1..quoted.len() - 1]);
                     tail.push('"');
                 }
-                Stage::ParameterValue { string: false } => tail.push_str(&delta.text),
+                Stage::ParameterValue { string: false } => {
+                    // In `ParameterValue` the value has already gone out; the buffer only ever
+                    // holds a prefix of the closing marker, which is not a value and is dropped.
+                }
                 // The key went out and the value never started. `null` is the only thing that
                 // closes it and still parses.
                 Stage::ParameterAttribute => tail.push_str("null"),

@@ -377,6 +377,23 @@ fn eos_inside_a_tool_call_delivers_it_truncated() {
 }
 
 #[test]
+fn a_truncated_closing_marker_is_not_appended_to_a_non_string_value() {
+    // In `ParameterValue` the value has already gone out; what the buffer holds is a prefix of the
+    // closing marker, never value text. Appending it to a number would make the arguments
+    // unparseable, which is the whole defect this arm exists to avoid.
+    let mut parser = parser(false);
+    let mut events = parser
+        .semantic_feed(&ids(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"false\">123",
+        ))
+        .unwrap();
+    events.extend(parser.semantic_feed(&ids("</")).unwrap());
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (_, _, tools) = semantic(&events);
+    assert_eq!(tools, vec![("f".to_owned(), json!({"q": 123}))]);
+}
+
+#[test]
 fn eos_inside_a_tool_call_escapes_the_buffered_tail() {
     // The value ends in "<", which the grammar holds back as a possible marker prefix, so it is
     // still in the buffer when eos arrives and the closing path is what escapes it.

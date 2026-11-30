@@ -112,17 +112,19 @@ impl<G: Grammar> Parser<G> {
     }
     fn finish_events(&mut self, reason: FinishReason) -> Result<Vec<AttributedEvent>, Error> {
         let mut events = EventSink::default();
-        if !self.finished {
-            if !self.grammar.ended() {
-                self.flush(&mut events)?;
+        let outcome = (|| -> Result<(), Error> {
+            if !self.finished {
+                if !self.grammar.ended() {
+                    self.flush(&mut events)?;
+                }
+                self.grammar.finish(reason, &mut events)?;
+                self.finished = true;
             }
-            self.grammar.finish(reason, &mut events)?;
-            self.finished = true;
-        }
-        self.collect(events)
-    }
-    fn collect(&mut self, mut events: EventSink) -> Result<Vec<AttributedEvent>, Error> {
+            Ok(())
+        })();
+        // Same reason as `feed_events`: a warning must survive a failure in the same call.
         self.warnings.append(&mut events.warnings);
+        outcome?;
         Ok(events.events)
     }
 }
