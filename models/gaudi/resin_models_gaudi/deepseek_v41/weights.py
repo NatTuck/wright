@@ -36,7 +36,7 @@ from pathlib import Path
 import numpy as np
 
 from resin.models.deepseek_v41.config import DeepSeekV41Config
-from resin_models_gaudi.loading.convert import POOL, kperm, tperm
+from resin_models_gaudi.loading.convert import POOL, bf16_to_f32, kperm, tperm
 from resin_models_gaudi.loading.source import Safetensors
 
 logger = logging.getLogger("wright")
@@ -866,3 +866,106 @@ def prepare_compressed(
         _put_mx8(out, "ix_wq_b", [_mx8(src, f"{p}.indexer.wq_b")])
         out["ix_wproj"] = kperm(src.read(f"{p}.indexer.weights_proj.weight"))
     return out
+
+
+# --------------------------------------------------------------------------- the vision tower
+@dataclass(frozen=True, slots=True)
+class VisionWeights:
+    """The vision tower's weights in the layout a card graph binds, f32 throughout.
+
+    ``tensors`` is keyed by the name the graph uses: ``patch_embed``, ``l<i>.norm1``, ``l<i>.q<h>``
+    (one per head, ``(128, hidden)``: the head's rows in the rope kernel's lane order, zeros in the
+    padding lanes), ``l<i>.attn.wo``, ``l<i>.mlp.w1``, ``aligner.w1``, ... Every 2-D tensor is
+    feature-major (dim 0 contiguous), which is the layout ``layers.py`` binds: a checkpoint weight
+    ``(out, in)`` is transposed, and ``gemm(..., nt=False)`` takes exactly that.
+
+    ``lanes`` is the 128-lane map the q and k rows were permuted by (``vision.rope_lanes``), kept
+    so a reader can check the permutation instead of trusting it.
+    """
+
+    tensors: dict[str, np.ndarray]
+    lanes: np.ndarray
+    image_start: np.ndarray
+    image_end: np.ndarray
+    image_newline: np.ndarray
+
+
+def _vision_f32(src: Safetensors, name: str) -> np.ndarray:
+    """One tower tensor as f32, transposed to feature-major if it is 2-D."""
+    array, dtype = src.raw(name)
+    if dtype == "BF16":
+        array = bf16_to_f32(array)
+    elif dtype != "F32":
+        raise ValueError(f"{name}: expected bf16 or f32, got {dtype}")
+    array = np.asarray(array, np.float32)
+    if array.ndim == 2:
+        array = array.T
+    return np.ascontiguousarray(array)
+
+
+def prepare_vision(src: Safetensors, config) -> VisionWeights:
+    """The tower's 266 tensors, ready to upload.
+
+    ``config`` is ``vision.VisionConfig`` (not the text config). The q and k projections are split
+    into per-head slices and permuted into ``rg_rope_vision_f32``'s lane order here, on the host:
+    the kernel's half swap pairs lane ``i`` with lane ``i ^ 64``, so the head's two halves have to
+    sit in the two 64-lane blocks. The same permutation goes on both, so ``q . k`` is unchanged -
+    ``test_dsv41_vision`` proves that rather than assuming it.
+    """
+    from resin_models_gaudi.deepseek_v41.vision import (
+        pad_heads,
+        rope_lanes,
+        tensor_names,
+    )
+
+    lanes = rope_lanes(config)
+    tensors: dict[str, np.ndarray] = {
+        "patch_embed": _vision_f32(src, "vision.patch_embed.proj.weight"),
+        "patch_embed.bias": np.ascontiguousarray(
+            _vision_f32(src, "vision.patch_embed.proj.bias"), np.float32
+        ),
+        "norm": np.ascontiguousarray(_vision_f32(src, "vision.norm.weight"), np.float32),
+        "aligner.w1": _vision_f32(src, "aligner.w1.weight"),
+        "aligner.w1.bias": np.ascontiguousarray(_vision_f32(src, "aligner.w1.bias"), np.float32),
+        "aligner.w2": _vision_f32(src, "aligner.w2.weight"),
+        "aligner.w2.bias": np.ascontiguousarray(_vision_f32(src, "aligner.w2.bias"), np.float32),
+    }
+    for layer in range(config.depth):
+        prefix = f"vision.blocks.{layer}"
+        wqkv = _vision_f32(src, f"{prefix}.attn.wqkv.weight")  # (hidden, 3 * hidden)
+        bqkv = _vision_f32(src, f"{prefix}.attn.wqkv.bias")
+        # chunk(3, dim=-1) of the reference's output is q | k | v, so the checkpoint's rows are
+        # [q rows | k rows | v rows]. One GEMM per projection, not one per head: q and k go
+        # through the rope's lane layout as whole projections (16 heads x 128 lanes), which is
+        # what keeps a block at three GEMMs for q, k and v.
+        for name, offset in (("q", 0), ("k", 1), ("v", 2)):
+            lo = offset * config.hidden
+            rows = wqkv[:, lo : lo + config.hidden]  # (hidden, hidden), head-major
+            bias = bqkv[lo : lo + config.hidden]
+            if name in ("q", "k"):
+                rows = pad_heads(rows.T, config).T  # (hidden, 16 * 128)
+                bias = pad_heads(bias, config)  # (16 * 128,)
+            tensors[f"l{layer}.{name}"] = np.ascontiguousarray(rows)
+            tensors[f"l{layer}.{name}.bias"] = np.ascontiguousarray(bias, np.float32)
+        tensors[f"l{layer}.attn.wo"] = _vision_f32(src, f"{prefix}.attn.wo.weight")
+        tensors[f"l{layer}.attn.wo.bias"] = np.ascontiguousarray(
+            _vision_f32(src, f"{prefix}.attn.wo.bias"), np.float32
+        )
+        tensors[f"l{layer}.norm1"] = np.ascontiguousarray(
+            _vision_f32(src, f"{prefix}.norm1.weight"), np.float32
+        )
+        tensors[f"l{layer}.norm2"] = np.ascontiguousarray(
+            _vision_f32(src, f"{prefix}.norm2.weight"), np.float32
+        )
+        tensors[f"l{layer}.mlp.w1"] = _vision_f32(src, f"{prefix}.mlp.w1.weight")
+        tensors[f"l{layer}.mlp.w2"] = _vision_f32(src, f"{prefix}.mlp.w2.weight")
+    missing = [n for n in tensor_names(config) if n not in src]
+    if missing:
+        raise ValueError(f"the vision tower is missing {len(missing)} tensors: {missing[:8]}")
+    return VisionWeights(
+        tensors=tensors,
+        lanes=lanes,
+        image_start=_vision_f32(src, "image_start"),
+        image_end=_vision_f32(src, "image_end"),
+        image_newline=_vision_f32(src, "image_newline"),
+    )
