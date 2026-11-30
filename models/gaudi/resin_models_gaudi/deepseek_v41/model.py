@@ -1168,6 +1168,19 @@ class DeepSeekV41Gaudi:
             )
         return self._hash
 
+    def engram_record_vocabulary(self) -> tuple[int, int] | None:
+        """(the Engram map's token count, its pad token): what the runner's token record may hold, or None when the
+        model has no Engram layers -- nothing hashes a record then, so it holds the tokens it is given.
+
+        The count is the map's own length, which is the tokenizer's vocabulary WITH its added tokens (129283 for
+        this checkpoint): not ``cfg.vocab_size`` (129280, three short) and not
+        ``cfg.engram_compressed_vocab_size`` (99092, the compressed id space the map's VALUES live in). It is the
+        same map ``_native_fill`` hands the native ``Engram``, so the record and the hash agree on it."""
+        if not self.engram_layers:
+            return None
+        h = self._engram_hash()
+        return (len(h.token_map), int(h.pad_token))
+
     def _hash_tables(self) -> None:
         """Each Engram layer's ``eg_hash`` tables (``eg_a0``, ``eg_hp``), uploaded once."""
         h = self._engram_hash()
