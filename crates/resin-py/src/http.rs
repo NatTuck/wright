@@ -57,6 +57,11 @@ struct ReplicatedModel {
     model: String,
     router: Py<crate::http_replicas::ReplicaRouter>,
 }
+/// Off Linux the replica machinery is not built at all, but the field that lists such models stays.
+#[cfg(not(target_os = "linux"))]
+struct ReplicatedModel {
+    model: String,
+}
 
 /// What `run_server` gets of a replicated model.
 #[cfg(target_os = "linux")]
@@ -328,7 +333,7 @@ impl NativeHttpServer {
     fn register_replicas(
         &mut self,
         py: Python<'_>,
-        router: Py<crate::http_replicas::ReplicaRouter>,
+        router: Py<PyAny>,
         model: String,
     ) -> PyResult<()> {
         if self.running.load(Ordering::Acquire) {
@@ -344,6 +349,13 @@ impl NativeHttpServer {
                 "model {model:?} is already served"
             )));
         }
+        // Taken as `PyAny` so the generated signature does not name a Linux-only type: pyo3's
+        // introspection emits the argument types outside this method's `cfg`.
+        let router = router
+            .bind(py)
+            .cast::<crate::http_replicas::ReplicaRouter>()?
+            .clone()
+            .unbind();
         if router.bind(py).borrow().metadata().is_none() {
             return Err(PyValueError::new_err(
                 "accept the replicas before registering them",
