@@ -535,7 +535,7 @@ fn prep_tables(
 /// and a text row's tokens hashed as pad.) Several spans, because a prompt can carry several
 /// images; a step with none passes `&[]`. The scan is over the step's own spans, one or two in
 /// practice and empty on every text step - so it costs what the one-span `Option` did.
-fn dead_at(media: &[(usize, i64, i64)], row: usize, position: i64) -> bool {
+pub fn dead_at(media: &[(usize, i64, i64)], row: usize, position: i64) -> bool {
     media
         .iter()
         .any(|&(r, first, last)| r == row && position >= first && position < last)
@@ -1626,48 +1626,6 @@ mod tests {
         // a row's own values: negative indices count from its own end
         assert_eq!(own(&[5, 6, 7], -1), Ok(7));
         assert!(own(&[5, 6, 7], 3).is_err());
-    }
-
-    #[test]
-    fn every_image_span_is_dead_and_the_text_between_is_not() {
-        // two images with text between them, in the one row of the step: both intervals are DEAD
-        // (they hash as pad and block look-back), the columns between and around them are not
-        let media = [(0, 10, 14), (0, 30, 33)];
-        assert!(dead_at(&media, 0, 10) && dead_at(&media, 0, 13));
-        assert!(!dead_at(&media, 0, 14) && !dead_at(&media, 0, 29));
-        assert!(dead_at(&media, 0, 30) && dead_at(&media, 0, 32));
-        assert!(!dead_at(&media, 0, 33) && !dead_at(&media, 0, 5));
-        // a step with no image: nothing is dead
-        assert!(!dead_at(&[], 0, 10));
-        // a zero-length span (a chunk that holds no part of it) is not an interval
-        assert!(!dead_at(&[(0, 10, 10)], 0, 10));
-    }
-
-    #[test]
-    fn a_later_chunk_looks_back_into_an_earlier_image_as_dead() {
-        // two images in two prefill chunks: the second chunk's n-gram look-back reaches the first
-        // image's tokens through the cache, and the reference keeps them DEAD for the whole
-        // sequence. So the mask a chunk is given is every span of the prompt, not only its own:
-        // with just the second span, position 100 (inside the first image) hashed as a real
-        // token into the second image's n-grams, and the model answered the second image with
-        // the first's colour.
-        let both = [(0, 2, 186), (0, 1988, 2172)];
-        assert!(dead_at(&both, 0, 100));
-        assert!(dead_at(&both, 0, 2000));
-        let only_own = [(0, 1988, 2172)]; // the bug: only this chunk's span
-        assert!(!dead_at(&only_own, 0, 100));
-        assert!(dead_at(&only_own, 0, 2000));
-    }
-
-    #[test]
-    fn a_rows_mask_does_not_blank_another_rows_positions() {
-        // a batched step: row 0 is text, row 1 carries an image at its positions 10..14. The mask
-        // is applied by position, and both rows have a position 10: row 0's must stay live.
-        let media = [(1, 10, 14)];
-        assert!(dead_at(&media, 1, 12));
-        assert!(!dead_at(&media, 0, 12));
-        // a column no row holds is never dead
-        assert!(!dead_at(&media, usize::MAX, 12));
     }
 
     #[test]

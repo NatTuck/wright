@@ -21,6 +21,7 @@ the measurement and that one is the plan.
 | `tests/test_dsv41_vision.py` | 25 tests: the gates, the RED control, the span layout, the rope, the payload integration, the multi-image packing, the runner's mask on every step, the batched-row splice. |
 | `tests/test_splice_multi.py` | the splice kernel on two spans, a span at the edge, one column, none. |
 | `tests/test_softmax_rows_n.py` | the ragged-key softmax against numpy, and RED on the plain kernel. |
+| `crates/resin-gaudi/tests/image_mask.rs` | the Engram mask, executed: every image DEAD, the text between live, a later chunk's look-back, and one row's mask not blanking another's. An **integration** test on purpose - this crate's lib test module does not build (see below), and a mask test that never executes is not a test. |
 
 ## The CPU gate
 
@@ -338,6 +339,13 @@ python tools/dsv41_vision_device.py --grid 6x6    # the card, 13 stages, two ora
 python tools/dsv41_vision_device.py --image IMG   # a real image; run the 1024x1024 flat red too
 python -m pytest tests/test_dsv41_vision.py tests/test_splice_multi.py tests/test_softmax_rows_n.py -q
                                                 # 25 + 3 (the splice kernel) + 2 (the ragged softmax)
+cargo test -p resin-gaudi --test image_mask     # 3, the Engram mask (an integration test)
+
+# `cargo test -p resin-gaudi --lib` does NOT build: `step.rs` has a test for a register layout
+# production no longer has (it reads `Counts.radix`, which became `pfsel` and gained two more
+# selectors). That is another feature's repair, and a test rewritten without its production
+# model would be worse than one that does not compile - which is why the mask tests live in
+# `tests/image_mask.rs`, which builds against the library.
 ```
 
 The served preset:
