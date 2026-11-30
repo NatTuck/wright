@@ -594,8 +594,9 @@ pub(crate) struct Ds41Context {
 impl Ds41Context {
     /// `vocabulary`: (the Engram map's token count, its pad token) -- a record holds only tokens the map holds,
     /// and a token outside it is recorded as the pad token -- or `None` for a context that hashes no Engram, which
-    /// records the tokens it is given. Required, not defaulted: a context is never built without saying which it
-    /// is, so a record cannot be written unguarded.
+    /// records the tokens it is given. Required, not defaulted: a context that hashes must say which map it hashes
+    /// against, and `None` is the statement that it hashes none. (A context built `None` for a model WITH Engram
+    /// layers would record unguarded tokens; the runner states the map at construction for exactly that reason.)
     #[new]
     fn new(n: usize, window_blocks: usize, vocabulary: Option<(usize, i64)>) -> PyResult<Self> {
         let vocabulary = match vocabulary {
