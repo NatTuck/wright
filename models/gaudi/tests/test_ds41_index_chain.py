@@ -9,10 +9,9 @@ the selection. Covers the in-place merge-buffer write (section_rmw) and the cros
 from __future__ import annotations
 
 import os
-
-import numpy as np
 import time
 
+import numpy as np
 import pytest
 
 pytestmark = pytest.mark.skipif(
@@ -83,8 +82,8 @@ def _e4m3(v):
 
 # ---- scatter probes: is a computed-address scalar store a scatter, and are scalars per lane?
 def _run(device, recipes, guid, ins, outs, shape_n, T):
-    from resin_models_gaudi.synapse.runtime import F32, I32
     from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import F32, I32
     g = Graph(device, f"t_{guid}")
     tensors = {n: g.input(n, s, dt) for n, s, dt in ins + outs}
     g.node(f"rg_{guid}_f32", [tensors[n] for n, _, _ in ins], [tensors[n] for n, _, _ in outs])
@@ -114,33 +113,39 @@ def _run(device, recipes, guid, ins, outs, shape_n, T):
 def test_tile_place_isolated(device, recipes):
     """ix_tile_place alone: copy a dense (C, T) tile into rows tile*C.. of a (kvis, T) slab."""
     import struct
+
     from resin_models_gaudi.synapse.graph import Graph
     from resin_models_gaudi.synapse.runtime import F32, I32
     C, T, kvis, tile = 2048, 64, 4096, 1
     rng = np.random.default_rng(4)
     src = rng.standard_normal((T, C)).astype(np.float32)  # logical (C, T): uploaded (T, C)
     g = Graph(device, "t_tile_place")
-    s = g.input("src", (C, T), F32); dst = g.input("dst", (kvis, T), F32); sink = g.input("sink", (64, 1), I32)
+    s = g.input("src", (C, T), F32)
+    dst = g.input("dst", (kvis, T), F32)
+    sink = g.input("sink", (64, 1), I32)
     g.node("rg_ix_tile_place_f32", [s, dst], [sink], struct.pack("ii", kvis, tile))
     b = {"src": _malloc_upload(device, np.ascontiguousarray(src)),
          "dst": _malloc_upload(device, np.full((T, kvis), -7.0, np.float32)),
          "sink": _malloc_upload(device, np.zeros((1, 64), np.int32))}
     r = recipes.compile(g)
-    for n in r.persistent: r.bind(n, b[n])
-    r.launch(); device.sync()
+    for n in r.persistent:
+        r.bind(n, b[n])
+    r.launch()
+    device.sync()
     got = device.d2h(b["dst"], (T, kvis), np.float32)  # (T, kvis): row = column
-    want = np.full((T, kvis), -7.0, np.float32); want[:, tile * C:(tile + 1) * C] = src
+    want = np.full((T, kvis), -7.0, np.float32)
+    want[:, tile * C:(tile + 1) * C] = src
     ok = np.array_equal(got, want)
     print(f"\nTILE_PLACE isolated: exact = {ok}; nonzero in placed range {int((got[:, tile*C:(tile+1)*C] != 0).sum())} "
           f"of {T*C}; untouched kept -7: {int((got == -7.0).sum())} (want {T*(kvis-C)})", flush=True)
-    for a in b.values(): device.free(a)
+    for a in b.values():
+        device.free(a)
     g.destroy()
     assert ok
 
 
 def test_scatter_probe_scalar_loop(device, recipes):
     from resin_models_gaudi.synapse.runtime import F32, I32
-    from resin_models_gaudi.synapse.graph import Graph
     T, N = 16, 64
     src, perm, got = _run(device, recipes, "ds_scatter_probe",
                           [("in", (N, T), F32), ("p", (N, T), I32)], [("out", (N, T), F32)], N, T)
@@ -158,7 +163,7 @@ def test_scatter_probe_scalar_loop(device, recipes):
 @pytest.mark.parametrize("kind", ["plain", "bmax"], ids=["plain", "bmax"])
 def test_chain_arms_at_384k(device, recipes, kind):
     from resin_models_gaudi.deepseek_v41 import layers as L
-    from resin_models_gaudi.synapse.runtime import F8, U8, F32, I32
+    from resin_models_gaudi.synapse.runtime import F8, F32, I32, U8
 
     d = L.Dims(hidden=256, heads=2, head_dim=512, q_lora=64, o_lora=64, groups=1, expert=64,
                experts=4, top=2, vocab=1024, eps=1e-20, hc_iters=2, hc_eps=1e-6, limit=10.0,
@@ -194,7 +199,8 @@ def test_chain_arms_at_384k(device, recipes, kind):
     rec = recipes.compile(g)
     allocs = []
     _np = {F32: np.float32, I32: np.int32, F8: np.uint8, U8: np.uint8}
-    _zero = lambda shp, dt: _malloc_upload(device, np.ascontiguousarray(np.zeros(shp, _np[dt])))
+    def _zero(shp, dt):
+        return _malloc_upload(device, np.ascontiguousarray(np.zeros(shp, _np[dt])))
     try:
         for n in rec.persistent:
             if n == "ix_vis":
@@ -1250,10 +1256,8 @@ def _time_two(device, recipes, d, T, K, score, vis):
     no ix_list)."""
     import struct
 
-    from resin_models_gaudi.deepseek_v41 import layers as L
     from resin_models_gaudi.synapse.graph import Graph
     from resin_models_gaudi.synapse.runtime import F32, I32
-    from resin_models_gaudi.synapse.graph import Graph
 
     KB = -(-K // 8)
     out = {}

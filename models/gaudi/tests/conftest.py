@@ -43,11 +43,11 @@ def index_fixtures(device, recipes):
     Extracted from test_unrolled_chain_prefill so the rows-arm tools (test_ds41_rows_arm.py,
     test_ds41_score_g.py) run against the same inputs the chain oracle uses -- without a model boot."""
     import numpy as np
+    from test_ds41_index_chain import _malloc_upload
 
     from resin_models_gaudi.deepseek_v41 import layers as L
     from resin_models_gaudi.synapse.graph import Graph
     from resin_models_gaudi.synapse.runtime import F32, I32, U8
-    from test_ds41_index_chain import _malloc_upload
 
     def for_B(B):
         d = L.Dims(hidden=256, heads=2, head_dim=512, q_lora=64, o_lora=64, groups=1, expert=64,

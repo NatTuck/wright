@@ -15,12 +15,12 @@ import struct
 import time
 
 import numpy as np
+from test_ds41_index_chain import _malloc_upload
 
 from resin_models_gaudi.deepseek_v41 import layers as L
 from resin_models_gaudi.glm5_3_flash.weights import NS
 from resin_models_gaudi.synapse.graph import RecipeCache
-from resin_models_gaudi.synapse.runtime import BF16, F32, I32, open_device
-from test_ds41_index_chain import _malloc_upload
+from resin_models_gaudi.synapse.runtime import F32, open_device
 
 VOCAB = 129280
 
@@ -79,7 +79,6 @@ def main() -> None:
     gath = 0.0
     # 3. mhc_post alone (mode 1, the embedding init) over the real (NS*H, T) residual
     lg = L.LayerGraph(device, f"bench_mhc_T{T}", d, T)
-    rt2 = lg.tensor((64, T), F32)
     lg.node("rg_mhc_post_f32",
             [lg.input("X", (NS * H, T), F32), lg.input("y", (H, T, 1), F32),
              lg.input("c", (24, T), F32)],

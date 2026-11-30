@@ -31,7 +31,7 @@ import numpy as np
 import pytest
 
 from resin_models_gaudi.deepseek_v41 import layers as L
-from resin_models_gaudi.synapse.runtime import BF16, F32, I32, U8
+from resin_models_gaudi.synapse.runtime import BF16, I32, U8
 
 C, Q, B = 512, 64, 128  # keys listed per column, tile columns, keys per block
 NB, PR, PAGES = 1, 1024, 64  # one arena block: the fixture writes block 0 only
