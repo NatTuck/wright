@@ -140,6 +140,62 @@ Two host-side facts that cost a debugging round each and are worth not re-learni
 * The reference's MLP has **no bias** on either projection (`Linear(..., bias=False)`, and the
   checkpoint has no `mlp.w1.bias` tensor), unlike the attention and patch-embed projections.
 
+## The served path: what it does, and what it cost
+
+`media=True` on `deepseek_v41-gaudi2-tp4`. A prefill chunk that holds an image span runs the
+tower, h2d's the span into the embed graph's `img` buffer and the `[first, count]` pair into
+`img_span`, and sets the executor's media register; the step program's embed section then launches
+the splicing graph instead of the plain one. The Engram n-gram mask is in the same change, because
+an image prompt hashing image-token ids is a correctness bug that presents as "vision is slightly
+wrong": `fill_tokens` hashes a dead position as the pad token and blocks the whole look-back window
+at one, which is what `inference/engram.py` does with `DEAD`.
+
+**An image question, answered through the served preset** (4 cards, modules 4-7):
+
+| question | image | answer |
+|---|---|---|
+| colour? | flat blue / green / black / white / orange / purple | correct (6) |
+| colour? | flat red / flat yellow | "Brown" (both) |
+| which colour is on the left half? | red left, blue right | "Red" |
+| what colour is the square? | red square on white | "Red" |
+| what colour is the circle? | red circle on white | "Red" |
+| what colour is this image? | flat red, 1024x1024 | "White" |
+| 2 + 2? | no image | "Four" |
+
+Red and yellow as *flat fields* are the only misses, and the red-on-white shape cases are right.
+That points at the model on a degenerate input (every patch identical) rather than at the pipeline,
+and the pipeline is verified at every link I can reach: the patches for a flat field are trivially
+the reference's, and the tower is **bit-exact against the checkpoint's own `inference/vision.py` on
+the flat-red image itself** (all 16 stages `0.000e+00`). I have not *proved* it is the model — the
+discriminating evidence is the shape cases — so this is a judgement, stated as one.
+
+**The text path, measured as an A/B rather than against a remembered number.** The same
+`scripts/bench.py` sweep on this build and on `vision-base` (no media at all), same checkpoint,
+same warm recipe cache, identical arenas (`context_capacity` 4125 on both arms), plain decode:
+
+| | media arm | control | ratio |
+|---|---|---|---|
+| prefill @4k | 5172.8 tok/s | 5193.4 | 0.996 |
+| decode w1 | 61.2 | 79.6 | **0.769** |
+| decode w2 | 114.7 | 117.8 | 0.973 |
+| decode w4 | 175.8 | 176.4 | 0.997 |
+| decode w8 | 217.9 | 218.1 | 0.999 |
+
+So the first version of this *did* cost something, and only at w1: the two-arm select in the embed
+section is not free — it costs a submission on every step it appears in, and w1 decode is the width
+where the host is the bottleneck. 12.56 -> 16.34 ms a step. An image span can only ever be in a
+prefill chunk (the reference asserts `start_pos == 0`, and the Engine keeps a span inside one
+prefill row), so the arm now exists only in prefill-shaped programs. After that change, same bench:
+prefill 5210.3, decode w1 80.7 (12.40 ms/step), w8 218.1 (36.68 ms/step) — parity on every width.
+
+Two notes on reading these numbers against the recorded goal figures (4132 @4k, 149/194/221/232
+decode with DSpark). The prefill figure measured here is *higher* (5210 vs 4132) because this boot
+ran at 8k context with a 4125-token arena, not 512k. The DSpark decode figures depend on draft
+acceptance, which in this bench's synthetic prompts is 0.30-0.42 rather than the ~0.95 the goal run
+implies, so its tok/s are not comparable; the *step times* are (0.0257/0.0405/0.0701/0.1334 s at
+w1/2/4/8 with DSpark). The plain-decode A/B above is the acceptance-free comparison, and it is the
+one that says the text path did not regress.
+
 ## What a card path needs, precisely
 
 `resin._resin.Ds41Executor` refuses `plan.media` (`"this runner has no vision tower; text prompts
