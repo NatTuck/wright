@@ -257,9 +257,14 @@ def test_bounded_replay_makes_the_launch_loops_calls():
     assert program.calls(r, m._sections(cut, n, "all")) == second
 
 
-def test_a_missing_selection_fails_like_the_launch_loop():
+def test_a_missing_arm_falls_back_to_the_plain_one():
+    """b698b9d: the rows arm emits ONLY `ixp`/`ixpf`, so a step whose fill sets `cand` (above 16384 visible
+    keys) has no candidate arm to take. The program falls back to arm 0, the plain one -- that is what makes
+    the rows score run whatever the fill's flags say -- while the launch loop below still raises KeyError for
+    the arm that is not there, so the program must equal the loop's calls with the flag off."""
     M, m, prog = model(2)
-    del prog.layers[1]["ixc2"]  # a candidate step then has no selection for layer 1
+    for layer in prog.layers:  # a candidate step then has no selection to take
+        layer.pop("ixc2", None)
     s = M.Shape(1, False)
     program = m._step_program(s, prog)
     counts = {flag: False for flag in FLAGS} | {
@@ -269,16 +274,19 @@ def test_a_missing_selection_fails_like_the_launch_loop():
         1: 1,
         2: 1,
     }
+    # the launch loop has no fallback: the arm it is asked for is not in the layer
     assert legacy(m, prog, s, counts) is None
-    with pytest.raises(RuntimeError, match="no arm") as raised:
-        program.calls(registers(M, m, counts, None), m._sections(0, m.n_layers, None))
-    # the embedding, layer 0 and layer 1's attention launch and partial collectives came first
-    assert getattr(raised.value, "issued") > 0
-    counts["cand"] = False
-    expected = legacy(m, prog, s, counts)
+    # the program takes the plain arm, which is what the loop runs with the flag off
+    plain = {**counts, "cand": False}
     assert (
         program.calls(registers(M, m, counts, None), m._sections(0, m.n_layers, None))
-        == expected
+        == legacy(m, prog, s, plain)
+    )
+    # the sparse flag with no `ixsp` resolves to the plain arm on both sides
+    sparse = {**plain, "sparse": True}
+    assert (
+        program.calls(registers(M, m, sparse, None), m._sections(0, m.n_layers, None))
+        == legacy(m, prog, s, sparse)
     )
 
 
