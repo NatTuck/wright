@@ -845,15 +845,64 @@ def test_the_enqueue_path_prepares_media_too():
     assert 2 in uploaded  # the splice table went up
 
 
-def test_two_image_rows_in_one_step_are_refused_not_silently_dropped():
-    r, _ = _media_runner()
-    a, b = _prompt([(2, 4)], hidden=4), _prompt([(3, 4)], hidden=4)
+def test_two_image_rows_in_one_step_splice_both():
+    """A batched prefill with an image in **two** of its rows is one splice, not a refusal.
+
+    `rg_splice_f32` has no row axis: its spans are step columns, so the rows' tables concatenate
+    in column order and the feature blocks pack in the same order, each row's `off` renumbered
+    past the earlier rows'. That is what a batch of two image requests is - the case this used to
+    refuse by name, which was a 500 on the served path.
+    """
+    from dataclasses import replace
+
+    r, uploaded = _media_runner()
+    # row 0's image is at columns 2..6; row 1 starts at column 10, so its image at 3..7 of the
+    # row is 13..17 of the step
+    a = replace(_prompt([(2, 4)]), digest="a")
+    b = _prompt([(3, 4)])
+    b = replace(b, digest="b", features=b.features + 100)
     pa, pb = _payload("a", [(2, 4)]), _payload("b", [(3, 4)])
     r._prepared.update({"a": a, "b": b})
     plan = SimpleNamespace(
         media=[pa, pb], phase="PREFILL", context_lengths=[0, 0], token_indptr=[0, 10, 20]
     )
-    with pytest.raises(NotImplementedError, match="2 rows of this prefill step"):
+    r._prepare_media(plan)
+    assert r.executor.splice is True
+    # one table, both rows' spans, in step columns, the second block numbered past the first
+    table = uploaded[2]
+    assert int(table[0]) == 2
+    assert [tuple(int(v) for v in table[3:6]), tuple(int(v) for v in table[6:9])] == [
+        (2, 4, 0),
+        (13, 4, 4),
+    ]
+    # and the features are packed in that same order: row 0's four rows, then row 1's
+    assert uploaded[1].reshape(-1, 4)[:, 0].tolist() == [
+        100, 101, 102, 103, 200, 201, 202, 203,
+    ]
+    # the mask still carries both rows
+    assert r.executor.spans == [(0, 2, 4), (1, 3, 4)]
+
+
+def test_too_many_spans_across_rows_is_refused_not_overrun():
+    """The table is one per step, so the cap counts every row's spans, not each row's."""
+    from dataclasses import replace
+
+    from resin_models_gaudi.deepseek_v41.media import MAX_SPANS
+
+    r, _ = _media_runner()
+    # MAX_SPANS spans in row 0 alone (allowed per row) plus one in row 1: one over the table
+    spans = [(2 + 8 * i, 4) for i in range(MAX_SPANS)]
+    a = replace(_prompt(spans, hidden=4), digest="a")
+    b = _prompt([(1, 4)])
+    b = replace(b, digest="b")
+    r._prepared.update({"a": a, "b": b})
+    plan = SimpleNamespace(
+        media=[_payload("a", spans), _payload("b", [(1, 4)])],
+        phase="PREFILL",
+        context_lengths=[0, 0],
+        token_indptr=[0, 600, 700],
+    )
+    with pytest.raises(NotImplementedError, match=f"span table holds {MAX_SPANS}"):
         r._prepare_media(plan)
 
 
