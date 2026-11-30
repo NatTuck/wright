@@ -25,6 +25,10 @@ _QWEN_SIZES = {
     (4096, 32): ("qwen3_5-9b-gaudi2", "Qwen3.5-9B"),
     (5120, 64): ("qwen3_5-gaudi2", "Qwen3.8-27B"),
 }
+# DeepSeek-V4.1-Flash's own block: 32x32 E4M3 with E8M0 scales and MXFP4 experts. The family's
+# config asserts it (`resin.models.deepseek_v41.config`), so the detector checks the same thing
+# rather than the Qwen branch's 128x128.
+DS41_BLOCK = 32
 _GLM_FOUR_CARDS = "glm5_3_flash-gaudi2-tp4"
 _GLM_LONG_CONTEXT = "glm5_3_flash-gaudi2-256k"
 _GLM_LONG_TOKENS = 262_144
@@ -63,11 +67,19 @@ def _safetensors(path: Path, config: dict) -> Detected:
     quantization = config.get("quantization_config") or text.get("quantization_config")
     block = weight_block(quantization)
     method = (quantization or {}).get("quant_method")
-    if block != [BLOCK, BLOCK]:
-        detail = f"{method} with block size {block}" if block else (method or "no quantization")
+    # The block size is the family's own: Qwen3.5 and GLM ship 128x128 block FP8, DeepSeek-V4.1
+    # ships 32x32 block FP8 with MXFP4 experts (its config asserts exactly that). One check for
+    # both refused the DeepSeek release, which booted before the Qwen branch's check landed.
+    wanted = DS41_BLOCK if kind == "deepseek_v41" else BLOCK
+    if block != [wanted, wanted]:
+        detail = (
+            f"{method} with block size {block}"
+            if block
+            else (method or "no quantization")
+        )
         raise DetectionError(
-            f"{path}: {name} needs FP8 weights in 128x128 blocks, and this checkpoint has "
-            f"{detail}"
+            f"{path}: {name} needs FP8 weights in {wanted}x{wanted} blocks, and this checkpoint "
+            f"has {detail}"
         )
     return Detected(preset, name, path)
 

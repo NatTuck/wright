@@ -51,6 +51,56 @@ def test_refuses_a_qwen_size_with_no_runner(tmp_path):
         detect(qwen(tmp_path / "a", 8192, 80))
 
 
+DS41 = {
+    "model_type": "deepseek_v41",
+    "quantization_config": {
+        "quant_method": "fp8",
+        "weight_block_size": [32, 32],
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+    },
+}
+
+
+def test_detects_deepseek_v41_at_its_own_block_size(tmp_path):
+    """DeepSeek-V4.1 ships 32x32 block FP8 with MXFP4 experts; Qwen's 128x128 check refused it.
+
+    One block check for every family read the official DeepSeek release as "not FP8 in 128x128
+    blocks" and the server refused to boot on the exact checkpoint it had served the week before.
+    The family's config asserts 32x32 + ue8m0, so the detector checks that.
+    """
+    found = detect(checkpoint(tmp_path / "ds", **DS41))
+    assert (found.preset, found.name) == ("deepseek_v41-gaudi2", "DeepSeek-V4.1-Flash")
+
+
+def test_refuses_deepseek_v41_at_the_wrong_block(tmp_path):
+    wrong = {
+        **DS41,
+        "quantization_config": {
+            **DS41["quantization_config"],
+            "weight_block_size": [128, 128],
+        },
+    }
+    with pytest.raises(DetectionError, match="needs FP8 weights in 32x32 blocks"):
+        detect(checkpoint(tmp_path / "ds", **wrong))
+
+
+def test_refuses_qwen_at_deepseeks_block(tmp_path):
+    """The other direction: a 32x32 block is not what the Qwen reader unpacks."""
+    text = {"model_type": "qwen3_5", "hidden_size": 5120, "num_hidden_layers": 64}
+    with pytest.raises(DetectionError, match="needs FP8 weights in 128x128 blocks"):
+        detect(
+            checkpoint(
+                tmp_path / "q",
+                text_config=text,
+                quantization_config={
+                    "quant_method": "fp8",
+                    "weight_block_size": [32, 32],
+                },
+            )
+        )
+
+
 @pytest.mark.parametrize(
     ("config", "message"),
     [
