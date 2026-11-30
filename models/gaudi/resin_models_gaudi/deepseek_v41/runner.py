@@ -221,8 +221,14 @@ class DeepSeekV41GaudiRunner:
         )
         from resin._resin import Ds41Context
 
+        # The record's vocabulary is the Engram's token map, and its length is the tokenizer's vocabulary WITH the
+        # added tokens -- not cfg.vocab_size (129283 vs 129280 for this checkpoint) -- so only the executor has it
+        # exactly: it states it from the model it is built with, before any step can record anything. Built
+        # unhashed here, which is a statement, not a default.
         self._context = Ds41Context(
-            cfg.engram_max_ngram_size - 1, geometry.window_blocks(self.model.capacity)
+            cfg.engram_max_ngram_size - 1,
+            geometry.window_blocks(self.model.capacity),
+            None,
         )
         # the native executor (deepseek_v41.native) runs every step: the Engine calls its forward, enqueue and
         # release

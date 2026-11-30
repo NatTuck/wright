@@ -95,7 +95,7 @@ impl Engram {
     /// record's vocabulary, not the hash's -- a record holds the model's own tokens, and this is the map they
     /// have to be in.
     pub fn vocabulary(&self) -> context::Vocabulary {
-        context::Vocabulary::new(self.token_map.len(), self.pad_token)
+        context::Vocabulary::engram(self.token_map.len(), self.pad_token)
     }
 }
 
@@ -2362,13 +2362,16 @@ mod tests {
         let (mut engram, _data, _prompt) = hashing_fixture(1, 64, 3);
         engram.pad_token = 7;
         let vocabulary = engram.vocabulary();
-        assert_eq!(vocabulary.tokens(), engram.token_map.len());
-        assert_eq!(vocabulary.pad_token(), 7);
+        assert!(matches!(vocabulary, context::Vocabulary::Engram { .. }));
         assert!(vocabulary.holds(0));
         assert!(vocabulary.holds(engram.token_map.len() as i64 - 1));
         assert!(!vocabulary.holds(engram.token_map.len() as i64));
         assert!(!vocabulary.holds(-1));
         assert!(!vocabulary.holds(i64::from(i32::MAX)));
+        // the pad token is one the map holds, so the substitute is a token the model could have emitted
+        assert!(vocabulary.holds(engram.pad_token));
+        // and a model with no Engram records anything
+        assert!(context::Vocabulary::Unhashed.holds(i64::from(i32::MAX)));
     }
 
     /// The production failure was `token 2147483647 is outside the Engram map`, which failed the step and

@@ -39,39 +39,43 @@ impl Record {
     }
 }
 
-/// The tokens a record may hold: the Engram's token vocabulary, and the pad token -- a token the vocabulary
-/// does hold -- which is what a token outside it is recorded as.
+/// What a record may hold. A context is built with one, so a record is never written without it.
 #[derive(Clone, Copy, Debug)]
-pub struct Vocabulary {
-    tokens: usize,
-    pad_token: i64,
+pub enum Vocabulary {
+    /// A model with no Engram layers: nothing hashes a record, so it holds the tokens it is given. Spelled out
+    /// rather than left empty, so "records anything" is a decision a caller makes, not a default.
+    Unhashed,
+    /// The Engram's map: `tokens` entries, and the pad token -- a token the map does hold -- which is what a
+    /// token outside them is recorded as.
+    Engram { tokens: usize, pad_token: i64 },
 }
 
 impl Vocabulary {
     /// The vocabulary of an Engram map of `tokens` entries whose pad token is `pad_token`.
-    pub fn new(tokens: usize, pad_token: i64) -> Self {
-        Self { tokens, pad_token }
+    pub fn engram(tokens: usize, pad_token: i64) -> Self {
+        Self::Engram { tokens, pad_token }
     }
 
-    /// How many tokens the Engram's map holds.
-    pub fn tokens(&self) -> usize {
-        self.tokens
-    }
-
-    /// The pad token's own id: what a token outside the vocabulary is recorded as.
-    pub fn pad_token(&self) -> i64 {
-        self.pad_token
-    }
-
-    /// Whether the Engram's map holds `token`.
+    /// Whether a record may hold `token`.
     pub fn holds(&self, token: i64) -> bool {
-        usize::try_from(token).is_ok_and(|token| token < self.tokens)
+        match *self {
+            Self::Unhashed => true,
+            Self::Engram { tokens, .. } => usize::try_from(token).is_ok_and(|token| token < tokens),
+        }
+    }
+
+    /// Whether a record may hold every one of `tokens`.
+    fn holds_all(&self, tokens: &[i64]) -> bool {
+        tokens.iter().all(|&token| self.holds(token))
     }
 
     /// `tokens` with every token the vocabulary does not hold replaced by the pad token. The warning names the
     /// sequence and the position: the step that produced the token, not a later sequence that restores its block.
     fn committed(&self, sequence: u64, pos0: i64, tokens: &[i64]) -> Vec<i64> {
         let mut fixed = tokens.to_vec();
+        let Self::Engram { tokens: held, pad_token } = *self else {
+            return fixed;
+        };
         for (at, token) in fixed.iter_mut().enumerate() {
             if !self.holds(*token) {
                 log::warn!(
@@ -81,9 +85,9 @@ impl Vocabulary {
                      step that produced it.",
                     *token,
                     pos0 + at as i64,
-                    self.tokens
+                    held
                 );
-                *token = self.pad_token;
+                *token = pad_token;
             }
         }
         fixed
@@ -93,8 +97,8 @@ impl Vocabulary {
 #[derive(Clone, Debug)]
 pub struct Context {
     n: usize,
-    /// what a record may hold, or `None` while the context hashes no Engram (`seen` then records what it is given)
-    vocabulary: Option<Vocabulary>,
+    /// what a record may hold: the Engram's map, or `Unhashed` for a model whose record nothing reads back
+    vocabulary: Vocabulary,
     /// sequence id -> its last `n + 1` recorded tokens
     last: HashMap<u64, Record>,
     /// sequence id -> its WINDOW table of the latest plan: first logical block and the window block ids
@@ -104,13 +108,15 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn new(n: usize, window_blocks: usize) -> Result<Self, String> {
+    /// A context of `n` tokens a position over `window_blocks` window blocks, recording only tokens
+    /// `vocabulary` holds.
+    pub fn new(n: usize, window_blocks: usize, vocabulary: Vocabulary) -> Result<Self, String> {
         if n < 1 {
             return Err("Engram hashes at least one token before a position".into());
         }
         Ok(Self {
             n,
-            vocabulary: None,
+            vocabulary,
             last: HashMap::new(),
             windows: HashMap::new(),
             tails: vec![-1; window_blocks * n],
@@ -122,10 +128,10 @@ impl Context {
     }
 
     /// Record only tokens `vocabulary` holds from here on: a token outside it is recorded as the pad token. The
-    /// runner sets this once, from the Engram whose hash reads the record back; a context that hashes no Engram
-    /// keeps recording the tokens it is given.
+    /// runner's executor sets this once, from the Engram whose hash reads the record back, on the context it was
+    /// handed; a context that hashes no Engram keeps recording the tokens it is given.
     pub fn set_vocabulary(&mut self, vocabulary: Vocabulary) {
-        self.vocabulary = Some(vocabulary);
+        self.vocabulary = vocabulary;
     }
 
     /// Whether the sequence has a record (it is not released).
@@ -192,12 +198,11 @@ impl Context {
         // every token this writes is one the Engram can compress: a token outside the vocabulary is the pad
         // token, and the warning names the step that produced it
         let fixed;
-        let tokens = match self.vocabulary {
-            Some(vocabulary) if !tokens.iter().all(|&token| vocabulary.holds(token)) => {
-                fixed = vocabulary.committed(sequence, pos0, tokens);
-                &fixed[..]
-            }
-            _ => tokens,
+        let tokens = if self.vocabulary.holds_all(tokens) {
+            tokens
+        } else {
+            fixed = self.vocabulary.committed(sequence, pos0, tokens);
+            &fixed[..]
         };
         // the recorded tokens before pos0, when the record reaches pos0
         let mut full = match self.last.get(&sequence) {
@@ -251,7 +256,7 @@ mod tests {
 
     #[test]
     fn a_prefix_hit_restores_the_block_s_tail() {
-        let mut context = Context::new(3, 4).unwrap();
+        let mut context = Context::new(3, 4, Vocabulary::Unhashed).unwrap();
         // sequence 1 fills blocks 2 and 0 (logical 0 and 1)
         assert_eq!(context.before(1, 0, 0, &[2, 0]).unwrap(), Vec::<i64>::new());
         let tokens: Vec<i64> = (0..200).collect();
@@ -274,7 +279,7 @@ mod tests {
 
     #[test]
     fn a_record_that_holds_pos0_is_read_and_replaced_by_position() {
-        let mut context = Context::new(3, 4).unwrap();
+        let mut context = Context::new(3, 4, Vocabulary::Unhashed).unwrap();
         let ids = [2, 0];
         context.before(1, 0, 0, &ids).unwrap();
         let tokens: Vec<i64> = (0..100).collect();
@@ -307,7 +312,7 @@ mod tests {
     fn a_fresh_step_at_the_record_s_last_position_keeps_block_tails() {
         // the next step starts afresh at the last position of block 0 (127) and at the one before it (126)
         for fresh in [126, 127] {
-            let mut context = Context::new(3, 4).unwrap();
+            let mut context = Context::new(3, 4, Vocabulary::Unhashed).unwrap();
             let ids = [2, 0];
             context.before(1, 0, 0, &ids).unwrap();
             let tokens: Vec<i64> = (0..fresh - 1).collect();
@@ -338,8 +343,7 @@ mod tests {
     /// hands to `hash_token` as a token.
     #[test]
     fn a_committed_token_outside_the_vocabulary_is_recorded_as_the_pad_token() {
-        let mut context = Context::new(3, 4).unwrap();
-        context.set_vocabulary(Vocabulary::new(4096, 7));
+        let mut context = Context::new(3, 4, Vocabulary::engram(4096, 7)).unwrap();
         let ids = [2, 0];
         assert_eq!(context.before(1, 0, 0, &ids).unwrap(), Vec::<i64>::new());
         // a token the model could not have emitted, committed at position 1
@@ -362,8 +366,7 @@ mod tests {
     /// token in the tail that a sequence starting at 128 reads back.
     #[test]
     fn a_block_tail_inherits_the_pad_token_not_the_bad_one() {
-        let mut context = Context::new(3, 4).unwrap();
-        context.set_vocabulary(Vocabulary::new(4096, 7));
+        let mut context = Context::new(3, 4, Vocabulary::engram(4096, 7)).unwrap();
         assert_eq!(context.before(1, 0, 0, &[2, 0]).unwrap(), Vec::<i64>::new());
         let mut tokens: Vec<i64> = (0..200).collect();
         tokens[126] = i64::from(i32::MAX);
