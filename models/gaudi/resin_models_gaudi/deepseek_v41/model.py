@@ -1339,11 +1339,17 @@ class DeepSeekV41Gaudi:
         ]  # the partials all-gathered
         W = nh * T
         self.io = {
-            # the image span's features, (H, T) f32 in the card's layout (dim 0 contiguous), and
-            # the [first, count] pair `rg_splice_f32` reads. The runner fills them before a step
-            # whose prompt has an image; a text step never launches the graph that reads them.
+            # the image spans' features, (H, T) f32 in the card's layout (dim 0 contiguous),
+            # packed in span order, and the flat (3 * (MAX_SPANS + 1),) i32 table `rg_splice_f32`
+            # reads: [nspans, 0, 0], then [first, count, off] per span with `off` into the packed
+            # block. The runner fills them before a step whose prompt has an image; a
+            # text step never launches the graph that reads them. One table, any count: the
+            # kernel reads its count at run time, so one compiled graph serves any number of
+            # images.
             "img": buf(4 * H * T),
-            "img_span": buf(8),
+            "img_span": buf(12 * (L.MAX_SPANS + 1)),
+            "img_shape": (H, T),
+            "img_span_len": 3 * (L.MAX_SPANS + 1),
             "q_all": buf(2 * D * W),
             "o_out": buf(4 * D * W),
             "win_stored": buf(256),  # window store marker (persistent output keeps the store alive when the

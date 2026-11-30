@@ -22,6 +22,11 @@ from resin_models_gaudi.synapse.runtime import BF16, F8, F32, I32, U8, Device
 
 GEMM_NT = struct.pack("??", False, True)  # y(M, N) = x(K, N) . w(K, M)^T
 GEMM_NN = struct.pack("??", False, False)  # y(M, N) = x(K, N) . w(M, K)
+# image spans one prefill chunk's `rg_splice_f32` can splice: the size of its span table, which
+# every vision tower's embed graph declares. Nothing in any reference bounds the count, so this
+# is ours; 64 is far past any prompt a 2048-token chunk holds (the smallest image is 4 tokens)
+# and the table is 780 bytes. A prompt with more in one chunk is refused by name.
+MAX_SPANS = 64
 GDN_CHUNK = 64
 ARENA_BLOCK_ROWS = 1024  # rows of 512 bytes per arena block (the arena's dim 1)
 

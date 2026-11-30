@@ -345,17 +345,23 @@ class DeepSeekV41GaudiRunner:
         )
 
     def _prepare_media(self, plan) -> None:
-        """Upload this step's image span, or clear it.
+        """Upload this step's image spans, or clear them.
 
-        A prefill chunk that holds an image span gets the tower's features in the embed graph's
-        ``img`` buffer and the span in ``img_span``; the executor's media register then makes the
-        step program launch the splicing embed graph. Every other step clears it, so a text step
-        takes the arm it always took.
+        A prefill chunk that holds image spans gets their features, packed in span order, in the
+        embed graph's ``img`` buffer and the ``[first, count, off]`` rows in ``img_span``; the
+        executor's media register then makes the step program launch the splicing embed graph.
+        Every other step clears it, so a text step takes the arm it always took.
 
-        The span is stated in prompt positions and the splice reads chunk columns, so it is
-        rebased on the chunk that holds it; a chunk without it uploads nothing. The reference
-        requires an image span inside one chunk (``assert start_pos == 0``), and the Engine's
-        atomic prefill spans keep it in one row.
+        The spans are stated in prompt positions and the splice reads chunk columns, so each is
+        rebased on the chunk that holds it. Every span is declared to the engine as an atomic
+        prefill span, so the planner keeps each one whole inside one row; the per-chunk
+        intersection is still done, because a prefix-cache restore can begin a chunk anywhere.
+        The reference requires an image span inside one chunk (``assert start_pos == 0``).
+
+        One row per step. The executor's register is the step's, not the row's, so a batched
+        prefill with images in two different rows cannot say which row's spans these are; that is
+        refused rather than splicing the first row's and silently dropping the rest. A row whose
+        prompt carries images but whose chunk holds none of them is fine: it contributes no span.
         """
         import numpy as np
 
@@ -370,45 +376,64 @@ class DeepSeekV41GaudiRunner:
             return
         from resin_models_gaudi.deepseek_v41.media import (
             prepare_image_prompt,
-            splice_span,
+            splice_spans,
             tower_from_checkpoint,
         )
 
+        if self._tower is None:
+            raw = json.loads((Path(self.checkpoint) / "config.json").read_text())
+            self._tower = tower_from_checkpoint(
+                self.checkpoint, raw, device=self.device
+            )
+        splices = []  # (row, its ImagePrompt, its Splice) per row whose chunk holds part of an image
         for r, payload in enumerate(media):
             if payload is None:
                 continue
-            if self._tower is None:
-                raw = json.loads((Path(self.checkpoint) / "config.json").read_text())
-                self._tower = tower_from_checkpoint(self.checkpoint, raw, device=self.device)
             prompt = self._prepared.get(payload.digest)
             if prompt is None:
                 prompt = prepare_image_prompt(payload, self._tower)
                 self._prepared = {payload.digest: prompt}
-            first, count = splice_span(prompt)
             start = int(plan.context_lengths[r])
             chunk = int(plan.token_indptr[r + 1] - plan.token_indptr[r])
-            # A span can straddle a prefill chunk boundary: a 667-token prompt prefills in chunks of
-            # 256 and 411, so a 652-token span lies in both. Each chunk splices its own slice of the
-            # span (the same thing PR #1's `slice_media` does for the Qwen tower), and the executor's
-            # Engram mask is given the absolute overlap. Skipping a chunk that does not *contain* the
-            # span was the first version of this and it silently dropped the image: every flat
-            # colour answered "White" at 1024x1024 because the model was reading the placeholder.
-            abs_lo, abs_hi = max(first, start), min(first + count, start + chunk)
-            if abs_hi <= abs_lo:
-                continue  # this chunk holds no part of the span
-            rel, n = abs_lo - start, abs_hi - abs_lo
-            __import__("logging").getLogger("wright").info(
-                f"[media] row {r}: span {first}+{count} in chunk {start}+{chunk}: "
-                f"columns {rel}+{n}"
+            piece = splice_spans(prompt, start, chunk)
+            if not piece.empty:
+                splices.append((r, prompt, piece))
+        if len(splices) > 1:
+            raise NotImplementedError(
+                f"{len(splices)} rows of this prefill step carry image spans (rows "
+                f"{[r for r, _, _ in splices]}): the executor's media register is the step's, not "
+                "the row's, so one step cannot splice two rows' images"
             )
-            self.device.h2d(
-                self.model.io["img"],
-                np.ascontiguousarray(prompt.features[abs_lo - first : abs_hi - first], np.float32),
-            )
-            self.device.h2d(self.model.io["img_span"], np.array([rel, n], np.int32))
-            self.executor.set_media(abs_lo, n)
+        if not splices:
+            self.executor.clear_media()
             return
-        self.executor.clear_media()
+        r, prompt, piece = splices[0]
+        start = int(plan.context_lengths[r])
+        chunk = int(plan.token_indptr[r + 1] - plan.token_indptr[r])
+        __import__("logging").getLogger("wright").info(
+            f"[media] row {r}: {len(piece.spans)} span(s) in chunk {start}+{chunk}: "
+            f"columns {[s[0] for s in piece.spans]}+{[s[1] for s in piece.spans]}"
+        )
+        # `img` is a (hidden, T) device tensor, so its host array is (T, hidden): the packed
+        # features go in the first rows (one per spliced column, in span order) and the kernel
+        # reads exactly those rows - through the table's [off, off + count) - so the rest of the
+        # buffer is never read and only the packed rows are uploaded, not a whole T-sized block.
+        # The span table is flat [nspans, 0, 0, first, count, off, ...], zero-padded.
+        self.device.h2d(
+            self.model.io["img"],
+            np.ascontiguousarray(piece.features.reshape(-1), np.float32),
+        )
+        table = np.zeros(self.model.io["img_span_len"], np.int32)
+        table[0] = len(piece.spans)
+        for i, span in enumerate(piece.spans):
+            table[3 * (i + 1) : 3 * (i + 2)] = span
+        self.device.h2d(self.model.io["img_span"], table)
+        # the Engram mask is stated in absolute prompt positions and covers **every** image of the
+        # prompt, not only this chunk's: a later chunk's look-back reaches the earlier images'
+        # tokens through the cache, and the reference keeps those DEAD for the whole sequence. With
+        # only the chunk's spans, the second of two images in two chunks was hashed as real tokens
+        # into the n-grams of the chunk that holds it - and answered as the first image's colour.
+        self.executor.set_media([(s.first, s.count) for s in prompt.spans])
 
     def _forward_media(self, plan, *args, **kwargs):
         """``executor.forward`` with the step's image span uploaded first."""

@@ -398,7 +398,7 @@ pub fn fill(
     floor: Option<i64>,
     cs_all: [&[f32]; 2],
     host_tables: &[HostTable],
-    media: Option<(i64, i64)>,
+    media: &[(i64, i64)],
 ) -> Result<Counts, String> {
     fill_impl(
         model,
@@ -465,7 +465,7 @@ pub fn fill_prepped(
     floor: Option<i64>,
     cs_all: [&[f32]; 2],
     host_tables: &[HostTable],
-    media: Option<(i64, i64)>,
+    media: &[(i64, i64)],
 ) -> Result<Counts, String> {
     fill_impl(
         model,
@@ -525,11 +525,16 @@ fn prep_tables(
 
 /// Whether a position takes no part in an Engram n-gram: it is inside an image span.
 ///
-/// `media` is the span as absolute prompt positions, `[first, last)`. The reference marks these
-/// positions DEAD, which both gives them an all-pad n-gram and stops any later position's look-back
-/// at them; `fill_tokens` does the same thing with the pad token.
-fn dead_at(media: Option<(i64, i64)>, position: i64) -> bool {
-    media.is_some_and(|(first, last)| position >= first && position < last)
+/// `media` is the image spans as absolute prompt positions, `[first, last)` each, in prompt
+/// order. The reference marks these positions DEAD, which both gives them an all-pad n-gram and
+/// stops any later position's look-back at them; `fill_tokens` does the same thing with the pad
+/// token. Several spans, because a prompt can carry several images; a step with none passes `&[]`.
+/// The scan is over the step's own spans, which is one or two in practice, and empty on every
+/// text step - so it costs what the one-span `Option` did.
+fn dead_at(media: &[(i64, i64)], position: i64) -> bool {
+    media
+        .iter()
+        .any(|&(first, last)| position >= first && position < last)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -545,7 +550,7 @@ fn fill_impl(
     cs_all: [&[f32]; 2],
     host_tables: &[HostTable],
     prepped: bool,
-    media: Option<(i64, i64)>,
+    media: &[(i64, i64)],
 ) -> Result<Counts, String> {
     rows.validate()?;
     let t = tables.t;
@@ -1020,7 +1025,7 @@ pub fn fill_tokens(
     n: usize,
     tokens: Option<&[i64]>,
     host_tables: &[HostTable],
-    media: Option<(i64, i64)>,
+    media: &[(i64, i64)],
 ) -> Result<(), String> {
     rows.validate()?;
     let t = tables.t;
@@ -1609,6 +1614,37 @@ mod tests {
         // a row's own values: negative indices count from its own end
         assert_eq!(own(&[5, 6, 7], -1), Ok(7));
         assert!(own(&[5, 6, 7], 3).is_err());
+    }
+
+    #[test]
+    fn every_image_span_is_dead_and_the_text_between_is_not() {
+        // two images with text between them: both intervals are DEAD (they hash as pad and block
+        // look-back), the columns between and around them are not
+        let media = [(10, 14), (30, 33)];
+        assert!(dead_at(&media, 10) && dead_at(&media, 13));
+        assert!(!dead_at(&media, 14) && !dead_at(&media, 29));
+        assert!(dead_at(&media, 30) && dead_at(&media, 32));
+        assert!(!dead_at(&media, 33) && !dead_at(&media, 5));
+        // a step with no image: nothing is dead
+        assert!(!dead_at(&[], 10));
+        // a zero-length span (a chunk that holds no part of it) is not an interval
+        assert!(!dead_at(&[(10, 10)], 10));
+    }
+
+    #[test]
+    fn a_later_chunk_looks_back_into_an_earlier_image_as_dead() {
+        // two images in two prefill chunks: the second chunk's n-gram look-back reaches the first
+        // image's tokens through the cache, and the reference keeps them DEAD for the whole
+        // sequence. So the mask a chunk is given is every span of the prompt, not only its own:
+        // with just the second span, position 100 (inside the first image) hashed as a real
+        // token into the second image's n-grams, and the model answered the second image with
+        // the first's colour.
+        let first_chunk = [(2, 186), (1988, 2172)]; // both spans, absolute
+        assert!(dead_at(&first_chunk, 100));
+        assert!(dead_at(&first_chunk, 2000));
+        let only_own = [(1988, 2172)]; // the bug: only this chunk's span
+        assert!(!dead_at(&only_own, 100));
+        assert!(dead_at(&only_own, 2000));
     }
 
     #[test]

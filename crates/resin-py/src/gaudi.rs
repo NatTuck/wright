@@ -454,7 +454,8 @@ impl Ds41Fill {
                     floor,
                     cs_all,
                     &host_tables,
-                    None,
+                    // no image in this step
+                    &[],
                 )
             })
             .map_err(PyValueError::new_err)?;
@@ -521,7 +522,7 @@ impl Ds41Fill {
         let model = &self.model;
         let host_guards = engram_host_guards(py, &self.engram_host);
         let host_tables = engram_host_slices(&host_guards)?;
-        py.detach(|| ds41::fill_tokens(model, tables, host, &rows, n, tokens, &host_tables, None))
+        py.detach(|| ds41::fill_tokens(model, tables, host, &rows, n, tokens, &host_tables, &[]))
             .map_err(PyValueError::new_err)
     }
 

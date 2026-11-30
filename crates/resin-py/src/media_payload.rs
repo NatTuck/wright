@@ -201,6 +201,9 @@ impl InklingMedia {
 pub(crate) struct Qwen35Media {
     identity: Identity,
     positions: Vec<usize>,
+    /// `(start, length)` of each image's placeholder run, in prompt order: the engine's atomic
+    /// prefill spans, so the planner keeps every image whole inside one prefill row.
+    ranges: Vec<(usize, usize)>,
     #[pyo3(get, name = "image_token_id")]
     marker: u32,
     #[pyo3(get, name = "spatial_merge_size")]
@@ -246,9 +249,14 @@ impl Qwen35Media {
     fn image_positions(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
         tuple(py, self.positions.iter().copied())
     }
+    /// One `(start, length)` per image: the engine's atomic prefill spans. The planner keeps
+    /// each whole inside one prefill row, so an image is never split across a chunk boundary
+    /// and a request whose image does not fit one row is refused rather than mis-spliced. Built
+    /// and unused before: every payload returned an empty list, and the runner's per-chunk slice
+    /// was the only thing keeping a straddled image whole.
     #[getter]
     fn token_spans(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
-        spans(py, [])
+        spans(py, self.ranges.iter().copied())
     }
     #[getter]
     fn digest(&self) -> &str {
@@ -264,6 +272,8 @@ impl Qwen35Media {
 pub(crate) struct Glm53FlashMedia {
     identity: Identity,
     positions: Vec<usize>,
+    /// `(start, length)` of each image's placeholder run, as `Qwen35Media::ranges`.
+    ranges: Vec<(usize, usize)>,
     #[pyo3(get, name = "image_token_id")]
     marker: u32,
     #[pyo3(get, name = "spatial_merge_size")]
@@ -305,9 +315,14 @@ impl Glm53FlashMedia {
     fn image_positions(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
         tuple(py, self.positions.iter().copied())
     }
+    /// One `(start, length)` per image: the engine's atomic prefill spans. The planner keeps
+    /// each whole inside one prefill row, so an image is never split across a chunk boundary
+    /// and a request whose image does not fit one row is refused rather than mis-spliced. Built
+    /// and unused before: every payload returned an empty list, and the runner's per-chunk slice
+    /// was the only thing keeping a straddled image whole.
     #[getter]
     fn token_spans(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
-        spans(py, [])
+        spans(py, self.ranges.iter().copied())
     }
     #[getter]
     fn digest(&self) -> &str {
@@ -610,9 +625,21 @@ impl DeepSeekV41Media {
     fn images(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
         tuple(py, self.images.iter().map(|p| p.clone_ref(py)))
     }
+    /// One `(start, length)` per image, in prompt order. These are the engine's atomic prefill
+    /// spans: the planner keeps each one whole inside one prefill row, so an image is never split
+    /// across a chunk boundary (the reference's own `assert start_pos == 0`), and a request whose
+    /// image does not fit one row is refused rather than silently mis-spliced. Built and unused
+    /// before: every payload returned an empty list, and the runner's per-chunk slice was the
+    /// only thing keeping a straddled image whole.
     #[getter]
     fn token_spans(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
-        spans(py, [])
+        spans(
+            py,
+            self.images.iter().map(|image| {
+                let image = image.borrow(py);
+                (image.start, image.types.len())
+            }),
+        )
     }
     #[getter]
     fn digest(&self) -> &str {
@@ -764,6 +791,7 @@ impl Qwen35Media {
         Ok(Self {
             identity: Identity::new(tokens, &positions, hash)?,
             positions,
+            ranges,
             marker,
             merge,
             pixels: array(py, pixels)?,
@@ -784,7 +812,8 @@ impl Glm53FlashMedia {
         merge: usize,
         marker: u32,
     ) -> PyResult<Self> {
-        validate_packed_images(&tokens, &positions, &pixels, &grids, merge, marker, "GLM")?;
+        let ranges =
+            validate_packed_images(&tokens, &positions, &pixels, &grids, merge, marker, "GLM")?;
         if grids
             .data
             .as_chunks::<3>()
@@ -801,6 +830,7 @@ impl Glm53FlashMedia {
         Ok(Self {
             identity: Identity::new(tokens, &positions, hash)?,
             positions,
+            ranges,
             marker,
             merge,
             pixels: array(py, pixels)?,

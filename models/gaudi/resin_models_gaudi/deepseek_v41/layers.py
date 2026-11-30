@@ -18,6 +18,7 @@ import os
 import struct
 from dataclasses import dataclass
 
+from resin_models_gaudi.common.layers import MAX_SPANS
 from resin_models_gaudi.deepseek_v41.cache import CMP_PAGE_ROWS
 from resin_models_gaudi.glm5_3_flash.layers import GEMM_NN, GEMM_NT
 from resin_models_gaudi.glm5_3_flash.layers import LayerGraph as GlmLayerGraph
@@ -248,8 +249,10 @@ def embed_graph(device: Device, dims: Dims, tokens: int, vocab: int, media: bool
     and an output of a node), so this is a second graph rather than an early return: a text step
     builds and launches the one it has always launched, with no extra pass.
 
-    ``img`` is (hidden, tokens) and ``img_span`` is [first, count]; ``count == 0`` splices
-    nothing, which is what a step with no image in it would pass if it ever took this graph.
+    ``img`` is (hidden, tokens), the spans' features packed in span order, and ``img_span`` is a
+    flat (3 * (MAX_SPANS + 1),) i32 table: [nspans, 0, 0], then one [first, count, off] per
+    span, with ``off`` the span's start inside the packed block. Several images in one chunk is several
+    rows; a step with no image never takes this graph at all.
     """
     if not media:
         from resin_models_gaudi.glm5_3_flash.layers import embed_graph as glm_embed
@@ -270,7 +273,11 @@ def embed_graph(device: Device, dims: Dims, tokens: int, vocab: int, media: bool
     spliced = lg.tensor((H, T), F32)
     lg.node(
         "rg_splice_f32",
-        [e32, lg.input("img", (H, T), F32), lg.input("img_span", (2,), I32)],
+        [
+            e32,
+            lg.input("img", (H, T), F32),
+            lg.input("img_span", (3 * (MAX_SPANS + 1),), I32),
+        ],
         [spliced],
     )
     rt = lg.tensor((64, T), F32)

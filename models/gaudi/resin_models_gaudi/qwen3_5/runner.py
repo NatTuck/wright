@@ -642,10 +642,10 @@ class Qwen3_5GaudiRunner:
         is 5-15 s, which must not be paid per request. `RESIN_GAUDI_VISION` decides whether
         it runs on the card or on the CPU oracle.
 
-        The span comes from the media payload's ``image_positions`` (see
-        `prepare_image_prompt`); the token ids are not scanned, because this runner only
-        ever sees one prefill chunk's tokens and the image's run of placeholders can be
-        split across chunks (or start inside a prefix-cache restore). The prepared prompt
+        The spans come from the media payload's ``token_spans`` (see
+        `prepare_image_prompt`), one per image; the token ids are not scanned, because this
+        runner only ever sees one prefill chunk's tokens and an image's run of placeholders
+        can be split across chunks (or start inside a prefix-cache restore). The prepared prompt
         is cached on the payload's ``digest``: a chunked prefill hands every chunk the same
         media, and without the cache the tower would rerun per chunk.
         """
@@ -669,7 +669,7 @@ class Qwen3_5GaudiRunner:
             self._prepared = {key: prompt}
         return (
             prompt.features,
-            prompt.first,
+            prompt.spans,
             prompt.image_tokens,
             prompt.rope,
             prompt.delta,

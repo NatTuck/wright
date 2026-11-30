@@ -42,15 +42,23 @@ def tiny_tensors(config: VisionConfig, seed: int = 0) -> dict[str, np.ndarray]:
 
     tensors = {
         "patch_embed.proj.weight": rand(
-            config.hidden, config.in_channels, config.temporal, config.patch, config.patch
+            config.hidden,
+            config.in_channels,
+            config.temporal,
+            config.patch,
+            config.patch,
         ),
         "patch_embed.proj.bias": rand(config.hidden),
         "pos_embed.weight": rand(config.positions, config.hidden),
         "merger.norm.weight": np.ones(config.hidden, np.float32),
         "merger.norm.bias": np.zeros(config.hidden, np.float32),
-        "merger.linear_fc1.weight": rand(config.merge**2 * config.hidden, config.merge**2 * config.hidden),
+        "merger.linear_fc1.weight": rand(
+            config.merge**2 * config.hidden, config.merge**2 * config.hidden
+        ),
         "merger.linear_fc1.bias": rand(config.merge**2 * config.hidden),
-        "merger.linear_fc2.weight": rand(config.out_hidden, config.merge**2 * config.hidden),
+        "merger.linear_fc2.weight": rand(
+            config.out_hidden, config.merge**2 * config.hidden
+        ),
         "merger.linear_fc2.bias": rand(config.out_hidden),
     }
     for i in range(config.depth):
@@ -64,9 +72,13 @@ def tiny_tensors(config: VisionConfig, seed: int = 0) -> dict[str, np.ndarray]:
                 f"blocks.{i}.attn.qkv.bias": rand(3 * config.hidden),
                 f"blocks.{i}.attn.proj.weight": rand(config.hidden, config.hidden),
                 f"blocks.{i}.attn.proj.bias": rand(config.hidden),
-                f"blocks.{i}.mlp.linear_fc1.weight": rand(config.intermediate, config.hidden),
+                f"blocks.{i}.mlp.linear_fc1.weight": rand(
+                    config.intermediate, config.hidden
+                ),
                 f"blocks.{i}.mlp.linear_fc1.bias": rand(config.intermediate),
-                f"blocks.{i}.mlp.linear_fc2.weight": rand(config.hidden, config.intermediate),
+                f"blocks.{i}.mlp.linear_fc2.weight": rand(
+                    config.hidden, config.intermediate
+                ),
                 f"blocks.{i}.mlp.linear_fc2.bias": rand(config.hidden),
             }
         )
@@ -83,7 +95,11 @@ def test_forward_merges_the_patch_grid() -> None:
     config = tiny_config()
     tower = VisionTower(config, tiny_tensors(config))
     # One frame, a 4x4 patch grid: 16 patches, merged 2x2 into 4 tokens.
-    patches = np.random.default_rng(1).normal(size=(16, config.patch_features)).astype(np.float32)
+    patches = (
+        np.random.default_rng(1)
+        .normal(size=(16, config.patch_features))
+        .astype(np.float32)
+    )
     out = tower.forward(patches, [[1, 4, 4]])
     assert out.shape == (4, config.out_hidden)
     assert np.isfinite(out).all()
@@ -162,7 +178,9 @@ def test_attention_runs_over_tokens_and_concatenates_heads() -> None:
         e = np.exp(s - s.max(1, keepdims=True))
         o = (e / e.sum(1, keepdims=True)) @ v  # (queries, head_dim)
         want[:, h * config.head_dim : (h + 1) * config.head_dim] = o
-    want = want @ params["blocks.0.attn.proj.weight"].T + params["blocks.0.attn.proj.bias"]
+    want = (
+        want @ params["blocks.0.attn.proj.weight"].T + params["blocks.0.attn.proj.bias"]
+    )
     got = tower._attention(torch.from_numpy(x), 0, rope).numpy()
     assert np.abs(got - want).max() < 1e-5 * max(np.abs(want).max(), 1.0)
 
@@ -218,7 +236,9 @@ def test_vision_switch_defaults_to_the_card(monkeypatch) -> None:
     from resin_models_gaudi.qwen3_5.vision_device import DeviceTower
 
     monkeypatch.delenv(VISION_SWITCH, raising=False)
-    tower = tower_from_checkpoint(CHECKPOINT, json.loads((Path(CHECKPOINT) / "config.json").read_text()))
+    tower = tower_from_checkpoint(
+        CHECKPOINT, json.loads((Path(CHECKPOINT) / "config.json").read_text())
+    )
     assert isinstance(tower, DeviceTower)
 
 
@@ -227,7 +247,9 @@ def test_vision_switch_still_offers_the_cpu_oracle(monkeypatch) -> None:
     from resin_models_gaudi.qwen3_5.media import VISION_SWITCH, tower_from_checkpoint
 
     monkeypatch.setenv(VISION_SWITCH, "cpu")
-    tower = tower_from_checkpoint(CHECKPOINT, json.loads((Path(CHECKPOINT) / "config.json").read_text()))
+    tower = tower_from_checkpoint(
+        CHECKPOINT, json.loads((Path(CHECKPOINT) / "config.json").read_text())
+    )
     assert isinstance(tower, VisionTower)
 
 
@@ -252,13 +274,16 @@ def test_prepare_image_prompt_joins_recipe_and_tower() -> None:
         image_grid_thw=np.array([[1, 4, 4]]),
         position_ids=position_ids,
         token_ids=list(range(6)),
-        image_positions=[1, 2, 3, 4],
+        token_spans=[(1, 4)],  # the payload's (start, length) per image
     )
-    rope_config = SimpleNamespace(rotary_dim=64, rope_theta=1e7, mrope_section=(11, 11, 10))
+    rope_config = SimpleNamespace(
+        rotary_dim=64, rope_theta=1e7, mrope_section=(11, 11, 10)
+    )
     prompt = prepare_image_prompt(media, tower, rope_config)
     assert prompt.tokens == 6
     assert prompt.image_tokens == 4
-    assert prompt.first == 1  # the payload's positions, not a scan of the token ids
+    # the payload's spans, not a scan of the token ids; one image, so its offset is 0
+    assert prompt.spans == ((1, 4, 0),)
     assert prompt.features.shape == (4, config.out_hidden)
     assert prompt.rope.shape == (6, 128)
 
@@ -277,7 +302,9 @@ def test_prepare_image_prompt_rejects_a_mismatched_prompt() -> None:
         token_ids=list(range(5)),  # one short of the six position rows
         image_positions=[1, 2, 3, 4],
     )
-    rope_config = SimpleNamespace(rotary_dim=64, rope_theta=1e7, mrope_section=(11, 11, 10))
+    rope_config = SimpleNamespace(
+        rotary_dim=64, rope_theta=1e7, mrope_section=(11, 11, 10)
+    )
     with pytest.raises(ValueError, match="rope rows for 5 prompt tokens"):
         prepare_image_prompt(media, tower, rope_config)
 
@@ -319,7 +346,7 @@ def test_image_block_rejects_the_wrong_feature_count() -> None:
 
 
 def test_the_image_span_comes_from_the_payload_not_a_token_scan() -> None:
-    """`prepare_image_prompt` must use the payload's `image_positions`.
+    """`prepare_image_prompt` must use the payload's `token_spans`.
 
     The runner only ever sees one prefill chunk's tokens, and a chunk boundary (or a
     prefix-cache restore) can split the placeholder run - scanning chunk-local ids for a
@@ -342,16 +369,88 @@ def test_the_image_span_comes_from_the_payload_not_a_token_scan() -> None:
         image_grid_thw=np.array([[1, 2, 2]]),
         position_ids=text_position_ids(np.arange(5)),
         token_ids=list(range(5)),
-        image_positions=[3],
+        token_spans=[(3, 1)],
     )
     prompt = prepare_image_prompt(media, tower, rope_config)
     assert prompt.image_tokens == 1
-    assert prompt.first == 3
+    assert prompt.spans == ((3, 1, 0),)
     assert prompt.delta == 4 + 1 - 5  # max(position_ids) + 1 - tokens
 
 
-def test_noncontiguous_image_positions_are_refused() -> None:
-    """The contiguity the Rust side validated is re-checked, cheaply, on the Python side."""
+def test_two_images_pack_with_their_own_offsets() -> None:
+    """Two images in one prompt: the spans in order, the features packed, each with its offset.
+
+    The offset is where an image's rows start inside the packed features - a running sum of the
+    earlier images' counts, NOT its prompt position (there is text between the images that is not
+    in the features). `slice_media` indexes by it, so a wrong offset puts the second image's rows
+    where the first's should be.
+    """
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.qwen3_5.media import prepare_image_prompt
+    from resin_models_gaudi.qwen3_5.mrope import text_position_ids
+
+    rope_config = SimpleNamespace(rotary_dim=8, rope_theta=1e6, mrope_section=(2, 1, 1))
+    # the stub tower: one numbered row per merged token (h * w / merge^2 an image)
+    tower = SimpleNamespace(
+        config=SimpleNamespace(merge=2),
+        forward=lambda pixels, grids: (
+            np.arange(
+                sum(int(h) * int(w) for _, h, w in np.asarray(grids)) // 4,
+                dtype=np.float32,
+            )[:, None]
+            * np.ones((1, 6), np.float32)
+        ),
+    )
+    # 10 tokens: [img 4 at 1..5) text [img 1 at 6..7) text; the rows are numbered 0..4
+    media = SimpleNamespace(
+        pixel_values=np.zeros((20, 24), np.float32),
+        image_grid_thw=np.array([[1, 4, 4], [1, 2, 2]]),
+        position_ids=text_position_ids(np.arange(10)),
+        token_ids=list(range(10)),
+        token_spans=[(1, 4), (6, 1)],
+    )
+    prompt = prepare_image_prompt(media, tower, rope_config)
+    assert prompt.spans == ((1, 4, 0), (6, 1, 4))
+    assert prompt.image_tokens == 5
+    assert (
+        prompt.features[4, 0] == 4.0
+    )  # the second image's only row, after the first's four
+    from resin_models_gaudi.qwen3_5.model import slice_media
+
+    # one chunk holding both: packed, two rows in the table, offsets 0 and 4
+    img, spans, rope, delta = slice_media(
+        (prompt.features, prompt.spans, prompt.rope, prompt.delta), 0, 10, 12
+    )
+    assert spans == ((1, 4, 0), (6, 1, 4))
+    assert img.shape == (5, 6)
+    assert img[4, 0] == 4.0
+    # a chunk that holds only the second image: one row, its offset rebased to 0
+    img, spans, _, _ = slice_media(
+        (prompt.features, prompt.spans, prompt.rope, prompt.delta), 5, 10, 12
+    )
+    assert spans == ((1, 1, 0),) and img[0, 0] == 4.0
+    # a chunk past both: None, so the plan carries no splice
+    assert (
+        slice_media(
+            (prompt.features, prompt.spans, prompt.rope, prompt.delta), 8, 10, 12
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [
+        [(1, 2), (2, 2)],  # overlapping
+        [(4, 2), (0, 2)],  # out of order
+        [(6, 4)],  # past the prompt
+        [(1, 1), (3, 2)],  # a length that does not match the tower's rows
+    ],
+)
+def test_bad_image_spans_are_refused(spans) -> None:
+    """The order, disjointness and lengths the Rust side validated are re-checked, cheaply,
+    on the Python side - a wrong span is silent: the model runs and reads the wrong vectors."""
     from types import SimpleNamespace
 
     from resin_models_gaudi.qwen3_5.media import prepare_image_prompt
@@ -369,9 +468,9 @@ def test_noncontiguous_image_positions_are_refused() -> None:
         image_grid_thw=np.array([[1, 4, 4]]),
         position_ids=text_position_ids(np.arange(8)),
         token_ids=list(range(8)),
-        image_positions=[1, 2, 4, 5],
+        token_spans=spans,
     )
-    with pytest.raises(ValueError, match="contiguous run"):
+    with pytest.raises(ValueError):
         prepare_image_prompt(media, tower, rope_config)
 
 
@@ -388,7 +487,10 @@ def test_a_chunked_prefill_and_a_prefix_restore_still_place_the_image() -> None:
     from resin.recipe import Image as RImage
     from resin.recipe import Message, RenderOptions, Role, Text
 
-    if not Path("/usr/include/habanalabs/synapse_api.h").exists() or shutil.which("tpc-clang") is None:
+    if (
+        not Path("/usr/include/habanalabs/synapse_api.h").exists()
+        or shutil.which("tpc-clang") is None
+    ):
         pytest.skip("requires the Synapse SDK and tpc-clang")
     from resin_models_gaudi.qwen3_5.runner import Qwen3_5GaudiRunner
     from resin_models_gaudi.synapse.runtime import SynapseError
@@ -434,7 +536,12 @@ def test_a_chunked_prefill_and_a_prefix_restore_still_place_the_image() -> None:
         )
         try:
             prompt = recipe.render(
-                [Message(Role.USER, [Text(text), RImage(source=pixels), Text("What color?")])],
+                [
+                    Message(
+                        Role.USER,
+                        [Text(text), RImage(source=pixels), Text("What color?")],
+                    )
+                ],
                 options=RenderOptions(enable_thinking=False),
             )
             assert len(prompt.media.token_ids) > 256  # the chunk size, so this splits

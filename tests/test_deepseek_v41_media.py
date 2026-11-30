@@ -16,6 +16,7 @@ from tokenizers import Tokenizer
 
 import resin
 from resin import Engine, MediaInput, RunnerConfig, SamplingParams, SchedulerConfig
+from resin.protocols import MediaTokenSpan
 from resin.recipe import (
     DeepSeekV41Image,
     DeepSeekV41Media,
@@ -137,7 +138,23 @@ def test_media_recipe_expands_only_explicit_images_and_owns_inputs(recipe):
     assert len(media.images) == 2
     assert media.token_ids == tuple(rendered.token_ids)
     assert recipe.stop_token_ids
-    assert media.token_spans == ()
+    # every image's span, declared to the engine as an atomic prefill span: the planner keeps
+    # each whole inside one row, so an image is never split across a chunk boundary. Empty for
+    # every family before - the machinery was built and unused, and the runner's per-chunk slice
+    # was the only thing keeping a straddled image whole.
+    assert media.token_spans == tuple(
+        MediaTokenSpan(position=image.start, length=len(image.types))
+        for image in media.images
+    )
+    assert [span.position for span in media.token_spans] == [
+        image.start for image in media.images
+    ]
+    assert all(span.length > 0 for span in media.token_spans)
+    # disjoint and in order, which the engine's atomic-span check requires
+    assert all(
+        a.position + a.length < b.position
+        for a, b in zip(media.token_spans, list(media.token_spans)[1:])
+    )
     positions = {
         position
         for image in media.images
@@ -202,7 +219,19 @@ def test_prepared_media_rejects_bad_layout_and_owns_patch_storage():
         DeepSeekV41Media(token_ids=media.token_ids, images=(image, image))
 
 
-def test_engine_slices_causal_image_spans_across_prefill_chunks(recipe):
+def test_engine_keeps_each_image_whole_in_one_prefill_row(recipe):
+    """An image span is atomic: it never crosses a prefill chunk boundary.
+
+    The reference requires an image span inside one chunk (`assert start_pos == 0`), and the
+    payload now declares every span to the engine, so the planner keeps each whole inside one row
+    and a prompt whose image does not fit one chunk is refused up front - rather than sliced
+    across chunks, which is what this test used to assert and what the per-chunk splice in the
+    runner used to repair. Two images are two atomic spans; the text around them may still chunk
+    freely.
+    """
+    image = np.zeros((2, 4, 3), dtype=np.float32)
+    text = "describe"
+
     class Runner:
         runner_config = RunnerConfig(continuation_prefill=True)
         contexts = []
@@ -210,6 +239,56 @@ def test_engine_slices_causal_image_spans_across_prefill_chunks(recipe):
         @classmethod
         def forward(cls, plan):
             cls.contexts.append(plan)
+            return forward_output([7])
+
+    # the image's span is larger than one 32-token chunk: refused, by name
+    too_big = recipe.render(
+        [
+            resin.recipe.Message(
+                resin.recipe.Role.USER,
+                [resin.recipe.Image(source=image), resin.recipe.Text(text)],
+            )
+        ]
+    )
+    assert too_big.media.token_spans[0].length > 32
+    engine = Engine(Runner(), scheduler_config=SchedulerConfig(prefill_chunk_size=32))
+    with pytest.raises(ValueError, match="fit one prefill row"):
+        engine.submit(
+            media=too_big.media, sampling_params=SamplingParams(max_output_tokens=1)
+        )
+
+    # a chunk big enough for the whole image: every plan carries the same media, the image's
+    # tokens all land in one row, and the rows tile the prompt
+    Runner.contexts.clear()
+    engine = Engine(Runner(), scheduler_config=SchedulerConfig(prefill_chunk_size=4096))
+    engine.submit(
+        media=too_big.media, sampling_params=SamplingParams(max_output_tokens=1)
+    )
+    while engine.has_work():
+        engine.step()
+    assert Runner.contexts, "the prompt never ran"
+    assert all(plan.media == (too_big.media,) for plan in Runner.contexts)
+    assert sum(plan.num_tokens for plan in Runner.contexts) == len(too_big.token_ids)
+    span = too_big.media.token_spans[0]
+    # every plan's rows hold the span whole, or none of it
+    for plan in Runner.contexts:
+        for r in range(plan.num_sequences):
+            start = int(plan.context_lengths[r])
+            count = int(plan.token_indptr[r + 1] - plan.token_indptr[r])
+            inside = max(span.position, start) < min(span.position + span.length, start + count)
+            if inside:
+                assert start <= span.position and span.position + span.length <= start + count
+
+
+def test_engine_refuses_an_image_that_no_chunk_can_hold(recipe):
+    """The other half of the atomic rule: a span past the planner's hard budget is an error,
+    not a silent slice."""
+
+    class Runner:
+        runner_config = RunnerConfig(continuation_prefill=True)
+
+        @classmethod
+        def forward(cls, plan):
             return forward_output([7])
 
     rendered = recipe.render(
@@ -223,12 +302,10 @@ def test_engine_slices_causal_image_spans_across_prefill_chunks(recipe):
             )
         ]
     )
-    engine = Engine(Runner(), scheduler_config=SchedulerConfig(prefill_chunk_size=32))
-    engine.submit(
-        media=rendered.media, sampling_params=SamplingParams(max_output_tokens=1)
+    engine = Engine(
+        Runner(), scheduler_config=SchedulerConfig(prefill_chunk_size=8, max_batch_tokens=8)
     )
-    while engine.has_work():
-        engine.step()
-    assert len(Runner.contexts) > 1
-    assert all(plan.media == (rendered.media,) for plan in Runner.contexts)
-    assert sum(plan.num_tokens for plan in Runner.contexts) == len(rendered.token_ids)
+    with pytest.raises(ValueError, match="fit one prefill row"):
+        engine.submit(
+            media=rendered.media, sampling_params=SamplingParams(max_output_tokens=1)
+        )

@@ -566,3 +566,128 @@ def test_the_tower_switch_offers_the_card_and_the_oracle(monkeypatch) -> None:
         media.tower_from_checkpoint(CHECKPOINT, c)
     monkeypatch.setenv(media.VISION_SWITCH, "cpu")
     assert type(media.tower_from_checkpoint(CHECKPOINT, c)).__name__ == "VisionTower"
+
+
+# --------------------------------------------------------------------------- several images
+def _prompt(spans, hidden=4):
+    """An ImagePrompt whose features are one row per span token, numbered by span and position."""
+    from resin_models_gaudi.deepseek_v41.media import ImagePrompt, ImageSpan
+
+    pieces, built = [], []
+    for s, (first, count) in enumerate(spans):
+        rows = np.zeros((count, hidden), np.float32)
+        rows[:, 0] = 100 * (s + 1) + np.arange(count)
+        built.append(
+            ImageSpan(
+                first, count, 1, count, count, offset=sum(p.shape[0] for p in pieces)
+            )
+        )
+        pieces.append(rows)
+    return ImagePrompt(
+        features=np.concatenate(pieces), spans=tuple(built), tokens=4096, digest="d"
+    )
+
+
+def test_splice_spans_packs_each_images_slice_with_its_own_offset():
+    """Two images in one chunk: two rows in the table, features packed in span order.
+
+    ``off`` is where each span's features start inside the packed block - a running sum of the
+    earlier counts - and the kernel indexes ``img[:, off + t - first]``. A wrong offset puts the
+    second image's features where the first's should be, and every value is still present.
+    """
+    from resin_models_gaudi.deepseek_v41.media import splice_spans
+
+    prompt = _prompt([(10, 4), (30, 3)])
+    piece = splice_spans(prompt, start=0, chunk=64)
+    assert piece.spans == ((10, 4, 0), (30, 3, 4))
+    assert piece.features.shape == (7, 4)
+    # span 0's rows, then span 1's
+    assert piece.features[:4, 0].tolist() == [100, 101, 102, 103]
+    assert piece.features[4:, 0].tolist() == [200, 201, 202]
+
+
+def test_splice_spans_rebases_on_the_chunk_and_skips_what_is_outside():
+    from resin_models_gaudi.deepseek_v41.media import splice_spans
+
+    prompt = _prompt([(10, 4), (30, 3), (200, 5)])
+    piece = splice_spans(
+        prompt, start=12, chunk=64
+    )  # holds the tail of span 0 and all of span 1
+    assert piece.spans == ((0, 2, 0), (18, 3, 2))
+    # span 0's last two rows, then span 1's three
+    assert piece.features[:, 0].tolist() == [102, 103, 200, 201, 202]
+    # a chunk past every span is empty, not an error
+    assert splice_spans(prompt, start=300, chunk=64).empty
+
+
+def test_splice_spans_refuses_more_than_the_table_holds():
+    from resin_models_gaudi.deepseek_v41.layers import MAX_SPANS
+    from resin_models_gaudi.deepseek_v41.media import splice_spans
+
+    spans = [(i, 1) for i in range(MAX_SPANS + 1)]
+    with pytest.raises(NotImplementedError, match=f"span table holds {MAX_SPANS}"):
+        splice_spans(_prompt(spans), start=0, chunk=4096)
+    # exactly the table's size is fine
+    assert len(splice_spans(_prompt(spans[:MAX_SPANS]), 0, 4096).spans) == MAX_SPANS
+
+
+def test_the_runner_masks_every_image_of_the_prompt_but_splices_the_chunks_slice(monkeypatch):
+    """`_prepare_media`: the splice is this chunk's, the Engram mask is the whole prompt's.
+
+    Two images in two prefill chunks. The second chunk's look-back reaches the first image's
+    tokens through the cache, and the reference keeps them DEAD for the whole sequence - so the
+    mask handed to the executor is every span, in absolute positions. With only the chunk's own
+    spans the first image hashed as real tokens into the second chunk's n-grams, and the model
+    answered the second image with the first's colour (measured, 3/12 right; the same two images
+    in one chunk were 8/8). The upload is the other way round: only what the chunk holds.
+    """
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41 import runner as R
+
+    r = object.__new__(R.DeepSeekV41GaudiRunner)
+    r._tower = object()  # already built
+    r._prepared = {}
+    uploaded = {}
+
+    class Device:
+        def h2d(self, address, array):
+            uploaded[address] = np.array(array)
+
+    class Executor:
+        spans = None
+
+        def set_media(self, spans):
+            self.spans = [tuple(s) for s in spans]
+
+        def clear_media(self):
+            self.spans = None
+
+    r.device = Device()
+    r.executor = Executor()
+    r.model = SimpleNamespace(
+        io={"img": 1, "img_span": 2, "img_shape": (4, 4096), "img_span_len": 3 * 65}
+    )
+    prompt = _prompt([(2, 4), (2000, 3)], hidden=4)
+    payload = SimpleNamespace(digest="d")
+    r._prepared["d"] = prompt
+    # the second chunk: [1792, 2048), holding only the second image
+    plan = SimpleNamespace(
+        media=[payload],
+        phase="PREFILL",
+        context_lengths=[1792],
+        token_indptr=[0, 2048],
+    )
+    monkeypatch.setattr(R, "json", json)
+    monkeypatch.setattr(R, "Path", Path)
+    r._prepare_media(plan)
+    assert r.executor.spans == [(2, 4), (2000, 3)]  # every image, absolute
+    # the splice table: one span, rebased on the chunk: 2000 - 1792 = 208
+    table = uploaded[2]
+    assert table[0] == 1
+    assert table[3:6].tolist() == [208, 3, 0]
+    # the upload holds only this chunk's packed rows (not a whole T-sized block: the kernel
+    # reads exactly [off, off + count) through the table)
+    block = uploaded[1].reshape(-1, 4)
+    assert block.shape == (3, 4)
+    assert block[:, 0].tolist() == [200, 201, 202]

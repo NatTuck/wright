@@ -260,7 +260,8 @@ def test_qwen_and_inkling_native_patch_counts_and_layout() -> None:
     assert media.image_grid_thw.tolist() == [[1, 2, 4]]
     assert media.pixel_values.shape == (8, 24)
     assert np.count_nonzero(media.pixel_values) == 0
-    assert media.token_spans == ()
+    # one atomic prefill span per image: the engine's planner keeps each whole in one row
+    assert [(span.position, span.length) for span in media.token_spans] == [(7, 2)]
     restored = assert_buffer_roundtrip(
         media, "pixel_values", "image_grid_thw", "position_ids"
     )
@@ -275,7 +276,7 @@ def test_qwen_and_inkling_native_patch_counts_and_layout() -> None:
     assert media.pixel_values.shape == (10, 2, 2, 2, 3)
     assert np.all(media.pixel_values[[4, 9]] == -1)
     assert np.all(media.pixel_values[[0, 1, 2, 3, 5, 6, 7, 8]] == 0.5)
-    assert media.token_spans == ()
+    assert media.token_spans == ()  # Inkling declares no atomic spans (no card path)
 
 
 def test_deepseek_geometry_positions_and_cache_identity() -> None:
@@ -292,7 +293,11 @@ def test_deepseek_geometry_positions_and_cache_identity() -> None:
     assert len(media.images) == 2
     assert [image.patches.shape for image in media.images] == [(2, 3, 14, 14)] * 2
     assert media.images[0].start + 4 < media.images[1].start
-    assert media.token_spans == ()
+    # two images, two atomic spans, in order: each whole inside one prefill row
+    assert [(span.position, span.length) for span in media.token_spans] == [
+        (image.start, len(image.types)) for image in media.images
+    ]
+    assert media.token_spans[0].position + media.token_spans[0].length < media.token_spans[1].position
     repeated = render_media(recipe, blocks)
     assert media.digest == repeated.digest
     assert media.cache_key == repeated.cache_key

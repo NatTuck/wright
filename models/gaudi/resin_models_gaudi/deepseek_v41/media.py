@@ -50,6 +50,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from resin_models_gaudi.common.layers import MAX_SPANS
 from resin_models_gaudi.deepseek_v41.vision import VisionConfig, VisionTower
 
 VISION_SWITCH = "RESIN_GAUDI_VISION"
@@ -66,6 +67,10 @@ class ImageSpan:
     n_vit_h: int
     n_vit_w: int
     rows: int  # aligner rows this image contributed (count - the delimiters)
+    # where this span's rows start inside ``ImagePrompt.features``: the running sum of the earlier
+    # spans' counts. Not ``first`` - the features are packed per image, and two images have text
+    # between them in the prompt that is not in the features at all.
+    offset: int = 0
 
     @property
     def last(self) -> int:
@@ -95,23 +100,61 @@ class ImagePrompt:
         return np.ascontiguousarray(self.features, np.float32)
 
 
-def splice_span(prompt: ImagePrompt) -> tuple[int, int]:
-    """The ``[first, count]`` pair ``rg_splice_f32`` takes for this prompt's images.
+@dataclass(frozen=True, slots=True)
+class Splice:
+    """What one prefill chunk's splice takes: its spans, rebased on the chunk, and their features.
 
-    One contiguous span, because the recipe refuses anything else: the payload's images are
-    ordered and disjoint and each one's ``types`` covers its whole span, so a single image gives
-    one run. A second image would give a second run, and the kernel takes one - so this raises
-    rather than splicing the first and silently dropping the rest.
+    Every span that overlaps the chunk, in prompt order, as ``[first, count, off]`` rows of the
+    kernel's span table: ``first`` is a column of this chunk, and ``off`` is where the span's
+    features start inside the packed ``img`` buffer. ``features`` is that packed block,
+    ``(sum of counts, out_hidden)``. A chunk holding no part of any image gives an empty one,
+    which the runner turns into a clear rather than a zero-length splice.
     """
-    if not prompt.spans:
-        raise ValueError("this prompt has no images to splice")
-    first = prompt.spans[0]
-    if len(prompt.spans) > 1 or first.count != prompt.span_tokens:
-        raise ValueError(
-            f"{len(prompt.spans)} image spans: rg_splice_f32 takes one contiguous run, and "
-            "splicing the first would drop the others"
+
+    spans: tuple[tuple[int, int, int], ...]
+    features: np.ndarray  # (sum of counts, out_hidden) f32
+
+    @property
+    def empty(self) -> bool:
+        return not self.spans
+
+
+def splice_spans(prompt: ImagePrompt, start: int, chunk: int) -> Splice:
+    """The parts of ``prompt``'s image spans that fall inside the chunk ``[start, start + chunk)``.
+
+    Every image's span is declared to the engine as an atomic prefill span, so the planner keeps
+    each one whole inside a row and a span never straddles a chunk. The intersection is still
+    done per span, because a prefix-cache restore can begin a chunk anywhere: it is a safety net
+    for a state the planner should never produce, not the mechanism. Either way each span's slice
+    is computed from the same ``first`` and the features are packed in span order.
+    """
+    spans, pieces = [], []
+    off = 0
+    for span in prompt.spans:
+        lo, hi = max(span.first, start), min(span.last, start + chunk)
+        if hi <= lo:
+            continue  # this chunk holds no part of this span
+        count = hi - lo
+        spans.append((lo - start, count, off))
+        pieces.append(
+            prompt.features[
+                span.offset + lo - span.first : span.offset + hi - span.first
+            ]
         )
-    return first.first, first.count
+        off += count
+    if len(spans) > MAX_SPANS:
+        raise NotImplementedError(
+            f"{len(spans)} image spans in one prefill chunk of {chunk} tokens: the splice's "
+            f"span table holds {MAX_SPANS}"
+        )
+    return Splice(
+        spans=tuple(spans),
+        features=(
+            np.ascontiguousarray(np.concatenate(pieces), np.float32)
+            if pieces
+            else np.zeros((0, 1))
+        ),
+    )
 
 
 def tower_from_checkpoint(path, config, device=None):
@@ -178,7 +221,7 @@ def prepare_image_prompt(
                 f"image at {start}: the tower returned {rows.shape}, expected "
                 f"({n_h * n_w}, {config.out_hidden})"
             )
-        pieces.append(tower.span_embeddings(rows, n_vit_h, n_vit_w))
+        piece = tower.span_embeddings(rows, n_vit_h, n_vit_w)
         spans.append(
             ImageSpan(
                 first=start,
@@ -186,8 +229,10 @@ def prepare_image_prompt(
                 n_vit_h=n_vit_h,
                 n_vit_w=n_vit_w,
                 rows=int(n_h * n_w),
+                offset=int(sum(p.shape[0] for p in pieces)),
             )
         )
+        pieces.append(piece)
     if tokens.count(marker) != sum(span.count for span in spans):
         raise ValueError(
             f"{tokens.count(marker)} image tokens in the prompt for "

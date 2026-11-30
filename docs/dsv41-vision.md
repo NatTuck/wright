@@ -18,7 +18,7 @@ the measurement and that one is the plan.
 | `resin_models_gaudi/deepseek_v41/weights.py` | `prepare_vision`: the tower's tensors as bf16 bits, feature-major, the attention scale on q's rows, the aligner's K axis in the gather's order. |
 | `tools/dsv41_vision_reference.py` | the CPU gate: the oracle against the checkpoint's own `inference/vision.py`, 16 stages, with a RED control. |
 | `tools/dsv41_vision_device.py` | the card gate: every stage against **two** oracles (bf16 and f32). |
-| `tests/test_dsv41_vision.py` | 18 tests: the gates, the RED control, the span layout, the rope, the payload integration. |
+| `tests/test_dsv41_vision.py` | 22 tests: the gates, the RED control, the span layout, the rope, the payload integration, the multi-image packing and the runner's mask. |
 
 ## The CPU gate
 
@@ -177,8 +177,69 @@ the text path: the splice exists only in prefill-shaped programs.
 
 **512k context with an image.** The preset boots at `-c 512000` and answers an image question
 (see `Running the gates` below for the command). Prefix-cache restore inside an image span is
-believed unreachable (the reference asserts `start_pos == 0`) but is not proved; more than one
-image per prompt raises in `splice_span` rather than silently splicing the first.
+believed unreachable (the reference asserts `start_pos == 0`) but is not proved.
+
+## Several images in one prompt
+
+Both vision towers take any number of images per prompt. The recipe already modelled it (the
+payloads are `Vec<Image>` with ordered, disjoint spans); the device contract was singular at
+every layer, and each is now plural:
+
+| layer | before | now |
+|---|---|---|
+| `splice.c` | one `[first, count)`, `img[c, t - first]` | a **flat** `(3 * (MAX_SPANS + 1),)` i32 table: `[nspans, 0, 0]`, then `[first, count, off]` per span; `img[c, off + t - first]` |
+| `img` buffer | `(H, T)`, one span's features | the spans' features **packed** in span order; `off` is a running sum of the earlier counts. Only the packed rows are uploaded |
+| `img_span` | `(2,)` | `(3 * (MAX_SPANS + 1),)`, `MAX_SPANS = 64` in `common/layers.py`; the count is a runtime input, so **one compiled graph serves any number of images** |
+| Engram mask (DS) | `Option<(first, last)>` | `Vec<(first, last)>` over **every image of the prompt**, absolute positions |
+| payload `token_spans` | `[]` for every family | one `(start, length)` per image: the engine's **atomic prefill spans** |
+| Python gates | `splice_span` raised on >1; Qwen asserted one contiguous run | `splice_spans` / `slice_media` return the chunk's spans with their offsets |
+
+The count is a runtime input on purpose: a node parameter would be baked in, and every image
+count would be its own recipe.
+
+**Atomic spans.** The engine's planner has kept `atomic_prefill_spans` whole inside one prefill
+row since before this work - and every payload declared none, so the machinery was unused and the
+runner's per-chunk slice was the only thing keeping a straddled image whole. The payloads now
+declare their spans, so an image is **never split across a chunk boundary** (the reference's own
+`assert start_pos == 0`), and a request whose image does not fit one row is refused by name. The
+per-chunk intersection stays as a safety net for a prefix-cache restore, which can begin a chunk
+anywhere. `test_engine_keeps_each_image_whole_in_one_prefill_row` pins both halves.
+
+**The Engram mask is the whole prompt's, not the chunk's.** A later chunk's n-gram look-back
+reaches the earlier images' tokens through the cache, and the reference keeps every image DEAD
+for the whole sequence. With only the chunk's own spans masked, the first of two images hashed as
+real tokens into the chunk that held the second, and the model answered the second image with the
+first's colour (3/12 right; the same two images in one chunk, 8/8). `set_media` now takes every
+span of the prompt; `a_later_chunk_looks_back_into_an_earlier_image_as_dead` pins it.
+
+**Two latent single-image assumptions found on the way**, both in Qwen's `prepare_image_prompt`:
+`expected = prod(grids[:, 1:]).sum()` is right for one image and wrong for two (a product over the
+image axis instead of a sum of `h*w`), and the features were indexed by an image's **prompt
+position** rather than its offset into the packed block - harmless for one image at the start of
+a prompt, wrong for the second of two. Both are fixed and pinned by `test_two_images_pack`.
+
+**Measured through the served preset** (4 cards, 8k context, bf16):
+
+| case | result |
+|---|---|
+| two images, one chunk, asked by shape (square / circle), four colour pairs, both orders | **8/8** |
+| three images, one chunk, asked in order | **3/3** |
+| two images with a text gap, bisected: 0 / 50 / 150 / 300 / 600 words | both right at every length |
+| the same at 900 / 1300 words | the first image degrades to the background colour |
+| **text-only control**: two statements with the same gaps | right through 900 words, the first lost at 1300 |
+
+The degradation at long gaps is the model's recall over meaningless filler, not the splice: the
+text-only control shows the same cliff a few hundred tokens later (the vision prompts are ~370
+tokens longer at the same word count - two 184-token images), and at every length the splice is
+verified at the device: the kernel on two spans (3 tests), the real `embed_img` graph in
+isolation with two spans (both columns get distinct features, text columns untouched), the
+packed features on the host, and the upload read back from the card against the host array. The
+"first=, second=" format on flat fields also fails for a **single** image with a short gap, so
+the shape-based questions are the discriminator.
+
+**Still refused, by name:** two rows of one batched prefill step both carrying images - the
+executor's media register is the step's, not the row's (`NotImplementedError`), and more than
+`MAX_SPANS` images in one chunk.
 
 ## What this branch does not change
 
@@ -199,7 +260,7 @@ python tools/dsv41_vision_reference.py            # 16 stages, bit-exact
 python tools/dsv41_vision_reference.py --red      # the control must fail
 python tools/dsv41_vision_device.py --grid 6x6    # the card, 13 stages, two oracles
 python tools/dsv41_vision_device.py --image IMG   # a real image
-python -m pytest tests/test_dsv41_vision.py -q    # 18 tests
+python -m pytest tests/test_dsv41_vision.py tests/test_splice_multi.py -q   # 22 + 3 (the splice kernel)
 ```
 
 The served preset:

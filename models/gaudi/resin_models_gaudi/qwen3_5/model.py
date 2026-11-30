@@ -57,6 +57,7 @@ from resin_models_gaudi.common.dflash import tap_graph as dflash_tap_graph
 from resin_models_gaudi.common.layers import (
     ARENA_BLOCK_ROWS,
     FUSED_QUERY_BLOCK,
+    MAX_SPANS,
     QUERY_BLOCK,
     SLOT_KEYS,
     Dims,
@@ -416,40 +417,54 @@ class _SpecHost:
 
 
 def slice_media(media, i: int, real: int, columns: int):
-    """The part of a prompt's media that falls inside the chunk starting at token ``i``.
+    """The parts of a prompt's media that fall inside the chunk starting at token ``i``.
 
-    ``media`` is (features (image tokens, hidden), first prompt column, count, rope rows
-    (prompt tokens, 128), the prompt's mrope delta); the image tokens are contiguous in the
-    prompt, which is what makes a (first, count) span enough. Returns the same five for this
-    chunk, or None when the chunk holds no image token at all - the usual case for a long
-    text prompt, where the plan must not carry the splice.
+    ``media`` is (features (total image tokens, hidden), spans ((first, count, offset) per
+    image, in prompt order), the prompt's mrope delta ... see `_vision`). Returns the packed
+    features the chunk's splice reads, the ``(first, count, off)`` rows of its span table rebased
+    on the chunk, the rope rows and the delta - or None when the chunk holds no image token at
+    all, the usual case for a long text prompt, where the plan must not carry the splice.
+
+    Every span is declared to the engine as an atomic prefill span, so the planner keeps each one
+    whole inside a row. The intersection is still done per span, because a prefix-cache restore
+    can begin a chunk anywhere: a safety net for a state the planner should never produce.
     """
-    features, first, count, rope, delta = media
-    lo = max(first - i, 0)
-    hi = min(first + count - i, real)
-    if hi <= lo:
+    features, spans, rope, delta = media
+    rows, pieces, off = [], [], 0
+    for first, count, offset in spans:
+        lo, hi = max(first - i, 0), min(first + count - i, real)
+        if hi <= lo:
+            continue  # this chunk holds no part of this image
+        rows.append((lo, hi - lo, off))
+        pieces.append(features[offset + lo + i - first : offset + hi + i - first])
+        off += hi - lo
+    if not rows:
         return None
-    k0 = lo + i - first
-    rows = rope[i : i + columns]
-    if len(rows) < columns:  # the last chunk is short; the tail columns are padding
-        rows = np.concatenate(
-            [rows, np.zeros((columns - len(rows), rope.shape[1]), np.float32)]
+    rope_rows = rope[i : i + columns]
+    if (
+        len(rope_rows) < columns
+    ):  # the last chunk is short; the tail columns are padding
+        rope_rows = np.concatenate(
+            [rope_rows, np.zeros((columns - len(rope_rows), rope.shape[1]), np.float32)]
         )
     return (
-        features[k0 : k0 + (hi - lo)],
-        lo,
-        hi - lo,
-        np.ascontiguousarray(rows, np.float32),
+        np.concatenate(pieces) if pieces else np.zeros((0, features.shape[1])),
+        tuple(rows),
+        np.ascontiguousarray(rope_rows, np.float32),
         delta,
     )
 
 
-def image_block(features: np.ndarray, count: int, tokens: int, hidden: int) -> np.ndarray:
+def image_block(
+    features: np.ndarray, count: int, tokens: int, hidden: int
+) -> np.ndarray:
     """The host array `splice`'s ``img`` input must receive: (tokens, hidden) f32.
 
     Device tensors are token-major - a logical ``(n, T)`` tensor lives at flat ``t * n + i``
     - so the ``(H, T)`` tensor the embed graph declares takes a ``(T, H)`` host array, and
-    the features go in its first ``count`` rows. ``features`` is (count, hidden).
+    the features go in its first ``count`` rows. ``features`` is (count, hidden), the spans'
+    features **packed** in span order: span s's rows at ``off_s``, which is what its row of the
+    span table says.
 
     Getting this wrong is silent and severe: the compact ``(hidden, count)`` array the
     upload used to send put feature ``k`` at flat ``h * count``, which the kernel read as
@@ -463,6 +478,22 @@ def image_block(features: np.ndarray, count: int, tokens: int, hidden: int) -> n
     block = np.zeros((tokens, hidden), np.float32)
     block[:count] = features
     return block
+
+
+def splice_table(spans) -> np.ndarray:
+    """The flat ``(3 * (MAX_SPANS + 1),)`` i32 array ``rg_splice_f32`` reads: [nspans, 0, 0],
+    then one ``[first, count, off]`` per span. Flat, because a device tensor's dim 0 is
+    contiguous and a 2-D table would take a transposed host array. The count is a runtime input
+    so one compiled graph serves any number of images."""
+    if len(spans) > MAX_SPANS:
+        raise NotImplementedError(
+            f"{len(spans)} image spans in one prefill chunk: the splice's span table holds {MAX_SPANS}"
+        )
+    table = np.zeros(3 * (MAX_SPANS + 1), np.int32)
+    table[0] = len(spans)
+    for k, span in enumerate(spans):
+        table[3 * (k + 1) : 3 * (k + 2)] = span
+    return table
 
 
 class Qwen35Gaudi:
@@ -734,9 +765,10 @@ class Qwen35Gaudi:
             "kv_rows": buf(T * 8 * 4),
             "tok": buf(T * 4),
             "pos": buf(T * 4),
-            # the image rows of an embed splice, and its (first, count) span
+            # the image rows of an embed splice, packed per span, and its flat
+            # (3 * (MAX_SPANS + 1),) span table: [nspans, 0, 0], then [first, count, off] per image
             "img": buf(H * T * 4),
-            "img_span": buf(2 * 4),
+            "img_span": buf(12 * (MAX_SPANS + 1)),
             "logits": buf(V * T * 4),
             "tok_out": buf(T * 4),
             "lp_out": buf(T * 4),
@@ -1373,21 +1405,23 @@ class Qwen35Gaudi:
     def _splice_media(self, media, T: int) -> None:
         """Queue this chunk's image rows and its per-token rope rows.
 
-        ``media`` is (image rows for this chunk (n, H), first column, n, rope rows (T, 128)).
+        ``media`` is (packed image rows for this chunk (n, H), spans ((first, count, off) per
+        image, rebased on this chunk), rope rows (T, 128), the sequence's mrope delta).
         The rope is safe to express as a per-token table because `attn_pre_graph` gathers
         `cs_tab` by a per-token index: `pos = arange(T)` selects the row this token needs.
         If that gather is ever changed to a position index, mrope breaks here and a batched
         prefill collides.
         """
-        img, first, count, rope, _delta = media  # the delta is the sequence's, not the plan's
-        self._upload(
-            self.buf["img"], image_block(img, count, T, self.dims.hidden)
-        )
-        self._upload(self.buf["img_span"], np.array([first, count], np.int32))
+        img, spans, rope, _delta = media  # the delta is the sequence's, not the plan's
+        count = sum(s[1] for s in spans)
+        self._upload(self.buf["img"], image_block(img, count, T, self.dims.hidden))
+        self._upload(self.buf["img_span"], splice_table(spans))
         # blocking, into the media plan's own buffer: ordered by construction (the host does not
         # proceed until the copy completes) and not at `_upload`'s size threshold, so no launch
         # can read a stale table and no other plan can clobber it
-        self.device.h2d(self.buf["cs_tab_media"], np.ascontiguousarray(np.asarray(rope, np.float32)))
+        self.device.h2d(
+            self.buf["cs_tab_media"], np.ascontiguousarray(np.asarray(rope, np.float32))
+        )
         self._upload(self.buf["pos"], np.arange(T, dtype=np.int32))
 
     def _write_state_tables(self, rows: Sequence[RowCache], prefill: bool) -> None:
