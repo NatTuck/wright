@@ -300,20 +300,26 @@ packed features on the host, and the upload read back from the card against the 
 "first=, second=" format on flat fields also fails for a **single** image with a short gap, so
 the shape-based questions are the discriminator.
 
-**The one two-image miss is a model confusion, stated as such.** With a **yellow square as the
-second image**, the model answers the first image's colour for it whatever the first is
-(`blue circle + yellow square -> square "Blue"`), while the same pair reversed is right and
-`purple + orange` is right both ways. It was right before the residual nodes took the
-reference's bf16 store, so that rounding moved a borderline case: the features are the
-reference's own at that point (the 6x6 and 74x74 gates are one ulp from the bf16 oracle), and a
-yellow square on white at 128x128 is the confusable shape. The splice is not the cause: every
-other pair is symmetric under reversal.
+**The one two-image miss is contrast, and the control settles it.** A **yellow square on white**
+as the second image is answered with the first image's colour (`purple circle + yellow square ->
+square "Purple"`); the same pair reversed is right, and every other pair is symmetric. The cause
+is not the splice but the shape's visibility: yellow's luminance is ~0.93 against white's 1.0, so
+after the processor's normalisation the square has almost no edge. Give it a 3 px black outline
+and the same two-image prompt answers **"Yellow"**; put it on black, **"Yellow"**; a single image
+of it, **"Yellow"** either way. So the model reads the other image's colour when it cannot see
+the shape, which is what a low-contrast fill produces at 128x128. It was right before the
+residual nodes took the reference's bf16 store - that rounding moved a case that sits on the
+threshold, which is a statement about the case, not the tower (the 6x6 and 74x74 gates are one
+ulp from the bf16 oracle).
 
 **Still refused, by name:** two rows of one batched prefill step **both** splicing in the same
 step - the executor's media register is the step's, not the row's (`NotImplementedError`) - and
 more than `MAX_SPANS` images in one chunk. A text row beside an image row is fine.
 
-**The 1024x1024 flat-red "White".** Not the pipeline. The device gate on exactly that image
+**The 1024x1024 flat-red "White".** Not the pipeline - and the production server cannot settle it,
+because the one on this box (modules 0-3, 512k) **serves text only**: an image request is refused
+with `this model serves text only`. Vision is a new capability of this branch, not something the
+production preset already had. The device gate on exactly that image
 (74x74, 5476 tokens) is 13/13 with `full` at 1.4e-03 against the bf16 oracle, the Rust
 preprocessing matches the release with `max|diff| 0.000e+00`, and bf16 drift at 74x74 is
 2.07e-03 - so the span the language model receives is the reference's own, to bf16. All 625 of
