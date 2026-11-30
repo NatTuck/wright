@@ -1185,7 +1185,7 @@ def index_score_g_graph(
         # (The #else form writes `score` through an input slot; a write-through-input is NOT ordered before a
         # later read of that input inside one recipe -- measured: the place copied the previous tile's scores.)
         tile = lg.tensor((C, T), F32)
-        n_acc = lg.g.node(
+        lg.g.node(
             "rg_ds_ix_qacc_o_f32",
             [sc, w, table, sq, sk],
             [lg.input(f"ix_sink{i}", (64, 1), I32), tile],
@@ -2250,7 +2250,6 @@ def attention_out_tile_graph(
     # nodes — "producer is already registered"). The buffers are allocated per block and the compiler reuses
     # their memory across the control-dep-serialized blocks (as index_chain does), bounding the workspace to
     # one block's staging (~15 MiB), NOT the graph-tensor identity.
-    prev = -1
     for blk in range(ATTN_BLOCKS):
         # B is PER BLOCK: the window set is WINDOW keys, the listed set is INDEX_TOP keys, and the kernels take
         # B as a runtime parameter, so nothing forces them to match.
@@ -2262,7 +2261,7 @@ def attention_out_tile_graph(
         sscale = lg.tensor((nh, Q), F32)
         pv = lg.tensor((D, nh, Q), F32)
         if blk < ATTN_WIN_BLOCKS:
-            gn = _stream_window_block(
+            _stream_window_block(
                 lg, arena_blocks, blk, B, Q, win_pages, None, ks_blk, idx
             )
         else:
@@ -2272,7 +2271,7 @@ def attention_out_tile_graph(
             codes2 = lg.tensor((D // 2, B * Q), U8)
             scales2 = lg.tensor((D // 16, B * Q), U8)
             ks2 = lg.tensor((D, B * Q), BF16)
-            gn = _stream_listed_block(
+            _stream_listed_block(
                 lg, arena_blocks, blocks, b0, B, Q, codes, scales, idx, codes2, scales2, ks2, ks_blk
             )
         # No control dependency on the previous block: every block's staging is its own tensor (ks_blk, idx, sc,
@@ -2286,7 +2285,7 @@ def attention_out_tile_graph(
             struct.pack("fii", d.scale, nh, B),
         )  # fmt: skip
         lg.node("batch_gemm", [P, ks_blk], [pv], GEMM_NN)
-        prev = lg.g.node("rg_ds_attn_acc_f32", [acc_o[blk], sscale, pv], [acc_o[blk + 1]])
+        lg.g.node("rg_ds_attn_acc_f32", [acc_o[blk], sscale, pv], [acc_o[blk + 1]])
     o_tile = lg.input("o_tile", (D, nh, Q), F32)
     lg.g.node(
         "rg_ds_attn_online_fin_f32",

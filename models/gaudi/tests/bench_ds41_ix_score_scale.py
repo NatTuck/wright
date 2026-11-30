@@ -10,16 +10,15 @@ the scaling exponent. Linear in C = the work is real; flat = the launch is what 
 from __future__ import annotations
 
 import argparse
-import statistics
 import struct
 import time
 
 import numpy as np
+from test_ds41_index_chain import _malloc_upload
 
 from resin_models_gaudi.deepseek_v41 import layers as L
 from resin_models_gaudi.synapse.graph import RecipeCache
 from resin_models_gaudi.synapse.runtime import F8, F32, I32, open_device
-from test_ds41_index_chain import _malloc_upload
 
 QB, S, P = 128, 16, 4
 NH, D = L.INDEX_HEADS, L.INDEX_DIM

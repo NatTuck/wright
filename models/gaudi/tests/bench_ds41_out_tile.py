@@ -87,7 +87,6 @@ def timeit(fn, reps):
 def fill(shape, dtype):
     """A buffer of the right size for a persistent input; values are irrelevant to timing, and the kernels
     only need the arena/tables to be addressable."""
-    n = int(np.prod(shape))
     if dtype == L.F32:
         return np.zeros(shape, np.float32)
     if dtype == L.I32:

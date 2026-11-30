@@ -7,16 +7,12 @@ the test lays into the same slab). Inputs are the shared index_fixtures: a real 
 
 RED control: tile0=1 for the first tile shifts every tile's row range by C -- the slab must disagree.
 """
-import os
-import struct
 
 import numpy as np
 import pytest
+from test_ds41_index_chain import _malloc_upload
 
 from resin_models_gaudi.deepseek_v41 import layers as L
-from resin_models_gaudi.synapse.runtime import F32, I32
-
-from test_ds41_index_chain import _malloc_upload
 
 
 def _slab_single(device, recipes, fx, g):
@@ -36,7 +32,9 @@ def _slab_single(device, recipes, fx, g):
         device.sync()
         bg[:, i * C:(i + 1) * C] = device.d2h(tile, (T, C), np.float32)
     gscore.destroy()
-    device.free(tile); device.free(big); device.free(snk)
+    device.free(tile)
+    device.free(big)
+    device.free(snk)
     return bg
 
 
@@ -56,8 +54,10 @@ def test_score_g_graph_gate(index_fixtures, g):
         b = {**fx["addr"], "ix_score": slab}
         for j in range(g):
             b[f"ix_s{j}.p0"] = fx["rec"] + 256 * j
-            sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32))); b[f"ix_sink{j}"] = sinks[-1]
-            sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32))); b[f"ix_psink{j}"] = sinks[-1]
+            sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32)))
+            b[f"ix_sink{j}"] = sinks[-1]
+            sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32)))
+            b[f"ix_psink{j}"] = sinks[-1]
         rc = recipes.compile(gg)
         for n in rc.persistent:
             rc.bind(n, b[n])
@@ -91,8 +91,10 @@ def test_score_g_graph_gate_RED(index_fixtures, g):
         b = {**fx["addr"], "ix_score": slab}
         for j in range(g):
             b[f"ix_s{j}.p0"] = fx["rec"] + 256 * j
-            sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32))); b[f"ix_sink{j}"] = sinks[-1]
-            sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32))); b[f"ix_psink{j}"] = sinks[-1]
+            sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32)))
+            b[f"ix_sink{j}"] = sinks[-1]
+            sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32)))
+            b[f"ix_psink{j}"] = sinks[-1]
         rc = recipes.compile(gg)
         for n in rc.persistent:
             rc.bind(n, b[n])

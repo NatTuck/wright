@@ -924,8 +924,6 @@ class DeepSeekV41Gaudi:
             score recipe into its slice of the full (kvis, T) slab -- gather+dequant+GEMM+head-reduce per tile,
             the chain's launch count; (2) ONE candidate-pruned selection over the slab (prefilter=512, a
             proven superset of the top-512's blocks). No running set, no assemble, no merge, no chunks."""
-            kvis = self.ix_chunks(ratio) * INDEX_KEYS  # the whole visible range (kmax/ratio)
-            ntiles = -(-kvis // INDEX_KEYS)
             stride = self.ix_rec_stride(s)
             vis_b = self.table + tb.off[f"ix_vis{ratio}"]
             out = []
@@ -2067,7 +2065,7 @@ class DeepSeekV41Gaudi:
                 raise ValueError(f"{recipe.name}: unbound {n}")
         if missing:
             for name, unbound in missing.items():
-                log(f"[unbound] {name}: {sorted(unbound)}")
+                print(f"[unbound] {name}: {sorted(unbound)}", flush=True)
             raise ValueError(f"{len(missing)} recipe(s) with unbound names; see [unbound] above")
         return _IxMergeOp(recipe, bound, copy) if copy else _Op(recipe, bound)
 

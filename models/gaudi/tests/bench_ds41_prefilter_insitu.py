@@ -11,11 +11,11 @@ import pathlib
 import time
 
 import numpy as np
+from test_ds41_index_chain import _malloc_upload
 
 from resin_models_gaudi.deepseek_v41 import layers as L
 from resin_models_gaudi.synapse.graph import RecipeCache
 from resin_models_gaudi.synapse.runtime import open_device
-from test_ds41_index_chain import _malloc_upload
 
 KVIS, T = 516096, 2048   # the model's slab at a 512k context, and the prefill bucket's columns
 NBL = 576

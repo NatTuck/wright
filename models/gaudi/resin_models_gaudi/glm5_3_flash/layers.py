@@ -16,7 +16,6 @@ Its residual is one stream ``x``; the collapse runs on 4 equal streams with the 
 from __future__ import annotations
 
 import os
-
 import struct
 from dataclasses import dataclass
 

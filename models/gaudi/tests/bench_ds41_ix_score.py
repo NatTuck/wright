@@ -27,11 +27,11 @@ import struct
 import time
 
 import numpy as np
+from test_ds41_index_chain import _malloc_upload
 
 from resin_models_gaudi.deepseek_v41 import layers as L
 from resin_models_gaudi.synapse.graph import Graph, RecipeCache
 from resin_models_gaudi.synapse.runtime import F8, F32, I32, U8, open_device
-from test_ds41_index_chain import _malloc_upload
 
 T = 2048          # columns of one prefill chunk (the production bucket)
 QB = 128          # QUERY_BLOCK
