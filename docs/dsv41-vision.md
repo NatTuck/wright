@@ -87,6 +87,59 @@ module:
 * the image span must be prefilled in **one chunk** (`assert start_pos == 0`);
 * image tokens take **no part in the Engram n-gram hash** (`engram_mask = ~image_mask`).
 
+## The card path: what is built, and its numbers
+
+`vision_graph.py` builds the tower as one Synapse graph and `vision_device.py` runs it, with the
+same `forward` contract as the oracle. `tools/dsv41_vision_device.py` diffs the card against the
+oracle stage by stage; the "floor" column is what the numpy-vs-torch rope table alone costs, so
+the kernels are not blamed for it.
+
+| stage | shape | card vs oracle | table floor |
+|---|---|---|---|
+| embed | (1024, 36) | 5.7e-07 | 0.0 |
+| norm1 | (1024, 36) | 7.3e-07 | 0.0 |
+| q0 | (128, 36) | 5.1e-07 | 6.8e-08 |
+| k0 | (128, 36) | 4.3e-07 | 7.2e-08 |
+| scores | (36, 36) | 9.8e-07 | 1.1e-07 |
+| o0 | (64, 36) | 9.4e-07 | 1.4e-07 |
+| attn | (1024, 36) | 6.7e-07 | 2.0e-07 |
+| full (32 blocks + aligner), 6x6 grid | (5120, 4) | **9.2e-08** | 5.6e-08 |
+| full, a real 240x180 image (34x45 patches, 194-token span) | (5120, 180) | **1.8e-05** | 1.8e-06 |
+
+Three kernels were added, all compiled by `tpc-clang` and all exercised on the card:
+
+* `merge9.c` — the aligner's 3x3 gather. **It cannot write the reference's order**: `F.unfold`
+  puts the window inside the channel (`c*9 + j`), whose destination rows are 9 apart, and a
+  64-lane `st_tnsr` writes 64 consecutive elements. So it writes patch-major (`j*C + c`, rows
+  contiguous and 64-aligned) and `prepare_vision` permutes the aligner's `w1` K axis once at load
+  (`vision.merge9_rows`). Bit-exact against `F.unfold` on three grids, padding included.
+* `silu_mul.c` — the ViT MLP's `silu(gate) * up`. `swiglu.c` is the decoder's and cannot be used:
+  it packs bf16 in sigma order and its FP8 build takes a per-token scale, while this tower is f32.
+* `softmax_rows_n.c` — softmax over the real key count. **`softmax_rows.c` is latent-buggy for any
+  ragged key count** and it is a *shared* kernel, not a vision one: the reduction runs over the
+  tensor's whole dim 0, a 64-lane load past the last key reads zeroes, and those phantom lanes join
+  both the maximum and the denominator (28 of them for 36 keys, adding `28*exp(-max)`). That is
+  invisible while the real logits are large and positive and wrong when they are not — the tower's
+  36-key case showed it as a 6.8e-2 error in the probabilities. `softmax_rows.c` now carries a
+  warning pointing at the new kernel.
+
+Reused unchanged: `ml4_norm` (mode 0 **is** RMSNorm: `y = x * rsqrt(mean x^2 + eps) * w`),
+`rope_vision` (with the host lane permutation), `gelu_tanh` (3.1e-5 through `w2`, measured),
+`add`, `bias`, `resid_bias`.
+
+Two host-side facts that cost a debugging round each and are worth not re-learning:
+
+* **A device tensor declared `(d0, d1)` takes a `(d1, d0)` host array** — dim 0 is contiguous. The
+  rope table was uploaded in logical order and read transposed, and it did not show up in the
+  `embed` stage because `pix` is *naturally* transposed: `(patches, features)` is exactly the
+  `(d1, d0)` order for a `(features, patches)` tensor. Only `q0` failing caught it. This is the
+  case for the stage-by-stage gate: the output-only check would have shown a wrong image.
+* **The attention scale 1/sqrt(head_dim) is folded into q on the host**, because the softmax kernel
+  takes no scale and q feeds only the scores. 1/sqrt(64) is a power of two, so the multiply is
+  exact; the gate divides the q stage's expectation by the same factor.
+* The reference's MLP has **no bias** on either projection (`Linear(..., bias=False)`, and the
+  checkpoint has no `mlp.w1.bias` tensor), unlike the attention and patch-embed projections.
+
 ## What a card path needs, precisely
 
 `resin._resin.Ds41Executor` refuses `plan.media` (`"this runner has no vision tower; text prompts

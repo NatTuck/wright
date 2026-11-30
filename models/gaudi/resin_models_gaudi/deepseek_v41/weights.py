@@ -913,7 +913,8 @@ def prepare_vision(src: Safetensors, config) -> VisionWeights:
     ``test_dsv41_vision`` proves that rather than assuming it.
     """
     from resin_models_gaudi.deepseek_v41.vision import (
-        pad_heads,
+        merge9_rows,
+        pad_head,
         rope_lanes,
         tensor_names,
     )
@@ -925,7 +926,12 @@ def prepare_vision(src: Safetensors, config) -> VisionWeights:
             _vision_f32(src, "vision.patch_embed.proj.bias"), np.float32
         ),
         "norm": np.ascontiguousarray(_vision_f32(src, "vision.norm.weight"), np.float32),
-        "aligner.w1": _vision_f32(src, "aligner.w1.weight"),
+        # the aligner's K axis in the kernel's order: `rg_merge9_f32` writes the window index
+        # outside the channel and `F.unfold` puts it inside, so the rows are permuted once here
+        # rather than scattered on the card at run time
+        "aligner.w1": np.ascontiguousarray(
+            _vision_f32(src, "aligner.w1.weight")[merge9_rows(config)], np.float32
+        ),
         "aligner.w1.bias": np.ascontiguousarray(_vision_f32(src, "aligner.w1.bias"), np.float32),
         "aligner.w2": _vision_f32(src, "aligner.w2.weight"),
         "aligner.w2.bias": np.ascontiguousarray(_vision_f32(src, "aligner.w2.bias"), np.float32),
@@ -935,20 +941,31 @@ def prepare_vision(src: Safetensors, config) -> VisionWeights:
         wqkv = _vision_f32(src, f"{prefix}.attn.wqkv.weight")  # (hidden, 3 * hidden)
         bqkv = _vision_f32(src, f"{prefix}.attn.wqkv.bias")
         # chunk(3, dim=-1) of the reference's output is q | k | v, so the checkpoint's rows are
-        # [q rows | k rows | v rows]. One GEMM per projection, not one per head: q and k go
-        # through the rope's lane layout as whole projections (16 heads x 128 lanes), which is
-        # what keeps a block at three GEMMs for q, k and v.
+        # [q rows | k rows | v rows] and head h owns rows [h*head, (h+1)*head) of each.
+        # Per head, not one projection for all 16: the score product must not sum over heads,
+        # and a graph cannot slice a per-head block out of a whole projection without a copy.
+        # q and k go through the rope kernel's lane layout; v never sees the rope.
+        wo = _vision_f32(src, f"{prefix}.attn.wo.weight")  # (hidden, hidden) feature-major
         for name, offset in (("q", 0), ("k", 1), ("v", 2)):
             lo = offset * config.hidden
-            rows = wqkv[:, lo : lo + config.hidden]  # (hidden, hidden), head-major
+            block = wqkv[:, lo : lo + config.hidden]  # (hidden, hidden): [in, out]
             bias = bqkv[lo : lo + config.hidden]
-            if name in ("q", "k"):
-                rows = pad_heads(rows.T, config).T  # (hidden, 16 * 128)
-                bias = pad_heads(bias, config)  # (16 * 128,)
-            tensors[f"l{layer}.{name}"] = np.ascontiguousarray(rows)
-            tensors[f"l{layer}.{name}.bias"] = np.ascontiguousarray(bias, np.float32)
-        tensors[f"l{layer}.attn.wo"] = _vision_f32(src, f"{prefix}.attn.wo.weight")
-        tensors[f"l{layer}.attn.wo.bias"] = np.ascontiguousarray(
+            for h in range(config.heads):
+                at = h * config.head_dim
+                rows = block[:, at : at + config.head_dim]
+                b = bias[at : at + config.head_dim]
+                if name in ("q", "k"):
+                    rows = pad_head(rows.T, config).T  # (hidden, 128) in the kernel's lanes
+                    b = pad_head(b, config)
+                tensors[f"l{layer}.{name}{h}"] = np.ascontiguousarray(rows)
+                tensors[f"l{layer}.{name}{h}.bias"] = np.ascontiguousarray(b, np.float32)
+        for h in range(config.heads):
+            at = h * config.head_dim
+            # (head_dim, hidden): the head's input columns, which is K = head_dim
+            tensors[f"l{layer}.wo{h}"] = np.ascontiguousarray(
+                wo[at : at + config.head_dim], np.float32
+            )
+        tensors[f"l{layer}.wo.bias"] = np.ascontiguousarray(
             _vision_f32(src, f"{prefix}.attn.wo.bias"), np.float32
         )
         tensors[f"l{layer}.norm1"] = np.ascontiguousarray(

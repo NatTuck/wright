@@ -326,6 +326,21 @@ def apply_rotary_np(x: np.ndarray, cos: np.ndarray, sin: np.ndarray) -> np.ndarr
     )
 
 
+def merge9_rows(config: "VisionConfig") -> np.ndarray:
+    """The aligner's input permutation: patch-major row -> the reference's channel-major lane.
+
+    `rg_merge9_f32` writes its window index *outside* the channel (``j*C + c``) because a 64-lane
+    vector store cannot scatter to rows 9 apart; the reference's ``F.unfold`` puts it inside
+    (``c*9 + j``). ``merge9_rows(config)[j*C + c] = c*9 + j``, so permuting the aligner's w1 rows
+    by it once at load makes the two orders the same thing. Applied in ``weights.prepare_vision``.
+    """
+    c = config.hidden
+    rows = np.empty(9 * c, np.int64)
+    for j in range(9):
+        rows[j * c : (j + 1) * c] = np.arange(c) * 9 + j
+    return rows
+
+
 def aligner_windows(n_h: int, n_w: int, r: int) -> tuple[np.ndarray, np.ndarray]:
     """The aligner's gather as index maps over the padded grid.
 
