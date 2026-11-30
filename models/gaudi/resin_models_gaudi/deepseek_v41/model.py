@@ -2558,9 +2558,16 @@ class DeepSeekV41Gaudi:
 
 
         native.section("embed")
-        if prog.embed_img is not None:
-            # a text step takes arm 0 and launches exactly what it launched before: the splicing
-            # graph is a separate arm, not a no-op splice on every prompt
+        if prog.embed_img is not None and s.prefill:
+            # a text prefill takes arm 0 and launches exactly what it launched before: the splicing
+            # graph is a separate arm, not a no-op splice on every prompt.
+            #
+            # PREFILL ONLY, and that is a measured decision: the select costs a submission on every
+            # step it appears in, and at decode w1 - the width where the host is the bottleneck -
+            # that was 12.56 -> 16.34 ms a step (23%) against the same build without media. An image
+            # span can only ever be in a prefill chunk (the reference asserts start_pos == 0, and the
+            # Engine keeps a span inside one prefill row), so a decode step's embed section keeps the
+            # single launch it always had and pays nothing.
             native.select([(_R_MEDIA, 2)], [0, 1])
             native.arm()
             launch(prog.embed)
