@@ -361,19 +361,18 @@ class DeepSeekV41GaudiRunner:
           A later chunk's n-gram look-back reaches the earlier images' tokens through the cache,
           and every decode step after an image looks back into it. It comes from the payload's own
           `images` - `(start, len(types))` - so it costs nothing and never runs the tower.
-        * the **splice** is every row whose prefill chunk holds part of an image, its columns
+        * the **splice** is the one row whose prefill chunk holds part of an image, its columns
           rebased on the step's token axis (`token_indptr[r]`), because the kernel's index space is
           the whole step, all rows concatenated. A chunk that holds no part of an image uploads
           nothing and takes the plain embed graph - `set_splice(False)`, which is what selects it.
         * the **tower** runs only for a chunk that splices, cached per payload digest. Running it
           to build the mask would put a launch on every decode step of every image prompt.
 
-        Several rows of one step may splice: `rg_splice_f32` has no row axis, so the rows' span
-        tables concatenate in column order and their features pack in the same order - a batched
-        prefill with an image in two rows is one splice, which is what a batch of two image
-        requests is. Every span is declared to the engine as an atomic prefill span, so the planner
-        keeps each whole inside one row; the per-chunk intersection is a safety net for a
-        prefix-cache restore, which can begin a chunk anywhere. The reference requires an image span inside one
+        One row per step may splice: the executor's register is the step's, so two rows with
+        images in one step are refused by name rather than splicing the first and dropping the
+        rest. Every span is declared to the engine as an atomic prefill span, so the planner keeps
+        each whole inside one row; the per-chunk intersection is a safety net for a prefix-cache
+        restore, which can begin a chunk anywhere. The reference requires an image span inside one
         chunk (``assert start_pos == 0``).
         """
         import numpy as np
@@ -395,7 +394,6 @@ class DeepSeekV41GaudiRunner:
             self.executor.set_splice(False)
             return
         from resin_models_gaudi.deepseek_v41.media import (
-            MAX_SPANS,
             prepare_image_prompt,
             splice_spans,
             tower_from_checkpoint,
@@ -428,39 +426,28 @@ class DeepSeekV41GaudiRunner:
                 splices.append(
                     (r, [(column0 + sp[0], sp[1], sp[2]) for sp in piece.spans], piece.features)
                 )
+        if len(splices) > 1:
+            raise NotImplementedError(
+                f"{len(splices)} rows of this prefill step carry image spans (rows "
+                f"{[r for r, _, _ in splices]}): the executor's media register is the step's, not "
+                "the row's, so one step cannot splice two rows' images"
+            )
         if not splices:
             # nothing to splice in this chunk: the plain embed graph, which is a copy
             self.executor.set_splice(False)
             return
-        # One table for the whole step: the kernel has no row axis, so the rows' tables
-        # concatenate in column order and each row's feature block is renumbered past the
-        # earlier rows'. That is what makes a batched prefill with an image in two of its rows
-        # one splice rather than a refusal.
-        splices.sort(key=lambda splice: splice[1][0][0])
-        spans: list[tuple[int, int, int]] = []
-        blocks: list[np.ndarray] = []
-        for r, table, features in splices:
-            base = sum(len(block) for block in blocks)
-            spans.extend((first, count, off + base) for first, count, off in table)
-            blocks.append(features)
-            # a checksum of the features, so a gate can tell "the tower produced different
-            # features for the same image" from "the same features were spliced and the model
-            # answered differently" - the two are indistinguishable from the answers alone
-            __import__("logging").getLogger("wright").info(
-                f"[media] row {r}: {len(table)} span(s) at step columns "
-                f"{[s[0] for s in table]}+{[s[1] for s in table]} (chunk "
-                f"{plan.context_lengths[r]}+{plan.token_indptr[r + 1] - plan.token_indptr[r]}, "
-                f"row at {plan.token_indptr[r]}): {len(mask)} masked; features "
-                f"{media[r].digest[:8]} |.|1 {float(np.abs(features).sum()):.6e} "
-                f"max {np.abs(features).max():.4e}"
-            )
-        if len(spans) > MAX_SPANS:
-            raise NotImplementedError(
-                f"{len(spans)} image spans across {len(splices)} rows of one prefill step: the "
-                f"splice's span table holds {MAX_SPANS}"
-            )
-        features = (
-            blocks[0] if len(blocks) == 1 else np.ascontiguousarray(np.concatenate(blocks, axis=0))
+        r, spans, features = splices[0]
+        # a checksum of the features, so a gate can tell "the tower produced different features
+        # for the same image" from "the same features were spliced and the model answered
+        # differently" - the two are indistinguishable from the answers alone
+        digest = media[r].digest[:8]
+        checksum = float(np.abs(features).sum())
+        __import__("logging").getLogger("wright").info(
+            f"[media] row {r}: {len(spans)} span(s) at step columns "
+            f"{[s[0] for s in spans]}+{[s[1] for s in spans]} (chunk "
+            f"{plan.context_lengths[r]}+{plan.token_indptr[r + 1] - plan.token_indptr[r]}, "
+            f"row at {plan.token_indptr[r]}): {len(mask)} masked; features {digest} "
+            f"|.|1 {checksum:.6e} max {np.abs(features).max():.4e}"
         )
         # `img` is a (hidden, T) device tensor, so its host array is (T, hidden): the packed
         # features go in the first rows (one per spliced column, in span order) and the kernel
