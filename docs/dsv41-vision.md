@@ -496,7 +496,8 @@ most, which is why they looked clean.
 
 Proved on the card at the serving shape, in four seconds and with no server
 (`tests/test_splice_real.py`): a 184-column span at `first=2` into a **512**-column graph bound to
-the model's **2048**-column buffer gives
+a **2048**-column buffer - the width the model allocated then, and the width the card test still
+binds, which is the conservative case - gives
 
 | span's block | columns wrong |
 |---|---|
