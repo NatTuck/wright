@@ -1804,11 +1804,59 @@ def test_stream_mean_and_argmax(device, recipes):
     np.testing.assert_array_equal(out["out"], np.repeat(want[:, None], 64, 1))
 
 
+def test_f32_max_is_an_ordered_select_on_the_card(device, recipes):
+    """What the TPC's max.f32 and min.f32 (v_f32_max_b, v_f32_min_b) do with a NaN operand, measured:
+    an ordered select -- max(x, y) is `x >= y ? x : y`, min is `x <= y ? x : y`. So a NaN FIRST operand
+    loses (NaN >= 1 is false: the other operand comes back) while a NaN SECOND operand wins (1 >= NaN is
+    false too: y = NaN), and NaN survives when both are NaN. It does not propagate in general, and it is
+    not IEEE maxNum (which returns the other operand for a NaN in either position). The signed zeros pin
+    the `>=`: max(-0, +0) is -0, the first operand, where `>` would take +0. The drafter's argmax and the
+    sampler's scans are written to be right under either; this pins the card."""
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import F32
+
+    Vp, T = 64, 6
+    a = np.zeros((T, Vp), np.float32)  # numpy (T, Vp) C-order is the device's (Vp, T) column-major
+    b = np.zeros((T, Vp), np.float32)
+    a[0, :] = 1.0
+    b[0, :] = np.nan  # max(1, NaN), min(1, NaN)
+    a[1, :] = np.nan
+    b[1, :] = 1.0  # the other order
+    a[2, :] = -0.0
+    b[2, :] = 0.0  # the signed zeros: -0 >= +0 is true, so max keeps x = -0
+    a[3, :] = np.nan
+    b[3, :] = np.nan  # both NaN: NaN survives
+    a[4, :] = np.inf
+    b[4, :] = np.inf
+    a[5, :] = -np.inf
+    b[5, :] = 1.0
+    g = Graph(device, "t_f32_max_probe")
+    g.node("rg_f32_max_probe_f32", [g.input("a", (Vp, T), F32), g.input("b", (Vp, T), F32)],
+           [g.input("out", (Vp, T), F32)])  # fmt: skip
+    out = run_graph(device, recipes, g, {"a": a, "b": b, "out": np.zeros((T, Vp), np.float32)}, ["out"])  # fmt: skip
+    o = out["out"]  # o[c, lane]: lane 0 the max, lane 1 the min, the rest 0
+    assert np.all(o[:, 2:] == 0), o[:, 2:]
+    mx, mn = o[:, 0], o[:, 1]
+    # max(x, y) is `x >= y ? x : y`: a NaN second operand wins (1 >= NaN is false), a NaN first
+    # operand loses; min(x, y) is `x <= y ? x : y`, the same way
+    assert np.isnan(mx[0]) and np.isnan(mn[0]), (mx[0], mn[0])
+    assert mx[1] == 1.0 and mn[1] == 1.0, (mx[1], mn[1])
+    # both NaN: NaN
+    assert np.isnan(mx[3]) and np.isnan(mn[3]), (mx[3], mn[3])
+    # the signed zeros: >= keeps the first operand for the max, <= for the min
+    assert np.signbit(mx[2]) and np.signbit(mn[2]), (mx[2], mn[2])
+    # the finite cases
+    assert mx[4] == np.inf and mn[4] == np.inf
+    assert mx[5] == 1.0 and mn[5] == -np.inf
+
+
 def test_stream_argmax_is_torch_argmax_and_never_out_of_the_vocabulary(device, recipes):
     """ds_argmax drafts a token of the vocabulary from every column: NaN counts as the maximum (the
     reference's torch.argmax), +inf below it, and a column with no finite logit at all still drafts
-    0 -- never the 3.0e38 the old float compare reduced when no lane's best equalled the maximum,
-    which converted to i32::MAX and reached production as a token outside the Engram map."""
+    0 -- never the 3.0e38 the old float compare reduced when no lane's best equalled the maximum.
+    Measured on the card: the old kernel returned 2147483647 (i32::MAX, the production failure's token)
+    on the all-NaN column, because v_f32_max_b is `x >= y ? x : y` -- every lane's best stayed NaN, the
+    reduced maximum was NaN, and `best == m` was false on every lane."""
     from resin_models_gaudi.synapse.graph import Graph
     from resin_models_gaudi.synapse.runtime import F32, I32
 
@@ -1819,7 +1867,7 @@ def test_stream_argmax_is_torch_argmax_and_never_out_of_the_vocabulary(device, r
     x[1, 3] = x[1, 900] = np.nan  # two NaNs: the lower index
     x[2, 5] = np.inf  # +inf: below NaN, above everything finite
     x[3] = -np.inf  # no finite logit: token 0
-    x[4] = np.nan  # every logit NaN: token 0
+    x[4] = np.nan  # every logit NaN: the old kernel's i32::MAX, the new one's token 0
     x[5, 99] = 12.5
     x[5, V:] = 99.0  # past V: absent
     g = Graph(device, "t_ds41_argmax_nan")
