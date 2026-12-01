@@ -391,17 +391,42 @@ features** (red answered "Orange", orange "Red"). With the uploads in the pass, 
 bleed is gone: 2 concurrent images asked by shape **12/12**, 1-3 rows **24/24**, 6 concurrent
 **16/18**. `MAX_SPANS` is per row's table. A text row beside an image row is fine.
 
-**Open: a 4-row image step still has a stray row.** With four image requests in one prefill
-step, one row (any position, ~20% of steps) answers "Blue" - the model's answer to an
-unspliced image - while its siblings are right. Ruled out by direct measurement, on the live
-server: the span table and the features **in-stream** (a read-back inside the pass, right before
-the embed: `nspans=1`, right span, `img` column maxdiff 0), the `R_MEDIA` register (1 at the
-pass), the Engram mask (off: same), the bucket (every row runs its own 512 pass), the tower
-(deterministic across images), the KV pages (a white predecessor never yields "White"), overlap,
-prefetch, and the text path (4 fragile text prompts: **40/40**). All four ranks agree on the
-wrong token, so it is not a TP desync. The remaining suspects are inside the pass itself for a
-row of a 4-row plan; the harness to chase it is the served `distinct4`/`same4` scripts in
-`/tmp/vision-builder`, which reproduce it in ~30 s on a warm server.
+**The 4-row image bug: `img` was declared as wide as the bucket, not as wide as the buffer.**
+
+A batched prefill packs **every** splicing row's features into one `img` buffer, so row `r`'s
+block starts at `off` = the sum of the earlier rows' span columns - `0, 184, 368, 552` for four
+rows. But `embed_graph(media=True)` declared `img` as `(hidden, tokens)` where `tokens` is the
+step's **bucket** (512 for a 198-token prefill row). A row whose block ended past the bucket
+therefore read **outside the declared tensor**, and `rg_splice_f32` **silently wrote nothing**
+for those columns: the row's embed stayed zeros, and the model answered "Blue" - the answer to an
+unspliced image. One row per 4-row step, any position, ~20% of steps; 1-3 rows pack to 552 at
+most, which is why they looked clean.
+
+Proved on the card at the serving shape, in four seconds and with no server
+(`tests/test_splice_real.py`): a 184-column span at `first=2` into a **512**-column graph bound to
+the model's **2048**-column buffer gives
+
+| span's block | columns wrong |
+|---|---|
+| `off 0` (needs 0..184) | none of 512 |
+| `off 184` (needs 184..368) | none of 512 |
+| **`off 368`** (needs 368..552) | **the 184 span columns** |
+| **`off 552`** (needs 552..736) | **the 184 span columns** |
+
+With `img` declared at the buffer's width the same four cases are all correct. The fix is two
+lines: the graph declares `img` at `max(tokens, img_tokens)` and the model passes the buffer's
+real width (`TMAX`), so the declaration matches the allocation. The runner also **refuses, by
+name**, a step whose packed block would exceed the buffer rather than splicing it short.
+
+Served on modules 4-7 after the fix: four distinct colours in one step **60/60** (was 5/40),
+four identical images **48/48**, 6 concurrent **24/24**, **8 concurrent 24/24**, two concurrent
+asked by shape 12/12, three identical 18/18, a single image 8/8.
+
+The hunt is worth recording because every indirect measurement pointed elsewhere: the span table
+and the features read back **in-stream inside the pass** were right (`nspans=1`, right span, `img`
+column maxdiff 0), `R_MEDIA` was 1 at the pass, the mask, the bucket, the tower, the KV pages,
+overlap, prefetch and the text path were all cleared. What broke it was the **one** thing that
+only a batched step can violate: a block whose offset exceeds the tensor the kernel is told about.
 
 **`--step-transport native` is refused for a media preset**, at argument parse time
 (`deploy/serving.py`, with a test in `tests/test_wright_cli.py`). A follower's replay calls the
