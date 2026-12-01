@@ -1804,6 +1804,36 @@ def test_stream_mean_and_argmax(device, recipes):
     np.testing.assert_array_equal(out["out"], np.repeat(want[:, None], 64, 1))
 
 
+def test_stream_argmax_is_torch_argmax_and_never_out_of_the_vocabulary(device, recipes):
+    """ds_argmax drafts a token of the vocabulary from every column: NaN counts as the maximum (the
+    reference's torch.argmax), +inf below it, and a column with no finite logit at all still drafts
+    0 -- never the 3.0e38 the old float compare reduced when no lane's best equalled the maximum,
+    which converted to i32::MAX and reached production as a token outside the Engram map."""
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import F32, I32
+
+    rng = np.random.default_rng(1601)
+    V, Vp, T = 1000, 1024, 7
+    x = rng.standard_normal((T, Vp)).astype(np.float32)
+    x[0, 17] = np.nan  # a NaN: torch.argmax's maximum
+    x[1, 3] = x[1, 900] = np.nan  # two NaNs: the lower index
+    x[2, 5] = np.inf  # +inf: below NaN, above everything finite
+    x[3] = -np.inf  # no finite logit: token 0
+    x[4] = np.nan  # every logit NaN: token 0
+    x[5, 99] = 12.5
+    x[5, V:] = 99.0  # past V: absent
+    g = Graph(device, "t_ds41_argmax_nan")
+    g.node("rg_ds_argmax_f32", [g.input("x", (Vp, T), F32)], [g.input("out", (64, T), I32), g.input("idx", (T,), I32)],
+           struct.pack("i", V))  # fmt: skip
+    out = run_graph(device, recipes, g, {"x": x, "out": np.zeros((T, 64), np.int32), "idx": np.zeros(T, np.int32)},
+                    ["out", "idx"])  # fmt: skip
+    want = np.argmax(x[:, :V], 1)
+    assert want.tolist() == [17, 3, 5, 0, 0, 99, int(np.argmax(x[6, :V]))], want
+    np.testing.assert_array_equal(out["idx"], want)
+    assert ((out["idx"] >= 0) & (out["idx"] < V)).all()
+    np.testing.assert_array_equal(out["out"], np.repeat(want[:, None], 64, 1))
+
+
 def test_markov_bias_add(device, recipes):
     """ds_mk_add: row b's column b block + i of the ranks' all-gathered logits, in vocabulary order, plus the bias;
     the last vector of a rank's slice does not spill into the next rank's entries."""
