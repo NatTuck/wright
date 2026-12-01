@@ -701,3 +701,90 @@ def test_ctrl_c_in_a_step_fails_the_step_on_every_rank_and_stops_as_ctrl_c():
     # The completion gate carried the failure to the other ranks.
     assert seen == ["interrupted"]
     assert worker.failure == "interrupted"
+
+
+class RefusedRowsError(ValueError):
+    """A plan error naming the rows it refused (the native runner's contract)."""
+
+    _resin_failed_rows: list[int]
+
+
+def _refusing_runner(releases, calls, refuse_at: int, rows: list[int]):
+    """A runner whose `refuse_at`-th forward refuses `rows` of its plan, then decodes on."""
+
+    def forward(plan):
+        calls.append(plan)
+        if len(calls) == refuse_at:
+            error = RefusedRowsError(
+                "row 1 at position 122141: token 2147483647 is outside the vocabulary"
+            )
+            error._resin_failed_rows = rows
+            raise error
+        return forward_output(
+            [plan.token_ids[end - 1] + 1 for end in plan.token_indptr[1:]]
+        )
+
+    return LocalRunner(
+        runner_config=RunnerConfig(
+            cache_layout=CacheLayout(parent_capacity=4, groups=[CacheGroupLayout(2)])
+        ),
+        bind_resources=lambda binding: None,
+        forward=forward,
+        release=lambda ids: releases.extend(ids),
+    )
+
+
+def test_a_refused_row_through_the_distributed_worker_fails_its_request_not_the_process():
+    """The default serving transport wraps the runner in DistributedWorker, which reduces every
+    local forward exception to a string at the gate. A refusal must survive that: the engine fails
+    the refused request, the survivor decodes on, and the process lives."""
+    releases, calls = [], []
+    runner = _refusing_runner(releases, calls, refuse_at=2, rows=[1])
+    engine = DistributedEngine(DistributedWorker(runner, _single_rank_groups()))
+    first = engine.submit([1], sampling_params=SamplingParams(max_output_tokens=3))
+    second = engine.submit([2], sampling_params=SamplingParams(max_output_tokens=3))
+    engine.step()  # both prefill
+    assert not first.done and not second.done
+    events = engine.step()  # the decode step refuses row 1 (second)
+    assert events == []
+    assert not engine.local.poisoned
+    assert second.done
+    assert "outside the vocabulary" in second.failure
+    assert second.take_result() == []
+    assert releases == [second]
+    while engine.local.has_work():
+        engine.step()
+    assert first.done
+    assert first.take_result() == [2, 3, 4]
+    engine.close()
+
+
+def test_a_refusal_is_contained_only_when_every_rank_made_the_same_one():
+    """The transport's unanimity rule, which decides whether a distributed step's refusal is
+    contained: every rank refused, the same rows, and nothing else. Anything else is fatal."""
+    from resin.backend.step_transport import (
+        REFUSED_ROWS,
+        refused_message,
+        refused_rows,
+        unanimous_refusal,
+    )
+
+    message = refused_message("row 1: token 2147483647 is outside the vocabulary", [1])
+    assert REFUSED_ROWS in message
+    assert refused_rows(message) == [1]
+    assert refused_rows("a plain failure") is None
+    assert refused_rows(None) is None
+    assert refused_rows(f"{REFUSED_ROWS}not-json") is None
+    # unanimous and identical: contained
+    assert unanimous_refusal([message, message]) == [1]
+    # one rank clean, one refused: a disagreement, fatal
+    assert unanimous_refusal([message, None]) is None
+    # different rows: a disagreement, fatal
+    other = refused_message("row 0: bad token", [0])
+    assert unanimous_refusal([message, other]) is None
+    # a refusal beside a real failure: fatal
+    assert unanimous_refusal([message, "rank 1: CUDA error"]) is None
+    # no refusal at all: fatal (None), which is the caller's "not a refusal"
+    assert unanimous_refusal([None, None]) is None
+    # the runner's message survives the round trip, the marker on its own line
+    assert message.startswith("row 1: token 2147483647 is outside the vocabulary")

@@ -235,7 +235,7 @@ class TestEngineExecution:
         assert engine.step() == []
         assert not engine.poisoned
         assert b.done
-        assert b.cancelled
+        assert not b.cancelled
         assert "row 1: token 2147483647 is outside the vocabulary" in b.failure
         assert b.take_result() == []
         assert runner.released == [b]

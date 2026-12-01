@@ -1227,8 +1227,15 @@ struct PythonRunner<'a, 'py> {
 }
 impl PythonRunner<'_, '_> {
     fn failed(&mut self, error: PyErr, accepted: bool) -> core::Error {
-        let message = error.to_string();
-        let rows = runner_error_failed_rows(self.py, &error);
+        // the exception's message, not its display: `ValueError: row 0 ...` is a Python type name in
+        // a client-facing 500 body
+        let message = error.value(self.py).to_string();
+        // a malformed marker is the runner's bug and fails loudly (the original error is kept: the
+        // engine reports it, and the malformed one goes to the log)
+        let rows = runner_error_failed_rows(self.py, &error).unwrap_or_else(|malformed| {
+            log::error!(target: "resin::engine", "{malformed}");
+            Vec::new()
+        });
         self.error = Some(error);
         if accepted {
             core::Error::execution(message)

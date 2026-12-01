@@ -2,18 +2,23 @@
 // Copyright Aaron Botsis
 // DeepSeek-V4.1 DSpark: each column's argmax over its first V rows of x (ties: the lowest index), as i32 in
 // every lane of out[:, c] and, at row c of idx, in lane 0.
-// tensors: 0 x (V', T) f32 | 1 out (64, T) i32  2 idx (T) i32
+// tensors: 0 x (V', T) f32 | 1 out (64, T) i32  2 idx (T,) i32
 // params: V. index space: [T]
 //
 // The argmax is torch.argmax's, the reference's (tools/ml4_dspark_ref.py): a NaN counts as the maximum, then
 // the larger value, ties by the lowest index. The compare is on the sampler's ORDER KEYS (samp.h: NaN above
 // +inf above finite above -inf, absent below all), so it is an integer compare and no NaN can reach a max.
-// The result is a token of the vocabulary, 0 <= r < V, always: a column whose logits are NaN or +inf
-// throughout -- an anchor the Markov embedding cannot gather, a slice a rank never wrote -- drafts a token
-// the target can embed. (The previous kernel compared floats and, when no lane's best equalled the reduced
-// maximum -- which a NaN logit makes so if v_f32_max_b propagates it -- reduced 3.0e38, which converts to
-// i32::MAX: the value the production failure reached the Engram hash with. A drafter's index outside the
-// vocabulary, which the verify then accepted and committed as the row's own token.)
+// The result is a token of the vocabulary, 0 <= r < V, always: a column whose logits are NaN throughout --
+// an anchor the Markov embedding cannot gather, a slice a rank never wrote -- drafts a token the target can
+// embed, and flags itself.
+//
+// The previous kernel compared floats and reduced 3.0e38 -- which v_convert_f32_to_i32_b saturates to
+// i32::MAX -- when no lane's best equalled the reduced maximum. That is the production failure's token.
+// MEASURED on the card (test_ds41_kernels.py, test_f32_max_is_an_ordered_select_on_the_card):
+// v_f32_max_b(x, y) is `x >= y ? x : y`, so a NaN logit is ignored unless EVERY lane's best is NaN (an
+// all-NaN column); then the maximum is NaN, `best == m` is false on every lane, and the old kernel
+// returned 2147483647 on exactly that column (its all-NaN row, in the A/B). A drafter's index outside
+// the vocabulary, which the verify then accepted and committed as the row's own token.
 #include "samp.h"
 
 void main(tensor x, tensor out, tensor idx, int V)
