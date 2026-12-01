@@ -36,35 +36,47 @@ def device():
     yield opened
 
 
+class _Dims:
+    """The dimensions `embed_graph(media=True)` actually reads, and nothing else.
+
+    `GlmLayerGraph.__init__` calls `dims.gathered(tokens)` and appends `dims.ranks` to the graph
+    name, and the splice reads `dims.hidden` and `dims.eps`. A `types.SimpleNamespace` is not
+    enough - it has no `gathered` - and this test was committed red for exactly that reason, which
+    is the sort of thing a test that is never run does.
+    """
+
+    hidden = 1024
+    eps = 1e-6
+    ranks = 1
+
+    def gathered(self, tokens: int) -> bool:
+        return False
+
+
 def test_the_graph_declares_img_at_the_buffer_width_the_runner_packs(device, tmp_path):
     """A batched step packs `max_batch_size` full-size spans, so the graph's `img` must be that
     wide - and exactly that wide, no wider than the allocation."""
     from resin_models_gaudi.deepseek_v41.layers import MAX_SPANS, embed_graph
     from resin_models_gaudi.deepseek_v41.model import TMAX, VISION_MAX_IMAGE_TOKENS
     from resin_models_gaudi.synapse.graph import RecipeCache
-    from resin_models_gaudi.synapse.runtime import BF16, F32, I32
+    from resin_models_gaudi.synapse.runtime import BF16, F32, I32  # noqa: F401
 
     # the width the model allocates for an 8-row image batch (see `DeepSeekV41Gaudi.img_columns`)
     width = max(TMAX, 8 * VISION_MAX_IMAGE_TOKENS)
     assert width == 8192, "8 rows of a 1024-token span"
 
-    from resin_models_gaudi.deepseek_v41.vision import VisionConfig  # noqa: F401  (dims only)
-    from resin_models_gaudi.glm5_3_flash.weights import NS
-    from types import SimpleNamespace
-
-    dims = SimpleNamespace(hidden=1024, ffn=2816, vocab=64, heads=16, kv_groups=1,
-                           head_dim=64, nk=1, nv=1, conv_dim=1, eps=1e-6)
-    lg = embed_graph(device, dims, 512, 64, media=True, img_tokens=width)
-    declared = {t.name: t.shape for t in lg._inputs.values()} if hasattr(lg, "_inputs") else {}
-    # the graph object's inputs are what the runner binds; `img` must be (hidden, width)
-    assert declared.get("img") == (1024, width), declared
-    assert declared.get("img_span") == (3 * (MAX_SPANS + 1),), declared
+    lg = embed_graph(device, _Dims(), 512, 64, media=True, img_tokens=width)
+    # every tensor the graph declares, by name; `img` is a persistent input the runner binds
+    declared = {name: tensor.shape for name, tensor in lg.tensors.items()}
+    assert declared.get("img") == (_Dims.hidden, width), sorted(declared)
+    assert lg.tensors["img"].persistent, "img is an input, not an intermediate"
+    assert declared.get("img_span") == (3 * (MAX_SPANS + 1),), sorted(declared)
 
     # and it compiles at that shape (the width is not merely declared)
-    RecipeCache(device, tmp_path).compile(lg.g)
+    RecipeCache(device, tmp_path).compile(lg)
 
 
-def test_a_1024x1024_span_fits_three_rows_where_it_used_to_fail(device):
+def test_a_four_row_full_size_step_fits_the_buffer():
     """The buffer holds `max_batch_size` full-size spans, so a 4-row full-size step is inside it.
 
     A 1024x1024 image's span is 652 tokens; `TMAX` columns (2048) held three of them, and the

@@ -453,10 +453,11 @@ class DeepSeekV41GaudiRunner:
             blocks.append(features)
             off += len(features)
             if off > self.model.io["img_shape"][1]:
-                # the `img` buffer is (hidden, TMAX) and the graph declares it that wide: a block
-                # past it would read outside the tensor and the kernel would silently splice
-                # nothing (measured: the row's embed came back zeros and the model answered as if
-                # there were no image). Refuse by name instead.
+                # the `img` buffer is (hidden, img_columns) - `max(TMAX, max_batch_size x
+                # max_image_tokens)`, 8192 columns at the serving preset - and the graph declares
+                # it at exactly that width: a block past it would read outside the tensor and the
+                # kernel would silently splice nothing (measured: the row's embed came back zeros
+                # and the model answered as if there were no image). Refuse by name instead.
                 raise NotImplementedError(
                     f"{off} packed image columns for this step exceed the {self.model.io['img_shape'][1]}-column "
                     "`img` buffer: split the batch or the chunk"

@@ -238,10 +238,10 @@ The check is now the family's own; `tests/test_wright_cli.py` pins both directio
 |---|---|---|
 | colour? | flat blue / green / **red** / black / white / orange / purple, **256x256** | correct (7) |
 | colour? | flat yellow | "Orange" |
-| what colour is the square? | red square on white | "Red" |
-| what colour is the circle? | green circle on white | "Green" |
-| which colour is on the left half? | four colour pairs, 256x256 | correct in 6 of 8; every "left" answer right |
-| what does the image say? | "2+2" rendered | "2+2" |
+| what colour is the square? | red square on white, **256x256** | "Red" |
+| what colour is the circle? | green circle on white, **256x256** | "Green" |
+| which colour is on the left half? | four colour pairs, **256x128** | correct in 6 of 8; every "left" answer right |
+| what does the image say? | "2+2" rendered, **256x128** | "2+2" |
 | colour? | flat **red, 1024x1024** (74x74 patches, 652-token span) | **"Red"**, 10 of 10 at 8k and 5 of 5 at 512k, identical logprobs and an identical feature checksum every run. The "White" this row used to record is a real defect, but of a *red square on white* at that grid - see "the 74x74 grid" below |
 | 2 + 2? | no image | "Four" |
 
@@ -511,6 +511,15 @@ lines: the graph declares `img` at `max(tokens, img_tokens)` and the model passe
 real width (`img_columns`), so the declaration matches the allocation. The runner also **refuses,
 by name**, a step whose packed block would exceed the buffer rather than splicing it short.
 
+**And the declaration is pinned behaviourally, not by source text.** `tests/test_img_width.py`
+builds the real `embed_graph(media=True)` on a card and asserts the graph's `img` tensor is
+`(hidden, img_columns)` and is an input, then compiles it at that width - so a declaration narrower
+*or* wider than the allocation fails, which the earlier source-text assertion could not do. It is
+RED on the old declaration: built with `img_tokens=tokens` the graph declares `(1024, 512)` where
+the test wants `(1024, 8192)`. (That file was first committed red - a `types.SimpleNamespace` where
+`GlmLayerGraph` calls `dims.gathered` - which is what a test that is never run does; it is fixed
+and is run.)
+
 **The buffer is sized for the batch, not for one bucket.** `img_columns` is
 `max(TMAX, max_batch_size x max_image_tokens)` - **8192 columns at the serving preset** (batch 8,
 a 1024-token span each), which is 168 MB a rank for the `img` buffer alone, allocated only when
@@ -673,10 +682,13 @@ left row `r` unmasked, while the drafting fill disagreed in the same step). **Th
 now.** `fill` and `fill_with` take `media_row: Option<usize>`, and each of the five fills names it
 at its own call site: the decode fill `None`, the speculative verify fill `None`, the prefill
 chunk fill and both replay fills `Some(r)` (the replay chunk runs a plan row, so it takes that row
-as an argument rather than inheriting it). A fill that forgets its row no longer compiles, which is
-a stronger guarantee than a test - the review asked for a RED test here, and there is no CPU test
-that can reach this decision, because it lives in the pyo3 executor and needs a device; the state
-that could go stale was deleted instead.
+as an argument rather than inheriting it). **A fill must now name its row** - the compiler will not
+let one go unnamed, and there is no field left to inherit, which is the real win. It does not make
+the wrong answer a compile error: `None` is type-valid at a prefill site too, and the review proved
+that by passing it there and watching `cargo check` pass. What is gone is the *inheritance*; what
+remains is five call sites that can be read. The review asked for a RED test here, and there is no
+CPU test that can reach this decision - it lives in the pyo3 executor and needs a device - so the
+state that could go stale was deleted instead of pinned.
 
 Two things stay open and are recorded rather than fixed. `ds41::fill_draft` takes no media at all,
 so the **drafting** fill never masks an image span - reachable only with `--draft-tokens > 0`, and
