@@ -38,6 +38,13 @@ class Recipe:
         return Parser()
 
 
+class RefusedRowsError(ValueError):
+    """A plan error naming the rows it refused: the native runner's contract
+    (``_resin_failed_rows``), which the engine contains to those requests."""
+
+    _resin_failed_rows: list[int]
+
+
 class Runner:
     def __init__(self):
         self.counts = {}
@@ -881,7 +888,7 @@ def test_a_refused_row_fails_its_request_and_the_server_goes_on():
                     for r, sequence in enumerate(plan.sequence_ids)
                     if int(sequence) == self.doomed
                 ]
-                error = ValueError(
+                error = RefusedRowsError(
                     f"row {rows[0]} at position 122141: token 2147483647 is outside the "
                     "vocabulary of 129280 tokens (from the sampled)"
                 )
@@ -933,7 +940,9 @@ def test_a_refused_row_streams_an_error_event_and_the_server_goes_on():
     class RefusingRunner(Runner):
         def forward(self, plan):
             if plan.phase == BatchPhase.DECODE:
-                error = ValueError("row 0: token 2147483647 is outside the vocabulary")
+                error = RefusedRowsError(
+                    "row 0: token 2147483647 is outside the vocabulary"
+                )
                 error._resin_failed_rows = [0]
                 raise error
             return forward_output([3] * plan.num_sequences)

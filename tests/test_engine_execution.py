@@ -200,6 +200,11 @@ class TestEngineExecution:
         other rows run on, and the failed request's lease names the reason instead of returning a
         shorter answer."""
 
+        class RefusedRowsError(ValueError):
+            """A plan error naming the rows it refused (the native runner's contract)."""
+
+            _resin_failed_rows: list[int]
+
         class RefusingRunner(RecordingRunner):
             def __init__(self, cache_layout: CacheLayout | None = None):
                 super().__init__(cache_layout=cache_layout)
@@ -211,7 +216,9 @@ class TestEngineExecution:
                     rows = [r for r, seq in enumerate(plan.sequence_ids) if seq in self.refuse]
                     self.refuse.clear()
                     if rows:
-                        error = ValueError("row 1: token 2147483647 is outside the vocabulary")
+                        error = RefusedRowsError(
+                            "row 1: token 2147483647 is outside the vocabulary"
+                        )
                         error._resin_failed_rows = rows
                         raise error
                 return super().forward(plan)
