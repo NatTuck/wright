@@ -18,11 +18,9 @@ keys the reference specifies. This checks the two new writers on the device:
 from __future__ import annotations
 
 import numpy as np
-import pytest
+from test_ds41_index_chain import _malloc_upload
 
 from resin_models_gaudi.deepseek_v41 import layers as L
-from resin_models_gaudi.synapse.runtime import F32, I32
-from test_ds41_index_chain import _malloc_upload
 
 T = 512          # columns: the dense path's shape class (vis <= DENSE_KEYS), small enough to check on the host
 C = L.INDEX_TILE  # 2048 keys = one tile = the dense arm's visible range

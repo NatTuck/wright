@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import numpy as np
 import pytest
@@ -701,3 +702,191 @@ def test_ctrl_c_in_a_step_fails_the_step_on_every_rank_and_stops_as_ctrl_c():
     # The completion gate carried the failure to the other ranks.
     assert seen == ["interrupted"]
     assert worker.failure == "interrupted"
+
+
+class RefusedRowsError(ValueError):
+    """A plan error naming the rows it refused (the native runner's contract)."""
+
+    _resin_failed_rows: list[int]
+
+
+def _refusing_runner(releases, calls, refuse_at: int, rows: list[int]):
+    """A runner whose `refuse_at`-th forward refuses `rows` of its plan, then decodes on."""
+
+    def forward(plan):
+        calls.append(plan)
+        if len(calls) == refuse_at:
+            error = RefusedRowsError(
+                "row 1 at position 122141: token 2147483647 is outside the vocabulary"
+            )
+            error._resin_failed_rows = rows
+            raise error
+        return forward_output(
+            [plan.token_ids[end - 1] + 1 for end in plan.token_indptr[1:]]
+        )
+
+    return LocalRunner(
+        runner_config=RunnerConfig(
+            cache_layout=CacheLayout(parent_capacity=4, groups=[CacheGroupLayout(2)])
+        ),
+        bind_resources=lambda binding: None,
+        forward=forward,
+        release=lambda ids: releases.extend(ids),
+    )
+
+
+def test_a_refused_row_through_the_distributed_worker_fails_its_request_not_the_process():
+    """The default serving transport wraps the runner in DistributedWorker, which reduces every
+    local forward exception to a string at the gate. A refusal must survive that: the engine fails
+    the refused request, the survivor decodes on, and the process lives."""
+    releases, calls = [], []
+    runner = _refusing_runner(releases, calls, refuse_at=2, rows=[1])
+    engine = DistributedEngine(DistributedWorker(runner, _single_rank_groups()))
+    first = engine.submit([1], sampling_params=SamplingParams(max_output_tokens=3))
+    second = engine.submit([2], sampling_params=SamplingParams(max_output_tokens=3))
+    engine.step()  # both prefill
+    assert not first.done and not second.done
+    events = engine.step()  # the decode step refuses row 1 (second)
+    assert events == []
+    assert not engine.local.poisoned
+    assert second.done
+    assert "outside the vocabulary" in second.failure
+    assert second.take_result() == []
+    assert releases == [second]
+    while engine.local.has_work():
+        engine.step()
+    assert first.done
+    assert first.take_result() == [2, 3, 4]
+    engine.close()
+
+
+def test_a_refusal_is_contained_only_when_every_rank_made_the_same_one():
+    """The transport's unanimity rule, which decides whether a distributed step's refusal is
+    contained: every rank refused, the same rows, and nothing else. The rows come back OUT OF BAND
+    (a ``Refusal``), never in the message: a non-unanimous failure must carry no marker at all, or
+    the worker's gate would contain it by mistake."""
+    from resin.backend.step_transport import (
+        REFUSED_ROWS,
+        Refusal,
+        gate_verdict,
+        refused_message,
+        refused_rows,
+        strip_refusal,
+        unanimous_refusal,
+    )
+    from resin.backend.topology import RankGroup
+
+    group = RankGroup((0, 1), None, 0)
+    message = refused_message("row 1: token 2147483647 is outside the vocabulary", [1])
+    assert REFUSED_ROWS in message
+    assert refused_rows(message) == [1]
+    assert refused_rows("a plain failure") is None
+    assert refused_rows(None) is None
+    assert refused_rows(f"{REFUSED_ROWS}not-json") is None
+    assert strip_refusal(message) == "row 1: token 2147483647 is outside the vocabulary"
+    assert strip_refusal("a plain failure") == "a plain failure"
+    # unanimous and identical: contained, with the rows and a client-safe message
+    assert unanimous_refusal([message, message]) == [1]
+    verdict = gate_verdict(group, [message, message])
+    assert isinstance(verdict, Refusal) and verdict.rows == [1]
+    assert REFUSED_ROWS not in verdict.message
+    # the three cases that MUST be fatal: mixed, only one rank refused, different rows -- and in
+    # every one the text carries no marker, so nothing downstream can contain it
+    other = refused_message("row 0: bad token", [0])
+    for errors, why in (
+        ([message, None], "one rank refused, one was clean"),
+        ([None, message], "the other way round"),
+        ([message, other], "different rows"),
+        ([message, "rank 1: CUDA error"], "a refusal beside a real failure"),
+        ([None, None], "no refusal at all"),
+    ):
+        verdict = gate_verdict(group, errors)
+        assert not isinstance(verdict, Refusal), (errors, why)
+        assert verdict is None or REFUSED_ROWS not in verdict, (errors, why, verdict)
+    # the first rank's refusal is not silently promoted: its text is stripped, its rows are not kept
+    assert gate_verdict(group, [message, other]) == "rank 0: row 1: token 2147483647 is outside the vocabulary"
+    # a gate with no failures at all
+    assert gate_verdict(group, [None, None]) is None
+
+
+def test_the_socket_transport_applies_the_same_unanimity_rule():
+    """The default --step-transport is the socket on a one-box TP4: its driver's gate must decide
+    containment the same way the Gloo transport does, not fall back to first_error (which would
+    carry a refuser's marker into the worker's gate)."""
+    from resin.backend.socket_transport import SocketStepTransport
+    from resin.backend.step_transport import REFUSED_ROWS, Refusal, refused_message
+    from resin.backend.topology import RankGroup
+
+    class FakeChannel:
+        def __init__(self, replies):
+            self.replies = replies
+
+        def gather(self, kind, seq, timeout, what):
+            # the real channel hands back numpy records
+            return [
+                (rank, status, np.frombuffer(payload, np.uint8))
+                for rank, status, payload in self.replies
+            ]
+
+    class FakeGroups:
+        replica = RankGroup((0, 1), None, 0)
+        rank = 0
+
+    def transport(replies):
+        t = SocketStepTransport.__new__(SocketStepTransport)
+        t.groups = cast(ParallelGroups, FakeGroups())
+        t._driver = True
+        t._channel = FakeChannel(replies)
+        t._seq = 0
+        t.timeout = 1.0
+        return t
+
+    message = refused_message("row 1: bad token", [1])
+    # unanimous: the driver's verdict is a Refusal, not a string
+    t = transport([(0, 1, message.encode())])
+    verdict = t.finished(1, message)
+    assert isinstance(verdict, Refusal) and verdict.rows == [1]
+    # not unanimous: a plain failure whose text has no marker
+    t = transport([(0, 0, b"")])
+    verdict = t.finished(1, message)
+    assert not isinstance(verdict, Refusal)
+    assert REFUSED_ROWS not in (verdict or "")
+    # the GO of a refusal carries no failure to the followers: every rank's own engine contains it,
+    # so the followers must not raise. (prepared is the gate that sends GO.)
+    sent = []
+    t = transport([(0, 1, message.encode())])
+    t._send = lambda *args: sent.append(args)
+    t.prepared(1, message)
+    assert sent, "the driver must still close the gate"
+    assert all(not args[2] for args in sent), sent  # status 0: no failure for the followers
+
+
+class BadMarkerError(ValueError):
+    """A plan error whose marker is not a list of rows: the runner's bug."""
+
+    _resin_failed_rows: tuple[int, ...]
+
+
+def test_a_malformed_failed_rows_marker_is_not_contained():
+    """A runner that sets _resin_failed_rows to something that is not a list of row indices must
+    not be contained as a refusal: the step fails (the marker is dropped, the failure is the
+    runner's own), nothing is silently re-queued, and the Rust side's parser -- which would reject
+    a non-list loudly -- never sees a half-formed containment."""
+
+    def forward(plan):
+        error = BadMarkerError("row 0: a bad marker")
+        error._resin_failed_rows = (0,)  # a tuple, not a list
+        raise error
+
+    runner = LocalRunner(
+        runner_config=RunnerConfig(),
+        bind_resources=lambda binding: None,
+        forward=forward,
+        release=lambda ids: None,
+    )
+    engine = DistributedEngine(DistributedWorker(runner, _single_rank_groups()))
+    request = engine.submit([1], sampling_params=SamplingParams(max_output_tokens=1))
+    with pytest.raises(DistributedExecutionError, match="a bad marker"):
+        engine.step()
+    assert not request.done
+    assert request.failure is None

@@ -76,6 +76,15 @@ impl Parser {
         }
     }
 
+    /// Anomalies the grammar worked around. They never reach the client; the caller logs them
+    /// against the request so a model misbehaving is still visible in the logs.
+    fn take_warnings(&self) -> Vec<String> {
+        match self {
+            Self::Native(parser) => recipe::take_warnings(parser),
+            Self::Python { .. } => Vec::new(),
+        }
+    }
+
     fn finish(&self, reason: ParserFinishReason) -> PyResult<Vec<AttributedEvent>> {
         match self {
             Self::Native(parser) => recipe::finish(parser, reason),
@@ -265,6 +274,16 @@ impl ActiveRequest {
         log::info!(
             target: HTTP,
             "{}: cancelled after {} tokens: {why}",
+            self.log_id,
+            self.output_tokens
+        );
+    }
+    /// A request the engine failed (a runner refused its row): logged as a failure, not a cancellation,
+    /// with the tokens the client did get.
+    fn log_failed(&self, why: &str) {
+        log::error!(
+            target: HTTP,
+            "{}: failed after {} tokens: {why}",
             self.log_id,
             self.output_tokens
         );
@@ -657,6 +676,19 @@ fn process(
         let Some(request) = active.get_mut(&request_id) else {
             continue;
         };
+        // A request the engine failed (its runner refused the row: an out-of-vocabulary sampled
+        // token, for one) has no answer to finish -- its lease is done with no tokens and names
+        // the reason. Report that, not a shorter answer that ends at the length limit.
+        let failure = Python::attach(|py| request.lease.bind(py).borrow().failure());
+        if let Some(message) = failure {
+            let _ = request.events.try_send(GenerationEvent::Error { message });
+            if let Some(metrics) = metrics {
+                metrics.observe_completed(request.started.elapsed().as_secs_f64());
+            }
+            request.log_failed("the engine refused its row");
+            active.remove(&request_id);
+            continue;
+        }
         if !tokens.is_empty() && request.first_token_at.is_none() {
             request.first_token_at = Some(Instant::now());
             if let Some(metrics) = metrics {
@@ -735,6 +767,11 @@ fn process(
             }
             Ok(output)
         })();
+        // The parser never fails on what the model emitted; it records what it had to work around.
+        // Log it against the request, then carry on: the client still gets a response.
+        for warning in request.parser.take_warnings() {
+            log::warn!(target: HTTP, "{}: {warning}", request.log_id);
+        }
         let delivered = match parsed {
             Ok(events) => {
                 request.stream.events = events;

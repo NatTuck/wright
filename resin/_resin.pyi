@@ -476,7 +476,13 @@ class Ds41Context:
     """
     DeepSeek-V4.1's Engram context (`resin_gaudi::ds41::context`): the tokens before each row's first position.
     """
-    def __new__(cls, /, n: int, window_blocks: int) -> Ds41Context: ...
+    def __new__(cls, /, n: int, window_blocks: int, vocabulary: tuple[int, int] |None) -> Ds41Context:
+        """
+        `vocabulary`: (the Engram map's token count, its pad token) -- a record holds only tokens the map
+        holds, and a token outside it is recorded as the pad token -- or `None` for a context that hashes no
+        Engram, which records the tokens it is given. Required, not defaulted: a context that hashes must say
+        which map it hashes against, and `None` is the statement that it hashes none.
+        """
     def before(self, /, sequence: int, pos0: int, first: int, ids: Sequence[int]) -> Incomplete:
         """
         The tokens at positions `pos0 - n` .. `pos0 - 1` that Engram hashes, for a row whose WINDOW table starts at
@@ -494,7 +500,8 @@ class Ds41Context:
         """
     def seen(self, /, sequence: int, pos0: int, tokens: Sequence[int]) -> None:
         """
-        Record `tokens`, committed at positions `pos0` and after, in place of any recorded there and after.
+        Record `tokens`, committed at positions `pos0` and after, in place of any recorded there and after. A
+        token the Engram's map does not hold is recorded as the pad token.
         """
 
 @final
@@ -630,7 +637,7 @@ class Ds41Fill:
     The native step fill of one DeepSeek-V4.1 model: constructed once with what the tables depend on, then
     `add_shape` per step shape (table offsets) and `fill` per step.
     """
-    def __new__(cls, /, *, heads: int, index_heads: int, sliding_window: int, layer_rows: Sequence[int], owners: Sequence[tuple[int, int, int]], pending: Sequence[int], pages: int, kmax: int, kc: int, candidate: tuple[int, int] |None, engram: tuple[Sequence[int], int, Sequence[int], int, int, int, Sequence[int], Sequence[int]] |None, cs0: Incomplete, cs1: Incomplete, radix_min: int, prefilter: tuple[int, int], dense_keys: int, geometry: tuple[int, int, int, int, int, int], engram_host: Sequence[tuple[Incomplete, Incomplete]] |None = None) -> Ds41Fill: ...
+    def __new__(cls, /, *, heads: int, index_heads: int, sliding_window: int, layer_rows: Sequence[int], owners: Sequence[tuple[int, int, int]], pending: Sequence[int], pages: int, kmax: int, kc: int, candidate: tuple[int, int] |None, engram: tuple[Sequence[int], int, int, Sequence[int], int, int, int, Sequence[int], Sequence[int]] |None, cs0: Incomplete, cs1: Incomplete, radix_min: int, prefilter: tuple[int, int], dense_keys: int, geometry: tuple[int, int, int, int, int, int], engram_host: Sequence[tuple[Incomplete, Incomplete]] |None = None) -> Ds41Fill: ...
     def _engram_gather(self, /, layer: int, ids: Incomplete) -> Incomplete:
         """
         Gather + dequantize global row `ids` from host Engram table `layer` (verification surface for
@@ -699,6 +706,16 @@ class Engine:
     def active_request_count(self, /) -> int: ...
     @property
     def cache_free_parent_count(self, /) -> int |None: ...
+    @property
+    def cache_writer_leased_pages(self, /) -> int | None:
+        """
+        Pages whose writer lease is out (one per in-flight step).
+        """
+    @property
+    def has_continuation(self, /) -> bool:
+        """
+        Whether the chain may continue now (a continuation is retained and the queue allows one).
+        """
     @property
     def cache_layout(self, /) -> CacheLayout |None: ...
     @property
@@ -1728,6 +1745,12 @@ class RequestLease:
     def cancelled(self, /) -> bool: ...
     @property
     def done(self, /) -> bool: ...
+    @property
+    def failure(self, /) -> str | None:
+        """
+        Why the engine failed this request (None: it completed, was cancelled, or is still
+        running). A failed request's answer is not a shorter answer: report this instead.
+        """
     @property
     def id(self, /) -> int: ...
     @property

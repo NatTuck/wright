@@ -21,7 +21,7 @@ mod gaudi;
 mod gaudi_ds41;
 #[cfg(all(feature = "gaudi", target_os = "linux"))]
 mod gaudi_exec;
-#[cfg(feature = "gaudi")]
+#[cfg(all(feature = "gaudi", target_os = "linux"))]
 mod gaudi_gate;
 #[cfg(all(feature = "gaudi", target_os = "linux"))]
 mod gaudi_glm;
@@ -65,7 +65,8 @@ use parallelism::Parallelism;
 use resin_core::engine::{self as core, CompletionReason};
 use runner::{
     ResourceBinding, RunnerConfig, bind_runner_resources, optional_runner_callable,
-    resolve_runner_config, resolve_runner_contract, runner_error_is_post_accept,
+    resolve_runner_config, resolve_runner_contract, runner_error_failed_rows,
+    runner_error_is_post_accept,
 };
 
 fn default_sampling_seed(engine_id: u64, request_id: u64) -> i64 {
@@ -1160,6 +1161,12 @@ impl RequestLease {
     fn cancelled(&self) -> bool {
         self.inner.cancelled()
     }
+    /// Why the engine failed this request (None: it completed, was cancelled, or is still
+    /// running). A failed request's answer is not a shorter answer: report this instead.
+    #[getter]
+    fn failure(&self) -> Option<String> {
+        self.inner.failure()
+    }
     /// Number of prompt tokens restored from the prefix cache at admission.
     #[getter]
     fn cached_tokens(&self) -> u32 {
@@ -1220,12 +1227,28 @@ struct PythonRunner<'a, 'py> {
 }
 impl PythonRunner<'_, '_> {
     fn failed(&mut self, error: PyErr, accepted: bool) -> core::Error {
-        let message = error.to_string();
+        // a malformed marker is the runner's bug and fails loudly (the original error is kept: the
+        // engine reports it, and the malformed one goes to the log)
+        let rows = runner_error_failed_rows(self.py, &error).unwrap_or_else(|malformed| {
+            log::error!(target: "resin::engine", "{malformed}");
+            Vec::new()
+        });
+        self.failed_with_rows(error, accepted, rows)
+    }
+
+    /// `failed` with the refused rows already read, so a caller that must let a named refusal win
+    /// over its own post-accept default can decide `accepted` from them.
+    fn failed_with_rows(&mut self, error: PyErr, accepted: bool, rows: Vec<usize>) -> core::Error {
+        let message = error.value(self.py).to_string();
         self.error = Some(error);
         if accepted {
             core::Error::execution(message)
-        } else {
+        } else if rows.is_empty() {
             core::Error::rejected(message)
+        } else {
+            // The runner refused these rows and no row's state changed: the engine fails those
+            // requests and re-queues the rest.
+            core::Error::rejected_rows(message, rows)
         }
     }
     fn result<T>(&mut self, result: core::Result<T>) -> PyResult<T> {
@@ -1423,7 +1446,10 @@ impl Engine {
             && self.core.retain_continuation(&plan);
         let plan = match Py::new(py, planning::from_core(plan)) {
             Ok(plan) => plan,
-            Err(error) => return Err(self.fail_output(py, error, false)),
+            Err(error) => {
+                self.fail_output(py, error, false, false)?;
+                return Ok(events);
+            }
         };
         if can_enqueue {
             let enqueue = self.runner_enqueue.as_ref().expect("checked enqueue");
@@ -1433,7 +1459,9 @@ impl Engine {
                         Ok(asynchronous) => asynchronous,
                         Err(error) => {
                             self.failed_executions.push(output.unbind());
-                            return Err(self.fail_output(py, error, true));
+                            // a contained refusal (or a raised error, which did not return)
+                            self.fail_output(py, error, true, false)?;
+                            return Ok(events);
                         }
                     };
                     if asynchronous {
@@ -1452,12 +1480,12 @@ impl Engine {
                         }
                     }
                 }
-                Err(error) => return Err(self.fail_output(py, error, false)),
+                Err(error) => self.fail_output(py, error, false, false)?,
             }
         } else {
             match self.runner_forward.bind(py).call1((&plan,)) {
                 Ok(output) => events.extend(self.consume_output(py, &plan, &output, false)?),
-                Err(error) => return Err(self.fail_output(py, error, false)),
+                Err(error) => self.fail_output(py, error, false, false)?,
             }
         }
         Ok(events)
@@ -1536,7 +1564,13 @@ impl Engine {
         })
     }
 
-    fn fail_output(&mut self, py: Python<'_>, error: PyErr, accepted: bool) -> PyErr {
+    fn fail_output(
+        &mut self,
+        py: Python<'_>,
+        error: PyErr,
+        accepted: bool,
+        continuing: bool,
+    ) -> PyResult<()> {
         let forward = self.runner_forward.clone_ref(py);
         let release = self
             .runner_release
@@ -1550,11 +1584,49 @@ impl Engine {
             logprobs: None,
             prompt_logprobs: None,
         };
-        let accepted = accepted || runner_error_is_post_accept(py, &error);
-        let failure = runner.failed(error, accepted);
-        let result = self.core.complete_step_with(&mut runner, Err(failure), Ok);
-        result.err();
-        runner.error.expect("preserved runner exception")
+        // `accepted` is the caller's default (a harvested completion ran on the device, so its
+        // failure is post-accept), and an explicit post-accept marker makes it so too. A refusal
+        // that names its rows is the runner's promise that no row's state changed, and it wins over
+        // the CALLER's default -- but not over the runner's own explicit post-accept marker: a
+        // runner that says both "state changed" and "these rows are refused" is self-contradictory,
+        // and the conservative reading is the post-accept one. Re-queuing survivors over state that
+        // changed is the worse failure.
+        let named_rows = runner_error_failed_rows(py, &error).unwrap_or_else(|malformed| {
+            log::error!(target: "resin::engine", "{malformed}");
+            Vec::new()
+        });
+        let accepted =
+            runner_error_is_post_accept(py, &error) || (accepted && named_rows.is_empty());
+        let failure = runner.failed_with_rows(error, accepted, named_rows);
+        // A continuing completion must NOT complete through `complete_step_with`: the driver
+        // enqueued the successor before it harvested this step, and that successor's append range is
+        // leased inside this batch's lease. `complete_step_with`'s refusal arm returns the lease --
+        // under kernels that are still writing them. The continuing path keeps it until the successor
+        // completes, which is the engine's own rule ("a next forward was already accepted").
+        //
+        // The question is whether the driver DID enqueue a successor, which is exactly the
+        // `continuing` parameter (its callers pass it only after the enqueue). NOT
+        // `has_continuation()`: that answers "may the chain continue now", and the queue changes the
+        // answer -- one submitted request would flip it to false and return the lease under the
+        // successor that is in flight.
+        let result = if continuing {
+            self.core
+                .complete_continuing_step_with(&mut runner, Err(failure), Ok)
+        } else {
+            self.core.complete_step_with(&mut runner, Err(failure), Ok)
+        };
+        match result {
+            // The engine contained the failure (a refusal that names its rows: those requests failed
+            // and the rest were re-queued), so the step is done and the server goes on; the HTTP layer
+            // reports each failed request's reason.
+            Ok(_) => Ok(()),
+            // Any other failure is the step's error: the engine's own (a quarantine, a release
+            // failure) ahead of the runner's, which it preserves for the report.
+            Err(error) => Err(runner
+                .error
+                .take()
+                .unwrap_or_else(|| core_error(error))),
+        }
     }
 
     fn harvest(&mut self, py: Python<'_>, continuing: bool) -> PyResult<Vec<Py<TokenEvent>>> {
@@ -1569,7 +1641,11 @@ impl Engine {
             },
             Err(error) => {
                 self.failed_executions.push(pending.completion);
-                Err(self.fail_output(py, error, true))
+                // the enqueued step's result failed: contained (the rows' requests failed) or raised.
+                // `continuing` routes it through the path that keeps the batch's lease under the
+                // successor the driver already enqueued.
+                self.fail_output(py, error, true, continuing)?;
+                Ok(Vec::new())
             }
         }
     }
@@ -2002,6 +2078,20 @@ impl Engine {
         self.core.cache_free_parent_count()
     }
 
+    /// Pages whose writer lease is out (one per in-flight step): the observable a test needs to
+    /// prove a refusal did not return the lease under a running successor.
+    #[getter]
+    fn cache_writer_leased_pages(&self) -> Option<usize> {
+        self.core.cache_writer_leased_pages()
+    }
+
+    /// Whether the chain may continue NOW: a continuation is retained and the queue allows one.
+    /// (Not the same as "the driver enqueued a successor", which is a step's own fact.)
+    #[getter]
+    fn has_continuation(&self) -> bool {
+        self.core.has_continuation()
+    }
+
     #[getter]
     fn cache_occupied_block_count(&self) -> Option<usize> {
         self.core.cache_occupied_block_count()
@@ -2139,7 +2229,7 @@ mod _resin {
         QwenDraftTables, QwenFill, qwen_philox_uniform,
     };
 
-    #[cfg(feature = "gaudi")]
+    #[cfg(all(feature = "gaudi", target_os = "linux"))]
     #[pymodule_export]
     use crate::gaudi_gate::{CardGate, GateCounts};
 

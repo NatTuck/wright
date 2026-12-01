@@ -38,6 +38,13 @@ class Recipe:
         return Parser()
 
 
+class RefusedRowsError(ValueError):
+    """A plan error naming the rows it refused: the native runner's contract
+    (``_resin_failed_rows``), which the engine contains to those requests."""
+
+    _resin_failed_rows: list[int]
+
+
 class Runner:
     def __init__(self):
         self.counts = {}
@@ -854,3 +861,99 @@ def test_native_log_level_follows_the_python_level():
         resin.set_log_level(logging.CRITICAL + 1)
         logger.setLevel(previous)
         logger.removeHandler(handler)
+
+
+def test_a_refused_row_fails_its_request_and_the_server_goes_on():
+    """A runner that refuses a plan's rows (the native DSv4.1 runner does this when a row's
+    sampled token is outside the vocabulary, instead of taking the serving process down): that
+    request gets an error and the server keeps serving the others."""
+
+    class RefusingRunner(Runner):
+        """Decode steps refuse the row whose prompt is `slow` (token 1); every other row decodes."""
+
+        def __init__(self):
+            super().__init__()
+            self.doomed = None
+
+        def forward(self, plan):
+            self.counts = getattr(self, "counts", {})
+            if plan.phase == BatchPhase.PREFILL:
+                for row, sequence_id in enumerate(plan.sequence_ids):
+                    if plan.token_ids[plan.token_indptr[row]] == 1:
+                        self.doomed = int(sequence_id)
+                return forward_output([3] * plan.num_sequences)
+            if self.doomed in [int(s) for s in plan.sequence_ids]:
+                rows = [
+                    r
+                    for r, sequence in enumerate(plan.sequence_ids)
+                    if int(sequence) == self.doomed
+                ]
+                error = RefusedRowsError(
+                    f"row {rows[0]} at position 122141: token 2147483647 is outside the "
+                    "vocabulary of 129280 tokens (from the sampled)"
+                )
+                error._resin_failed_rows = rows
+                raise error
+            return forward_output([4] * plan.num_sequences)
+
+    class OneTokenRecipe(Recipe):
+        """Every decode token spells `ok` (the base recipe's parser spells a 64 KiB delta)."""
+
+        def create_parser(self, prompt):
+            class Parser:
+                def feed(self, token_ids):
+                    return [resin.recipe.TextDelta("ok")]
+
+            return Parser()
+
+    runner = RefusingRunner()
+    with running_server(runner, OneTokenRecipe()) as (
+        server,
+        engine,
+        thread,
+        errors,
+        base,
+        _port,
+    ):
+        body = json.dumps(
+            {
+                "model": "test",
+                "messages": [{"role": "user", "content": "slow"}],
+                "max_tokens": 3,
+            }
+        ).encode()
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            post(base, body)
+        assert caught.value.code == 500
+        assert "outside the vocabulary" in caught.value.read().decode()
+        # the server is healthy and serves the next request
+        with post(base, request_body(max_tokens=1)) as response:
+            choice = json.load(response)["choices"][0]
+        assert choice["message"]["content"] == "ok"
+        assert server.running
+        assert thread.is_alive()
+        assert not engine.poisoned
+        assert errors == []
+
+
+def test_a_refused_row_streams_an_error_event_and_the_server_goes_on():
+    class RefusingRunner(Runner):
+        def forward(self, plan):
+            if plan.phase == BatchPhase.DECODE:
+                error = RefusedRowsError(
+                    "row 0: token 2147483647 is outside the vocabulary"
+                )
+                error._resin_failed_rows = [0]
+                raise error
+            return forward_output([3] * plan.num_sequences)
+
+    with running_server(RefusingRunner()) as (server, engine, thread, errors, base, _port):
+        with post(base, request_body(max_tokens=3, stream=True)) as response:
+            payload = response.read().decode()
+        assert '"error"' in payload
+        assert "outside the vocabulary" in payload
+        assert '"finish_reason":"length"' not in payload
+        assert server.running
+        assert thread.is_alive()
+        assert not engine.poisoned
+        assert errors == []

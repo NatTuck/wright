@@ -210,6 +210,27 @@ pub(super) fn runner_error_is_post_accept(py: Python<'_>, error: &PyErr) -> bool
     }
 }
 
+/// The plan rows a runner refused (`_resin_failed_rows` on its exception): a rejected plan error
+/// that names rows fails exactly those requests and keeps the rest, so a row the runner cannot
+/// execute costs one request rather than the batch and the serving process. A marker that is not a
+/// list of rows is the runner's bug: it fails loudly, because a silent fallback here is the process
+/// kill the marker exists to prevent.
+pub(super) fn runner_error_failed_rows(py: Python<'_>, error: &PyErr) -> PyResult<Vec<usize>> {
+    let Ok(marker) = error.value(py).getattr("_resin_failed_rows") else {
+        return Ok(Vec::new());
+    };
+    if marker.is_none() {
+        return Ok(Vec::new());
+    }
+    marker
+        .extract::<Vec<usize>>()
+        .map_err(|_| {
+            PyRuntimeError::new_err(format!(
+                "_resin_failed_rows must be a list of row indices, not {marker}"
+            ))
+        })
+}
+
 pub(super) fn resolve_runner_contract(
     py: Python<'_>,
     runner: &Bound<'_, PyAny>,

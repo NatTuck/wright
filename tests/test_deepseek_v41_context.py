@@ -22,9 +22,11 @@ from resin_models_gaudi.deepseek_v41.cache import (
 N = 3
 FAMILY = 10_000
 CONTEXTS = [EngramContext]
+NATIVE = None
 try:
     from resin._resin import Ds41Context
 
+    NATIVE = Ds41Context
     CONTEXTS.append(Ds41Context)
 except ImportError:  # resin built without the gaudi feature
     pass
@@ -32,8 +34,17 @@ except ImportError:  # resin built without the gaudi feature
 
 @pytest.fixture(autouse=True, params=CONTEXTS, ids=lambda c: c.__name__)
 def context_class(request, monkeypatch):
-    """the context the tests construct (as ``EngramContext``)"""
-    monkeypatch.setitem(globals(), "EngramContext", request.param)
+    """the context the tests construct (as ``EngramContext``). The native one also takes its record's vocabulary
+    at construction: these tests record tokens no Engram hashes, and the numpy reference they are compared against
+    does not substitute either, so it is built unhashed."""
+    native = request.param is NATIVE
+    monkeypatch.setitem(
+        globals(),
+        "EngramContext",
+        (lambda n, window_blocks: request.param(n, window_blocks, None))
+        if native
+        else request.param,
+    )
     return request.param
 CHUNK = 256
 # two KV owners of ratio 1 make a HISTORY block 768 rows, so three WINDOW blocks share a slab

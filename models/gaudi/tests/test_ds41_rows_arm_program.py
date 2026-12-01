@@ -10,6 +10,10 @@ RED control: corrupt lane 3 (key0) of tile 1's record -> the rows arm's list mus
 """
 import numpy as np
 import pytest
+from test_ds41_index_chain import _malloc_upload
+
+from resin_models_gaudi.deepseek_v41 import layers as L
+from resin_models_gaudi.deepseek_v41 import model as M
 
 
 class _TotalOff(dict):
@@ -20,13 +24,6 @@ class _TotalOff(dict):
         return 0
 
 
-from resin_models_gaudi.deepseek_v41 import layers as L
-from resin_models_gaudi.deepseek_v41 import model as M
-from resin_models_gaudi.synapse.runtime import F32, I32
-
-from test_ds41_index_chain import _malloc_upload
-
-
 def _chain_list(device, recipes, fx):
     """The tiled chain's ix_list on the fixtures (the oracle test_unrolled_chain_prefill's `got`)."""
     T, S, C, NB, run, qb, P, pages = fx["T"], fx["S"], fx["C"], fx["NB"], fx["run"], fx["qb"], fx["P"], fx["pages"]
@@ -34,14 +31,16 @@ def _chain_list(device, recipes, fx):
     gchain = L.index_chain_graph(device, fx["d"], T, S, C, NB, run, B, query_block=qb, parts=P, cpages=pages)
     allocs = []
     def z(shape):
-        a = _malloc_upload(device, np.zeros(shape, np.float32)); allocs.append(a); return a
+        a = _malloc_upload(device, np.zeros(shape, np.float32))
+        allocs.append(a)
+        return a
     rinit, pinit, rout, pout = z((T, run)), z((T, run)), z((T, run)), z((T, run))
     lst, lsl, snk = z((T, run)), z((T, 8)), z((B * P, 64))
     bind = {**fx["addr"], "ix_rinit": rinit, "ix_pinit": pinit, "ix_rout": rout, "ix_pout": pout,
             "ix_list": lst, "ix_lslots": lsl}
     for i in range(B):
         bind[f"ix_s{i}.p0"] = fx["rec"] + 4 * 8 * S * i
-        bind[f"ix_sink.p0"] = snk + 256 * i
+        bind["ix_sink.p0"] = snk + 256 * i
         bind[f"ix_gb{i}"] = fx["gb"] + 256 * i
     rc = recipes.compile(gchain)
     for n in rc.persistent:
@@ -65,7 +64,7 @@ def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1, mode="all", l
     whenever the step needs fewer groups than the plan has. `legacy=True` reproduces that ordering (the
     selection folded back into `ixp`) so the gate can be shown to fail on it."""
     _sel, M.IX_SELECT = M.IX_SELECT, "rows"  # the module constant the driver gates on (env at import)
-    T, S, C, KT, run, qb = fx["T"], fx["S"], fx["C"], fx["KT"], fx["run"], fx["qb"]
+    T, S, KT, run, qb = fx["T"], fx["S"], fx["KT"], fx["run"], fx["qb"]
     B = fx["B"]
     d = fx["d"]
     # the stub model: the real methods, the fixture's state
@@ -85,7 +84,7 @@ def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1, mode="all", l
                           # ratios point at it (the shapes are what the plan is being checked for)
                           "ix_vis2": fx["addr"]["ix_vis"], "cmp_blocks2": fx["addr"]["cmp_blocks"],
                           # the slot-record table is per ratio too (ix1.rec / ix2.rec)
-                          "ix1.rec": fx["rec"], "ix2.rec": fx["rec"], "ix2.gb": fx["gb"],
+                          "ix2.rec": fx["rec"], "ix2.gb": fx["gb"],
                           "ix1.rec": fx["rec"], "ix1.gb": fx["gb"], "ix_visb": visb}
     m.tables[None]._extra = [visb]
     m.loff = {0: fx["addr"]["cmp_loff"]}
@@ -95,7 +94,8 @@ def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1, mode="all", l
     # every other io name _ix_ops reads belongs to the candidate arm (ixc2), which the rows arm never launches
     class _IO(dict):
         def __missing__(self, key):
-            self[key] = 0; return 0
+            self[key] = 0
+            return 0
     m.io = _IO(m.io)
     slab = _malloc_upload(device, np.zeros((T, KT), np.float32))
     m.ix_slab = slab
@@ -125,20 +125,28 @@ def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1, mode="all", l
     graphs = {}
     for r in (1, 2):
         for key, g in m.rows_arm_graphs(device, d, s, r, fx["NB"], qb).items():
-            graphs[key] = recipes.compile(g); g.destroy()
+            graphs[key] = recipes.compile(g)
+            g.destroy()
     m.r = _Rec()
     m.r.graphs = graphs
     m.w = {}
     m.consts = {}
     # _ix_ops also builds the candidate arm's chain ops (ixc2), which read the running-set buffers; the rows
     # arm launches only ixp, so those are inert zeros here
-    m.ix_rbuf = [0, 0]; m.ix_pbuf = [0, 0]; m.ix_brbuf = [0, 0]; m.ix_bpbuf = [0, 0]; m.ix_bbase = 0
-    m.ixc_launches = lambda shape: 0; m.ixsc_batches = lambda shape: 0; m.sparse_batch = lambda shape: 0
-    m.cfg.candidate_topk_blocks = 2048; m.cfg.index_source_layers = ()
+    m.ix_rbuf = [0, 0]
+    m.ix_pbuf = [0, 0]
+    m.ix_brbuf = [0, 0]
+    m.ix_bpbuf = [0, 0]
+    m.ix_bbase = 0
+    m.ixc_launches = lambda shape: 0
+    m.ixsc_batches = lambda shape: 0
+    m.sparse_batch = lambda shape: 0
+    m.cfg.candidate_topk_blocks = 2048
+    m.cfg.index_source_layers = ()
     recorded = []
-    real_op = M.DeepSeekV41Gaudi._op.__get__(m)
     def rec_op(recipe, layer, names, copy=None):
-        recorded.append((recipe, dict(names))); return ("op", recipe, names)
+        recorded.append((recipe, dict(names)))
+        return ("op", recipe, names)
     m._op = rec_op
     m.tables = {s: m.tables[None]}
     m.io["ix_list"] = _malloc_upload(device, np.zeros((T, run), np.int32))
@@ -196,7 +204,7 @@ def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1, mode="all", l
 @pytest.mark.parametrize("ratio", [1, 2], ids=["r1", "r2"])
 def test_rows_arm_program(index_fixtures, corrupt, ratio):
     fx = index_fixtures(9 if ratio == 1 else 5)
-    device, recipes, T, run = fx["device"], fx["recipes"], fx["T"], fx["run"]
+    device, recipes, T = fx["device"], fx["recipes"], fx["T"]
     try:
         want = _chain_list(device, recipes, fx)
         got, slab_np = _rows_list(device, recipes, fx, corrupt_record=corrupt, RATIO=ratio)
@@ -207,7 +215,6 @@ def test_rows_arm_program(index_fixtures, corrupt, ratio):
         print(f"DIAG slab rows-arm vs single-tile: max|diff|={float(ds.max()):.3e}; "
               f"col0 keys 0,1,16,73,321,217 got={slab_np[0,[0,1,16,73,321,217]].round(4).tolist()} "
               f"want={want_slab[0,[0,1,16,73,321,217]].round(4).tolist()}", flush=True)
-        n = int((want[:, 4] if want.shape[1] > 4 else np.zeros(T, int)).sum()) if False else None
         # tie-aware, the chain oracle's own contract (ab28318): the count is exact; every listed key whose score
         # differs from the cut value (the 512th) must be in both lists; disagreements are allowed only among
         # keys tied at the cut. The fixtures' scores are mostly exact 0.0 (random fp8 products underflow), so

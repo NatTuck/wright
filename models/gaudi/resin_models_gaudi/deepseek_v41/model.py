@@ -108,6 +108,10 @@ PREFILTER_BLOCKS = (
     576  # 512, the newest block (ix_bmax keeps it), in whole groups of 64
 )
 PREFILTER_MIN = 10240
+# the same gate in the fill's units: the prefilter pays only from PREFILTER_MIN_CHUNKS visible key tiles (16 x
+# INDEX_KEYS = 32768 keys) up -- `Counts::pfsel` (crates/resin-gaudi/src/ds41/mod.rs), which the step program's
+# `_R_PFSEL` register selects between the plain and the candidate-pruned selection on
+PREFILTER_MIN_CHUNKS = 16
 # a prefill step whose columns see at most DENSE_KEYS compressed entries attends over every visible entry of each
 # query block, with the lists as masks (attention_out_graph's dense part), instead of gathering each column's list
 # The dense prefill compressed attention (`attention_out_graph(dense=...)`, one launch per layer over every
@@ -966,8 +970,6 @@ class DeepSeekV41Gaudi:
             score recipe into its slice of the full (kvis, T) slab -- gather+dequant+GEMM+head-reduce per tile,
             the chain's launch count; (2) ONE candidate-pruned selection over the slab (prefilter=512, a
             proven superset of the top-512's blocks). No running set, no assemble, no merge, no chunks."""
-            kvis = self.ix_chunks(ratio) * INDEX_KEYS  # the whole visible range (kmax/ratio)
-            ntiles = -(-kvis // INDEX_KEYS)
             stride = self.ix_rec_stride(s)
             vis_b = self.table + tb.off[f"ix_vis{ratio}"]
             out = []
@@ -1207,6 +1209,19 @@ class DeepSeekV41Gaudi:
                 self.cfg, Tokenizer.from_file(str(self.checkpoint / "tokenizer.json"))
             )
         return self._hash
+
+    def engram_record_vocabulary(self) -> tuple[int, int] | None:
+        """(the Engram map's token count, its pad token): what the runner's token record may hold, or None when the
+        model has no Engram layers -- nothing hashes a record then, so it holds the tokens it is given.
+
+        The count is the map's own length, which is the tokenizer's vocabulary WITH its added tokens (129283 for
+        this checkpoint): not ``cfg.vocab_size`` (129280, three short) and not
+        ``cfg.engram_compressed_vocab_size`` (99092, the compressed id space the map's VALUES live in). It is the
+        same map ``_native_fill`` hands the native ``Engram``, so the record and the hash agree on it."""
+        if not self.engram_layers:
+            return None
+        h = self._engram_hash()
+        return (len(h.token_map), int(h.pad_token))
 
     def _hash_tables(self) -> None:
         """Each Engram layer's ``eg_hash`` tables (``eg_a0``, ``eg_hp``), uploaded once."""
@@ -2151,7 +2166,7 @@ class DeepSeekV41Gaudi:
                 raise ValueError(f"{recipe.name}: unbound {n}")
         if missing:
             for name, unbound in missing.items():
-                log(f"[unbound] {name}: {sorted(unbound)}")
+                print(f"[unbound] {name}: {sorted(unbound)}", flush=True)
             raise ValueError(f"{len(missing)} recipe(s) with unbound names; see [unbound] above")
         return _IxMergeOp(recipe, bound, copy) if copy else _Op(recipe, bound)
 

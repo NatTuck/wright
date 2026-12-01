@@ -5,18 +5,26 @@ use crate::{
 };
 
 #[derive(Default)]
-pub struct EventSink(Vec<AttributedEvent>);
+pub struct EventSink {
+    events: Vec<AttributedEvent>,
+    warnings: Vec<String>,
+}
 impl EventSink {
     pub fn push(&mut self, event: Event) {
-        self.0.push(event.into());
+        self.events.push(event.into());
     }
     pub fn text(&mut self, text: AttributedText, reasoning: bool) {
-        self.0.push(text.event(reasoning));
+        self.events.push(text.event(reasoning));
+    }
+    /// Something the model emitted that the grammar could not use as intended. The response is
+    /// produced regardless; the caller logs these against the request. A warning never becomes a
+    /// client-visible event: a turn is not worth discarding over one.
+    pub fn warn(&mut self, message: impl Into<String>) {
+        self.warnings.push(message.into());
     }
 }
 
 pub trait Grammar: Send {
-    const STRICT_END: bool = false;
     fn channel(&self) -> Option<&'static str> {
         None
     }
@@ -38,6 +46,7 @@ pub struct Parser<G> {
     decoder: Box<dyn Decoder>,
     finished: bool,
     pub(crate) next_token_index: u32,
+    warnings: Vec<String>,
 }
 
 impl<G: Grammar> Parser<G> {
@@ -47,6 +56,7 @@ impl<G: Grammar> Parser<G> {
             decoder,
             finished: false,
             next_token_index: 0,
+            warnings: Vec::new(),
         }
     }
     fn text(&mut self, ids: &[u32], token_start: u32, events: &mut EventSink) -> Result<(), Error> {
@@ -72,36 +82,50 @@ impl<G: Grammar> Parser<G> {
             .and_then(|length| base.checked_add(length))
             .ok_or_else(|| Error::new("generated token indices exceed the u32 range"))?;
         let mut events = EventSink::default();
+        let outcome = self.run(ids, base, &mut events);
+        // Collect the warnings even when the feed failed: an anomaly the grammar already reported
+        // must not be swallowed because the decoder failed later in the same batch.
+        self.warnings.append(&mut events.warnings);
+        outcome?;
+        Ok(events.events)
+    }
+    fn run(&mut self, ids: &[u32], base: u32, events: &mut EventSink) -> Result<(), Error> {
         let mut start = 0;
         for (index, &id) in ids.iter().enumerate() {
             if self.grammar.ended() {
-                if G::STRICT_END {
-                    return Err(Error::new("response contains tokens after EOS"));
-                }
-                return Ok(events.0);
+                // The model kept generating past EOS. That is its behaviour, not a reason to fail
+                // the request: the turn already ended, so the rest is dropped and reported.
+                events.warn("response contains tokens after EOS");
+                break;
             }
             if self.grammar.is_control(id) {
-                self.text(&ids[start..index], base + start as u32, &mut events)?;
-                self.flush(&mut events)?;
-                self.grammar.control(id, &mut events)?;
+                self.text(&ids[start..index], base + start as u32, events)?;
+                self.flush(events)?;
+                self.grammar.control(id, events)?;
                 start = index + 1;
             }
         }
         if !self.grammar.ended() {
-            self.text(&ids[start..], base + start as u32, &mut events)?;
+            self.text(&ids[start..], base + start as u32, events)?;
         }
-        Ok(events.0)
+        Ok(())
     }
     fn finish_events(&mut self, reason: FinishReason) -> Result<Vec<AttributedEvent>, Error> {
         let mut events = EventSink::default();
-        if !self.finished {
-            if !self.grammar.ended() {
-                self.flush(&mut events)?;
+        let outcome = (|| -> Result<(), Error> {
+            if !self.finished {
+                if !self.grammar.ended() {
+                    self.flush(&mut events)?;
+                }
+                self.grammar.finish(reason, &mut events)?;
+                self.finished = true;
             }
-            self.grammar.finish(reason, &mut events)?;
-            self.finished = true;
-        }
-        Ok(events.0)
+            Ok(())
+        })();
+        // Same reason as `feed_events`: a warning must survive a failure in the same call.
+        self.warnings.append(&mut events.warnings);
+        outcome?;
+        Ok(events.events)
     }
 }
 
@@ -120,6 +144,9 @@ impl<G: Grammar> ResponseParser for Parser<G> {
     }
     fn finish(&mut self, reason: FinishReason) -> Result<Vec<AttributedEvent>, Error> {
         self.finish_events(reason)
+    }
+    fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
     }
 }
 
@@ -207,5 +234,43 @@ mod tests {
         assert!(parser.feed(&[1, 2]).is_err());
         assert_eq!(parser.next_token_index, u32::MAX - 1);
         assert!(parser.feed(&[]).unwrap().is_empty());
+    }
+
+    /// A grammar that reports an anomaly on a control token, behind a decoder that then refuses
+    /// the token after it.
+    struct WarnThenFail;
+    impl Decoder for WarnThenFail {
+        fn push(&mut self, _: &[u32], _: u32) -> Result<AttributedText, Error> {
+            Err(Error::new("decoder refused"))
+        }
+        fn finish(&mut self) -> Result<AttributedText, Error> {
+            Ok(AttributedText::default())
+        }
+        fn reset(&mut self) {}
+    }
+    impl Grammar for WarnThenFail {
+        fn is_control(&self, id: u32) -> bool {
+            id == 1
+        }
+        fn text(&mut self, _: AttributedText, _: &mut EventSink) -> Result<(), Error> {
+            Ok(())
+        }
+        fn control(&mut self, _: u32, events: &mut EventSink) -> Result<(), Error> {
+            events.warn("the model emitted something odd");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_warning_survives_a_decoder_failure_in_the_same_batch() {
+        // The warning is about the model's output and the decoder failure is about the tokenizer.
+        // Losing the first because the second happened later in the same batch would hide the
+        // anomaly from the log entirely.
+        let mut parser = Parser::with_grammar(WarnThenFail, Box::new(WarnThenFail));
+        assert!(parser.feed(&[1, 2]).is_err());
+        assert_eq!(
+            parser.take_warnings(),
+            vec!["the model emitted something odd".to_owned()]
+        );
     }
 }

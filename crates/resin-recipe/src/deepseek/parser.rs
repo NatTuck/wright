@@ -17,8 +17,13 @@ enum Stage {
     Arguments,
     ParameterName,
     ParameterAttribute,
-    ParameterValue { string: bool },
+    ParameterValue {
+        string: bool,
+    },
     Done,
+    /// The tool markup went somewhere the grammar cannot follow. Everything from here is delivered
+    /// as plain content so the turn still completes.
+    Broken,
 }
 
 /// A marker whose DSML segment must originate in a real control token.
@@ -132,7 +137,13 @@ pub struct DeepSeekV41Grammar {
     parameter_name: String,
     parameter_names: HashSet<String>,
     tool_index: usize,
+    /// A `ToolCallStart` went out for the call being parsed and its argument object is still
+    /// open. Nothing may be delivered as arguments until this is true: there is no call for the
+    /// client to attach them to.
+    announced: bool,
     first_parameter: bool,
+    /// The parameter being parsed is a repeat of one already emitted; its value is dropped.
+    skip_parameter: bool,
     ended: bool,
 }
 
@@ -170,7 +181,9 @@ impl DeepSeekV41Parser {
                 parameter_name: String::new(),
                 parameter_names: HashSet::new(),
                 tool_index: 0,
+                announced: false,
                 first_parameter: true,
+                skip_parameter: false,
                 ended: false,
             },
             decoder,
@@ -185,6 +198,68 @@ impl DeepSeekV41Grammar {
                 index: self.tool_index,
                 delta: text,
             });
+        }
+    }
+
+    /// Close the argument object an announced call left open, so what the client receives is JSON
+    /// it can parse rather than the half-written `{"q": "abc` a truncated turn would otherwise
+    /// leave it with. Returns the text still to deliver, which always ends the object.
+    ///
+    /// `delta` is what the grammar had buffered but not yet delivered. Inside a string value it is
+    /// the rest of that string, escaped exactly as the normal path escapes it. Anywhere else it is
+    /// half-written markup -- a partial parameter name, a partial `string="true"` attribute, or a
+    /// fragment of a marker -- which is not a value and is dropped.
+    fn close_arguments(&mut self, delta: AttributedText) -> String {
+        let mut tail = String::new();
+        // A duplicate parameter emitted no key and no value, so only the object is open.
+        if !self.skip_parameter {
+            match self.stage {
+                Stage::ParameterValue { string: true } => {
+                    let quoted = serde_json::to_string(&delta.text).unwrap();
+                    tail.push_str(&quoted[1..quoted.len() - 1]);
+                    tail.push('"');
+                }
+                Stage::ParameterValue { string: false } => {
+                    // In `ParameterValue` the value has already gone out; the buffer only ever
+                    // holds a prefix of the closing marker, which is not a value and is dropped.
+                }
+                // The key went out and the value never started. `null` is the only thing that
+                // closes it and still parses.
+                Stage::ParameterAttribute => tail.push_str("null"),
+                _ => {}
+            }
+        }
+        tail.push('}');
+        self.announced = false;
+        self.skip_parameter = false;
+        tail
+    }
+
+    /// A marker the grammar expected but did not find. The tool markup is unusable from here, so
+    /// whatever is buffered goes out as content and the turn continues in `Broken`; the response is
+    /// still delivered, which is the whole point of not raising here.
+    fn markup(
+        &mut self,
+        found: Result<Option<usize>, Error>,
+        events: &mut EventSink,
+    ) -> Option<usize> {
+        match found {
+            Ok(value) => value,
+            Err(error) => {
+                events.warn(error.to_string());
+                if self.announced {
+                    // The client already saw this call start, so the object it opened has to be
+                    // closed even though the markup is unusable from here.
+                    let tail = self.close_arguments(AttributedText::default());
+                    self.argument(tail, events);
+                }
+                let text = self.buffer.take(self.buffer.text.len());
+                if !text.is_empty() {
+                    events.text(text, false);
+                }
+                self.stage = Stage::Broken;
+                None
+            }
         }
     }
 
@@ -219,10 +294,11 @@ impl DeepSeekV41Grammar {
                 }
                 Stage::Calls => {
                     self.buffer.skip_whitespace();
-                    match self.buffer.expect(&[
+                    let found = self.buffer.expect(&[
                         Marker::dsml("<", &format!("{invoke} name=\"")),
                         Marker::dsml("</", &format!("{calls}>")),
-                    ])? {
+                    ]);
+                    match self.markup(found, events) {
                         None => break,
                         Some(0) => {
                             self.stage = Stage::Name;
@@ -243,6 +319,7 @@ impl DeepSeekV41Grammar {
                         id: format!("call_{}", self.tool_index),
                         name: std::mem::take(&mut self.name),
                     });
+                    self.announced = true;
                     self.argument("{".into(), events);
                     self.parameter_names.clear();
                     self.first_parameter = true;
@@ -250,16 +327,18 @@ impl DeepSeekV41Grammar {
                 }
                 Stage::Arguments => {
                     self.buffer.skip_whitespace();
-                    match self.buffer.expect(&[
+                    let found = self.buffer.expect(&[
                         Marker::dsml("<", &format!("{parameter} name=\"")),
                         Marker::dsml("</", &format!("{invoke}>")),
-                    ])? {
+                    ]);
+                    match self.markup(found, events) {
                         None => break,
                         Some(0) => {
                             self.stage = Stage::ParameterName;
                         }
                         Some(_) => {
                             self.argument("}".into(), events);
+                            self.announced = false;
                             self.tool_index += 1;
                             self.stage = Stage::Calls;
                         }
@@ -271,30 +350,38 @@ impl DeepSeekV41Grammar {
                     if !found {
                         break;
                     }
-                    if !self.parameter_names.insert(self.parameter_name.clone()) {
-                        return Err(Error::new("DeepSeek emitted a duplicate tool parameter"));
+                    // A repeated parameter is a model quirk, not a reason to fail: the first one
+                    // already stands, so the repeat's value is parsed and discarded.
+                    let duplicate = !self.parameter_names.insert(self.parameter_name.clone());
+                    if duplicate {
+                        events.warn(format!(
+                            "duplicate tool parameter {:?} dropped",
+                            self.parameter_name
+                        ));
+                    } else {
+                        let separator = if self.first_parameter { "" } else { ", " };
+                        self.argument(
+                            format!(
+                                "{separator}{}: ",
+                                serde_json::to_string(&self.parameter_name).unwrap()
+                            ),
+                            events,
+                        );
+                        self.first_parameter = false;
                     }
-                    let separator = if self.first_parameter { "" } else { ", " };
-                    self.argument(
-                        format!(
-                            "{separator}{}: ",
-                            serde_json::to_string(&self.parameter_name).unwrap()
-                        ),
-                        events,
-                    );
+                    self.skip_parameter = duplicate;
                     self.parameter_name.clear();
-                    self.first_parameter = false;
                     self.stage = Stage::ParameterAttribute;
                 }
                 Stage::ParameterAttribute => {
-                    match self
+                    let found = self
                         .buffer
-                        .expect(&[Marker::plain("true\">"), Marker::plain("false\">")])?
-                    {
+                        .expect(&[Marker::plain("true\">"), Marker::plain("false\">")]);
+                    match self.markup(found, events) {
                         None => break,
                         Some(index) => {
                             let string = index == 0;
-                            if string {
+                            if string && !self.skip_parameter {
                                 self.argument("\"".into(), events);
                             }
                             self.stage = Stage::ParameterValue { string };
@@ -305,24 +392,36 @@ impl DeepSeekV41Grammar {
                     let (text, found) = self
                         .buffer
                         .until(&Marker::dsml("</", &format!("{parameter}>")));
-                    let text = if string {
-                        let quoted = serde_json::to_string(&text.text).unwrap();
-                        quoted[1..quoted.len() - 1].to_owned()
-                    } else {
-                        text.text
-                    };
-                    self.argument(text, events);
+                    if !self.skip_parameter {
+                        let text = if string {
+                            let quoted = serde_json::to_string(&text.text).unwrap();
+                            quoted[1..quoted.len() - 1].to_owned()
+                        } else {
+                            text.text
+                        };
+                        self.argument(text, events);
+                    }
                     if !found {
                         break;
                     }
-                    if string {
+                    if string && !self.skip_parameter {
                         self.argument("\"".into(), events);
                     }
+                    self.skip_parameter = false;
                     self.stage = Stage::Arguments;
                 }
                 Stage::Done => {
-                    if !self.buffer.text.is_empty() {
-                        return Err(Error::new("DeepSeek emitted content after its tool calls"));
+                    let text = self.buffer.take(self.buffer.text.len());
+                    if !text.is_empty() {
+                        events.warn("content after the tool calls delivered as text");
+                        events.text(text, false);
+                    }
+                    break;
+                }
+                Stage::Broken => {
+                    let text = self.buffer.take(self.buffer.text.len());
+                    if !text.is_empty() {
+                        events.text(text, false);
                     }
                     break;
                 }
@@ -333,9 +432,14 @@ impl DeepSeekV41Grammar {
 }
 
 impl Grammar for DeepSeekV41Grammar {
-    const STRICT_END: bool = true;
     fn channel(&self) -> Option<&'static str> {
-        (!matches!(self.stage, Stage::Content | Stage::Reasoning)).then_some("tool")
+        // `Done` and `Broken` deliver their text as content, so labelling their tokens `tool`
+        // would drop the tokens' scores and tell the client the wrong thing.
+        (!matches!(
+            self.stage,
+            Stage::Content | Stage::Reasoning | Stage::Broken | Stage::Done
+        ))
+        .then_some("tool")
     }
     fn is_control(&self, id: u32) -> bool {
         self.tokens.ids().contains(&id)
@@ -349,33 +453,61 @@ impl Grammar for DeepSeekV41Grammar {
     fn control(&mut self, id: u32, events: &mut EventSink) -> Result<(), Error> {
         if id == self.tokens.eos {
             match self.stage {
-                Stage::Content => {
+                Stage::Content | Stage::Broken => {
                     let delta = self.buffer.take(self.buffer.text.len());
                     if !delta.is_empty() {
                         events.text(delta, false);
                     }
                 }
                 Stage::Done => {}
+                Stage::Reasoning => {
+                    events.warn("DeepSeek ended its turn inside a reasoning block");
+                    let delta = self.buffer.take(self.buffer.text.len());
+                    if !delta.is_empty() {
+                        events.text(delta, true);
+                    }
+                }
                 _ => {
-                    return Err(Error::new(
-                        "DeepSeek ended an incomplete reasoning or tool-call block",
-                    ));
+                    // Mid tool call: what arrived is all there is, so the call is delivered
+                    // truncated -- the same shape a dropped connection leaves the client with,
+                    // except that the arguments are closed and therefore still parse.
+                    events.warn("DeepSeek ended its turn inside a tool call");
+                    let delta = self.buffer.take(self.buffer.text.len());
+                    if self.announced {
+                        let tail = self.close_arguments(delta);
+                        self.argument(tail, events);
+                    } else if !delta.is_empty() {
+                        // `Calls` and `Name` have not announced a call yet, so there is nothing
+                        // for arguments to belong to: the half-written markup is content.
+                        events.text(delta, false);
+                    }
                 }
             }
             self.ended = true;
         } else if id == self.tokens.thinking_end {
-            if self.stage != Stage::Reasoning {
-                return Err(Error::new(
-                    "DeepSeek emitted an unexpected thinking-end marker",
-                ));
+            // Meaningful only as the close of a reasoning block. Anywhere else it is a stray echo,
+            // and in chat mode the rendered prompt itself ends with this marker, so the model
+            // repeating it is at least as likely as its repeating <think>.
+            if self.stage == Stage::Reasoning {
+                self.stage = Stage::Content;
+            } else {
+                events.warn("DeepSeek emitted a stray thinking-end marker; ignored");
             }
-            self.stage = Stage::Content;
         } else if id == self.tokens.dsml {
             self.push(AttributedText::plain(DSML), true, events)?;
+        } else if id == self.tokens.bos {
+            // no content and no structure: dropped, but worth saying out loud
+            events.warn("DeepSeek emitted a sentence-begin token mid-response; ignored");
+        } else if id == self.tokens.thinking_start {
+            // A reasoning block re-opened. Inside one it is redundant. Outside one the stage is
+            // deliberately left alone: switching to Reasoning would make `push` re-label
+            // everything after it -- including a tool call -- as reasoning text, which is silent
+            // corruption where the old code at least failed loudly.
+            events.warn("DeepSeek emitted a stray thinking-start marker; ignored");
         } else {
-            return Err(Error::new(
-                "DeepSeek emitted an unexpected response control token",
-            ));
+            // Unreachable while `is_control` names exactly the five ids handled above; kept so a
+            // sixth token field cannot pass through here unnamed.
+            events.warn(format!("unexpected response control token {id} ignored"));
         }
         Ok(())
     }
@@ -384,7 +516,13 @@ impl Grammar for DeepSeekV41Grammar {
             let delta = self.buffer.take(self.buffer.text.len());
             match self.stage {
                 Stage::Reasoning if !delta.is_empty() => events.text(delta, true),
-                Stage::Content if !delta.is_empty() => events.text(delta, false),
+                Stage::Content | Stage::Broken if !delta.is_empty() => events.text(delta, false),
+                // A length stop inside a call. The call was announced, so its arguments have to
+                // be closed or the client cannot execute it.
+                _ if self.announced => {
+                    let tail = self.close_arguments(delta);
+                    self.argument(tail, events);
+                }
                 _ => {}
             }
         }

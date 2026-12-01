@@ -36,7 +36,7 @@ where
     value.extract().map_err(Into::into)
 }
 
-/// (token_map, pad_id, multipliers (layers x n), n, heads, layers) of the Engram hash.
+/// (token_map, pad_id, pad_token, multipliers (layers x n), n, heads, layers) of the Engram hash.
 type EngramArgs = (
     Vec<i64>,
     i64,
@@ -594,10 +594,19 @@ pub(crate) struct Ds41Context {
 
 #[pymethods]
 impl Ds41Context {
+    /// `vocabulary`: (the Engram map's token count, its pad token) -- a record holds only tokens the map holds,
+    /// and a token outside it is recorded as the pad token -- or `None` for a context that hashes no Engram, which
+    /// records the tokens it is given. Required, not defaulted: a context that hashes must say which map it hashes
+    /// against, and `None` is the statement that it hashes none. (A context built `None` for a model WITH Engram
+    /// layers would record unguarded tokens; the runner states the map at construction for exactly that reason.)
     #[new]
-    fn new(n: usize, window_blocks: usize) -> PyResult<Self> {
+    fn new(n: usize, window_blocks: usize, vocabulary: Option<(usize, i64)>) -> PyResult<Self> {
+        let vocabulary = match vocabulary {
+            Some((tokens, pad_token)) => ds41::context::Vocabulary::engram(tokens, pad_token),
+            None => ds41::context::Vocabulary::Unhashed,
+        };
         Ok(Self {
-            context: ds41::context::Context::new(n, window_blocks)
+            context: ds41::context::Context::new(n, window_blocks, vocabulary)
                 .map_err(PyValueError::new_err)?,
         })
     }

@@ -227,8 +227,13 @@ class DeepSeekV41GaudiRunner:
         )
         from resin._resin import Ds41Context
 
+        # The record may hold only tokens the Engram's map holds, and the model states which: `seen` replaces a
+        # token outside it with the pad token. That is the record's own invariant, so the context is built with it
+        # -- there is no later step to forget.
         self._context = Ds41Context(
-            cfg.engram_max_ngram_size - 1, geometry.window_blocks(self.model.capacity)
+            cfg.engram_max_ngram_size - 1,
+            geometry.window_blocks(self.model.capacity),
+            self.model.engram_record_vocabulary(),
         )
         # the native executor (deepseek_v41.native) runs every step: the Engine calls its forward, enqueue and
         # release

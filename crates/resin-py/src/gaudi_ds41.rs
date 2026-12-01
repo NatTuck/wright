@@ -41,6 +41,16 @@ use crate::gaudi_ranks::{
 use crate::output::ForwardOutput;
 use crate::{BatchPhase, BatchPlan};
 
+/// A plan error the engine can contain: the runner refused these rows (and no row's persistent
+/// state changed), so the engine fails exactly those requests and keeps serving the rest.
+fn failed_rows(message: String, rows: Vec<usize>) -> PyErr {
+    let error = PyValueError::new_err(message);
+    Python::attach(|py| {
+        let _ = error.value(py).setattr("_resin_failed_rows", rows);
+    });
+    error
+}
+
 // the registers of a step's programs: the step program's (`model._R_*`), then the I/O program's
 const R_SPARSE: usize = 0;
 const R_CAND: usize = 1;
@@ -406,6 +416,11 @@ pub(crate) struct Ds41Executor {
     verification: Option<Py<Ds41Verification>>,
     /// enqueued steps that continued the previous one (`DeepSeekV41GaudiRunner.continuations`)
     continuations: u64,
+    /// consecutive verify steps at which every row accepted no draft: the signature of a drafter
+    /// column with no finite logit (an all-NaN Markov column), which drafts token 0 and is always
+    /// rejected. Logged when a run STARTS, not per step: one row accepting nothing is routine, and
+    /// a per-step warning would drown the diagnostics that matter.
+    draft_rejections: u64,
     /// a tensor-parallel model's rank group (`attach_ranks`)
     ranks: Option<Ranked>,
     scoring: Option<ScoreSide>,
@@ -555,6 +570,10 @@ impl Ds41Executor {
             .map_err(PyRuntimeError::new_err)
     }
 
+    /// Record a step's committed tokens. The record's own invariant holds what may be recorded (a token the
+    /// Engram's map does not hold is the pad token), so this is the whole adapter: there is no check here for a
+    /// caller to skip, and every path into `Context::seen` -- this one, the completion's samples and the draft
+    /// verification's -- is covered by the same rule.
     fn seen(&self, py: Python<'_>, sequence: u64, pos0: i64, tokens: &[i64]) -> PyResult<()> {
         self.context
             .borrow_mut(py)
@@ -1208,6 +1227,31 @@ impl Ds41Executor {
         }
     }
 
+    /// The boundary of every sampled token: a row's token must be a token of the vocabulary before
+    /// it enters a plan (the embedding gather of the next step consumes it without a check, and an
+    /// out-of-vocabulary token there is a garbage embedding row at best and a crash at worst -- the
+    /// production failure reached `hash_token` as `i32::MAX` at position 122141 of a decode row).
+    /// See `sampling::outside_vocabulary`.
+    ///
+    /// A failed row is the request's failure, not the process's: this returns a plan error naming
+    /// the rows (`_resin_failed_rows`), so the engine fails those requests and keeps serving.
+    fn check_sampled(
+        &self,
+        tokens: &[i32],
+        sources: &[&'static str],
+        rows: &[usize],
+        positions: &[i64],
+    ) -> PyResult<()> {
+        let tokens: Vec<i64> = tokens.iter().map(|&t| i64::from(t)).collect();
+        match sampling::outside_vocabulary(&tokens, sources, rows, positions, self.vocab) {
+            None => Ok(()),
+            Some((bad, rows)) => {
+                log::error!(target: "resin::ds41", "a token outside the vocabulary: {bad}");
+                Err(failed_rows(bad.to_string(), rows))
+            }
+        }
+    }
+
     /// The sampler over a pass just queued (`sample_launched`): every column (`last` None) or column `last`, into
     /// a staging set; waits for it and reads the first `n` columns.
     fn sample_now(
@@ -1383,6 +1427,14 @@ impl Ds41Executor {
             .iter()
             .flat_map(|&p| (0..width as i64).map(move |j| p + j))
             .collect();
+        // the boundary: each row's anchor is a token of the vocabulary (it becomes the draft step's
+        // first token and the Markov head's `prev`, and the verify commits it as the row's own)
+        {
+            let flat: Vec<i32> = anchors.iter().map(|&a| a as i32).collect();
+            let which: Vec<&'static str> = vec!["anchor"; anchors.len()];
+            let rows: Vec<usize> = (0..b).collect();
+            self.check_sampled(&flat, &which, &rows, &starts)?;
+        }
         // the drafts
         let td = self.bucket(b * block, false)?;
         let k = self.take_image(py)?;
@@ -1631,6 +1683,10 @@ impl Ds41Executor {
             let (_, t) = self.decode_pass(py, plan, &positions, Some(&tokens))?;
             out = self.sample_now(py, (t, false), &params, None, false)?;
             debug_assert_eq!(out.tokens.len(), n);
+            // the boundary: each row's sampled token is a token of the vocabulary
+            let rows: Vec<usize> = (0..n).collect();
+            let which: Vec<&'static str> = vec!["sampled"; out.tokens.len()];
+            self.check_sampled(&out.tokens, &which, &rows, &positions)?;
         }
         self.output(py, plan, &params, &out, prompt)
     }
@@ -1654,6 +1710,17 @@ impl Ds41Executor {
         }
         let t = self.bucket(n, false)?;
         let mut rows = StepRows::new();
+        // the boundary of the step's input tokens: a row's token goes into the embed gather unchecked
+        if let Some(tokens) = tokens {
+            let which: Vec<&str> = vec!["the plan"; tokens.len()];
+            let rows: Vec<usize> = (0..n).collect();
+            self.check_sampled(
+                &tokens.iter().map(|&t| t as i32).collect::<Vec<_>>(),
+                &which,
+                &rows,
+                positions,
+            )?;
+        }
         for r in 0..n {
             let blocks = self.blocks(plan, r)?;
             let before = self.before(py, plan.sequence_ids[r], positions[r], &blocks)?;
@@ -1754,7 +1821,9 @@ impl Ds41Executor {
                 if last {
                     sampled = Some(match t {
                         Some(t) if kept > 0 => {
-                            self.sample_now(py, (t, true), params, Some(kept - 1), self.one_column)?
+                            let out = self.sample_now(py, (t, true), params, Some(kept - 1), self.one_column)?;
+                            self.check_prefill_sample(&out, r, p + n as i64)?;
+                            out
                         }
                         _ => {
                             if plan.sampling_mask[r] {
@@ -1812,12 +1881,24 @@ impl Ds41Executor {
                 }
                 if last {
                     let out = self.sample_now(py, (t, true), params, Some(n - 1), column)?;
+                    self.check_prefill_sample(&out, r, p + n as i64)?;
                     sampled = Some(out);
                 }
             }
             s += n;
         }
         sampled.ok_or_else(|| PyValueError::new_err("a prefill row without tokens"))
+    }
+
+    /// The boundary check of a prefill row's first generated token, at the position it lands (the
+    /// chunk's last column is `p + n - 1`; its sample is the token at `p + n`). Without this the
+    /// token is only checked at the next decode step, as `the plan`, and the report names the wrong
+    /// source and the wrong position.
+    fn check_prefill_sample(&self, out: &Outputs, r: usize, position: i64) -> PyResult<()> {
+        let sources: Vec<&'static str> = vec!["sampled"; out.tokens.len()];
+        let rows: Vec<usize> = vec![r; out.tokens.len()];
+        let positions = [position];
+        self.check_sampled(&out.tokens, &sources, &rows, &positions)
     }
 
     /// `launch_replay`: every column through the layers before the cut and the cut owner's store; then the last
@@ -2188,6 +2269,7 @@ impl Ds41Executor {
             draft,
             verification: None,
             continuations: 0,
+            draft_rejections: 0,
             ranks: None,
             scoring,
             card_gate: None,
@@ -2454,6 +2536,14 @@ impl Ds41Completion {
         };
         executor.wait_stage(py, stage)?;
         let out = executor.staged(stage, rows);
+        // the boundary: each row's sampled token is a token of the vocabulary (the continuation's
+        // plan will carry it to the next step's embed gather unchecked)
+        {
+            let c = this.borrow();
+            let which: Vec<&'static str> = vec!["sampled"; out.tokens.len()];
+            let indices: Vec<usize> = (0..rows).collect();
+            executor.check_sampled(&out.tokens, &which, &indices, &c.positions)?;
+        }
         let output = {
             let c = this.borrow();
             let n = out.tokens.len();
@@ -2579,6 +2669,31 @@ impl Ds41Verification {
         executor.wait_stage(py, stage)?;
         let out = executor.staged(stage, b * width);
         let samples: Vec<i64> = out.tokens.iter().map(|&t| i64::from(t)).collect();
+        // the boundary: every sampled token of the verify is a token of the vocabulary. The row's
+        // next anchor is one of them (the sample after its accepted drafts), and an accepted draft
+        // is committed as the row's own token: so the drafts are checked too, as what they are.
+        {
+            let v = this.borrow();
+            let which: Vec<&'static str> = vec!["sampled"; samples.len()];
+            let rows: Vec<usize> = (0..b).flat_map(|r| std::iter::repeat_n(r, width)).collect();
+            let starts = v.starts.clone();
+            let positions: Vec<i64> = (0..b)
+                .flat_map(|r| {
+                    let start = starts[r];
+                    (0..width as i64).map(move |j| start + j)
+                })
+                .collect();
+            executor.check_sampled(&out.tokens, &which, &rows, &positions)?;
+            for (r, drafts) in v.drafts.iter().enumerate() {
+                let which: Vec<&'static str> = vec!["draft"; drafts.len()];
+                let flat: Vec<i32> = drafts.iter().map(|&d| d as i32).collect();
+                let rows: Vec<usize> = vec![r; drafts.len()];
+                let positions: Vec<i64> = (0..drafts.len() as i64)
+                    .map(|i| starts[r] + 1 + i)
+                    .collect();
+                executor.check_sampled(&flat, &which, &rows, &positions)?;
+            }
+        }
         let verified = {
             let v = this.borrow();
             let flat: Vec<i64> = v.drafts.iter().flatten().copied().collect();
@@ -2589,6 +2704,27 @@ impl Ds41Verification {
                 .stats;
             let (accepted, rows) = stats.accept(&flat, &samples, b, width);
             let counts: Vec<usize> = accepted.iter().map(|&a| a as usize + 1).collect();
+            // A step where EVERY row accepted nothing is the signature of a drafter with nothing
+            // to draft from: the all-NaN Markov column an out-of-bounds anchor gather or an
+            // unwritten rank slice produces drafts token 0 (ds_argmax's clamp), which the target
+            // never confirms. One row accepting nothing is routine (a hard token), so the signal is
+            // the whole batch, and it is logged when such a RUN starts -- not per step, which would
+            // drown the diagnostics that matter.
+            if b > 1 && accepted.iter().all(|&a| a == 0) {
+                let run = executor.draft_rejections;
+                executor.draft_rejections = run.saturating_add(1);
+                if run == 0 {
+                    log::warn!(
+                        target: "resin::ds41",
+                        "drafts: every row of a {b}-row verify accepted nothing; a drafter column \
+                         with no finite logit drafts token 0, which the target always rejects -- an \
+                         anchor the Markov embedding cannot gather, or a rank slice nobody wrote. \
+                         (Logged once per run.)"
+                    );
+                }
+            } else {
+                executor.draft_rejections = 0;
+            }
             {
                 let mut context = executor.context.borrow_mut(py);
                 for (r, &sequence) in v.sequences.iter().enumerate() {

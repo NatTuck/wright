@@ -15,7 +15,6 @@ come back all-zero, which is what the engine did.
 """
 import numpy as np
 import pytest
-
 import test_ds41_rows_arm_program as P
 
 

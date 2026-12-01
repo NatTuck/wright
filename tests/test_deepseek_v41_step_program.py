@@ -90,7 +90,7 @@ def model(nranks: int):
     def layer(
         ix: int = 0,
         ixc: int = 0,
-        sel=(),
+        rows: bool = False,
         engram: bool = False,
         out: bool = True,
         dense: bool = False,
@@ -113,6 +113,15 @@ def model(nranks: int):
             layer["ixp"] = ops(ix)
             layer["ixc2"] = ops(ix + 1)
             layer["ixc_tail"] = [op("s")]
+            if rows:
+                # the rows arm's lists: ONE selection, the plain one-pass (`ixsel`) or the candidate-pruned one
+                # (`ixpf`), picked by `Counts::pfsel` (`_R_PFSEL`), and the dense index launches (`ixdense`),
+                # picked by `Counts::dense` (`_R_DENSE`). Distinct recipes, so the flag has to be read for the
+                # calls to match.
+                # one launch each (`_step_program.index` launches `ixsel` and `ixpf` singly); `ixdense` is a list
+                layer["ixsel"] = op("sel", "plain")
+                layer["ixpf"] = op("sel", "pf")
+                layer["ixdense"] = [op("x", "d")]
         if ixc:  # the sparse reindex path
             layer["ixsp"] = ops(ixc)
             layer["ixsp_tail"] = [op("s")]
@@ -121,15 +130,10 @@ def model(nranks: int):
     prog = SimpleNamespace(
         layers=[
             layer(engram=True),
-            layer(
-                ix=3,
-                ixc=2,
-                sel=("sparse", "all", False, True, "pf", "pf_all"),
-                dense=True,
-            ),
-            layer(ix=2, sel=(False, True, "pf"), out=False, dense=True),
-            layer(ix=3, sel=("all", False, True)),
-            layer(ix=2, ixc=2, sel=("sparse", False, True)),
+            layer(ix=3, ixc=2, dense=True),
+            layer(ix=2, rows=True, out=False, dense=True),
+            layer(ix=3, rows=True),
+            layer(ix=2, ixc=2),
         ],
         inject=op("i", "j"),
         embed=op("tok", "emb"),
@@ -154,8 +158,8 @@ def legacy(m, prog, s, counts: dict, logits=None):
 FLAGS = (
     "sparse",
     "cand",
-    ("radix", 1),
-    ("radix", 2),
+    ("pfsel", 1),
+    ("pfsel", 2),
     ("pf", 1),
     ("pf", 2),
     ("dense", 1),
@@ -204,7 +208,8 @@ def test_the_step_program_makes_the_launch_loops_calls(nranks: int, T: int):
             )
         compared += 1
     assert compared == 2 ** len(FLAGS)
-    # a prefiltered step of layer 3 (no pf selection) takes its all or radix selection: every step runs
+    # `_R_PFSEL` picks between a layer's plain and its prefiltered selection, and the plain one is the
+    # fallback, so every combination of the flags runs
     assert failed == 0
 
 
@@ -256,9 +261,38 @@ def test_bounded_replay_makes_the_launch_loops_calls():
     assert program.calls(r, m._sections(cut, n, "all")) == second
 
 
-def test_a_missing_selection_fails_like_the_launch_loop():
+def test_the_selection_and_dense_flags_are_read():
+    """`_R_PFSEL` and `_R_DENSE` are reached, not inert: the fixture's `ixsel`/`ixpf` are different recipes, so the
+    same counts with the flag clear and set must make different calls, each of them the launch loop's; and the
+    dense index launches must appear with one value of `dense` and not the other. Before the fixture emitted
+    `ixsel`/`ixpf`/`ixdense`, both sides ignored the flags and this fails -- which is what makes the comparison in
+    `test_the_step_program_makes_the_launch_loops_calls` coverage rather than decoration."""
+    M, m, prog = model(1)
+    s = M.Shape(1, False)
+    program = m._step_program(s, prog)
+    base = {flag: False for flag in FLAGS} | {1: 1, 2: 1}
+
+    def calls(flags: dict) -> list:
+        counts = {**base, **flags}
+        got = program.calls(registers(M, m, counts, None), m._sections(0, m.n_layers, None))
+        assert got == legacy(m, prog, s, counts)
+        return got
+
+    plain = calls({("pfsel", 1): False, ("pfsel", 2): False})
+    pf = calls({("pfsel", 1): True, ("pfsel", 2): True})
+    assert plain != pf, "the selection lists must differ, or `pfsel` is inert"
+    dense = calls({("dense", 1): True, ("dense", 2): True})
+    assert dense != plain, "the dense index launches must be reached, or `ixdense` is inert"
+
+
+def test_a_missing_arm_falls_back_to_the_plain_one():
+    """b698b9d: the rows arm emits ONLY `ixp`/`ixpf`, so a step whose fill sets `cand` (above 16384 visible
+    keys) has no candidate arm to take. The program falls back to arm 0, the plain one -- that is what makes
+    the rows score run whatever the fill's flags say -- while the launch loop below still raises KeyError for
+    the arm that is not there, so the program must equal the loop's calls with the flag off."""
     M, m, prog = model(2)
-    del prog.layers[1]["ixc2"]  # a candidate step then has no selection for layer 1
+    for layer in prog.layers:  # a candidate step then has no selection to take
+        layer.pop("ixc2", None)
     s = M.Shape(1, False)
     program = m._step_program(s, prog)
     counts = {flag: False for flag in FLAGS} | {
@@ -268,16 +302,19 @@ def test_a_missing_selection_fails_like_the_launch_loop():
         1: 1,
         2: 1,
     }
+    # the launch loop has no fallback: the arm it is asked for is not in the layer
     assert legacy(m, prog, s, counts) is None
-    with pytest.raises(RuntimeError, match="no arm") as raised:
-        program.calls(registers(M, m, counts, None), m._sections(0, m.n_layers, None))
-    # the embedding, layer 0 and layer 1's attention launch and partial collectives came first
-    assert getattr(raised.value, "issued") > 0
-    counts["cand"] = False
-    expected = legacy(m, prog, s, counts)
+    # the program takes the plain arm, which is what the loop runs with the flag off
+    plain = {**counts, "cand": False}
     assert (
         program.calls(registers(M, m, counts, None), m._sections(0, m.n_layers, None))
-        == expected
+        == legacy(m, prog, s, plain)
+    )
+    # the sparse flag with no `ixsp` resolves to the plain arm on both sides
+    sparse = {**plain, "sparse": True}
+    assert (
+        program.calls(registers(M, m, sparse, None), m._sections(0, m.n_layers, None))
+        == legacy(m, prog, s, sparse)
     )
 
 

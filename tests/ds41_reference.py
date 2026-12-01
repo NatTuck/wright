@@ -24,11 +24,12 @@ from resin_models_gaudi.deepseek_v41.model import (
     _R_IX,
     _R_IXC,
     _R_PF,
-    _R_RADIX,
+    _R_PFSEL,
     _R_SPARSE,
     DENSE_KEYS,
     INDEX_KEYS,
     IX_CHAIN_G,
+    PREFILTER_MIN_CHUNKS,
     DeepSeekV41Gaudi,
     J,
     Row,
@@ -105,6 +106,23 @@ class Reference(_Model):
             else:
                 for op in plain[: counts[ratio]]:
                     op.run(lib)
+            # The rows arm's dense-index launches and its selection, transcribed from `_step_program.index`.
+            # `ixsel`/`ixpf` are one launch each, chosen by `Counts::pfsel` (`_R_PFSEL`). `ixdense` runs when the
+            # step is NOT dense: the program puts those launches in arm 0 of the `_R_DENSE` select and leaves arm 1
+            # empty, which is the opposite of `row_ops`'s docstring ("only a dense step launches them") and of the
+            # attention's own dense select -- see the PR report; transcribed as the program has it, because this
+            # loop's job is to make the same calls.
+            if ops.get("ixdense") and not dense:
+                for op in ops["ixdense"]:
+                    op.run(lib)
+            ixsel, ixpf = ops.get("ixsel"), ops.get("ixpf")
+            if ixsel is not None and ixpf:
+                if counts.get(("pfsel", ratio)):
+                    ixpf.run(lib)
+                else:
+                    ixsel.run(lib)
+            elif ixsel is not None:
+                ixsel.run(lib)
         if "out" in ops:
             (ops["out_dense"] if dense and "out_dense" in ops else ops["out"]).run(lib)
         if ccl:
@@ -240,7 +258,7 @@ class Reference(_Model):
         r[_R_CAND] = counts["cand"]
         r[_R_IXC] = counts.get("ixc", 0)
         for ratio in (1, 2):
-            r[_R_RADIX[ratio]] = counts["radix", ratio]
+            r[_R_PFSEL[ratio]] = counts["pfsel", ratio]
             r[_R_IX[ratio]] = counts.get(ratio, 0)
             r[_R_PF[ratio]] = counts.get(("pf", ratio), False)
             r[_R_DENSE[ratio]] = counts.get(("dense", ratio), False)
@@ -399,7 +417,6 @@ class Reference(_Model):
         for ratio in (1, 2):
             v[f"ix_vis{ratio}"][:] = np.where(live, (pos + 1) // ratio, 0)
             vis = v[f"ix_vis{ratio}"]
-            counts["radix", ratio] = False
             # each query block: its row, first column, position and visible keys (its last column's)
             nblk = s.T // s.qb
             blk: list = [None] * nblk
@@ -501,6 +518,10 @@ class Reference(_Model):
             used = -(-chunks // IX_CHAIN_G)
             counts[ratio] = used
             counts["pf", ratio] = used
+            # the fill's prefilter gate: the candidate-pruned selection pays only from PREFILTER_MIN_CHUNKS
+            # visible key tiles (32768 keys) up, and below that the plain one-pass selection is cheaper
+            # (`Counts::pfsel`, the step program's `_R_PFSEL`)
+            counts["pfsel", ratio] = chunks >= PREFILTER_MIN_CHUNKS
         return counts
 
     def _engram_ids(

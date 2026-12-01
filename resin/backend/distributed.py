@@ -17,15 +17,31 @@ from resin._resin import _HistogramAccumulator
 from resin.backend.control_plane import ControlPlane
 from resin.backend.metrics import RunnerMetrics
 from resin.backend.plan_transport import PlanTransport
-from resin.backend.step_transport import GlooStepTransport, StepTransport
+from resin.backend.step_transport import (
+    GlooStepTransport,
+    Refusal,
+    StepTransport,
+    refused_message,
+)
 from resin.backend.step_transport import first_error as _first_error
 from resin.backend.topology import ParallelGroups, RankGroup
 
 
 class DistributedExecutionError(RuntimeError):
-    """A coordinated failure is fatal: another rank may have changed model state."""
+    """A coordinated failure is fatal: another rank may have changed model state.
+
+    A unanimous refusal carries the rows every rank refused (``_resin_failed_rows``) and no
+    ``_resin_post_accept``: the engine contains it to those requests. Every other failure is fatal.
+    """
 
     _resin_post_accept = True
+
+    def __init__(self, message: str | None, *, rows: list[int] | None = None) -> None:
+        super().__init__(message)
+        if rows is not None:
+            self._resin_failed_rows = rows
+            # a refusal is not post-accept: the runner promised no row's state changed
+            self._resin_post_accept = False
 
 
 def _message(error: BaseException | None) -> str | None:
@@ -272,7 +288,7 @@ class DistributedWorker:
         timed = metrics is not None and domain and self.groups.topology.attn_dp > 1
         started = perf_counter() if timed else 0.0
         try:
-            failure = gate(*args)
+            verdict = gate(*args)
         except KeyboardInterrupt:
             self.failure = self.failure or "interrupted"
             raise
@@ -283,8 +299,12 @@ class DistributedWorker:
             if timed:
                 assert metrics is not None
                 metrics.observe(perf_counter() - started)
-        if failure:
-            raise DistributedExecutionError(failure)
+        # a refusal every rank made of the same rows: contained, the rows out of band (the transport
+        # decided unanimity; the text plays no part). Anything else is fatal.
+        if isinstance(verdict, Refusal):
+            raise DistributedExecutionError(verdict.message, rows=verdict.rows)
+        if verdict:
+            raise DistributedExecutionError(verdict)
 
     @property
     def _driver_group(self) -> RankGroup:
@@ -558,7 +578,12 @@ class DistributedWorker:
         except KeyboardInterrupt as exc:
             error, interrupt = "interrupted", exc
         except BaseException as exc:
-            error = _message(exc)
+            # the exception's message, not `Type: message`: a Python class name is not for a client
+            error = str(exc) or type(exc).__name__
+            # a refusal names its rows: the gate contains it only if every rank refused the same ones
+            rows = getattr(exc, "_resin_failed_rows", None)
+            if isinstance(rows, list) and rows:
+                error = refused_message(error, [int(row) for row in rows])
         self._step_gate(self._transport.finished, command["step_id"], error, interrupt)
         return result
 

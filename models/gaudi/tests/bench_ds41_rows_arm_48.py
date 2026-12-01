@@ -15,11 +15,11 @@ from __future__ import annotations
 import argparse
 
 import numpy as np
+from test_ds41_index_chain import _malloc_upload
 
 from resin_models_gaudi.deepseek_v41 import layers as L
 from resin_models_gaudi.synapse.graph import Graph, RecipeCache
 from resin_models_gaudi.synapse.runtime import F32, I32, U8, open_device
-from test_ds41_index_chain import _malloc_upload
 
 QB = 128
 C = L.INDEX_TILE          # 2048 keys per tile (INDEX_KEYS in model.py)

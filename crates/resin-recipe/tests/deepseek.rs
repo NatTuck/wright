@@ -4,6 +4,7 @@ use common::SemanticParser;
 
 use resin_recipe::{
     AttributedText, Decoder, DeepSeekV41Parser, DeepSeekV41Tokens, Error, Event, FinishReason,
+    ResponseParser,
 };
 use serde_json::{Value, json};
 
@@ -122,6 +123,34 @@ fn streaming_reasoning_and_dsml_are_chunk_invariant() {
 }
 
 #[test]
+fn a_clean_stream_reports_no_anomalies() {
+    // Every other test looks for one specific warning; this one says a well-formed response
+    // produces none at all, so a spurious per-request warning cannot hide behind `any(..)`.
+    let mut parser = parser(true);
+    let mut events = parser.semantic_feed(&ids("  thinking")).unwrap();
+    events.extend(parser.semantic_feed(&[TOKENS.thinking_end]).unwrap());
+    events.extend(
+        parser
+            .semantic_feed(&ids(
+                "\nanswer\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">東京</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            ))
+            .unwrap(),
+    );
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    events.extend(parser.semantic_finish(FinishReason::Stop).unwrap());
+    assert_eq!(
+        semantic(&events),
+        (
+            "  thinking".into(),
+            "\nanswer".into(),
+            vec![("weather".into(), json!({"city": "東京"}))]
+        )
+    );
+    let warnings = parser.warnings();
+    assert!(warnings.is_empty(), "a clean stream warned: {warnings:?}");
+}
+
+#[test]
 fn literal_control_spellings_remain_content() {
     let text = "literal </think> and \n\n<｜DSML｜ calls>";
     let ordinary: Vec<u32> = text.bytes().map(u32::from).collect();
@@ -152,7 +181,7 @@ fn partial_marker_and_unicode_flush_when_generation_is_truncated() {
 #[test]
 fn tool_events_arrive_before_eos() {
     let mut parser = parser(false);
-    let events = parser.semantic_feed(&ids("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">value")).unwrap();
+    let mut events = parser.semantic_feed(&ids("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">value")).unwrap();
     assert!(
         events
             .iter()
@@ -161,35 +190,422 @@ fn tool_events_arrive_before_eos() {
     assert!(events.iter().any(
         |event| matches!(event, Event::ToolCallArgumentsDelta { delta, .. } if delta == "value")
     ));
+    // A length stop leaves the argument object open; closing it is what makes the call the
+    // client already saw started executable.
+    events.extend(parser.semantic_finish(FinishReason::Length).unwrap());
+    let (_, _, tools) = semantic(&events);
+    assert_eq!(tools, vec![("f".to_owned(), json!({"q": "value"}))]);
+}
+
+#[test]
+fn a_duplicate_tool_parameter_is_reported_and_the_first_one_wins() {
+    let mut parser = parser(false);
+    let response = ids(
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">x</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"q\" string=\"false\">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+    );
+    let events = parser.semantic_feed(&response).unwrap();
+    let (_, _, tools) = semantic(&events);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].1, json!({"q": "x"}));
     assert!(
         parser
-            .semantic_finish(FinishReason::Length)
-            .unwrap()
-            .is_empty()
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("duplicate")),
+        "the repeat should be reported"
     );
 }
 
 #[test]
-fn malformed_tool_arguments_and_control_tokens_are_rejected() {
-    let mut parser = parser(false);
-    let mut response = ids(
-        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">x</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"q\" string=\"false\">1</｜DSML｜ parameter>",
-    );
+fn eos_inside_reasoning_delivers_the_reasoning_it_has() {
+    let mut parser = self::parser(true);
+    let mut events = parser.semantic_feed(&ids("thinking")).unwrap();
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (reasoning, content, _) = semantic(&events);
+    assert_eq!(reasoning, "thinking");
+    assert!(content.is_empty());
     assert!(
         parser
-            .semantic_feed(&response)
-            .unwrap_err()
-            .to_string()
-            .contains("duplicate")
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("reasoning")),
+        "the anomaly should be reported"
     );
-    let mut parser = self::parser(true);
-    assert!(parser.semantic_feed(&[TOKENS.eos]).is_err());
+}
+
+#[test]
+fn tokens_after_eos_are_dropped_and_reported_not_fatal() {
+    let mut parser = parser(false);
+    let mut events = parser.semantic_feed(&ids("done")).unwrap();
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    // The turn is already over, so the extra token is dropped rather than failing the request.
+    events.extend(parser.semantic_feed(&ids("late")).unwrap());
+    assert_eq!(semantic(&events).1, "done");
+    assert!(
+        parser
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("after EOS")),
+        "the extra token should be reported"
+    );
+}
+
+#[test]
+fn malformed_tool_markup_falls_back_to_content() {
+    let mut parser = parser(false);
+    let mut events = parser.semantic_feed(&ids("\n\n<｜DSML｜ calls>")).unwrap();
+    events.extend(parser.semantic_feed(&ids("garbage")).unwrap());
+    events.extend(parser.semantic_feed(&ids(" more")).unwrap());
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (_, content, tools) = semantic(&events);
+    assert!(tools.is_empty());
+    assert_eq!(content, "garbage more");
+    assert!(
+        parser
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("malformed")),
+        "the markup failure should be reported"
+    );
+}
+
+#[test]
+fn malformed_markup_from_the_arguments_stage_breaks_to_content() {
+    // `Arguments` expects a parameter open or the invoke close; "x" is neither. A call was already
+    // announced by then, so it is delivered with arguments that still parse.
+    let mut parser = parser(false);
+    let mut events = parser
+        .semantic_feed(&ids("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">"))
+        .unwrap();
+    events.extend(parser.semantic_feed(&ids("x")).unwrap());
+    events.extend(parser.semantic_feed(&ids("y")).unwrap());
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (_, content, tools) = semantic(&events);
+    assert_eq!(content, "xy");
+    // Empty, because no parameter had started before the markup broke.
+    assert_eq!(tools, vec![("f".to_owned(), json!({}))]);
+    assert!(
+        parser
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("malformed")),
+        "the markup failure should be reported"
+    );
+}
+
+#[test]
+fn malformed_markup_from_a_parameter_attribute_breaks_to_content() {
+    // The attribute must be `true">` or `false">`, so "tru!" is a model error, not a partial read.
+    let mut parser = parser(false);
+    let mut events = parser
+        .semantic_feed(&ids(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"",
+        ))
+        .unwrap();
+    events.extend(parser.semantic_feed(&ids("tru!")).unwrap());
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (_, content, tools) = semantic(&events);
+    assert_eq!(content, "tru!");
+    // The key had already gone out, so it is closed with a null rather than left dangling.
+    assert_eq!(tools, vec![("f".to_owned(), json!({"q": null}))]);
+    assert!(
+        parser
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("malformed")),
+        "the markup failure should be reported"
+    );
+}
+
+#[test]
+fn content_after_the_tool_calls_is_delivered_as_text() {
+    let mut parser = parser(false);
+    let mut events = parser
+        .semantic_feed(&ids(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">v</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        ))
+        .unwrap();
+    events.extend(parser.semantic_feed(&ids("trailing")).unwrap());
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (_, content, tools) = semantic(&events);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(content, "trailing");
+    assert!(
+        parser
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("after the tool calls")),
+        "the trailing text should be reported"
+    );
+}
+
+#[test]
+fn done_delivers_content_and_is_not_a_tool_channel() {
+    // `Done` now delivers its text as content, so a tool channel there would label the tokens as
+    // tool tokens and drop their scores.
+    let mut parser = parser(false);
+    parser
+        .semantic_feed(&ids(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">v</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        ))
+        .unwrap();
+    assert_eq!(parser.token_channel(u32::from(b'x')), None);
+    assert_eq!(parser.token_channel(TOKENS.eos), Some("control"));
+}
+
+#[test]
+fn eos_inside_a_tool_call_delivers_it_truncated() {
+    let mut parser = parser(false);
+    let mut events = parser
+        .semantic_feed(&ids(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">abc",
+        ))
+        .unwrap();
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    // The turn was cut short mid-value, so the call is delivered truncated -- but with the string
+    // and the object closed, because arguments a client cannot parse are arguments it cannot
+    // execute. The alternative was discarding a turn the model had already spent.
+    let (_, _, tools) = semantic(&events);
+    assert_eq!(tools, vec![("f".to_owned(), json!({"q": "abc"}))]);
+    assert!(
+        parser
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("tool call")),
+        "the truncation should be reported"
+    );
+}
+
+#[test]
+fn a_truncated_closing_marker_is_not_appended_to_a_non_string_value() {
+    // In `ParameterValue` the value has already gone out; what the buffer holds is a prefix of the
+    // closing marker, never value text. Appending it to a number would make the arguments
+    // unparseable, which is the whole defect this arm exists to avoid.
+    let mut parser = parser(false);
+    let mut events = parser
+        .semantic_feed(&ids(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"false\">123",
+        ))
+        .unwrap();
+    events.extend(parser.semantic_feed(&ids("</")).unwrap());
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (_, _, tools) = semantic(&events);
+    assert_eq!(tools, vec![("f".to_owned(), json!({"q": 123}))]);
+}
+
+#[test]
+fn eos_inside_a_tool_call_escapes_the_buffered_tail() {
+    // The value ends in "<", which the grammar holds back as a possible marker prefix, so it is
+    // still in the buffer when eos arrives and the closing path is what escapes it.
+    let mut parser = parser(false);
+    let mut events = parser
+        .semantic_feed(&ids(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">a\"b<",
+        ))
+        .unwrap();
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (_, _, tools) = semantic(&events);
+    assert_eq!(tools, vec![("f".to_owned(), json!({"q": "a\"b<"}))]);
+}
+
+#[test]
+fn eos_before_a_call_is_announced_delivers_the_markup_as_content() {
+    // `Calls` has not announced a call, so arguments here would reach the client as a phantom
+    // `tool_calls[0]` with an empty id and name -- and, on the streaming paths, as a
+    // `content_block_delta` with no `content_block_start` before it.
+    let mut parser = parser(false);
+    let mut events = parser
+        .semantic_feed(&ids("\n\n<｜DSML｜ calls>\n<｜DSML｜"))
+        .unwrap();
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::ToolCallArgumentsDelta { .. })),
+        "arguments for a call that was never announced: {events:?}"
+    );
+    let (_, content, tools) = semantic(&events);
+    assert!(tools.is_empty(), "a phantom call was announced: {tools:?}");
+    assert_eq!(content, "<｜DSML｜");
+    assert!(
+        parser
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("tool call")),
+        "the truncation should be reported"
+    );
+
+    // Same in `Name`, where the call is not announced until the name's closing quote arrives.
     let mut parser = self::parser(false);
-    response = vec![TOKENS.thinking_start];
-    assert!(parser.semantic_feed(&response).is_err());
+    let mut events = parser
+        .semantic_feed(&ids("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"wea\""))
+        .unwrap();
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::ToolCallArgumentsDelta { .. })),
+        "arguments for a call that was never announced: {events:?}"
+    );
+    let (_, content, tools) = semantic(&events);
+    assert!(tools.is_empty(), "a phantom call was announced: {tools:?}");
+    // Only the quote, held back as a possible marker prefix, was still buffered.
+    assert_eq!(content, "\"");
+    assert!(
+        parser
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("tool call")),
+        "the truncation should be reported"
+    );
+}
+
+#[test]
+fn duplicate_control_token_ids_are_still_rejected() {
+    // A configuration mistake, not model output: this one must keep failing.
     let mut duplicate = TOKENS;
     duplicate.dsml = duplicate.eos;
     assert!(DeepSeekV41Parser::new(duplicate, Box::<ByteDecoder>::default(), &[], false).is_err());
+}
+
+#[test]
+fn a_reopened_thinking_block_does_not_abort_the_completion() {
+    // reasoning -> <think> -> more reasoning -> </think> -> content: the second marker is
+    // redundant, and used to raise.
+    let mut parser = parser(true);
+    let mut events = parser.semantic_feed(&ids("first")).unwrap();
+    events.extend(parser.semantic_feed(&[TOKENS.thinking_start]).unwrap());
+    events.extend(parser.semantic_feed(&ids("second")).unwrap());
+    events.extend(parser.semantic_feed(&[TOKENS.thinking_end]).unwrap());
+    events.extend(parser.semantic_feed(&ids("answer")).unwrap());
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (reasoning, content, _) = semantic(&events);
+    assert_eq!(reasoning, "firstsecond");
+    assert_eq!(content, "answer");
+}
+
+#[test]
+fn a_stray_thinking_start_in_content_is_dropped_and_the_turn_survives() {
+    // A spurious <think> is by definition not followed by </think>, so switching to Reasoning here
+    // would only have moved the failure to the eos that ends the turn. The marker is dropped and
+    // the text either side of it stays content.
+    let mut parser = parser(false); // Stage::Content
+    let mut events = parser.semantic_feed(&ids("answer")).unwrap();
+    events.extend(parser.semantic_feed(&[TOKENS.thinking_start]).unwrap());
+    events.extend(parser.semantic_feed(&ids(" more")).unwrap());
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (reasoning, content, _) = semantic(&events);
+    assert_eq!(content, "answer more");
+    assert!(
+        reasoning.is_empty(),
+        "re-labelled as reasoning: {reasoning}"
+    );
+}
+
+#[test]
+fn a_stray_thinking_end_in_content_is_dropped() {
+    // In chat mode the rendered prompt itself ends with </think>, so this is the marker most
+    // likely to come back as the first generated token.
+    let mut parser = parser(false);
+    let mut events = parser.semantic_feed(&[TOKENS.thinking_end]).unwrap();
+    events.extend(parser.semantic_feed(&ids("answer")).unwrap());
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    assert_eq!(semantic(&events).1, "answer");
+}
+
+#[test]
+fn a_held_content_suffix_survives_a_stray_marker() {
+    // "answer\n\n<" leaves the "<" in the buffer as a possible marker prefix. A stray control
+    // token must not strand it, and must not promote it to a marker.
+    let mut parser = parser(false);
+    let mut events = parser.semantic_feed(&ids("answer\n\n<")).unwrap();
+    events.extend(parser.semantic_feed(&[TOKENS.thinking_start]).unwrap());
+    events.extend(parser.semantic_feed(&ids("x")).unwrap());
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    assert_eq!(semantic(&events).1, "answer\n\n<x");
+}
+
+#[test]
+fn a_tool_call_after_a_stray_thinking_start_is_still_a_tool_call() {
+    let mut parser = parser(false);
+    let mut events = parser.semantic_feed(&ids("answer")).unwrap();
+    events.extend(parser.semantic_feed(&[TOKENS.thinking_start]).unwrap());
+    events.extend(
+        parser
+            .semantic_feed(&ids(
+                "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">v</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            ))
+            .unwrap(),
+    );
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (reasoning, content, tools) = semantic(&events);
+    assert!(
+        reasoning.is_empty(),
+        "the call was re-labelled as reasoning: {reasoning}"
+    );
+    assert_eq!(content, "answer");
+    assert_eq!(tools.len(), 1, "the call was lost");
+    assert_eq!(tools[0].0, "f");
+    assert_eq!(tools[0].1, json!({"q": "v"}));
+}
+
+#[test]
+fn a_sentence_begin_token_is_ignored_in_every_stage() {
+    // The production case: BOS as the very first generated token, in content.
+    let mut parser = parser(false);
+    assert!(parser.semantic_feed(&[TOKENS.bos]).unwrap().is_empty());
+    let mut events = parser.semantic_feed(&ids("hi")).unwrap();
+    assert!(parser.semantic_feed(&[TOKENS.bos]).unwrap().is_empty());
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    assert_eq!(semantic(&events).1, "hi");
+
+    // In reasoning.
+    let mut parser = self::parser(true);
+    assert!(parser.semantic_feed(&[TOKENS.bos]).unwrap().is_empty());
+    let events = parser.semantic_feed(&ids("think")).unwrap();
+    assert_eq!(semantic(&events).0, "think");
+
+    // Mid tool call: the call still parses.
+    let mut parser = self::parser(false);
+    let mut events = parser
+        .semantic_feed(&ids(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">",
+        ))
+        .unwrap();
+    events.extend(parser.semantic_feed(&[TOKENS.bos]).unwrap());
+    events.extend(
+        parser
+            .semantic_feed(&ids(
+                "v</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            ))
+            .unwrap(),
+    );
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (_, _, tools) = semantic(&events);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].1, json!({"q": "v"}));
+}
+
+#[test]
+fn a_thinking_start_inside_a_tool_call_is_ignored() {
+    let mut parser = parser(false);
+    let mut events = parser
+        .semantic_feed(&ids(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">",
+        ))
+        .unwrap();
+    events.extend(parser.semantic_feed(&[TOKENS.thinking_start]).unwrap());
+    events.extend(
+        parser
+            .semantic_feed(&ids(
+                "v</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            ))
+            .unwrap(),
+    );
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (_, _, tools) = semantic(&events);
+    assert_eq!(tools.len(), 1, "the call was lost");
+    assert_eq!(tools[0].1, json!({"q": "v"}));
 }
 
 #[test]
