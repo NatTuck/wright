@@ -361,10 +361,13 @@ class DeepSeekV41GaudiRunner:
           A later chunk's n-gram look-back reaches the earlier images' tokens through the cache,
           and every decode step after an image looks back into it. It comes from the payload's own
           `images` - `(start, len(types))` - so it costs nothing and never runs the tower.
-        * the **splice** is the one row whose prefill chunk holds part of an image, its columns
-          rebased on the step's token axis (`token_indptr[r]`), because the kernel's index space is
-          the whole step, all rows concatenated. A chunk that holds no part of an image uploads
-          nothing and takes the plain embed graph - `set_splice(False)`, which is what selects it.
+        * the **splice** is every row whose prefill chunk holds part of an image, its table in the
+          **row's own columns**: a prefill row is its own pass on the card at step column 0
+          (`gaudi_ds41.rs`: `prefill_row` pushes column 0), so the kernel's index space is the
+          row, not the concatenated step. (Decode is the other way round - `decode_pass` pushes
+          `r` as the column - but a decode step never splices.) A chunk that holds no part of an
+          image uploads nothing and takes the plain embed graph - `clear_splices()`, which is what
+          selects it.
         * the **tower** runs only for a chunk that splices, cached per payload digest. Running it
           to build the mask would put a launch on every decode step of every image prompt.
 

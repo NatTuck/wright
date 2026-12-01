@@ -145,9 +145,9 @@ Measured on a 6x6 grid (13/13 stages; `max` / `rms` against the bf16 oracle):
 | norm / aligner | (1024, 36) / (9216, 4) | 2.0e-02 / 1.1e-02 | 9.1e-03 |
 | **full** | (5120, 4) | **1.3e-03 / 4.9e-03** | 4.3e-03 |
 
-At **1024x1024** (74x74 patches, 5476 tokens) - the grid the served path saw answer "White" for,
-and which no gate had run before this one - two cases, because a flat field is a weak test of a
-5476-key attention:
+At **1024x1024** (74x74 patches, 5476 tokens) - the grid the served path once answered "White"
+for, and which no gate had run before this one - two cases, because a flat field is a weak test of
+a 5476-key attention:
 
 | 1024x1024 case | gate | `blocks` rms | bf16 cost | `full` rms |
 |---|---|---|---|---|
@@ -156,15 +156,34 @@ and which no gate had run before this one - two cases, because a flat field is a
 
 The flat field's projections are bit-exact because every patch is the same; the gradient is the
 case that actually exercises the 5476-key attention, and there the card is **closer to the bf16
-reference than bf16 is to f32**. Both are 13/13, so the tower is right on the flat-red image the
-served path answered "White" for, which moves that to the language model's reading of a prompt
-whose 625 cells are identical.
+reference than bf16 is to f32**. Both are 13/13, so the tower is right on the flat-red image, and
+the served "White" was never the tower's: it was a span that was never spliced (see "The 4-row
+image bug" and "The 1024x1024 flat field" below).
 
 On a real 240x180 image (34x45 patches, 1530 tokens, a **194-token span**: 12x15 cells, so
 `12 * (15 + 1) + 2`), 13/13 at `--tol 1e-1` on `rms`: every stage 2-6e-03 except the 32-block
 output at 5e-02, the bf16 reference's own drift, and **1.5e-02 at the aligner's output** by
 `max` (2.4e-02 before the residual rounding), which is what feeds the language model. Per
 element, block 0's error against the bf16 oracle is **one bf16 ulp** (median |err|/ulp 1.04).
+
+**The case the output-stage rule exists for, run and recorded: a flat 640x480 solid FAILS.**
+
+The rule that a stage feeding the language model must be within `5e-2` rms **or** at most `1x` the
+bf16 cost was written because `--ratio 3` used to license 0.39 rms at the aligner on a solid
+image. Both images that motivated it have now been run:
+
+| image | grid | gate | worst stages |
+|---|---|---|---|
+| `solid` 640x480 (one flat colour) | 35x46 | **10/13 - FAIL** | `norm` 3.35e-01 rms (bf16 cost 2.43e-01), `aligner` 3.35e-01, `full` 1.77e-01 (cost 1.32e-01) |
+| `small-upscale` 240x180 (the upscale branch) | 34x45 | **13/13** | `full` 2.8e-02 rms, cost 5.6e-02 |
+
+So the gate does what it was written to do: on a **flat** image the card's output stage is
+**1.34-1.38x** what bf16 rounding itself costs, and it says so instead of passing. The residual
+taps on that image are fine (`blocks` 1.43e-01 against a cost of 1.36e-01, 1.05x), so this is the
+norm and aligner amplifying a residual whose own error is at the bf16 floor - a degenerate input
+where the signal is small, not a broken stage. It is recorded as a **known accuracy limitation**
+rather than tuned away: a flat field is not a case the model is asked about in practice, and the
+served answer on it is still right.
 
 **What drives the bf16 cost - measured, and not what this note first said.** The bf16 oracle
 against the f32 one on random n x n grids, `blocks` by `max`:
@@ -220,7 +239,7 @@ The check is now the family's own; `tests/test_wright_cli.py` pins both directio
 | what colour is the circle? | green circle on white | "Green" |
 | which colour is on the left half? | four colour pairs, 256x256 | correct in 6 of 8; every "left" answer right |
 | what does the image say? | "2+2" rendered | "2+2" |
-| colour? | flat **red, 1024x1024** (74x74 patches, 652-token span) | **"White"** - see below: the tower is bit-exact on that image, so this is the model reading a prompt whose 625 cells are identical, not a wrong span |
+| colour? | flat **red, 1024x1024** (74x74 patches, 652-token span) | **"Red"**, 20 of 20 (10 alone, 10 beside a concurrent text request), with identical logprobs every run - see below. The "White" this row used to record was a span that was never spliced |
 | 2 + 2? | no image | "Four" |
 
 The f32 tower answered flat red as "Brown"; bf16 answers "Red". Yellow as "Orange" is a hue
@@ -249,7 +268,7 @@ blurred: it said "costs nothing", which is true of decode and off by 0.15% on pr
 | case | result |
 |---|---|
 | the seven flat colours | **7/7** |
-| a 1024x1024 flat red (the near-tie case below) | "Brown" - the same collapse the 8k boot shows |
+| a 1024x1024 flat red | **"Red"** - the same as at 8k (the old "Brown" was the dropped span, see below) |
 | a prefix-cache hit **over an image span**: the same prompt four times | `352 tokens computed (256 cached)` on requests 2-4, and the answer right every time, for red, blue and green |
 
 That last row is the case this note used to call "believed unreachable but not proved". The store
@@ -259,13 +278,15 @@ filler - is restored, and the answer is unchanged. A restore that begins **insid
 impossible: the span is atomic (the planner keeps it in one row) and its cache keys are identical
 across the whole span, so a shared prefix holds either all of it or none.
 
-**One image size does not compile.** A 1280x1280 image (92x92 patches) fails
-`compile ds41_vision_H92W92_f` with a `SynapseError` and takes the serving rank down with it, so
-the request is a 500 and the worker exits. 74x74 (5476 patches) is the largest grid the gates
-cover and it compiles; 8464 patches does not, on this box's memory. Nothing bounds the grid on the
-request path, so a big enough image is a crash rather than an error - recorded as a limitation,
-not fixed: the fix is a size cap at the tower's `_prepare` (refuse with a message instead of
-letting the compile fail), and it needs a measured ceiling per grid to be useful.
+**One image size does not compile, so the grid is capped.** A 1280x1280 image (92x92 patches)
+fails `compile ds41_vision_H92W92_f` with a `SynapseError` and used to take the serving rank down
+with it - the request was a 500 and the worker exited. 74x74 (5476 patches, a 1024x1024 image) is
+the largest grid the gates cover and it compiles; 8464 patches does not, on this box's memory.
+
+That is now a **cap at the tower's `_prepare`** (`MAX_GRID_PATCHES = 74 * 74`): a grid past it is
+refused with a message before any compile runs, so an oversized image is a 500 with a reason
+instead of a dead replica. The ceiling is the gate's grid, not the card's limit - a bigger one is
+allowed only after it has been measured, which is a gate run and a recipe.
 
 ## Several images in one prompt
 
@@ -317,14 +338,27 @@ was a blocker).
 `test_a_chunk_past_the_image_takes_the_plain_embed_graph` and
 `a_rows_mask_does_not_blank_another_rows_positions` pin it.
 
-**A batched prefill spliced the image into the wrong row.** The kernel's index space is the
-step's whole token axis, all rows concatenated, and the splice table was built from the row's
-chunk-relative columns. With `token_indptr = [0, 5, 215]` - a 5-token text row, then an image row
-whose image sits at its own columns 2..6 - the table said 2..6 and the kernel wrote the image's
-features into the **text** request's columns 2..6, leaving the image's own columns as the
-placeholder. The table is now `token_indptr[r] + column`; `test_a_batched_prefill_splices_the_
-image_into_its_own_row` is the reproduction. Two image rows in one step are still refused by
-name (the register selects one embed graph for the step).
+**A batched prefill spliced the image into the wrong row - twice, in opposite directions.** The
+first attempt assumed the kernel's index space is the step's whole token axis (all rows
+concatenated) and rebased the table by `token_indptr[r]`. That is true for **decode**, which
+pushes `r` as the column, but **false for prefill**: `prefill_row` pushes column **0** and runs
+each row as its own pass at its own bucket. So a row-relative table spliced the image into the
+text request's columns, and the "fix" then shifted a `r>0` image past `t` (dropped) and applied a
+row-0 image's table to **every other row's pass** (corrupting a second request's prompt) - which
+is routine at batch 2-8, since the scheduler batches ready prefills with no media-specific
+`batch_key`. Both directions are the same mistake: assuming a layout the executor does not use.
+
+The table is now **per plan row, in that row's own columns**, keyed by row, with the rows'
+features packed into one block and each table's `off` renumbered into it; the executor uploads a
+row's table and features **inside that row's pass** (ahead of the step program in the same
+`run_sequence`, because the runtime's stream is thread-local and the server submits from more
+than one thread - a separate submit is unordered against the pass, which read the previous row's
+features: red answered "Orange"). `test_a_batched_prefill_splices_the_image_into_its_own_row` and
+`test_two_image_rows_in_one_step_splice_both` are the reproductions, and both are RED on the
+step-wide version. Served: 4 distinct colours in one step 60/60, 8 concurrent 24/24.
+
+**And the splice's `img` was as wide as the bucket, not the buffer** - see "The 4-row image bug"
+below, which is what actually produced the stray-row answers.
 
 **Two latent single-image assumptions found on the way**, both in Qwen's `prepare_image_prompt`:
 `expected = prod(grids[:, 1:]).sum()` is right for one image and wrong for two (a product over the
@@ -337,7 +371,7 @@ a prompt, wrong for the second of two. Both are fixed and pinned by `test_two_im
 | case | result |
 |---|---|
 | two images, one chunk, asked by shape (square / circle), four colour pairs, both orders | **7/8** (8/8 before the residual rounding; the miss is a yellow square as the second image, below) |
-| a text request and an image request in flight together, batched into one prefill step | **8/8**; the log shows the image row at step column 16, `row at 14` - the batched-row fix in vivo |
+| a text request and an image request in flight together, batched into one prefill step | **10/10** after the mask row-key fix (was 4-6 of 10 wrong: the text row took row 0's mask); the log shows the image row at step column 16, `row at 14` |
 | three images, one chunk, asked in order | **3/3** |
 | two images with a text gap, bisected: 0 / 50 / 150 / 300 / 600 words | both right at every length |
 | the same at 900 / 1300 words | the first image degrades to the background colour |
@@ -389,7 +423,9 @@ one thread, so a splice uploaded by a separate `submit` is unordered against the
 a multi-row step ran its embed before its own upload landed and read the **previous row's
 features** (red answered "Orange", orange "Red"). With the uploads in the pass, that cross-row
 bleed is gone: 2 concurrent images asked by shape **12/12**, 1-3 rows **24/24**, 6 concurrent
-**16/18**. `MAX_SPANS` is per row's table. A text row beside an image row is fine.
+**24/24**, **8 concurrent 24/24**. `MAX_SPANS` is per row's table. A text row beside an image row
+is supported and now also correct - it used to take row 0's mask, which is the row-key fault in
+"Three scopes" below.
 
 **The 4-row image bug: `img` was declared as wide as the bucket, not as wide as the buffer.**
 
@@ -436,41 +472,36 @@ rank 0 splices - every rank but the first drops the image, silently. The refusal
 the replicated-layout check so both keep their own message. `socket` (the default on one host) is
 what every measurement in this note used.
 
-**The 1024x1024 flat field: a near-tie in the model, measured - not a wrong span, and not stable.**
+**The 1024x1024 flat field: deterministic now, and the old "White"/"Brown" was a dropped span.**
 
-A 1024x1024 flat red has answered "White" (the first observation), "Brown", and "Red", on the same
-build, the same weights and greedy decoding. The span is right every time:
+A 1024x1024 flat red used to be recorded here as answering "White", "Brown" and "Red" - and this
+section used to call that a near-tie in the model. **That explanation was wrong, and the
+measurement now says so.** Served ten times alone and ten times beside a concurrent text request,
+the same build and greedy decoding:
 
-* the **features** are the tower's own, to every printed digit: the served log's `|.|1` of the
-  spliced span matches an independent `DeviceTower.span_embeddings` run for that image
-  (`6.231005e+04` for the 74x74 flat red, and likewise for 256, 768 and blue);
-* the **splice** is `1 span(s) at step columns [2]+[652]`, chunk 654 - the whole span, at the
-  right column;
-* the **tower** is 13/13 at 74x74, the Rust preprocessing matches the release with
-  `max|diff| 0.000e+00`, and bf16 drift at that grid is 2.07e-03.
+```
+r0..r9 alone:      'Red'  Red -0.41, Mar -1.83, Brown -2.70, Black -3.18   (every round)
+r0..r9 concurrent: 'Red'  Red -0.41, Mar -1.83, Brown -2.70, Black -3.18   (every round)
+```
 
-What is not stable is the model's **confidence**, and that is measurable with logprobs on the
-first token:
+Twenty of twenty, and the **logprobs are identical to the digit on every run** - so the answer is
+not sensitive to per-boot numerics at all, and "White" (which is not even in the top four, and
+would need a >2.8-nat reversal) cannot be produced by this distribution. The near-tie story was
+an inference from three observations that had a different cause.
 
-| image | top colour tokens (logprob) |
-|---|---|
-| flat red, 256x256 | `Red` -0.01, `Brown` -4.45 |
-| flat red, 768x768 | `Red` 0.00, `Brown` -11.35 |
-| **flat red, 1024x1024** | **`Red` -0.41, `Maroon` -1.83, `Brown` -2.70, `Black` -3.19** |
+The cause was the `img` width bug above: **a span that is never spliced reads exactly like a
+prompt with no image**, and that is what "White" and "Brown" were. With `img` declared at the
+buffer's width the image answers "Red" every time, alone or batched. The lesson is in the
+section above: a wrong answer on one image is a wiring question first and a model question last.
 
-At 74x74 the distribution collapses: the top token is at -0.41 and four colours are within 2.3
-nats, so any per-boot numerical difference flips the argmax. That is why the answer moved between
-"Red" (four observations) and "Brown" (two) and why it is not reproducible. The same collapse
-explains the "White" in the first observation: all 625 cells of a flat field are identical, and
-the model has no signal to prefer one colour token over another.
-
-So the honest statement is not "the LM reads it wrong" but **"the model is undecided on a
-degenerate input, and its answer flips"** - which is a property of the input, and the one case
-where a near-tie is visible. Red-on-white shapes, the 256/512/768 flat fields and a 1024x1024
-image *with content* are all stable and right.
+What is left is a real, measured accuracy statement at this grid, from the gate: the tower is
+13/13 at 74x74 and its features match an independent `DeviceTower.span_embeddings` run to every
+printed digit (`|.|1 6.231005e+04`), the Rust preprocessing matches the release with
+`max|diff| 0.000e+00`, and bf16 drift at that grid is 2.07e-03.
 
 The production server cannot arbitrate: the one on this box (modules 0-3, 512k) **serves text
 only** (`this model serves text only`), so vision is a new capability of this branch.
+
 
 ## Three scopes, and the one that was conflated
 
@@ -497,6 +528,24 @@ The mask comes from the payload's own `images` (`(start, len(types))`), so it co
 never runs the tower - which matters because a decode step of an image prompt carries the mask
 too, and building it from `prepare_image_prompt` would put a tower launch on every decode step of
 every image request.
+
+**And the mask's row key was wrong for prefill.** `fill_tokens` applies the mask by `(row,
+position)`, where `row` is the index into the step's `Rows`. For **decode** that index *is* the
+plan row (`decode_pass` pushes `r` as the column), but for **prefill** every pass holds exactly
+one row, so its index is always **0** - while `set_media`'s spans are keyed by plan row. So every
+prefill row used **plan row 0's** mask:
+
+* with the image in **row 0** and a text request in row 1, the text row's positions 2..186 were
+  marked DEAD and hashed as pad - measured: the text request answered `"2.0."` to "the capital of
+  France", **4 of 10** rounds beside a 128x128 image row and **6 of 10** beside a 1024x1024 one;
+* with the image in **row 1**, its own image tokens were never masked, so its n-grams spanned the
+  image.
+
+`set_media`'s spans are now rebased to the pass's plan row (`media_row`, set in `prefill_row`,
+`None` for decode). Re-measured after the fix: text beside a 128x128 image **0/10** wrong, beside a
+1024x1024 image **0/10**, text+text 0/10. This is the case the review's blocker pointed at from the
+other side - a row offset that assumed the step-wide layout - and it is why the served
+"text beside an image" number in the first version of this note was luck rather than a result.
 
 ## The 8-card preset: `media=False`, and what turning it on takes
 

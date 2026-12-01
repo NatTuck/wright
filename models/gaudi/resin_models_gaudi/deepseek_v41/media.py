@@ -27,8 +27,11 @@ span table, so one compiled graph serves any number of images.
 Three things about that path are easy to get wrong and are stated here because each cost a
 debugging round:
 
-* the kernel's index space is the **step's** whole token axis, all rows concatenated, so a span's
-  columns are `token_indptr[row] + column` - not the row's own columns;
+* the kernel's index space is the **row's own** columns for a prefill step: `prefill_row` runs
+  each row as its own pass at step column 0 (decode pushes `r` as the column, but a decode step
+  never splices). So a span's columns are its own `[first, first + count)` - **not**
+  `token_indptr[row] + column`, which is the mistake that made a batched image land in the wrong
+  row's columns;
 * the Engram mask and the splice are **different** things with different scopes: the mask is every
   image of every row's prompt on every step (a later chunk's look-back reaches the earlier images
   through the cache), while the splice is only the chunk that holds part of an image. Selecting

@@ -535,6 +535,27 @@ fn prep_tables(
 /// and a text row's tokens hashed as pad.) Several spans, because a prompt can carry several
 /// images; a step with none passes `&[]`. The scan is over the step's own spans, one or two in
 /// practice and empty on every text step - so it costs what the one-span `Option` did.
+/// The mask a **prefill pass** should use: the spans of the plan row it is running, rebased to
+/// the row index `0` (a prefill pass holds exactly one row).
+///
+/// `dead_at` keys the mask by the row of the step being filled, and `set_media`'s spans are keyed
+/// by **plan** row. For decode those are the same thing (`decode_pass` pushes `r` as the column),
+/// but a prefill pass holds one row whose index is always `0` - so without this rebasing every
+/// prefill row used **plan row 0's** mask. With an image in row 0 and a text row after it, the
+/// text row's image-span positions were marked DEAD and hashed as pad (measured: the text request
+/// answered "2.0." to "the capital of France", 4-6 times in 10); with the image in row 1 its own
+/// tokens were never masked.
+pub fn rebase_media(media: &[(usize, i64, i64)], row: Option<usize>) -> Vec<(usize, i64, i64)> {
+    match row {
+        Some(r) => media
+            .iter()
+            .filter(|(plan_row, _, _)| *plan_row == r)
+            .map(|&(_, first, last)| (0, first, last))
+            .collect(),
+        None => media.to_vec(),
+    }
+}
+
 pub fn dead_at(media: &[(usize, i64, i64)], row: usize, position: i64) -> bool {
     media
         .iter()

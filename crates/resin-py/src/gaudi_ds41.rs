@@ -346,6 +346,14 @@ pub(crate) struct Ds41Executor {
     /// Engram hash (an image takes no part in an n-gram). The row is part of the key: the mask is
     /// applied by position and two rows of a batched step share the position axis.
     media_spans: Vec<(usize, i64, i64)>,
+    /// The **plan row** the pass being filled is running, for a prefill step. `fill_tokens` keys
+    /// the mask by the row of the step it is filling, and a prefill pass has exactly one row
+    /// (`Rows` index 0) - but `media_spans` is keyed by plan row. Without this, every prefill row
+    /// used **plan row 0's** spans: with an image in row 0 and a text row after it, the text row's
+    /// positions 2..186 were marked DEAD and hashed as pad (measured: the text request answered
+    /// "2.0." to "the capital of France"), and with the image in row 1 its own tokens were never
+    /// masked. Decode leaves it `None`: there the `Rows` index *is* the plan row.
+    media_row: Option<usize>,
     /// Whether the row being run splices - which is what selects the splicing embed graph, **not**
     /// the mask. The mask is on for every step of a prompt that has an image, including the
     /// chunks that hold none of it; those must take the plain graph, or the kernel re-splices the
@@ -971,6 +979,9 @@ impl Ds41Executor {
         let model = &self.model;
         let host_guards = engram_host_guards(py, &self.engram_host);
         let host_tables = engram_host_slices(&host_guards)?;
+        // the mask keyed by THIS pass's row: a prefill pass holds one row (index 0), so its plan
+        // row's spans are rebased to 0; decode's `Rows` index already is the plan row
+        let media = ds41::rebase_media(&self.media_spans, self.media_row);
         let fill = |host: &mut [u8], tables: &ds41::Tables| {
             if prepped {
                 ds41::fill_prepped(
@@ -984,7 +995,7 @@ impl Ds41Executor {
                     floor,
                     cs_all,
                     &host_tables,
-                    &self.media_spans,
+                    &media,
                 )
             } else {
                 ds41::fill(
@@ -998,7 +1009,7 @@ impl Ds41Executor {
                     floor,
                     cs_all,
                     &host_tables,
-                    &self.media_spans,
+                    &media,
                 )
             }
         };
@@ -1634,6 +1645,7 @@ impl Ds41Executor {
             )));
         }
         let t = self.bucket(n, false)?;
+        self.media_row = None;
         let mut rows = StepRows::new();
         for r in 0..n {
             let blocks = self.blocks(plan, r)?;
@@ -1680,6 +1692,7 @@ impl Ds41Executor {
         mut scored: Option<&mut [Scored]>,
     ) -> PyResult<Outputs> {
         let sequence = plan.sequence_ids[r];
+        self.media_row = Some(r);
         let ids: Vec<i64> = plan.token_ids
             [plan.token_indptr[r] as usize..plan.token_indptr[r + 1] as usize]
             .iter()
@@ -2113,6 +2126,7 @@ impl Ds41Executor {
             pf_prep_on: std::env::var("RESIN_DS41_PREP").map(|v| v == "1").unwrap_or(false),
             context,
             media_spans: Vec::new(),
+            media_row: None,
             media_splice: false,
             media_splices: Vec::new(),
             media_ok: media,

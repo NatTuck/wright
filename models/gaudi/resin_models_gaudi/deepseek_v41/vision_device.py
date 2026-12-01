@@ -37,6 +37,11 @@ from resin_models_gaudi.loading.convert import bf16_rne, bf16_to_f32
 from resin_models_gaudi.synapse.graph import RecipeCache
 from resin_models_gaudi.synapse.runtime import SynapseError, open_device
 
+# The largest image grid the tower serves: 74x74 patches, a 1024x1024 image, which the gates
+# cover and which compiles. Each new grid is a compile (see the note in the module docstring), and
+# a compile past this size fails and takes the serving rank down, so it is refused by name.
+MAX_GRID_PATCHES = 74 * 74
+
 
 def read(device, address: int, shape: tuple[int, ...], dtype=np.float32) -> np.ndarray:
     """A logical device tensor as numpy in the same logical order, bf16 widened to f32.
@@ -148,6 +153,18 @@ class DeviceTower:
         self._prepare(n_h, n_w, stage)
 
     def _prepare(self, n_h: int, n_w: int, stage: str):
+        # A grid is a compile, and a compile that fails takes the serving rank down with it (the
+        # request becomes a 500 and the worker exits), so refuse an oversized image here, where it
+        # is a message, rather than at `compile`. 74x74 (5476 patches, a 1024x1024 image) is the
+        # largest grid the gates cover and it compiles; 92x92 (a 1280x1280 image) fails
+        # `compile ds41_vision_H92W92_f`. The cap is the gate's grid, not the card's limit: a
+        # bigger one is allowed only after it has been measured.
+        if n_h * n_w > MAX_GRID_PATCHES:
+            raise ValueError(
+                f"image grid {n_h}x{n_w} ({n_h * n_w} patches) is past the {MAX_GRID_PATCHES}-patch "
+                "ceiling (74x74, a 1024x1024 image): each new grid is a compile, and a compile this "
+                "big fails and takes the serving rank with it"
+            )
         key = (n_h, n_w, stage)
         if key in self._recipes:
             return self._recipes[key], self._scratch[key]

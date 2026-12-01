@@ -10,7 +10,7 @@
 //! absolute prompt positions, and the reference marks every image position DEAD, which both gives
 //! it an all-pad n-gram and blocks any later position's look-back at it.
 
-use resin_gaudi::ds41::dead_at;
+use resin_gaudi::ds41::{dead_at, rebase_media};
 
 #[test]
 fn every_image_span_is_dead_and_the_text_between_is_not() {
@@ -52,4 +52,28 @@ fn a_rows_mask_does_not_blank_another_rows_positions() {
     assert!(!dead_at(&media, 0, 12));
     // a column no row holds is never dead
     assert!(!dead_at(&media, usize::MAX, 12));
+}
+
+#[test]
+fn a_prefill_pass_takes_its_own_plan_rows_spans() {
+    // Two requests in one prefill plan: the image is in plan row 1, and the text request is row 0.
+    // `set_media` states the spans by plan row; a prefill pass holds ONE row, so `dead_at` sees
+    // the row index 0 and must be given that plan row's spans rebased to 0.
+    let media = [(1, 2, 186)];
+    // row 1's pass: its image span is dead, rebased to the pass's row 0
+    let row1 = rebase_media(&media, Some(1));
+    assert_eq!(row1, vec![(0, 2, 186)]);
+    assert!(dead_at(&row1, 0, 2) && dead_at(&row1, 0, 185));
+    assert!(!dead_at(&row1, 0, 186) && !dead_at(&row1, 0, 1));
+    // row 0's pass: the text request has no image, so NOTHING is dead - without the rebasing it
+    // would take row 1's span (the old fault: the text request's positions 2..186 hashed as pad)
+    let row0 = rebase_media(&media, Some(0));
+    assert!(row0.is_empty());
+    assert!(!dead_at(&row0, 0, 2) && !dead_at(&row0, 0, 100));
+    // and with the image in row 0, the text row after it must not be blanked
+    let media = [(0, 2, 186)];
+    assert!(dead_at(&rebase_media(&media, Some(0)), 0, 2));
+    assert!(rebase_media(&media, Some(1)).is_empty());
+    // decode keeps every row: the step's row index IS the plan row there
+    assert_eq!(rebase_media(&[(0, 2, 5), (1, 7, 9)], None), vec![(0, 2, 5), (1, 7, 9)]);
 }

@@ -86,6 +86,34 @@ def test_the_splicing_embed_graph_is_built_with_the_buffer_width():
     )
 
 
+def test_an_oversized_image_is_refused_before_it_compiles():
+    """A grid past the gate's is refused by name, not left to fail a compile.
+
+    A compile that fails takes the serving rank down with it: the request becomes a 500 and the
+    worker exits (measured with a 1280x1280 image, grid 92x92: `compile ds41_vision_H92W92_f`
+    raised `SynapseError`). The cap is the largest grid the gates cover - 74x74, a 1024x1024
+    image - so a bigger one is allowed only after it has been measured.
+    """
+    from resin_models_gaudi.deepseek_v41 import vision_device as V
+
+    assert V.MAX_GRID_PATCHES == 74 * 74
+
+    class Bare:
+        _prepare = V.DeviceTower._prepare
+
+        def __init__(self):
+            self._recipes = {}
+            self._scratch = {}
+            self.config = object()
+            # any device use here is a failure: the cap must fire first
+            self.device = None
+
+    bare = Bare()
+    for n_h, n_w in [(92, 92), (75, 75), (100, 60)]:
+        with pytest.raises(ValueError, match="past the .*-patch ceiling"):
+            bare._prepare(n_h, n_w, "full")
+
+
 def test_the_runner_refuses_a_block_that_cannot_fit_img():
     """A packed block past the buffer is refused by name, not silently spliced short."""
     from dataclasses import replace
