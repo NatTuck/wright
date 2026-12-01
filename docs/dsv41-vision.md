@@ -378,9 +378,30 @@ residual nodes took the reference's bf16 store - that rounding moved a case that
 threshold, which is a statement about the case, not the tower (the 6x6 and 74x74 gates are one
 ulp from the bf16 oracle).
 
-**Still refused, by name:** two rows of one batched prefill step **both** splicing in the same
-step - the executor's media register is the step's, not the row's (`NotImplementedError`) - and
-more than `MAX_SPANS` images in one chunk. A text row beside an image row is fine.
+**Several image rows of one batched prefill step splice, each in its own columns.** A prefill row
+is **its own pass** on the card (the executor runs a row's chunks at step column 0), so the
+splice is per plan row: each row's table is in the row's own columns, keyed by row, the rows'
+features pack into one pinned block in step order and each table's `off` is renumbered into it,
+and the executor uploads a row's table and features **inside that row's pass**, ahead of the step
+program in the same `run_sequence`. That last placement is load-bearing and was measured the
+hard way: the runtime's stream is **thread-local** and the server submits steps from more than
+one thread, so a splice uploaded by a separate `submit` is unordered against the pass - a row of
+a multi-row step ran its embed before its own upload landed and read the **previous row's
+features** (red answered "Orange", orange "Red"). With the uploads in the pass, that cross-row
+bleed is gone: 2 concurrent images asked by shape **12/12**, 1-3 rows **24/24**, 6 concurrent
+**16/18**. `MAX_SPANS` is per row's table. A text row beside an image row is fine.
+
+**Open: a 4-row image step still has a stray row.** With four image requests in one prefill
+step, one row (any position, ~20% of steps) answers "Blue" - the model's answer to an
+unspliced image - while its siblings are right. Ruled out by direct measurement, on the live
+server: the span table and the features **in-stream** (a read-back inside the pass, right before
+the embed: `nspans=1`, right span, `img` column maxdiff 0), the `R_MEDIA` register (1 at the
+pass), the Engram mask (off: same), the bucket (every row runs its own 512 pass), the tower
+(deterministic across images), the KV pages (a white predecessor never yields "White"), overlap,
+prefetch, and the text path (4 fragile text prompts: **40/40**). All four ranks agree on the
+wrong token, so it is not a TP desync. The remaining suspects are inside the pass itself for a
+row of a 4-row plan; the harness to chase it is the served `distinct4`/`same4` scripts in
+`/tmp/vision-builder`, which reproduce it in ~30 s on a warm server.
 
 **`--step-transport native` is refused for a media preset**, at argument parse time
 (`deploy/serving.py`, with a test in `tests/test_wright_cli.py`). A follower's replay calls the

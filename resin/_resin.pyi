@@ -525,6 +525,32 @@ class Ds41Executor:
         Join a tensor-parallel model's rank group: rank 0 drives (it sends each runner call to the others), and
         every other rank replays the calls (`serve`).
         """
+    def clear_media(self, /) -> None: ...
+    def clear_splices(self, /) -> None:
+        """
+        No splice for any row of this step: a step that holds no part of an image (or a decode
+        step) takes the plain embed graph, which is a copy. The mask may still be on - it is a
+        separate thing - and without this the row would splice the previous row's features into
+        its own columns.
+        """
+    def set_media(self, /, spans: Sequence[tuple[int, int, int]]) -> None:
+        """
+        The Engram mask: ``spans`` is ``[(row, first, count)]``, the plan's row and the span's
+        absolute prompt positions, one per image of **every** row's prompt - not only the images
+        this chunk splices, because a later chunk's look-back reaches the earlier ones through the
+        cache. The same list must be handed to every step of the prompt. This does **not** select
+        the splicing embed graph; `set_media_splices` does.
+        """
+    def set_media_splices(self, /, tables: dict[int, tuple[int, int, int]], features: dict[int, tuple[int, int, int]]) -> None:
+        """
+        This step's splices by plan row. ``tables`` maps a plan row to ``(img_span, pinned host
+        address, bytes)`` of its span table - the flat ``(3 * (MAX_SPANS + 1),)`` i32 array
+        `rg_splice_f32` reads, in the **row's own** columns (a prefill row runs as its own pass
+        at step column 0) with `off` into the packed feature block - and ``features`` maps it to
+        ``(img, pinned host address, bytes)`` of its features, which the runner uploaded in the
+        same order. For each row a two-op program uploads both from pinned memory right before
+        the row's passes (`prefill_row` runs it); the runner keeps the host blocks alive.
+        """
     def close(self, /) -> None:
         """
         The driver: tell the followers to stop serving.

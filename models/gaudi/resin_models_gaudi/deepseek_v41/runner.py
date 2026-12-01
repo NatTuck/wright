@@ -368,12 +368,19 @@ class DeepSeekV41GaudiRunner:
         * the **tower** runs only for a chunk that splices, cached per payload digest. Running it
           to build the mask would put a launch on every decode step of every image prompt.
 
-        One row per step may splice: the executor's register is the step's, so two rows with
-        images in one step are refused by name rather than splicing the first and dropping the
-        rest. Every span is declared to the engine as an atomic prefill span, so the planner keeps
-        each whole inside one row; the per-chunk intersection is a safety net for a prefix-cache
-        restore, which can begin a chunk anywhere. The reference requires an image span inside one
-        chunk (``assert start_pos == 0``).
+        Several rows of one step may splice. A prefill row is **its own pass** on the card - the
+        executor runs a row's chunks at step column 0 - so each splicing row's table is in its
+        own columns, the rows' features pack into `img` in step order and each table's `off` is
+        renumbered into that block, and the executor uploads a row's table **inside** that row's
+        pass, ahead of the step program in the same `run_sequence` - never as a submit of its
+        own, because the runtime's stream is thread-local and the server submits steps from more
+        than one thread, so a separate submit is unordered against the pass (a row of a 4-row
+        step read the previous row's features; measured). Two users sending an image at once is
+        two tables, not a refusal. Every span is
+        declared to the engine as an atomic prefill span, so the planner keeps each whole inside
+        one row; the per-chunk intersection is a safety net for a prefix-cache restore, which can
+        begin a chunk anywhere. The reference requires an image span inside one chunk (``assert
+        start_pos == 0``).
         """
         import numpy as np
 
@@ -391,7 +398,7 @@ class DeepSeekV41GaudiRunner:
         ]
         self.executor.set_media(mask)
         if not prefill:
-            self.executor.set_splice(False)
+            self.executor.clear_splices()
             return
         from resin_models_gaudi.deepseek_v41.media import (
             prepare_image_prompt,
@@ -422,48 +429,79 @@ class DeepSeekV41GaudiRunner:
                     self._prepared.pop(next(iter(self._prepared)))
             piece = splice_spans(prompt, start, chunk)
             if not piece.empty:
-                column0 = int(plan.token_indptr[r])
-                splices.append(
-                    (r, [(column0 + sp[0], sp[1], sp[2]) for sp in piece.spans], piece.features)
-                )
-        if len(splices) > 1:
-            raise NotImplementedError(
-                f"{len(splices)} rows of this prefill step carry image spans (rows "
-                f"{[r for r, _, _ in splices]}): the executor's media register is the step's, not "
-                "the row's, so one step cannot splice two rows' images"
-            )
+                # the row's own columns: a prefill row runs as its own pass at step column 0,
+                # so the kernel's index space is the row, not the concatenated step
+                splices.append((r, piece.spans, piece.features))
         if not splices:
             # nothing to splice in this chunk: the plain embed graph, which is a copy
-            self.executor.set_splice(False)
+            self.executor.clear_splices()
             return
-        r, spans, features = splices[0]
-        # a checksum of the features, so a gate can tell "the tower produced different features
-        # for the same image" from "the same features were spliced and the model answered
-        # differently" - the two are indistinguishable from the answers alone
-        digest = media[r].digest[:8]
-        checksum = float(np.abs(features).sum())
-        __import__("logging").getLogger("wright").info(
-            f"[media] row {r}: {len(spans)} span(s) at step columns "
-            f"{[s[0] for s in spans]}+{[s[1] for s in spans]} (chunk "
-            f"{plan.context_lengths[r]}+{plan.token_indptr[r + 1] - plan.token_indptr[r]}, "
-            f"row at {plan.token_indptr[r]}): {len(mask)} masked; features {digest} "
-            f"|.|1 {checksum:.6e} max {np.abs(features).max():.4e}"
-        )
+        # the rows' features pack into `img` in step order and every table's `off` is renumbered
+        # into that block; each table stays in its row's own columns, and the executor uploads
+        # it inside that row's pass (ahead of the step program, same stream)
+        splices.sort(key=lambda splice: splice[0])
+        tables, blocks, off = {}, [], 0
+        for r, spans, features in splices:
+            table = np.zeros(self.model.io["img_span_len"], np.int32)
+            table[0] = len(spans)
+            for i, (first, count, at) in enumerate(spans):
+                table[3 * (i + 1) : 3 * (i + 2)] = (first, count, off + at)
+            tables[r] = table
+            blocks.append(features)
+            off += len(features)
+            # a checksum of the features, so a gate can tell "the tower produced different
+            # features for the same image" from "the same features were spliced and the model
+            # answered differently" - the two are indistinguishable from the answers alone
+            __import__("logging").getLogger("wright").info(
+                f"[media] row {r}: {len(spans)} span(s) at row columns "
+                f"{[s[0] for s in spans]}+{[s[1] for s in spans]} (chunk "
+                f"{plan.context_lengths[r]}+{plan.token_indptr[r + 1] - plan.token_indptr[r]}): "
+                f"{len(mask)} masked; features {media[r].digest[:8]} "
+                f"|.|1 {float(np.abs(features).sum()):.6e} "
+                f"max {np.abs(features).max():.4e}"
+            )
         # `img` is a (hidden, T) device tensor, so its host array is (T, hidden): the packed
         # features go in the first rows (one per spliced column, in span order) and the kernel
         # reads exactly those rows - through the table's [off, off + count) - so only the packed
-        # rows are uploaded, not a whole T-sized block. The span table is flat
-        # [nspans, 0, 0, first, count, off, ...], zero-padded, in step columns.
-        self.device.h2d(
-            self.model.io["img"],
-            np.ascontiguousarray(features.reshape(-1), np.float32),
+        # rows are uploaded, not a whole T-sized block.
+        features = (
+            blocks[0] if len(blocks) == 1 else np.ascontiguousarray(np.concatenate(blocks, axis=0))
         )
-        table = np.zeros(self.model.io["img_span_len"], np.int32)
-        table[0] = len(spans)
-        for i, span in enumerate(spans):
-            table[3 * (i + 1) : 3 * (i + 2)] = span
-        self.device.h2d(self.model.io["img_span"], table)
-        self.executor.set_splice(True)
+        # The executor uploads each splicing row's table and features inside that row's pass
+        # (ahead of the step program, same stream), from PINNED host memory the runner keeps
+        # alive for the step (the device copies are async). Two blocks, alternated per step, so
+        # the next step's `_prepare_media` never rewrites a block the device is still reading.
+        hidden = self.model.io["img_shape"][0]
+        words = self.model.io["img_span_len"]
+        hosts = getattr(self, "_splice_hosts", None)
+        if hosts is None or hosts[0][0].shape[0] < len(features) or hosts[0][1].shape[0] < len(tables):
+            hosts = self._splice_hosts = [
+                (
+                    self.device.host_buffer((max(len(features), 1024), hidden), np.float32),
+                    self.device.host_buffer((max(len(tables), 8), words), np.int32),
+                )
+                for _ in range(2)
+            ]
+            self._splice_next = 0
+        self._splice_next ^= 1
+        feature_host, table_host = hosts[self._splice_next]
+        feature_host[: len(features)] = features.reshape(-1, hidden)
+        table_host[:] = 0
+        uploads, table_uploads, at = {}, {}, 0
+        for i, (r, f) in enumerate(zip(tables, blocks)):
+            uploads[r] = (
+                self.model.io["img"] + 4 * at * hidden,
+                feature_host.ctypes.data + 4 * at * hidden,
+                4 * len(f) * hidden,
+            )
+            table_host[i, :] = tables[r]
+            table_uploads[r] = (
+                self.model.io["img_span"],
+                table_host.ctypes.data + 4 * i * words,
+                4 * words,
+            )
+            at += len(f)
+        self.executor.set_media_splices(table_uploads, uploads)
 
     def _forward_media(self, plan, *args, **kwargs):
         """``executor.forward`` with this step's mask set and its splice, if any, uploaded first."""

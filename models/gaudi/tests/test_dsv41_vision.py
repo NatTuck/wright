@@ -645,8 +645,25 @@ def _payload(digest, spans):
     return SimpleNamespace(digest=digest, images=images)
 
 
+def _table(uploaded, r, row):
+    """The span table the runner staged for plan `row` of runner `r`: the newest int32 pinned
+    block (the tables), at the row's position among the step's splicing rows."""
+    tables = [a for a in uploaded["pinned"] if a.dtype == np.int32][-1]
+    return tables[r.executor.splice.index(row)]
+
+
+def _features(uploaded):
+    """The newest f32 pinned block: the step's packed features."""
+    return [a for a in uploaded["pinned"] if a.dtype == np.float32][-1]
+
+
 def _media_runner(hidden=4):
-    """A DeepSeekV41GaudiRunner with just the fields `_prepare_media` reads, and its uploads."""
+    """A DeepSeekV41GaudiRunner with just the fields `_prepare_media` reads, and its uploads.
+
+    The executor stands in for `set_media_splices`: a prefill row runs as its **own pass** at step
+    column 0, so each splicing row's table is in the row's own columns, keyed by plan row, and
+    `splice` is the sorted list of rows that splice (`None`: no row does, the plain graph).
+    """
     from types import SimpleNamespace
 
     from resin_models_gaudi.deepseek_v41 import runner as R
@@ -660,6 +677,12 @@ def _media_runner(hidden=4):
         def h2d(self, address, array):
             uploaded[address] = np.array(array)
 
+        def host_buffer(self, shape, dtype):
+            # pinned memory, as the real device allocates it; the test reads what was copied in
+            array = np.zeros(shape, dtype)
+            uploaded.setdefault("pinned", []).append(array)
+            return array
+
     class Executor:
         spans = None
         splice = None
@@ -668,22 +691,28 @@ def _media_runner(hidden=4):
         def set_media(self, spans):
             self.spans = [tuple(s) for s in spans]
 
-        def set_splice(self, uploaded):
-            self.splice = uploaded
+        def set_media_splices(self, table_uploads, uploads):
+            # table_uploads: row -> (img_span address, pinned host address, bytes)
+            self.splice = sorted(table_uploads)
+            self.uploads = uploads
+            self.table_uploads = table_uploads
+
+        def clear_splices(self):
+            self.splice = None
 
         def clear_media(self):
             self.spans = None
-            self.splice = False
+            self.splice = None
             self.cleared += 1
 
     r.device = Device()
     r.executor = Executor()
-    r.model = SimpleNamespace(io={"img": 1, "img_span": 2, "img_span_len": 3 * 65})
+    r.model = SimpleNamespace(io={"img": 1, "img_span": 2, "img_span_len": 3 * 65, "img_shape": (4, 64)})
     return r, uploaded
 
 
 def test_the_runner_masks_every_image_of_the_prompt_but_splices_the_chunks_slice():
-    """`_prepare_media`: the splice is this chunk's, on the step's columns; the mask is every image.
+    """`_prepare_media`: the splice is this chunk's, in the row's columns; the mask is every image.
 
     Two images in two prefill chunks. The second chunk's look-back reaches the first image's
     tokens through the cache, and the reference keeps them DEAD for the whole sequence - so the
@@ -696,8 +725,8 @@ def test_the_runner_masks_every_image_of_the_prompt_but_splices_the_chunks_slice
     prompt = _prompt([(2, 4), (2000, 3)], hidden=4)
     payload = _payload("d", [(2, 4), (2000, 3)])
     r._prepared["d"] = prompt
-    # the second chunk: [1792, 2048), holding only the second image; the row starts at step
-    # column 0 (it is the only row), so chunk column 208 is step column 208
+    # the second chunk: [1792, 2048), holding only the second image; the row runs as its own
+    # pass at step column 0, so chunk column 208 is the row's column 208
     plan = SimpleNamespace(
         media=[payload],
         phase="PREFILL",
@@ -706,22 +735,24 @@ def test_the_runner_masks_every_image_of_the_prompt_but_splices_the_chunks_slice
     )
     r._prepare_media(plan)
     assert r.executor.spans == [(0, 2, 4), (0, 2000, 3)]  # every image, absolute, with its row
-    table = uploaded[2]
+    table = _table(uploaded, r, 0)
     assert table[0] == 1
     assert table[3:6].tolist() == [208, 3, 0]
-    block = uploaded[1].reshape(-1, 4)
-    assert block[:, 0].tolist() == [200, 201, 202]
+    # the features went into the pinned block the executor uploads from
+    assert _features(uploaded)[:3, 0].tolist() == [200, 201, 202]
 
 
 def test_a_batched_prefill_splices_the_image_into_its_own_row():
-    """The review's reproduction: a text row and an image row in one step.
+    """A text row and an image row in one step: the image row's table is in **its own** columns.
 
-    ``token_indptr = [0, 5, 215]``: row 0 is 5 text tokens, row 1 starts at step column 5 and
-    holds an image at its own columns 2..6. The kernel's index space is the whole step, so the
-    splice table must say step columns 7..11 - row-relative 2..6 wrote the image's features into
-    the text request's columns 2..6 and left the image's own columns as the placeholder. The
-    Engram mask is applied by position and both rows have a position 2..6, so it carries the row:
-    row 0's tokens must not be dead.
+    The review's first reproduction had row-relative columns written into a step-wide table. The
+    executor runs a prefill row as its own pass at step column 0, so the contract is per row:
+    each splicing row's table is in the row's columns, keyed by plan row, and the executor
+    uploads it before that row's passes. The Engram mask is applied by position and both rows
+    have a position 2..6, so it carries the row: row 0's tokens must not be dead.
+
+    (The served two-image run proved a step-wide table wrong: row 1 spliced row 0's features
+    into its own columns and both rows answered with one image.)
     """
     r, uploaded = _media_runner()
     prompt = _prompt([(2, 4)], hidden=4)
@@ -734,9 +765,10 @@ def test_a_batched_prefill_splices_the_image_into_its_own_row():
         token_indptr=[0, 5, 215],
     )
     r._prepare_media(plan)
-    table = uploaded[2]
-    assert table[0] == 1
-    assert table[3:6].tolist() == [5 + 2, 4, 0]  # step columns, not the row's own
+    assert r.executor.splice == [1]  # row 1 splices, row 0 does not
+    table = _table(uploaded, r, 1)
+    assert int(table[0]) == 1
+    assert table[3:6].tolist() == [2, 4, 0]  # the row's own columns
     assert r.executor.spans == [(1, 2, 4)]  # the image row's, with its row
     # and the text row's same positions are not masked
     assert all(row == 1 for row, _, _ in r.executor.spans)
@@ -750,7 +782,8 @@ def test_a_chunk_past_the_image_takes_the_plain_embed_graph():
     register derived from the mask launches the splicing graph on chunk 1 too - with chunk 0's
     table still in `img_span`, which writes the image's 652 features into chunk 1's columns
     100..751. On the first such step the table is uninitialised instead. So the two must be
-    separate: `set_media` is the mask, `set_splice` is what the step program selects on.
+    separate: `set_media` is the mask, the per-row splice tables are what the step program
+    selects on.
     """
     r, uploaded = _media_runner()
     prompt = _prompt([(100, 652)], hidden=4)
@@ -762,21 +795,21 @@ def test_a_chunk_past_the_image_takes_the_plain_embed_graph():
     )
     r._prepare_media(plan)
     assert r.executor.spans == [(0, 100, 652)]  # masked for the whole sequence
-    assert r.executor.splice is True
-    assert 2 in uploaded
+    assert r.executor.splice == [0]
+    assert 0 in r.executor.table_uploads  # the splice table goes up
     # chunk 1 does not: the mask stays, the splice must not
     plan = SimpleNamespace(
         media=[payload], phase="PREFILL", context_lengths=[2048], token_indptr=[0, 1952]
     )
     r._prepare_media(plan)
     assert r.executor.spans == [(0, 100, 652)]  # still masked
-    assert r.executor.splice is False, "chunk 1 would splice chunk 0's features into its columns"
+    assert r.executor.splice is None, "chunk 1 would splice chunk 0's features into its columns"
     # and a decode step after it likewise
     plan = SimpleNamespace(
         media=[payload], phase="DECODE", context_lengths=[4000], token_indptr=[0, 1]
     )
     r._prepare_media(plan)
-    assert r.executor.splice is False
+    assert r.executor.splice is None
 
 
 def test_the_tower_runs_once_per_image_payload_not_once_per_step():
@@ -816,6 +849,7 @@ def test_the_tower_runs_once_per_image_payload_not_once_per_step():
     assert calls == ["a"], f"the tower ran {len(calls)} times: {calls}"
     # and the mask is still every image of every row, on every step
     assert r.executor.spans == [(0, 2, 4), (1, 5000, 4)]
+    assert r.executor.splice is None  # the last step was a decode step
 
 
 def test_the_enqueue_path_prepares_media_too():
@@ -842,19 +876,71 @@ def test_the_enqueue_path_prepares_media_too():
     assert wrapped(plan, feedback="f") == "ran"
     # prepared before the enqueue, and the arguments pass through untouched
     assert calls == [([(0, 2, 4)], (), {"feedback": "f"})]
-    assert 2 in uploaded  # the splice table went up
+    assert 0 in r.executor.table_uploads  # the splice table goes up
 
 
-def test_two_image_rows_in_one_step_are_refused_not_silently_dropped():
-    r, _ = _media_runner()
-    a, b = _prompt([(2, 4)], hidden=4), _prompt([(3, 4)], hidden=4)
+def test_two_image_rows_in_one_step_splice_both():
+    """A batched prefill with an image in **two** of its rows is two tables, not a refusal.
+
+    Each row's table is in its own columns (the row's pass runs at step column 0) and the
+    features pack into one block in step order, each table's `off` renumbered into it. That is
+    what a batch of two image requests is - two users sending an image at the same time.
+    """
+    from dataclasses import replace
+
+    r, uploaded = _media_runner()
+    # row 0's image is at its columns 2..6; row 1's at its own 3..7
+    a = replace(_prompt([(2, 4)]), digest="a")
+    b = _prompt([(3, 4)])
+    b = replace(b, digest="b", features=b.features + 100)
     pa, pb = _payload("a", [(2, 4)]), _payload("b", [(3, 4)])
     r._prepared.update({"a": a, "b": b})
     plan = SimpleNamespace(
         media=[pa, pb], phase="PREFILL", context_lengths=[0, 0], token_indptr=[0, 10, 20]
     )
-    with pytest.raises(NotImplementedError, match="2 rows of this prefill step"):
-        r._prepare_media(plan)
+    r._prepare_media(plan)
+    assert r.executor.splice == [0, 1]
+    # each table in its row's own columns, the second block numbered past the first
+    assert _table(uploaded, r, 0)[3:6].tolist() == [2, 4, 0]
+    assert _table(uploaded, r, 1)[3:6].tolist() == [3, 4, 4]
+    # and the features are packed in step order: row 0's four rows, then row 1's, each row's
+    # upload pointing at its own slice of the pinned block (16 bytes a row of hidden 4)
+    host = _features(uploaded)
+    assert host[:8, 0].tolist() == [100, 101, 102, 103, 200, 201, 202, 203]
+    assert r.executor.uploads[0][2] == r.executor.uploads[1][2] == 4 * 4 * 4
+    assert r.executor.uploads[1][1] - r.executor.uploads[0][1] == 4 * 4 * 4
+    assert r.executor.uploads[1][0] - r.executor.uploads[0][0] == 4 * 4 * 4
+    # the mask still carries both rows
+    assert r.executor.spans == [(0, 2, 4), (1, 3, 4)]
+
+
+def test_too_many_spans_in_one_row_is_refused_and_two_full_rows_are_fine():
+    """A row's table holds MAX_SPANS spans; a row with more is refused by `splice_spans`, and two
+    rows of MAX_SPANS each are two full tables, which is fine."""
+    from dataclasses import replace
+
+    from resin_models_gaudi.deepseek_v41.media import MAX_SPANS, splice_spans
+
+    r, uploaded = _media_runner()
+    spans = [(2 + 8 * i, 4) for i in range(MAX_SPANS)]
+    a = replace(_prompt(spans, hidden=4), digest="a")
+    b = replace(_prompt([(1, 4)], hidden=4), digest="b")
+    r._prepared.update({"a": a, "b": b})
+    plan = SimpleNamespace(
+        media=[_payload("a", spans), _payload("b", [(1, 4)])],
+        phase="PREFILL",
+        context_lengths=[0, 0],
+        token_indptr=[0, 600, 700],
+    )
+    r._prepare_media(plan)
+    assert r.executor.splice == [0, 1]
+    assert int(_table(uploaded, r, 0)[0]) == MAX_SPANS
+    # the second row's block starts after the first's MAX_SPANS * 4 rows: its one span is
+    # [first, count, off] = [1, 4, 256]
+    assert _table(uploaded, r, 1)[3:6].tolist() == [1, 4, MAX_SPANS * 4]
+    # and one more span in a single row is the table's limit, refused by `splice_spans`
+    with pytest.raises(NotImplementedError, match=f"span table holds {MAX_SPANS}"):
+        splice_spans(replace(_prompt(spans + [(900, 4)], hidden=4)), 0, 1000)
 
 
 def test_the_mask_stays_on_for_a_step_that_does_not_splice():
@@ -871,16 +957,16 @@ def test_the_mask_stays_on_for_a_step_that_does_not_splice():
     )
     r._prepare_media(plan)
     assert r.executor.spans == [(0, 2, 4)]
-    assert r.executor.splice is False  # nothing uploaded, so the plain embed graph
-    assert 2 not in uploaded  # no splice table uploaded
+    assert r.executor.splice is None  # nothing uploaded, so the plain embed graph
+    assert not uploaded  # no splice table uploaded
     # a decode step
     plan = SimpleNamespace(
         media=[payload], phase="DECODE", context_lengths=[1500], token_indptr=[0, 1]
     )
     r._prepare_media(plan)
     assert r.executor.spans == [(0, 2, 4)]
-    assert r.executor.splice is False
+    assert r.executor.splice is None
     # a text-only step clears it
     r._prepare_media(SimpleNamespace(media=[None], phase="DECODE", context_lengths=[0], token_indptr=[0, 1]))
     assert r.executor.spans is None
-    assert r.executor.splice is False
+    assert r.executor.splice is None

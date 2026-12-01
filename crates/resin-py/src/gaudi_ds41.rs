@@ -346,12 +346,19 @@ pub(crate) struct Ds41Executor {
     /// Engram hash (an image takes no part in an n-gram). The row is part of the key: the mask is
     /// applied by position and two rows of a batched step share the position axis.
     media_spans: Vec<(usize, i64, i64)>,
-    /// Whether the runner uploaded this step's splice table and features - which is what selects
-    /// the splicing embed graph, **not** the mask. The mask is on for every step of a prompt that
-    /// has an image, including the chunks that hold none of it; those must take the plain graph,
-    /// or the kernel re-splices the previous chunk's features into this one's columns. Zeroed at
-    /// allocation too, so a mistaken selection copies rather than reads a garbage table.
+    /// Whether the row being run splices - which is what selects the splicing embed graph, **not**
+    /// the mask. The mask is on for every step of a prompt that has an image, including the
+    /// chunks that hold none of it; those must take the plain graph, or the kernel re-splices the
+    /// previous chunk's features into this one's columns. Zeroed at allocation too, so a mistaken
+    /// selection copies rather than reads a garbage table. Per row: a prefill row is its own pass
+    /// at step column 0, so `prefill_row` sets it from the row's own table.
     media_splice: bool,
+    /// This step's splices by plan row: the row's span table (i32, in the **row's own** columns,
+    /// `off` into the packed feature block the runner uploaded) and a one-op program that writes
+    /// it to `img_span` through the ring. The runner uploads the features of every splicing row
+    /// once and cannot reach between the rows of one `forward` call, so the executor uploads
+    /// each row's table itself, right before that row's passes.
+    media_splices: Vec<(usize, Arc<step::Program>)>,
     media_ok: bool,
     shapes: HashMap<(usize, bool), Shaped>,
     layout: Py<CacheLayout>,
@@ -1681,6 +1688,17 @@ impl Ds41Executor {
         let pos0 = i64::from(plan.context_lengths[r]);
         let floor = i64::from(plan.prefill_lengths[r]) - self.replay;
         let replay = ds41::replays(self.cut.is_some(), self.replay, floor, request.is_some());
+        // this row's splice, if the runner prepared one for it. Its uploads go into the row's
+        // OWN pass, ahead of the step program in the same `run_sequence` - never a submit of
+        // their own: the runtime's stream is thread-local and the server submits steps from more
+        // than one thread, so a separate submit is unordered against the pass and a row of a
+        // multi-row step read the previous row's features (measured: cross-row colour bleed).
+        let splice = self.media_splices.iter().find(|(row, _)| *row == r)
+            .map(|(_, program)| Arc::clone(program));
+        self.media_splice = splice.is_some();
+        let splices: Vec<(Arc<step::Program>, usize)> = splice
+            .map(|program| vec![(program, 0usize)])
+            .unwrap_or_default();
         let blocks = self.blocks(plan, r)?;
         let mut sampled = None;
         let mut s = 0;
@@ -1710,8 +1728,8 @@ impl Ds41Executor {
                 let kept = (n as i64).min((p + n as i64 - p.max(floor)).max(0)) as usize;
                 let logits = (last && kept > 0).then(|| kept - 1);
                 let t = self.replay_chunk(
-                    py, sequence, chunk, &positions, &rows, &before, kept, floor, logits, next_spec,
-                    prep_spec.take(),
+                    py, sequence, chunk, &positions, &rows, &before, kept, floor, logits,
+                    next_spec, prep_spec.take(), &splices,
                 )?;
                 self.seen(py, sequence, p, chunk)?;
                 if last {
@@ -1765,7 +1783,7 @@ impl Ds41Executor {
                     shape: (t, true),
                     sections: self.sections(0, self.n_layers, logits),
                 };
-                self.pass(py, k, &pass, 0, &[], &[], "prefill")?;
+                self.pass(py, k, &pass, 0, &splices, &[], "prefill")?;
                 self.seen(py, sequence, p, chunk)?;
                 if let (Some(req), Some(out)) = (request, scored.as_deref_mut())
                     && all
@@ -1773,7 +1791,8 @@ impl Ds41Executor {
                     self.score_chunk(py, (t, true), req, &which, s, out)?;
                 }
                 if last {
-                    sampled = Some(self.sample_now(py, (t, true), params, Some(n - 1), column)?);
+                    let out = self.sample_now(py, (t, true), params, Some(n - 1), column)?;
+                    sampled = Some(out);
                 }
             }
             s += n;
@@ -1799,6 +1818,7 @@ impl Ds41Executor {
         logits: Option<usize>,
         next_spec: Option<PrefetchSpec>,
         mut prep_spec: Option<PrefetchSpec>,
+        splices: &[(Arc<step::Program>, usize)],
     ) -> PyResult<Option<usize>> {
         let cut = self
             .cut
@@ -1828,7 +1848,7 @@ impl Ds41Executor {
             shape: (t, true),
             sections,
         };
-        self.pass(py, k, &pass, 0, &[], &[], "replay")?;
+        self.pass(py, k, &pass, 0, splices, &[], "replay")?;
         if kept == 0 {
             return Ok(None);
         }
@@ -2093,6 +2113,7 @@ impl Ds41Executor {
             context,
             media_spans: Vec::new(),
             media_splice: false,
+            media_splices: Vec::new(),
             media_ok: media,
             shapes: built,
             layout,
@@ -2163,17 +2184,60 @@ impl Ds41Executor {
             .collect();
     }
 
-    /// Whether this step's splice table and features are in the graph's `img`/`img_span` buffers.
-    /// The step program launches the splicing embed graph on this alone: a chunk that holds no
-    /// part of an image must take the plain graph even though the mask is on, or it splices the
-    /// previous chunk's features into its own columns.
-    fn set_splice(&mut self, uploaded: bool) {
-        self.media_splice = uploaded;
+    /// No splice for any row of this step: a step that holds no part of an image (or a decode
+    /// step) takes the plain embed graph, which is a copy. The mask may still be on - it is a
+    /// separate thing - and without this the row would splice the previous row's features into
+    /// its own columns.
+    fn clear_splices(&mut self) {
+        self.media_splices.clear();
+        self.media_splice = false;
+    }
+
+    /// This step's splices by plan row. ``tables`` maps a plan row to ``(img_span, pinned host
+    /// address, bytes)`` of its span table - the flat ``(3 * (MAX_SPANS + 1),)`` i32 array
+    /// `rg_splice_f32` reads, in the **row's own** columns (a prefill row runs as its own pass
+    /// at step column 0) with `off` into the packed feature block - and ``features`` maps it to
+    /// ``(img, pinned host address, bytes)`` of its features, in the same order. For each row a
+    /// two-op program uploads both from pinned memory; `prefill_row` runs it **inside the row's
+    /// own pass**, ahead of the step program in the same `run_sequence`.
+    fn set_media_splices(
+        &mut self,
+        tables: HashMap<usize, (u64, u64, u64)>,
+        features: HashMap<usize, (u64, u64, u64)>,
+    ) -> PyResult<()> {
+        // One program per splicing row: its span table and its features, each uploaded from
+        // PINNED host memory the runner keeps alive for the step (so the async copies have a
+        // stable source), into `img_span` / `img`. `prefill_row` runs it inside the row's pass -
+        // never as a submit of its own, because the runtime's stream is thread-local and the
+        // server submits from more than one thread, so a separate submit is unordered against
+        // the pass (measured: a row of a 4-row step read the previous row's features).
+        let mut splices = Vec::with_capacity(tables.len());
+        for (row, (span_dst, span_host, span_bytes)) in tables {
+            let mut builder = step::Builder::new(REGISTERS);
+            builder.section("splice").map_err(PyValueError::new_err)?;
+            if let Some(&(dst, host, bytes)) = features.get(&row) {
+                builder.push(step::Op::Upload {
+                    dst: dst.into(),
+                    host: host.into(),
+                    bytes: bytes.into(),
+                }).map_err(PyValueError::new_err)?;
+            }
+            builder.push(step::Op::Upload {
+                dst: span_dst.into(),
+                host: span_host.into(),
+                bytes: span_bytes.into(),
+            }).map_err(PyValueError::new_err)?;
+            let program = builder.finish().map_err(PyValueError::new_err)?;
+            splices.push((row, Arc::new(program)));
+        }
+        splices.sort_by_key(|(row, _)| *row);
+        self.media_splices = splices;
+        Ok(())
     }
 
     fn clear_media(&mut self) {
         self.media_spans.clear();
-        self.media_splice = false;
+        self.clear_splices();
     }
 
     /// Runs of the native step programs so far.
