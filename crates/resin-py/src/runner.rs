@@ -210,6 +210,16 @@ pub(super) fn runner_error_is_post_accept(py: Python<'_>, error: &PyErr) -> bool
     }
 }
 
+/// The plan rows a runner refused (`_resin_failed_rows` on its exception): a rejected plan error
+/// that names rows fails exactly those requests and keeps the rest, so a row the runner cannot
+/// execute costs one request rather than the batch and the serving process.
+pub(super) fn runner_error_failed_rows(py: Python<'_>, error: &PyErr) -> Vec<usize> {
+    let Ok(marker) = error.value(py).getattr("_resin_failed_rows") else {
+        return Vec::new();
+    };
+    marker.extract::<Vec<usize>>().unwrap_or_default()
+}
+
 pub(super) fn resolve_runner_contract(
     py: Python<'_>,
     runner: &Bound<'_, PyAny>,

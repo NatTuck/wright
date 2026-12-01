@@ -42,39 +42,48 @@ pub enum ErrorKind {
 pub struct Error {
     pub kind: ErrorKind,
     message: String,
+    /// The plan rows a runner refused, when it refused only some of them. Empty is the usual
+    /// case: the failure belongs to the batch (or to the engine).
+    rows: Vec<usize>,
 }
 impl Error {
-    pub fn invalid(message: impl Into<String>) -> Self {
+    fn of(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
-            kind: ErrorKind::InvalidInput,
+            kind,
             message: message.into(),
+            rows: Vec::new(),
         }
+    }
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::of(ErrorKind::InvalidInput, message)
     }
     pub fn memory(message: impl Into<String>) -> Self {
-        Self {
-            kind: ErrorKind::Memory,
-            message: message.into(),
-        }
+        Self::of(ErrorKind::Memory, message)
     }
     pub fn internal(message: impl Into<String>) -> Self {
-        Self {
-            kind: ErrorKind::Internal,
-            message: message.into(),
-        }
+        Self::of(ErrorKind::Internal, message)
     }
     /// Execution did not change persistent state, or all changes were rolled back.
     pub fn rejected(message: impl Into<String>) -> Self {
+        Self::of(ErrorKind::Rejected, message)
+    }
+    /// A runner refused these rows of its plan and promises that no row's persistent state
+    /// changed. The engine fails exactly those requests and re-queues the rest, so one row the
+    /// runner cannot execute costs one request rather than the batch or the process.
+    pub fn rejected_rows(message: impl Into<String>, rows: Vec<usize>) -> Self {
         Self {
             kind: ErrorKind::Rejected,
             message: message.into(),
+            rows,
         }
     }
     /// Execution changed state or its effects are unknown; resources are quarantined.
     pub fn execution(message: impl Into<String>) -> Self {
-        Self {
-            kind: ErrorKind::Execution,
-            message: message.into(),
-        }
+        Self::of(ErrorKind::Execution, message)
+    }
+    /// The rows of the plan the runner refused (see [`Error::rejected_rows`]).
+    pub fn rows(&self) -> &[usize] {
+        &self.rows
     }
 }
 impl fmt::Display for Error {
@@ -205,6 +214,9 @@ struct RequestLeaseState {
     cached_tokens: u32,
     result: Option<Vec<u32>>,
     prompt_logprobs: Option<Vec<Option<TokenLogprobs>>>,
+    /// Why the engine failed the request: a runner refused the request's row, so the answer is
+    /// not a shorter answer but no answer at all, and the frontend reports this instead.
+    failure: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct RequestHandle {
@@ -238,6 +250,15 @@ impl RequestHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cancelled
     }
+    /// Why the engine failed this request (None: it completed, was cancelled, or is still
+    /// running). A failed request's answer is not a shorter answer; the frontend reports this.
+    pub fn failure(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .failure
+            .clone()
+    }
     pub fn cached_tokens(&self) -> u32 {
         self.state
             .lock()
@@ -269,6 +290,18 @@ fn complete_request_lease(
     state.done = true;
     state.cancelled = cancelled;
     state.result = Some(result);
+}
+
+/// Fail a request the engine cannot serve (a runner refused its row): the lease is done, carries no
+/// tokens, and names the reason, so the frontend reports an error rather than a truncated answer.
+fn fail_request_lease(state: &Arc<Mutex<RequestLeaseState>>, message: &str) {
+    let mut state = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.done = true;
+    state.cancelled = true;
+    state.result = Some(Vec::new());
+    state.failure = Some(message.to_owned());
 }
 
 /// Frontends normalize media and sampling into token controls and an opaque payload.
@@ -1130,6 +1163,48 @@ impl<P: Clone> EngineCore<P> {
         // A rejection promises that persistent state is unchanged. Every other
         // execution failure keeps the exact requests and writer lease quarantined.
         let output = match output {
+            // A runner that names rows promises the same: it refused them before touching any
+            // row's state. Fail exactly those requests and re-queue the rest, so one row the
+            // runner cannot execute costs one request, not the batch and not the process.
+            Err(error)
+                if error.kind == ErrorKind::Rejected
+                    && !error.rows().is_empty()
+                    && !batch.rows.iter().any(|row| row.terminal) =>
+            {
+                self.release_kv_access(batch.resources.take());
+                let message = error.to_string();
+                let mut survivors = Vec::with_capacity(batch.rows.len());
+                let mut failed = Vec::new();
+                for (index, row) in batch.rows.into_iter().enumerate() {
+                    if !error.rows().contains(&index) {
+                        survivors.push(row.request);
+                        continue;
+                    }
+                    let mut request = row.request;
+                    if let Err(failure) = self.retire_request_cache(&mut request) {
+                        self.poison("refused row's cache retirement failed", &failure);
+                        return Err(failure);
+                    }
+                    failed.push(request.id);
+                    fail_request_lease(&request.lease, &message);
+                }
+                if !failed.is_empty()
+                    && let Err(failure) =
+                        execution_call("release", || runner.release(&failed))
+                {
+                    self.poison("runner release failed for refused rows", &failure);
+                    return Err(failure);
+                }
+                self.scheduler.restore_rejected(survivors);
+                if let Some(metrics) = &mut self.metrics {
+                    metrics.abort_n(failed.len());
+                }
+                let idle = !self.has_work();
+                if let Some(metrics) = &mut self.metrics {
+                    metrics.set_idle(idle, Instant::now());
+                }
+                return Ok(Vec::new());
+            }
             Err(error)
                 if error.kind == ErrorKind::Rejected
                     && !batch.rows.iter().any(|row| row.terminal) =>

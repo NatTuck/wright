@@ -41,6 +41,16 @@ use crate::gaudi_ranks::{
 use crate::output::ForwardOutput;
 use crate::{BatchPhase, BatchPlan};
 
+/// A plan error the engine can contain: the runner refused these rows (and no row's persistent
+/// state changed), so the engine fails exactly those requests and keeps serving the rest.
+fn failed_rows(message: String, rows: Vec<usize>) -> PyErr {
+    let error = PyValueError::new_err(message);
+    Python::attach(|py| {
+        let _ = error.value(py).setattr("_resin_failed_rows", rows);
+    });
+    error
+}
+
 // the registers of a step's programs: the step program's (`model._R_*`), then the I/O program's
 const R_SPARSE: usize = 0;
 const R_CAND: usize = 1;
@@ -1174,6 +1184,31 @@ impl Ds41Executor {
         }
     }
 
+    /// The boundary of every sampled token: a row's token must be a token of the vocabulary before
+    /// it enters a plan (the embedding gather of the next step consumes it without a check, and an
+    /// out-of-vocabulary token there is a garbage embedding row at best and a crash at worst -- the
+    /// production failure reached `hash_token` as `i32::MAX` at position 122141 of a decode row).
+    /// See `sampling::outside_vocabulary`.
+    ///
+    /// A failed row is the request's failure, not the process's: this returns a plan error naming
+    /// the rows (`_resin_failed_rows`), so the engine fails those requests and keeps serving.
+    fn check_sampled(
+        &self,
+        tokens: &[i32],
+        sources: &[&'static str],
+        rows: &[usize],
+        positions: &[i64],
+    ) -> PyResult<()> {
+        let tokens: Vec<i64> = tokens.iter().map(|&t| i64::from(t)).collect();
+        match sampling::outside_vocabulary(&tokens, sources, rows, positions, self.vocab) {
+            None => Ok(()),
+            Some((bad, rows)) => {
+                log::error!(target: "resin::ds41", "a token outside the vocabulary: {bad}");
+                Err(failed_rows(bad.to_string(), rows))
+            }
+        }
+    }
+
     /// The sampler over a pass just queued (`sample_launched`): every column (`last` None) or column `last`, into
     /// a staging set; waits for it and reads the first `n` columns.
     fn sample_now(
@@ -1343,6 +1378,14 @@ impl Ds41Executor {
             .iter()
             .flat_map(|&p| (0..width as i64).map(move |j| p + j))
             .collect();
+        // the boundary: each row's anchor is a token of the vocabulary (it becomes the draft step's
+        // first token and the Markov head's `prev`, and the verify commits it as the row's own)
+        {
+            let flat: Vec<i32> = anchors.iter().map(|&a| a as i32).collect();
+            let which: Vec<&'static str> = vec!["anchor"; anchors.len()];
+            let rows: Vec<usize> = (0..b).collect();
+            self.check_sampled(&flat, &which, &rows, &starts)?;
+        }
         // the drafts
         let td = self.bucket(b * block, false)?;
         let k = self.take_image(py)?;
@@ -1590,6 +1633,10 @@ impl Ds41Executor {
             let (_, t) = self.decode_pass(py, plan, &positions, Some(&tokens))?;
             out = self.sample_now(py, (t, false), &params, None, false)?;
             debug_assert_eq!(out.tokens.len(), n);
+            // the boundary: each row's sampled token is a token of the vocabulary
+            let rows: Vec<usize> = (0..n).collect();
+            let which: Vec<&'static str> = vec!["sampled"; out.tokens.len()];
+            self.check_sampled(&out.tokens, &which, &rows, &positions)?;
         }
         self.output(py, plan, &params, &out, prompt)
     }
@@ -1613,6 +1660,17 @@ impl Ds41Executor {
         }
         let t = self.bucket(n, false)?;
         let mut rows = StepRows::new();
+        // the boundary of the step's input tokens: a row's token goes into the embed gather unchecked
+        if let Some(tokens) = tokens {
+            let which: Vec<&str> = vec!["the plan"; tokens.len()];
+            let rows: Vec<usize> = (0..n).collect();
+            self.check_sampled(
+                &tokens.iter().map(|&t| t as i32).collect::<Vec<_>>(),
+                &which,
+                &rows,
+                positions,
+            )?;
+        }
         for r in 0..n {
             let blocks = self.blocks(plan, r)?;
             let before = self.before(py, plan.sequence_ids[r], positions[r], &blocks)?;
@@ -2318,6 +2376,14 @@ impl Ds41Completion {
         };
         executor.wait_stage(py, stage)?;
         let out = executor.staged(stage, rows);
+        // the boundary: each row's sampled token is a token of the vocabulary (the continuation's
+        // plan will carry it to the next step's embed gather unchecked)
+        {
+            let c = this.borrow();
+            let which: Vec<&'static str> = vec!["sampled"; out.tokens.len()];
+            let indices: Vec<usize> = (0..rows).collect();
+            executor.check_sampled(&out.tokens, &which, &indices, &c.positions)?;
+        }
         let output = {
             let c = this.borrow();
             let n = out.tokens.len();
@@ -2443,6 +2509,31 @@ impl Ds41Verification {
         executor.wait_stage(py, stage)?;
         let out = executor.staged(stage, b * width);
         let samples: Vec<i64> = out.tokens.iter().map(|&t| i64::from(t)).collect();
+        // the boundary: every sampled token of the verify is a token of the vocabulary. The row's
+        // next anchor is one of them (the sample after its accepted drafts), and an accepted draft
+        // is committed as the row's own token: so the drafts are checked too, as what they are.
+        {
+            let v = this.borrow();
+            let which: Vec<&'static str> = vec!["sampled"; samples.len()];
+            let rows: Vec<usize> = (0..b).flat_map(|r| std::iter::repeat_n(r, width)).collect();
+            let starts = v.starts.clone();
+            let positions: Vec<i64> = (0..b)
+                .flat_map(|r| {
+                    let start = starts[r];
+                    (0..width as i64).map(move |j| start + j)
+                })
+                .collect();
+            executor.check_sampled(&out.tokens, &which, &rows, &positions)?;
+            for (r, drafts) in v.drafts.iter().enumerate() {
+                let which: Vec<&'static str> = vec!["draft"; drafts.len()];
+                let flat: Vec<i32> = drafts.iter().map(|&d| d as i32).collect();
+                let rows: Vec<usize> = vec![r; drafts.len()];
+                let positions: Vec<i64> = (0..drafts.len() as i64)
+                    .map(|i| starts[r] + 1 + i)
+                    .collect();
+                executor.check_sampled(&flat, &which, &rows, &positions)?;
+            }
+        }
         let verified = {
             let v = this.borrow();
             let flat: Vec<i64> = v.drafts.iter().flatten().copied().collect();
