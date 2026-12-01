@@ -355,8 +355,9 @@ fn a_refusal_in_a_continuing_step_fails_its_requests_and_keeps_the_lease() {
     assert_eq!(engine.cache_writer_leased_pages(), Some(0));
 }
 
-/// An all-refused chain ends: a refused row is retired at the next completion, so the chain does
-/// not spin on it at full device speed with no client.
+/// An all-refused chain ends without the lease returning under the successor: the batch goes back
+/// in flight uncontinued, and the successor's completion -- which the driver harvests next --
+/// retires the refused rows and returns the lease in the ordinary order. Nothing spins.
 #[test]
 fn an_all_refused_chain_ends() {
     let mut engine = chain_engine();
@@ -365,7 +366,8 @@ fn an_all_refused_chain_ends() {
     let b = engine.submit(input(vec![2], 40)).unwrap();
     let next = start_chain(&mut engine, &mut model);
     assert!(engine.retain_continuation(&next));
-    let _following = engine.continuation_plan().unwrap().unwrap();
+    let leased = engine.cache_writer_leased_pages();
+    let following = engine.continuation_plan().unwrap().unwrap();
     // every row of the retained batch refused (it holds the two live rows)
     let live = engine
         .continuation_plan()
@@ -384,11 +386,62 @@ fn an_all_refused_chain_ends() {
     assert!(!engine.poisoned());
     assert!(a.done() && b.done());
     assert!(a.failure().is_some() && b.failure().is_some());
-    // the chain ends: nothing is in flight, nothing waits, and the lease is back
+    // P1: the lease did NOT return -- the successor the driver enqueued is still in flight
+    assert_eq!(
+        engine.cache_writer_leased_pages(),
+        leased,
+        "the writer lease must stay with the in-flight successor"
+    );
+    assert!(engine.has_in_flight_step());
+    // the successor completes: the refused rows are retired and the lease comes back
+    let out = model.forward(following).unwrap();
+    engine
+        .complete_step_with(&mut model, Ok(out.view()), Ok)
+        .unwrap();
+    drain(&mut engine, &mut model);
     assert!(!engine.has_in_flight_step());
     assert!(!engine.has_work());
     assert_eq!(engine.cache_writer_leased_pages(), Some(0));
     assert_eq!(model.released, vec![a.id(), b.id()]);
+}
+
+/// The live handler for a refused row (the final step of a chain, `complete_batch` with no
+/// continuation): its output is NOT committed, its pages are retired, its sequence released, and
+/// its lease keeps the failure instead of being overwritten as a completion. Replacing this
+/// handler with `if false` commits a failed request's tokens -- the mutation this test kills.
+#[test]
+fn a_refused_row_s_output_is_never_committed_at_the_final_step() {
+    let mut engine = chain_engine();
+    let mut model = Model::default();
+    let a = engine.submit(input(vec![1], 40)).unwrap();
+    let b = engine.submit(input(vec![2], 40)).unwrap();
+    let next = start_chain(&mut engine, &mut model);
+    assert!(engine.retain_continuation(&next));
+    let following = engine.continuation_plan().unwrap().unwrap();
+    // refuse every row of the retained batch; the chain ends here
+    engine
+        .complete_continuing_step_with(
+            &mut model,
+            Err(Error::rejected_rows("every row: bad token", vec![0, 1])),
+            Ok,
+        )
+        .unwrap();
+    assert!(a.done() && b.done());
+    assert!(a.failure().is_some() && b.failure().is_some());
+    // the successor's completion is the final step of the chain: neither refused row's output is
+    // committed, so neither result gains a token
+    let out = model.forward(following).unwrap();
+    engine
+        .complete_step_with(&mut model, Ok(out.view()), Ok)
+        .unwrap();
+    let tokens_a = a.take_result().unwrap();
+    let tokens_b = b.take_result().unwrap();
+    assert!(tokens_a.is_empty() && tokens_b.is_empty(), "{tokens_a:?} {tokens_b:?}");
+    while engine.has_work() {
+        engine.step(&mut model).unwrap();
+    }
+    assert!(!engine.has_in_flight_step());
+    assert_eq!(engine.cache_writer_leased_pages(), Some(0));
 }
 
 /// `Error::rows` is the refused rows of a `rejected_rows` error and empty otherwise.

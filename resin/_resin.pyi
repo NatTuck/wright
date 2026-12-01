@@ -681,6 +681,11 @@ class Engine:
     @property
     def cache_free_parent_count(self, /) -> int |None: ...
     @property
+    def cache_writer_leased_pages(self, /) -> int | None:
+        """
+        Pages whose writer lease is out (one per in-flight step).
+        """
+    @property
     def cache_layout(self, /) -> CacheLayout |None: ...
     @property
     def cache_occupied_block_count(self, /) -> int |None: ...

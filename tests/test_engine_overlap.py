@@ -547,3 +547,41 @@ def test_overlap_logprobs_match_sync_for_mixed_requests():
     assert all(event[2] is not None and event[3] == [] for event in outputs[1][0])
     assert all(event[2] is not None and len(event[3]) == 3 for event in outputs[1][1])
     assert all(event[2:] == (None, None) for event in outputs[1][2])
+
+
+class RefusedRowsError(ValueError):
+    """A plan error naming the rows it refused (the native runner's contract)."""
+
+    _resin_failed_rows: list[int]
+
+
+def test_a_refusal_in_an_overlapped_completion_keeps_the_writer_lease():
+    """The reachable refusal path: the driver enqueues the successor, THEN harvests the previous
+    step, whose result refuses a row. The batch's writer lease must stay with the successor that
+    is already in flight -- returning it here would hand pages to another request while the
+    successor's kernels are still writing them (the engine's own rule: "a next forward was already
+    accepted"). The refused request fails, the survivor runs on, and the engine stays healthy."""
+    runner = AsyncRunner()
+    engine = Engine(runner)
+    request = engine.submit([1], sampling_params=SamplingParams(max_output_tokens=24))
+    assert [event.token_id for event in engine.step()] == [2]
+    assert engine.step() == []
+    assert engine.overlap_pending
+    # the completion's result refuses its row: the driver has already enqueued the successor
+    completion = runner.pending[0]
+    error = RefusedRowsError("row 0: token 2147483647 is outside the vocabulary")
+    error._resin_failed_rows = [0]
+    completion.error = error
+    assert engine.step() == []
+    assert not engine.poisoned
+    assert request.done
+    assert request.failure is not None
+    assert "outside the vocabulary" in request.failure
+    # the lease stays with the in-flight successor: it is still held, not returned
+    assert (engine.cache_writer_leased_pages or 0) > 0
+    assert engine.overlap_pending
+    # the chain drains and the lease comes back in the ordinary order
+    while engine.has_work() or engine.overlap_pending:
+        engine.step()
+    assert engine.cache_writer_leased_pages == 0
+    runner.shutdown()

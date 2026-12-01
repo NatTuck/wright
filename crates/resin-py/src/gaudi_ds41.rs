@@ -2568,9 +2568,9 @@ impl Ds41Verification {
             // A step where EVERY row accepted nothing is the signature of a drafter with nothing
             // to draft from: the all-NaN Markov column an out-of-bounds anchor gather or an
             // unwritten rank slice produces drafts token 0 (ds_argmax's clamp), which the target
-            // never confirms. One row accepting nothing is routine (a hard token), so the signal
-            // is the whole batch, and it is counted rather than logged per step: the count is read
-            // by the metrics snapshot and logged only when it changes a run's picture.
+            // never confirms. One row accepting nothing is routine (a hard token), so the signal is
+            // the whole batch, and it is logged when such a RUN starts -- not per step, which would
+            // drown the diagnostics that matter.
             if b > 1 && accepted.iter().all(|&a| a == 0) {
                 let run = executor.draft_rejections;
                 executor.draft_rejections = run.saturating_add(1);
@@ -2580,7 +2580,7 @@ impl Ds41Verification {
                         "drafts: every row of a {b}-row verify accepted nothing; a drafter column \
                          with no finite logit drafts token 0, which the target always rejects -- an \
                          anchor the Markov embedding cannot gather, or a rank slice nobody wrote. \
-                         (Logged once per run; this count is in the executor's metrics.)"
+                         (Logged once per run.)"
                     );
                 }
             } else {
