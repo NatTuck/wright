@@ -21,7 +21,7 @@ measurement and the plan both.
 | `tests/test_dsv41_vision.py` | 27 tests: the gates, the RED control, the span layout, the rope, the payload integration, the multi-image packing, the runner's mask on every step, the batched-row splice. |
 | `tests/test_splice_multi.py` | the splice kernel on two spans, a span at the edge, one column, none. |
 | `tests/test_softmax_rows_n.py` | the ragged-key softmax against numpy, and RED on the plain kernel. |
-| `tools/dsv41_vision_accuracy_cases.py` | 14 images chosen to exercise every branch of the release's processor - including **1024x1024** flat red and gradient (74x74 patches, the largest grid the tower runs), added because the served flat-red "White" had no case of its size. All 14 bit-exact (`0.000e+00`) against the checkpoint's `inference/vision.py`. |
+| `tools/dsv41_vision_accuracy_cases.py` | 14 images chosen to exercise every branch of the release's processor - including **1024x1024** flat red and gradient (74x74 patches), added because the served flat-red "White" had no case of its size. All 14 bit-exact (`0.000e+00`) against the checkpoint's `inference/vision.py`. |
 | `crates/resin-gaudi/tests/image_mask.rs` | the Engram mask, executed: every image DEAD, the text between live, a later chunk's look-back, and one row's mask not blanking another's. An **integration** test on purpose - this crate's lib test module does not build (see below), and a mask test that never executes is not a test. |
 
 ## The CPU gate
@@ -204,6 +204,8 @@ accuracy cases, bf16 oracle against f32, by `rms`:
 |---|---|---|---|
 | `flat-red-1024` (a flat field) | 74x74 | 3.7e-03 | **5.4e-03** |
 | `large-gradient-1024` | 74x74 | 2.1e-01 | **1.0e-01** |
+| `sq-1280` (a red square on white) | **92x92** | 1.69e-01 | **7.4e-02** |
+| `grad-1280` (a gradient) | **92x92** | 2.79e-01 | **7.9e-02** |
 | `small-upscale` 240x180 gradient | 34x45 | 1.5e-01 | **5.7e-02** |
 | `solid` 640x480 | 35x46 | 1.3e-01 | **7.8e-02** |
 
@@ -239,7 +241,7 @@ The check is now the family's own; `tests/test_wright_cli.py` pins both directio
 | what colour is the circle? | green circle on white | "Green" |
 | which colour is on the left half? | four colour pairs, 256x256 | correct in 6 of 8; every "left" answer right |
 | what does the image say? | "2+2" rendered | "2+2" |
-| colour? | flat **red, 1024x1024** (74x74 patches, 652-token span) | **"Red"**, 20 of 20 (10 alone, 10 beside a concurrent text request), with identical logprobs every run - see below. The "White" this row used to record was a span that was never spliced |
+| colour? | flat **red, 1024x1024** (74x74 patches, 652-token span) | **"Red"** at 8k, 10 of 10 (and 20 of 20 before the last fixes), with identical logprobs every run; **"Brown"** at 512k - the answer is stable within a context length and different across lengths, see below. The "White" this row used to record was a span that was never spliced |
 | 2 + 2? | no image | "Four" |
 
 The f32 tower answered flat red as "Brown"; bf16 answers "Red". Yellow as "Orange" is a hue
@@ -279,15 +281,47 @@ filler - is restored, and the answer is unchanged. A restore that begins **insid
 impossible: the span is atomic (the planner keeps it in one row) and its cache keys are identical
 across the whole span, so a shared prefix holds either all of it or none.
 
-**One image size does not compile, so the grid is capped.** A 1280x1280 image (92x92 patches)
-fails `compile ds41_vision_H92W92_f` with a `SynapseError` and used to take the serving rank down
-with it - the request was a 500 and the worker exited. 74x74 (5476 patches, a 1024x1024 image) is
-the largest grid the gates cover and it compiles; 8464 patches does not, on this box's memory.
+**Full-size images: it was the KV pool's memory accounting, not the grid.** A 1280x1280 image
+(92x92 patches) used to fail `compile ds41_vision_H92W92_f` with
+`synDeviceMalloc(&c->ws) failed: status=26` and take the serving rank down with it. Two
+measurements moved the diagnosis:
 
-That is now a **cap at the tower's `_prepare`** (`MAX_GRID_PATCHES = 74 * 74`): a grid past it is
-refused with a message before any compile runs, so an oversized image is a 500 with a reason
-instead of a dead replica. The ceiling is the gate's grid, not the card's limit - a bigger one is
-allowed only after it has been measured, which is a gate run and a recipe.
+* **92x92 compiles fine on an idle card** - 2.2 s, 6.51 GiB - and it still compiles with 78 GiB
+  held in 105 blocks and 16.6 GiB free, so it is neither a grid ceiling nor fragmentation.
+* The tower's cost is the **only** super-linear term in it: `(patches, patches, heads)` scores in
+  f32 plus the softmax in bf16 = **96 bytes per (key, query) pair**. Measured as the recipe's
+  workspace, which is what `synWorkspaceGetSize` reports and what `synDeviceMalloc` has to find:
+
+  | grid | patches | scores + softmax |
+  |---|---|---|
+  | 34x34 | 1156 | 0.12 GiB |
+  | 74x74 (1024x1024 image) | 5476 | 2.68 GiB |
+  | 86x86 | 7396 | 4.89 GiB |
+  | 92x92 (1280x1280 image) | 8464 | **6.41 GiB** |
+  | 108x81 (1500x2000 image) | 8748 | 7.35 GiB |
+
+The workspace is a **single per-context allocation** (`grow_workspace`), shared with the LM's step
+tables - and `workspace_reserve()` counted only the LM's shapes. So the KV pool took 90% of what
+was free (13.4 GiB of 20.7) and left ~3 GiB, while the tower needed 6.5 GiB the first time a
+1280x1280 image arrived. 74x74 (2.7 GiB) fit in what was left, which is why 1024x1024 worked and
+1280x1280 did not.
+
+`workspace_reserve()` now adds the tower's largest possible grid when the model serves images:
+`max_image_tokens` (1024) bounds a span at 31x31 aligner cells = 93x93 patches = **6.69 GiB**. The
+pool gives up 6.7 GiB of its 13.4 and holds **6,973,440 tokens**, still well over the 4,194,304 an
+8-sequence 512k config needs.
+
+Served after the fix: **1280x1280 red square -> "Red"**, **1280x1280 circle -> "Circle"**,
+**1500x2000 red square -> "Red"** (the exact case that was a 500), 1024x1024 -> "Red". And the
+newly reachable grid is **gated**: 92x92 is **13/13** on a red square on white and **13/13** on a
+gradient, with `full` at 7.35e-02 and 7.06e-02 rms against bf16 costs of 9.84e-02 and 1.46e-01 -
+the card is closer to bf16 than bf16 is to f32.
+
+The guard that used to refuse these is now a **memory bound** (`MAX_GRID_BYTES`, 8 GiB of
+attention scratch), not a 74x74 ceiling, so it only catches a grid the processor should not have
+produced. A **flat** field at 92x92 still answers "Black"/"Maroon" where a shape on white answers
+correctly - the degenerate-input effect the gate reports on `solid` (see above), not a grid
+fault.
 
 ## Several images in one prompt
 

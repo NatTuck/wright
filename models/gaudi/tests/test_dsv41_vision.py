@@ -86,17 +86,24 @@ def test_the_splicing_embed_graph_is_built_with_the_buffer_width():
     )
 
 
-def test_an_oversized_image_is_refused_before_it_compiles():
-    """A grid past the gate's is refused by name, not left to fail a compile.
+def test_the_grid_guard_is_a_memory_bound_and_full_size_images_pass_it():
+    """The guard is on the quadratic attention scratch, not on the grid.
 
-    A compile that fails takes the serving rank down with it: the request becomes a 500 and the
-    worker exits (measured with a 1280x1280 image, grid 92x92: `compile ds41_vision_H92W92_f`
-    raised `SynapseError`). The cap is the largest grid the gates cover - 74x74, a 1024x1024
-    image - so a bigger one is allowed only after it has been measured.
+    The tower's per-layer scores + softmax are `(patches, patches, heads)` f32 + bf16 = 96 bytes
+    per (key, query) pair. The server has ~16.6 GiB free per card after the LM's recipes compile,
+    and a 92x92 grid (a 1280x1280 image) needs 6.4 GiB, so it is served - the earlier note that
+    "1280x1280 does not compile" was a budget question: on an idle card it compiles in 2.2 s.
+    The checkpoint's own processor bounds a grid at 1024 LLM tokens (~93x93 patches), so this
+    guard only catches a grid the processor should not have produced.
     """
     from resin_models_gaudi.deepseek_v41 import vision_device as V
 
-    assert V.MAX_GRID_PATCHES == 74 * 74
+    # every grid the processor can produce for a normal photo passes
+    for n_h, n_w in [(54, 72), (74, 74), (92, 92), (93, 93), (108, 81)]:
+        assert V.grid_scratch(n_h, n_w) <= V.MAX_GRID_BYTES, (n_h, n_w)
+
+    # and the arithmetic is the one the graph's tensors cost
+    assert V.grid_scratch(92, 92) == 8464 * 8464 * 96 == 6_877_372_416  # 6.41 GiB
 
     class Bare:
         _prepare = V.DeviceTower._prepare
@@ -105,12 +112,12 @@ def test_an_oversized_image_is_refused_before_it_compiles():
             self._recipes = {}
             self._scratch = {}
             self.config = object()
-            # any device use here is a failure: the cap must fire first
+            # any device use here is a failure: the guard must fire first
             self.device = None
 
     bare = Bare()
-    for n_h, n_w in [(92, 92), (75, 75), (100, 60)]:
-        with pytest.raises(ValueError, match="past the .*-patch ceiling"):
+    for n_h, n_w in [(200, 200), (150, 150)]:
+        with pytest.raises(ValueError, match="attention scratch"):
             bare._prepare(n_h, n_w, "full")
 
 

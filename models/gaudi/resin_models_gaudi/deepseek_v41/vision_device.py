@@ -37,10 +37,29 @@ from resin_models_gaudi.loading.convert import bf16_rne, bf16_to_f32
 from resin_models_gaudi.synapse.graph import RecipeCache
 from resin_models_gaudi.synapse.runtime import SynapseError, open_device
 
-# The largest image grid the tower serves: 74x74 patches, a 1024x1024 image, which the gates
-# cover and which compiles. Each new grid is a compile (see the note in the module docstring), and
-# a compile past this size fails and takes the serving rank down, so it is refused by name.
-MAX_GRID_PATCHES = 74 * 74
+# The tower's per-layer attention holds `(patches, patches, heads)` scores in f32 and the softmax
+# in bf16: 4 + 2 bytes times 16 heads = **96 bytes per (key, query) pair**, quadratic in the patch
+# count. That is the only cost that grows faster than linearly (q/k/v are 2 bytes x 1024 x
+# patches), so it is what a grid has to fit in:
+#
+#   34x45 (1530 patches)  0.21 GiB      74x74 (5476)   2.68 GiB
+#   92x92 (8464)          6.41 GiB     108x81 (8748)   7.35 GiB
+#
+# The server has ~16.6 GiB free per card once the LM's recipes are compiled (measured at boot:
+# "20.7 GiB free at attach, 16.6 GiB after the recipes compiled"), so a grid up to ~100x100 fits
+# with room to spare - and the checkpoint's own processor bounds a grid at `max_image_tokens`
+# (1024 LLM tokens, about 93x93 patches), so this guard only ever catches a grid the processor
+# should not have produced. It is a **memory** guard, not a model limit: 92x92 compiles in 2.2 s
+# on an idle card, which is how the earlier "1280x1280 does not compile" note turned out to be a
+# budget question, not a ceiling.
+GRID_BYTES_PER_PAIR = 96
+MAX_GRID_BYTES = 8 << 30
+
+
+def grid_scratch(n_h: int, n_w: int) -> int:
+    """The tower's per-layer score + softmax bytes for a grid (the quadratic term)."""
+    patches = n_h * n_w
+    return patches * patches * GRID_BYTES_PER_PAIR
 
 
 def read(device, address: int, shape: tuple[int, ...], dtype=np.float32) -> np.ndarray:
@@ -159,11 +178,11 @@ class DeviceTower:
         # largest grid the gates cover and it compiles; 92x92 (a 1280x1280 image) fails
         # `compile ds41_vision_H92W92_f`. The cap is the gate's grid, not the card's limit: a
         # bigger one is allowed only after it has been measured.
-        if n_h * n_w > MAX_GRID_PATCHES:
+        if grid_scratch(n_h, n_w) > MAX_GRID_BYTES:
             raise ValueError(
-                f"image grid {n_h}x{n_w} ({n_h * n_w} patches) is past the {MAX_GRID_PATCHES}-patch "
-                "ceiling (74x74, a 1024x1024 image): each new grid is a compile, and a compile this "
-                "big fails and takes the serving rank with it"
+                f"image grid {n_h}x{n_w} ({n_h * n_w} patches) needs "
+                f"{grid_scratch(n_h, n_w) / 2**30:.1f} GiB of attention scratch, past the "
+                f"{MAX_GRID_BYTES / 2**30:.0f} GiB this runner will take for it"
             )
         key = (n_h, n_w, stage)
         if key in self._recipes:

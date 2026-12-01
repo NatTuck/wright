@@ -146,6 +146,8 @@ _REGISTERS = 21
 # So the reserve has to cover that 6.3 GiB as well as the step's own scratch; at 5 GiB a cold recipe cache sizes
 # the arena into memory the compile is holding and the arena allocation fails. 7 GiB leaves ~1.3 GiB of slack.
 WORKSPACE_RESERVE = 7 << 30
+# the tower's span budget, from the checkpoint's `vision_config.max_image_tokens`
+VISION_MAX_IMAGE_TOKENS = 1024
 # Diagnostic: RESIN_DS41_WINDOW_ONLY=1 makes every layer a window-only layer -- no compressed KV, no index
 # chain, no compressor -- which splits "the answer is garbage" into "the compressed path" vs "everything
 # else" in one boot.  It is a probe, never a serving configuration.
@@ -625,14 +627,42 @@ class DeepSeekV41Gaudi:
     def workspace_reserve(self) -> int:
         """Bytes kept out of the arena for the step tables and the shared workspace. The indexer's scores AND
         block maxima are tiled (the chain keeps a device-resident running top-512 / top-2048), so no term grows
-        with the context as a published (kb, TMAX) array — the candidate block list is bounded (INDEX_BLOCKS, T)."""
+        with the context as a published (kb, TMAX) array — the candidate block list is bounded (INDEX_BLOCKS, T).
+
+        A vision model adds the tower's own recipe workspace. The tower's per-layer attention holds
+        `(patches, patches, heads)` scores in f32 and the softmax in bf16 — 96 bytes a (key, query) pair — and
+        a recipe's workspace is a **single per-context allocation** (`grow_workspace`), so the tower's largest
+        grid and the LM's step tables both come out of this reserve. It was not counted, and the arena took the
+        rest: on a 4-card boot that left ~3 GiB free after the 13.4 GiB pool, so a 92x92 grid (a 1280x1280
+        image, 6.5 GiB) failed `synDeviceMalloc(&c->ws)` at request time and took the rank down, while the same
+        grid compiles in 2.2 s on an idle card. Reserving the largest grid the processor can plan
+        (`max_image_tokens` 1024 -> ~93x93 patches) makes full-size images work; the pool gives up ~6.7 GiB of
+        13.4, which is 10M tokens against the 4.1M an 8-sequence 512k config needs."""
         pairs = max((L.INDEX_RUN + self.ix_rows(s)) * s.T for s in self.shapes)
         decode = [s for s in self.shapes if not s.prefill]
         bpairs = max((L.INDEX_BLOCKS + self.ix_tp(s) * L.BLOCK_TILE) * s.T for s in decode)
-        return max(
+        base = max(
             WORKSPACE_RESERVE,
             8 * pairs + 8 * L.INDEX_RUN * TMAX + 4 * bpairs + (1 << 30),
         )
+        if self.media:
+            base += self.vision_grid_reserve()
+        return base
+
+    def vision_grid_reserve(self) -> int:
+        """The tower's attention scratch for the largest grid the checkpoint's processor can plan.
+
+        `max_image_tokens` bounds a span at 1024 LLM tokens, which is at most 31x31 aligner cells
+        (`31 * 32 + 2 = 994`) = a 93x93 patch grid; the square grid is the worst case, since the
+        scratch is `patches ** 2` and an extreme aspect ratio has fewer patches for the same token
+        count. 96 bytes a pair (f32 scores + bf16 softmax, 16 heads)."""
+        import math
+
+        cells = math.isqrt(VISION_MAX_IMAGE_TOKENS)
+        while cells * (cells + 1) + 2 > VISION_MAX_IMAGE_TOKENS:
+            cells -= 1
+        patches = (cells * 3) ** 2
+        return patches * patches * 96
 
     def _malloc(self, nbytes: int) -> int:
         address = self.device.malloc(nbytes)
