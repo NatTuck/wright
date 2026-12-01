@@ -268,12 +268,13 @@ blurred: it said "costs nothing", which is true of decode and off by 0.15% on pr
 | case | result |
 |---|---|
 | the seven flat colours | **7/7** |
-| a 1024x1024 flat red | **"Red"** - the same as at 8k (the old "Brown" was the dropped span, see below) |
-| a prefix-cache hit **over an image span**: the same prompt four times | `352 tokens computed (256 cached)` on requests 2-4, and the answer right every time, for red, blue and green |
+| a 1024x1024 flat red | **"Brown"** - not "Red": this one answer *does* move with the context length (see below) |
+| 256 and 768 flat red | "Red", "Red" |
+| a prefix-cache hit **over an image span**: the same prompt four times | `262 tokens computed (256 cached)` on requests 2-4, and the answer right every time, for red, blue and green |
 
 That last row is the case this note used to call "believed unreachable but not proved". The store
-needs the prompt's resident tokens at the cache's alignment, so a 207-token prompt is never stored
-(`0 cached`); at ~600 tokens the 256-token prefix - the whole 184-token image span and part of the
+needs the prompt's resident tokens at the cache's alignment, so a ~200-token prompt is never stored
+(`0 cached`); at ~260 tokens the 256-token prefix - the whole 184-token image span and part of the
 filler - is restored, and the answer is unchanged. A restore that begins **inside** a span is
 impossible: the span is atomic (the planner keeps it in one row) and its cache keys are identical
 across the whole span, so a shared prefix holds either all of it or none.
@@ -385,6 +386,15 @@ matched controls settle it, both through the same server:
 | image + filler + "The secret word is X." + question | reads X | **fails** |
 | the same text, no image | reads X | **fails identically** |
 
+**And at 20k and 59k tokens, re-measured on the final build.** An image behind ~20k tokens of
+filler (`wordN` filler, three colours): **3/3** right. At **~59k tokens** it is **2/3** -
+`blue` and `red` right, `green` answered "black", deterministically over three runs - and the
+splice is verified at that length in the same log (`1 span(s) at row columns [149]+[184]`, chunk
+`58880+335`, one masked span, the per-colour feature checksum). So the image still lands correctly
+at 59k; what fails is the model's reading of a colour 59k tokens behind 59k tokens of noise. That
+is a long-context recall limit, not a splice limit, and it is the same shape as the 1300-word
+result above.
+
 The text arm fails the same way at two chunks, so the image is not implicated; the filler is
 `alpha123456`-style random tokens, which is close to incompressible noise. And at every length the
 splice is verified at the device: the kernel on two spans (3 tests), the real `embed_img` graph in
@@ -475,19 +485,26 @@ what every measurement in this note used.
 **The 1024x1024 flat field: deterministic now, and the old "White"/"Brown" was a dropped span.**
 
 A 1024x1024 flat red used to be recorded here as answering "White", "Brown" and "Red" - and this
-section used to call that a near-tie in the model. **That explanation was wrong, and the
-measurement now says so.** Served ten times alone and ten times beside a concurrent text request,
-the same build and greedy decoding:
+section used to call that a near-tie in the model. **That explanation was wrong for "White", and
+the measurement says what the real behaviour is.** At **8k context**, served five times alone and
+five times beside a concurrent text request on the final build (and twenty times before the last
+of the fixes), the same build and greedy decoding:
 
 ```
-r0..r9 alone:      'Red'  Red -0.41, Mar -1.83, Brown -2.70, Black -3.18   (every round)
-r0..r9 concurrent: 'Red'  Red -0.41, Mar -1.83, Brown -2.70, Black -3.18   (every round)
+r0..r4 alone:      'Red'  Red -0.41, Mar -1.83, Brown -2.70, Black -3.18   (every round)
+r0..r4 concurrent: 'Red'  Red -0.41, Mar -1.83, Brown -2.70, Black -3.18   (every round)
 ```
 
-Twenty of twenty, and the **logprobs are identical to the digit on every run** - so the answer is
-not sensitive to per-boot numerics at all, and "White" (which is not even in the top four, and
-would need a >2.8-nat reversal) cannot be produced by this distribution. The near-tie story was
-an inference from three observations that had a different cause.
+**At 512k the same image answers "Brown"** (256 and 768 stay "Red"). So the answer *does* move with
+the context length - the 512k step takes a different path through the compressed/index chain - but
+it does not move *between boots at one length*: the logprobs are identical to the digit on every
+run at 8k. That is a narrower and more useful statement than either "near-tie" or "always Red", and
+it is the one to trust: **stable within a context length, different across lengths.**
+
+Ten of ten at 8k, and the **logprobs are identical to the digit on every run** - so the answer is
+not sensitive to per-boot numerics, and "White" (which is not even in the top four, and would need a
+>2.8-nat reversal) cannot be produced by this distribution. The near-tie story was an inference from
+three observations that had a different cause.
 
 The cause was the `img` width bug above: **a span that is never spliced reads exactly like a
 prompt with no image**, and that is what "White" and "Brown" were. With `img` declared at the
