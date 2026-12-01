@@ -173,11 +173,11 @@ class DeviceTower:
 
     def _prepare(self, n_h: int, n_w: int, stage: str):
         # A grid is a compile, and a compile that fails takes the serving rank down with it (the
-        # request becomes a 500 and the worker exits), so refuse an oversized image here, where it
-        # is a message, rather than at `compile`. 74x74 (5476 patches, a 1024x1024 image) is the
-        # largest grid the gates cover and it compiles; 92x92 (a 1280x1280 image) fails
-        # `compile ds41_vision_H92W92_f`. The cap is the gate's grid, not the card's limit: a
-        # bigger one is allowed only after it has been measured.
+        # request becomes a 500 and the worker exits), so refuse a grid whose scratch cannot fit
+        # here, where it is a message, rather than at `compile`. This is a **memory** bound, not a
+        # grid ceiling: 92x92 (a 1280x1280 image, 6.4 GiB) compiles in 2.2 s and is gated 13/13,
+        # and what used to make it fail in the server was the KV pool's reserve, not the grid (see
+        # `workspace_reserve`). Every grid the checkpoint's processor can plan passes this.
         if grid_scratch(n_h, n_w) > MAX_GRID_BYTES:
             raise ValueError(
                 f"image grid {n_h}x{n_w} ({n_h * n_w} patches) needs "

@@ -434,6 +434,7 @@ class DeepSeekV41Gaudi:
         recipes: RecipeCache | None = None,
         engram: str = "card",
         media: bool = False,
+        max_batch_size: int = 1,
         engram_prewarm: bool = True,
         gather: bool = True,
         weights: dict[str, int] | None = None,
@@ -458,6 +459,7 @@ class DeepSeekV41Gaudi:
         # whether this model builds the image-splicing embed graph and accepts a span. A model
         # without it has no `embed_img` program and the executor refuses plan.media.
         self.media = media
+        self.max_batch_size = max_batch_size
         self.engram_prewarm = engram_prewarm
         self.checkpoint = Path(checkpoint)
         self.sl = RankSlices.of(cfg, rank, nranks)
@@ -1320,6 +1322,15 @@ class DeepSeekV41Gaudi:
             os.close(fd)
 
     # ------------------------------------------------------------------ buffers and graphs
+    @property
+    def img_columns(self) -> int:
+        """The `img` buffer's width: the batch's full-size image spans, at least one bucket.
+
+        The graph declares `img` at exactly this width (`_graphs` passes `img_tokens`), and the
+        allocation and the declaration must be the same number - a declaration wider than the
+        allocation is the `img`-width bug mirrored."""
+        return max(TMAX, self.max_batch_size * VISION_MAX_IMAGE_TOKENS)
+
     def _buffers(self) -> None:
         d, dev, T = self.d, self.device, TMAX
         H, D, nh = d.hidden, d.head_dim, d.heads
@@ -1376,13 +1387,16 @@ class DeepSeekV41Gaudi:
             # text step never launches the graph that reads them. One table, any count: the
             # kernel reads its count at run time, so one compiled graph serves any number of
             # images.
-            # only when this runner serves images: the buffers are 42 MB a rank, and the 8-card
-            # preset has `media=False`, so it should not pay for them
+            # only when this runner serves images, and sized for the **batch**, not one bucket: a
+            # batched step packs every splicing row's features into this one buffer, so `TMAX`
+            # columns (2048) held only three full-size images - a 1024x1024 span is 652 - and the
+            # fourth raised the runner's refusal and failed the whole step, text rows included.
+            # `max_batch_size` full-size spans is what the batch target needs.
             **(
                 {
-                    "img": buf(4 * H * T),
+                    "img": buf(4 * H * self.img_columns),
                     "img_span": buf(12 * (L.MAX_SPANS + 1)),
-                    "img_shape": (H, T),
+                    "img_shape": (H, self.img_columns),
                     "img_span_len": 3 * (L.MAX_SPANS + 1),
                 }
                 if self.media
@@ -1527,7 +1541,7 @@ class DeepSeekV41Gaudi:
             if self.media:
                 graphs["embed_img", s] = L.embed_graph(
                     dev, d, T, cfg.vocab_size, media=True,
-                    img_tokens=TMAX,  # the `img` buffer's real width (see `_buffers`)
+                    img_tokens=self.img_columns,  # exactly the `img` buffer's width
                 )
             graphs["ffn", s] = L.ffn_graph(dev, d, T, paged=s.prefill and T >= PAGED_T)
             graphs["head", s] = L.head_graph(dev, d, T)

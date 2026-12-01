@@ -241,7 +241,7 @@ The check is now the family's own; `tests/test_wright_cli.py` pins both directio
 | what colour is the circle? | green circle on white | "Green" |
 | which colour is on the left half? | four colour pairs, 256x256 | correct in 6 of 8; every "left" answer right |
 | what does the image say? | "2+2" rendered | "2+2" |
-| colour? | flat **red, 1024x1024** (74x74 patches, 652-token span) | **"Red"** at 8k, 10 of 10 (and 20 of 20 before the last fixes), with identical logprobs every run; **"Brown"** at 512k - the answer is stable within a context length and different across lengths, see below. The "White" this row used to record was a span that was never spliced |
+| colour? | flat **red, 1024x1024** (74x74 patches, 652-token span) | **"Red"**, 10 of 10 at 8k and 5 of 5 at 512k, identical logprobs and an identical feature checksum every run. The "White" this row used to record is a real defect, but of a *red square on white* at that grid - see "the 74x74 grid" below |
 | 2 + 2? | no image | "Four" |
 
 The f32 tower answered flat red as "Brown"; bf16 answers "Red". Yellow as "Orange" is a hue
@@ -270,7 +270,7 @@ blurred: it said "costs nothing", which is true of decode and off by 0.15% on pr
 | case | result |
 |---|---|
 | the seven flat colours | **7/7** |
-| a 1024x1024 flat red | **"Brown"** - not "Red": this one answer *does* move with the context length (see below) |
+| a 1024x1024 flat red | **"Red", 5 of 5**, with an identical feature checksum every run (`98fd543f`, `|.|1 6.231005e+04`) - the single "Brown" recorded here once did not reproduce |
 | 256 and 768 flat red | "Red", "Red" |
 | a prefix-cache hit **over an image span**: the same prompt four times | `262 tokens computed (256 cached)` on requests 2-4, and the answer right every time, for red, blue and green |
 
@@ -529,11 +529,30 @@ r0..r4 alone:      'Red'  Red -0.41, Mar -1.83, Brown -2.70, Black -3.18   (ever
 r0..r4 concurrent: 'Red'  Red -0.41, Mar -1.83, Brown -2.70, Black -3.18   (every round)
 ```
 
-**At 512k the same image answers "Brown"** (256 and 768 stay "Red"). So the answer *does* move with
-the context length - the 512k step takes a different path through the compressed/index chain - but
-it does not move *between boots at one length*: the logprobs are identical to the digit on every
-run at 8k. That is a narrower and more useful statement than either "near-tie" or "always Red", and
-it is the one to trust: **stable within a context length, different across lengths.**
+**At 512k it is "Red" too, 5 of 5**, with the span `[2]+[652]`, one masked span and the *same*
+feature checksum on every run (`98fd543f`, `|.|1 6.231005e+04` - the value an independent
+`DeviceTower.span_embeddings` run gives for that image). An earlier single observation of "Brown"
+at 512k did not reproduce, and is withdrawn: one sample from a grid where the top token sits at
+-0.41 is not evidence of anything.
+
+**But a red *square on white* at 74x74 is read as "White", confidently, and that is a real defect
+at that one grid.** Served, same prompt, only the size changing:
+
+| size | patch grid | answer | top logprobs |
+|---|---|---|---|
+| 896 | 64x64 | "Red" | `Red -0.00` |
+| 1008 | 72x72 | "Red" | `Red -0.05` |
+| **1024** | **74x74** | **"White"** | **`White -0.13`, `Red -2.34`** |
+| 1056 | 76x76 | "Red" | `Red -0.02` |
+| 1280 | 92x92 | "Red" | `Red -0.03` |
+
+The tower is **not** the cause: the device gate on that exact image at 74x74 is **13/13**
+(`full` 7.84e-02 rms against a bf16 cost of 1.00e-01). Its neighbours, and 92x92, are right, and
+the answer is *confident* rather than a near-tie - so this is not the old "undecided on a
+degenerate input" story either. What is left between the tower and the language model is the span
+the LM receives at that grid; the next measurement is the served `|.|1` for this image against an
+independent `DeviceTower.span_embeddings` run, which is the discriminator the flat-red case used.
+A flat field at 74x74 still answers "Red" (weakly, `-0.41`), so the grid is not uniformly broken.
 
 Ten of ten at 8k, and the **logprobs are identical to the digit on every run** - so the answer is
 not sensitive to per-boot numerics, and "White" (which is not even in the top four, and would need a

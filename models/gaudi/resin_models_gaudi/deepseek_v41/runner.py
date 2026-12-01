@@ -146,7 +146,7 @@ class DeepSeekV41GaudiRunner:
             self.device, checkpoint, cfg, capacity=self._fit, max_seq_len=max_seq_len, rank=rank, nranks=nranks,
             layers=num_layers, engram=engram, barrier=barrier, log=log if rank == 0 else (lambda *_: None),
             dspark=speculative, replay=replay, defer_cache=True, engram_prewarm=engram_prewarm,
-            media=media,
+            media=media, max_batch_size=max_batch_size,
         )  # fmt: skip
         self.media = media
         self.checkpoint = str(checkpoint)  # the tower loads its weights from here, on first use

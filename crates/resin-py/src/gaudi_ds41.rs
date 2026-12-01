@@ -1351,6 +1351,12 @@ impl Ds41Executor {
                 self.dspark_rows
             )));
         }
+        // Both fills below are decode-shaped: the verify rows are concatenated (`column = r *
+        // width`), so a `Rows` index *is* the plan row and the mask must not be rebased. Without
+        // this the `Some(r)` that `prefill_row` leaves behind would filter to row r's spans,
+        // rebase them onto row 0, and leave row r unmasked - and the drafting fill, which takes
+        // no media at all, would disagree with it in the same step.
+        self.media_row = None;
         let (mut drafting, mut verify) = (StepRows::new(), StepRows::new());
         for r in 0..b {
             let blocks = self.blocks(plan, r)?;

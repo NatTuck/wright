@@ -62,28 +62,32 @@ def tiny() -> VisionConfig:
 
 
 # --------------------------------------------------------------------------- geometry
-def test_the_splicing_embed_graph_is_built_with_the_buffer_width():
-    """``img`` must be as wide as the model's buffer, not as wide as the step's bucket.
+def test_img_columns_is_the_batchs_full_size_spans():
+    """The `img` buffer's width, from the model itself rather than from the source text.
 
-    A batched prefill packs every splicing row's features into one ``img`` buffer, so a row's
-    block starts at ``off`` past its own chunk - up to ``rows * chunk`` columns. Declared at the
-    bucket, a span whose block ended past it read outside the tensor and ``rg_splice_f32``
-    silently wrote nothing for those columns: a 4-row image step then had one row whose embed was
-    zeros, and the model answered "Blue" - the unspliced answer. Measured on the card at the
-    serving shape (``models/gaudi/tests/test_splice_real.py``): correct while
-    ``off + count <= tokens``, 184 columns untouched past it.
+    A batched step packs every splicing row's features into one `img` buffer, so the width must be
+    the batch's full-size spans, not one bucket: `TMAX` (2048) held three 1024x1024 spans (652
+    each) and the fourth failed the whole step. The allocation (`_buffers`), the runner's view
+    (`io["img_shape"]`) and the graph's declaration (`img_tokens=`) all read this one property, so
+    they cannot drift - a declaration wider than the allocation is the 4-row bug mirrored.
     """
-    from pathlib import Path
+    from types import SimpleNamespace
 
-    root = Path(__file__).resolve().parents[3]
-    model = (root / "models/gaudi/resin_models_gaudi/deepseek_v41/model.py").read_text()
-    assert "img_tokens=TMAX" in model, (
-        "the embed_img graph must be built with the img buffer's width (TMAX), not the bucket's"
+    from resin_models_gaudi.deepseek_v41.model import (
+        TMAX,
+        VISION_MAX_IMAGE_TOKENS,
+        DeepSeekV41Gaudi,
     )
-    layers = (root / "models/gaudi/resin_models_gaudi/deepseek_v41/layers.py").read_text()
-    assert 'lg.input("img", (H, max(tokens, img_tokens or tokens)), F32)' in layers, (
-        "the splicing embed graph must declare img at max(bucket, buffer width)"
-    )
+
+    columns = DeepSeekV41Gaudi.img_columns.fget
+
+    # eight full-size rows: 8 x 1024 columns, past one bucket
+    assert columns(SimpleNamespace(max_batch_size=8)) == 8 * VISION_MAX_IMAGE_TOKENS == 8192
+    # a batch that fits one bucket keeps the old width
+    assert columns(SimpleNamespace(max_batch_size=1)) == TMAX
+    # four full-size rows do not fit a bucket-sized buffer, which is what this fixes
+    assert 4 * 652 > TMAX
+
 
 
 def test_the_grid_guard_is_a_memory_bound_and_full_size_images_pass_it():
