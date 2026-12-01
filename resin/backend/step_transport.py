@@ -7,6 +7,7 @@ configuration and driver votes do not use it.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import secrets
@@ -36,6 +37,45 @@ def first_error(group: RankGroup, errors) -> str | None:
         ),
         None,
     )
+
+
+#: The marker a runner's plan error carries when it refused rows of the plan and no row's
+#: persistent state changed (``resin._resin``'s ``_resin_failed_rows``): ``RESIN_REFUSED_ROWS`` then
+#: the rows as JSON on the line's end. A distributed step turns it into a contained failure only
+#: when EVERY rank of the domain refused the SAME rows -- a refusal one rank made and another did not
+#: is a disagreement about the step's state, which stays fatal.
+REFUSED_ROWS = "RESIN_REFUSED_ROWS"
+
+
+def refused_message(message: str | None, rows: list[int]) -> str:
+    """A failure message that carries the refused rows: the runner's own message, with the marker."""
+
+    text = message or "the step refused rows"
+    body = text.split(REFUSED_ROWS, 1)[0].rstrip()
+    return f"{body}\n{REFUSED_ROWS}{json.dumps(rows)}"
+
+
+def refused_rows(message: str | None) -> list[int] | None:
+    """The rows a failure message names, or None when it is not a refusal."""
+
+    if not message or REFUSED_ROWS not in message:
+        return None
+    try:
+        return json.loads(message.split(REFUSED_ROWS, 1)[1].splitlines()[0])
+    except ValueError:
+        return None
+
+
+def unanimous_refusal(errors) -> list[int] | None:
+    """The rows every rank refused, when every rank refused the same rows and none reported
+    another failure: the one failure a distributed step can contain. None otherwise."""
+
+    rows = [refused_rows(error) for error in errors]
+    if not rows or any(item is None for item in rows):
+        return None
+    first = rows[0]
+    assert first is not None
+    return first if all(item == first for item in rows) else None
 
 
 class StepTransport(Protocol):
@@ -106,6 +146,11 @@ class GlooStepTransport:
 
     def _validate(self, group: RankGroup, error: str | None) -> str | None:
         _, errors = self._control.gather(group, ControlOperation.VALIDATE, error=error)
+        # A refusal every rank made of the same rows is contained (the engine fails those requests);
+        # the worker's gate reads the rows back off the message. Any other failure is the first rank's.
+        rows = unanimous_refusal(errors)
+        if rows is not None:
+            return refused_message(error, rows)
         return first_error(group, errors)
 
     def prepared(self, step_id: int, error: str | None) -> str | None:

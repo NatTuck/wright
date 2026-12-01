@@ -1759,7 +1759,9 @@ impl Ds41Executor {
                 if last {
                     sampled = Some(match t {
                         Some(t) if kept > 0 => {
-                            self.sample_now(py, (t, true), params, Some(kept - 1), self.one_column)?
+                            let out = self.sample_now(py, (t, true), params, Some(kept - 1), self.one_column)?;
+                            self.check_prefill_sample(&out, r, p + n as i64)?;
+                            out
                         }
                         _ => {
                             if plan.sampling_mask[r] {
@@ -1814,12 +1816,25 @@ impl Ds41Executor {
                     self.score_chunk(py, (t, true), req, &which, s, out)?;
                 }
                 if last {
-                    sampled = Some(self.sample_now(py, (t, true), params, Some(n - 1), column)?);
+                    let out = self.sample_now(py, (t, true), params, Some(n - 1), column)?;
+                    self.check_prefill_sample(&out, r, p + n as i64)?;
+                    sampled = Some(out);
                 }
             }
             s += n;
         }
         sampled.ok_or_else(|| PyValueError::new_err("a prefill row without tokens"))
+    }
+
+    /// The boundary check of a prefill row's first generated token, at the position it lands (the
+    /// chunk's last column is `p + n - 1`; its sample is the token at `p + n`). Without this the
+    /// token is only checked at the next decode step, as `the plan`, and the report names the wrong
+    /// source and the wrong position.
+    fn check_prefill_sample(&self, out: &Outputs, r: usize, position: i64) -> PyResult<()> {
+        let sources: Vec<&'static str> = vec!["sampled"; out.tokens.len()];
+        let rows: Vec<usize> = vec![r; out.tokens.len()];
+        let positions = [position];
+        self.check_sampled(&out.tokens, &sources, &rows, &positions)
     }
 
     /// `launch_replay`: every column through the layers before the cut and the cut owner's store; then the last
@@ -2544,6 +2559,25 @@ impl Ds41Verification {
                 .stats;
             let (accepted, rows) = stats.accept(&flat, &samples, b, width);
             let counts: Vec<usize> = accepted.iter().map(|&a| a as usize + 1).collect();
+            // A row that drafted and had NOTHING accepted has a drafter with nothing to draft from:
+            // the all-NaN Markov column an out-of-bounds anchor gather or an unwritten rank slice
+            // produces drafts token 0 (ds_argmax's clamp), which the target never confirms. The clamp
+            // keeps the token in the vocabulary -- the boundary check accepts it -- so this is the
+            // signal that remains: name the rows, once per step, so the producer is visible.
+            let rejected: Vec<usize> = (0..b)
+                .filter(|&r| accepted[r] == 0 && width > 1)
+                .collect();
+            if !rejected.is_empty() {
+                log::warn!(
+                    target: "resin::ds41",
+                    "drafts: {} of {b} rows accepted nothing (first: row {} at position {}); a drafter \
+                     column with no finite logit drafts token 0, which the target rejects -- an anchor \
+                     the Markov embedding cannot gather, or a rank slice nobody wrote",
+                    rejected.len(),
+                    rejected[0],
+                    v.starts[rejected[0]],
+                );
+            }
             {
                 let mut context = executor.context.borrow_mut(py);
                 for (r, &sequence) in v.sequences.iter().enumerate() {

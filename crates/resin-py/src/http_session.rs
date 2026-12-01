@@ -278,6 +278,16 @@ impl ActiveRequest {
             self.output_tokens
         );
     }
+    /// A request the engine failed (a runner refused its row): logged as a failure, not a cancellation,
+    /// with the tokens the client did get.
+    fn log_failed(&self, why: &str) {
+        log::error!(
+            target: HTTP,
+            "{}: failed after {} tokens: {why}",
+            self.log_id,
+            self.output_tokens
+        );
+    }
     fn emit(&mut self, event: AttributedEvent, output: &mut Vec<GenerationEvent>) {
         if let Some(scores) = &mut self.scores {
             for event in scores.push(event) {
@@ -671,12 +681,11 @@ fn process(
         // the reason. Report that, not a shorter answer that ends at the length limit.
         let failure = Python::attach(|py| request.lease.bind(py).borrow().failure());
         if let Some(message) = failure {
-            log::error!(target: HTTP, "{}: the engine failed the request: {message}", request.log_id);
             let _ = request.events.try_send(GenerationEvent::Error { message });
             if let Some(metrics) = metrics {
                 metrics.observe_completed(request.started.elapsed().as_secs_f64());
             }
-            request.log_cancelled("the engine failed the request");
+            request.log_failed("the engine refused its row");
             active.remove(&request_id);
             continue;
         }
