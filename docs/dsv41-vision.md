@@ -156,9 +156,10 @@ a 5476-key attention:
 
 The flat field's projections are bit-exact because every patch is the same; the gradient is the
 case that actually exercises the 5476-key attention, and there the card is **closer to the bf16
-reference than bf16 is to f32**. Both are 13/13, so the tower is right on the flat-red image, and
-the served "White" was never the tower's: it was a span that was never spliced (see "The 4-row
-image bug" and "The 1024x1024 flat field" below).
+reference than bf16 is to f32**. Both are 13/13, so the tower is right at this grid: the flat
+field's old "White" was a span that was never spliced (see "The 4-row image bug" and "The
+1024x1024 flat field" below), and the "White" a *square on white* still gets at this grid is the
+model's reading of a span whose features match the oracle's (see the same section).
 
 On a real 240x180 image (34x45 patches, 1530 tokens, a **194-token span**: 12x15 cells, so
 `12 * (15 + 1) + 2`), 13/13 at `--tol 1e-1` on `rms`: every stage 2-6e-03 except the 32-block
@@ -270,7 +271,7 @@ blurred: it said "costs nothing", which is true of decode and off by 0.15% on pr
 | case | result |
 |---|---|
 | the seven flat colours | **7/7** |
-| a 1024x1024 flat red | **"Red", 5 of 5**, with an identical feature checksum every run (`98fd543f`, `|.|1 6.231005e+04`) - the single "Brown" recorded here once did not reproduce |
+| a 1024x1024 flat red | **"Red", 5 of 5**, with an identical feature checksum every run (`98fd543f`, `\|.\|1 6.231005e+04`) - the single "Brown" recorded here once did not reproduce |
 | 256 and 768 flat red | "Red", "Red" |
 | a prefix-cache hit **over an image span**: the same prompt four times | `262 tokens computed (256 cached)` on requests 2-4, and the answer right every time, for red, blue and green |
 
@@ -406,7 +407,7 @@ a prompt, wrong for the second of two. Both are fixed and pinned by `test_two_im
 | case | result |
 |---|---|
 | two images, one chunk, asked by shape (square / circle), four colour pairs, both orders | **7/8** (8/8 before the residual rounding; the miss is a yellow square as the second image, below) |
-| a text request and an image request in flight together, batched into one prefill step | **10/10** after the mask row-key fix (was 4-6 of 10 wrong: the text row took row 0's mask); the log shows the image row at step column 16, `row at 14` |
+| a text request and an image request in flight together, batched into one prefill step | **10/10** after the mask row-key fix (was 4-6 of 10 wrong: the text row took row 0's mask) |
 | three images, one chunk, asked in order | **3/3** |
 | two images with a text gap, bisected: 0 / 50 / 150 / 300 / 600 words | both right at every length |
 | the same at 900 / 1300 words | the first image degrades to the background colour |
@@ -438,11 +439,22 @@ flat fields also fails for a **single** image with a short gap, so the shape-bas
 the discriminator.
 
 **And the chunk that holds no image takes the plain graph** - verified on the served path, not
-argued: a ~2.6k-token prompt with its image at `[2, 186)` logs **one** splice line
-(`row 0: 1 span(s) at step columns [2]+[184] (chunk 0+2048)`) and none for chunk 1, and the colour
-questions about that image still answer correctly at that length (3/3). Before the `set_splice`
-fix the same run would have logged the mask on chunk 1 and re-spliced chunk 0's 652 features over
-chunk 1's columns 2..653.
+argued: a ~2.6k-token prompt with its image at `[2, 186)` logs **one** splice line, for chunk 0,
+and none for chunk 1, and the colour questions about that image still answer correctly at that
+length (3/3). Before the `set_splice` fix the same run would have logged the mask on chunk 1 and
+re-spliced chunk 0's 652 features over chunk 1's columns 2..653.
+
+The line the current build prints, quoted whole from a 198-token run, is:
+
+```
+[media] row 0: 1 span(s) at row columns [2]+[184] (chunk 0+198): 1 masked; features 362e22d3 |.|1 2.347138e+04 max 7.6172e-01
+```
+
+**It names the plan row and the row's own columns, and no longer a step column or a `row at N`
+offset** - those went with the step-wide table, because a prefill row is its own pass at column 0
+(see "the splice is per row" above). So the batched-step evidence is not in this line: what this
+line can say is *which row* spliced and *where in that row*, and `chunk <context>+<row tokens>`
+says how much of the row this pass held.
 
 **The one two-image miss is contrast, and the control settles it.** A **yellow square on white**
 as the second image is answered with the first image's colour (`purple circle + yellow square ->
@@ -495,8 +507,18 @@ the model's **2048**-column buffer gives
 
 With `img` declared at the buffer's width the same four cases are all correct. The fix is two
 lines: the graph declares `img` at `max(tokens, img_tokens)` and the model passes the buffer's
-real width (`TMAX`), so the declaration matches the allocation. The runner also **refuses, by
-name**, a step whose packed block would exceed the buffer rather than splicing it short.
+real width (`img_columns`), so the declaration matches the allocation. The runner also **refuses,
+by name**, a step whose packed block would exceed the buffer rather than splicing it short.
+
+**The buffer is sized for the batch, not for one bucket.** `img_columns` is
+`max(TMAX, max_batch_size x max_image_tokens)` - **8192 columns at the serving preset** (batch 8,
+a 1024-token span each), which is 168 MB a rank for the `img` buffer alone, allocated only when
+`media=True`. At `TMAX` (2048) only **three** 1024x1024 spans fit (652 columns each) and the
+fourth tripped the refusal above, failing the whole step - text rows batched with it included.
+That is why the buffer is a property of the batch: `max_batch_size` full-size spans is what the
+batch target needs, and the allocation, `img_shape` and the graph's `img_tokens` all read the one
+property so they cannot drift. A step whose packed spans still exceed it (more images than the
+batch, or a row carrying several) is refused by name.
 
 Served on modules 4-7 after the fix: four distinct colours in one step **60/60** (was 5/40),
 four identical images **48/48**, 6 concurrent **24/24**, **8 concurrent 24/24**, two concurrent
@@ -549,25 +571,43 @@ at that one grid.** Served, same prompt, only the size changing:
 The tower is **not** the cause: the device gate on that exact image at 74x74 is **13/13**
 (`full` 7.84e-02 rms against a bf16 cost of 1.00e-01). Its neighbours, and 92x92, are right, and
 the answer is *confident* rather than a near-tie - so this is not the old "undecided on a
-degenerate input" story either. What is left between the tower and the language model is the span
-the LM receives at that grid; the next measurement is the served `|.|1` for this image against an
-independent `DeviceTower.span_embeddings` run, which is the discriminator the flat-red case used.
-A flat field at 74x74 still answers "Red" (weakly, `-0.41`), so the grid is not uniformly broken.
+degenerate input" story either. A flat field at 74x74 still answers "Red" (weakly, `-0.41`), so
+the grid is not uniformly broken.
+
+**And the span the LM receives at that grid was measured, not inferred: it is the tower's span.**
+The `[media]` line prints `|.|1` and `max` of the features the runner splices, so those two
+numbers, against the same PNG through the CPU oracle at bf16 (the dtype the card computes in):
+
+| image | grid | served `\|.\|1` / `max` | bf16 oracle | f32 oracle |
+|---|---|---|---|---|
+| red square on white, 1280 - the control, answers "Red" | 92x92 | `1.139846e+05` / `8.0078e-01` | `1.139919e+05` / `8.007812e-01` | `1.135144e+05` / `8.020980e-01` |
+| red square on white, 1024 - the defect | 74x74 | `7.621795e+04` / `8.2422e-01` | `7.625317e+04` / `8.242188e-01` | `7.596522e+04` / `8.204405e-01` |
+
+`max` matches the bf16 oracle to the last printed digit in both rows, and is a bf16-representable
+value in both; `|.|1` is within 6e-05 (control) and 5e-04 (the defect) relative. The span is 652
+columns at 74x74, one masked span, chunk `0+654` - the same shape as the flat red that answers
+"Red" at that grid. **So the language model receives the reference tower's own features for this
+image, through the same span, mask and layout that work at that grid for a different image: the
+"White" is the model's reading of a correct span, not the splice.** That makes it a measured
+accuracy limit like the `solid` 640x480 gate result and the 59k-token recall result, not a wiring
+fault - and the discriminator is worth keeping in the note because the previous two wrong answers
+on this grid *were* wiring, so "the tower is fine" has to be shown, not assumed.
 
 Ten of ten at 8k, and the **logprobs are identical to the digit on every run** - so the answer is
 not sensitive to per-boot numerics, and "White" (which is not even in the top four, and would need a
 >2.8-nat reversal) cannot be produced by this distribution. The near-tie story was an inference from
 three observations that had a different cause.
 
-The cause was the `img` width bug above: **a span that is never spliced reads exactly like a
-prompt with no image**, and that is what "White" and "Brown" were. With `img` declared at the
-buffer's width the image answers "Red" every time, alone or batched. The lesson is in the
-section above: a wrong answer on one image is a wiring question first and a model question last.
+The cause of the *flat field's* old "White" and "Brown" was the `img` width bug above: **a span
+that is never spliced reads exactly like a prompt with no image**, and that is what those two
+answers were. With `img` declared at the buffer's width the flat field answers "Red" every time,
+alone or batched. The lesson is in the section above: a wrong answer on one image is a wiring
+question first and a model question last - which is why the square on white at 74x74 was chased to
+the features before it was called a model result.
 
-What is left is a real, measured accuracy statement at this grid, from the gate: the tower is
-13/13 at 74x74 and its features match an independent `DeviceTower.span_embeddings` run to every
-printed digit (`|.|1 6.231005e+04`), the Rust preprocessing matches the release with
-`max|diff| 0.000e+00`, and bf16 drift at that grid is 2.07e-03.
+The rest of the gate's statement about this grid stands unchanged: the tower is 13/13 at 74x74,
+the Rust preprocessing matches the release with `max|diff| 0.000e+00`, and bf16 drift at that grid
+is 2.07e-03.
 
 The production server cannot arbitrate: the one on this box (modules 0-3, 512k) **serves text
 only** (`this model serves text only`), so vision is a new capability of this branch.
@@ -617,6 +657,17 @@ prefill row used **plan row 0's** mask:
 other side - a row offset that assumed the step-wide layout - and it is why the served
 "text beside an image" number in the first version of this note was luck rather than a result.
 
+**The third place `media_row` is set is the speculative path, and it used to be set nowhere.**
+`fill_with` rebases by `media_row`; `prefill_row` sets `Some(r)`, `decode_pass` sets `None`, and
+`speculate` set neither while calling `fill_with` directly. So after an image prefill, the next
+speculative decode step would have rebased row `r`'s span onto row 0 and left row `r` unmasked -
+and the drafting fill, which takes no media at all (`ds41::fill_draft`), would have disagreed with
+it in the same step. `speculate` now clears it, because its verify rows are concatenated, so a
+`Rows` index *is* the plan row. **Reachability: `--draft-tokens > 0`, which the vision preset has
+at 0** - so this was latent, not live. The drafting fill taking no media remains open and is
+recorded rather than fixed: it is the same class of bug (a fill that does not know about images)
+on the one path where it cannot be measured without turning drafting on.
+
 ## The 8-card preset: `media=False`, and what turning it on takes
 
 Vision is on `deepseek_v41-gaudi2-tp4` (4 cards) only. The 8-card preset is a different model
@@ -625,9 +676,12 @@ shape - DSpark drafting, `world_size=8` - and enabling images there is not a fla
 1. **the splicing embed graph per chunk bucket.** `embed_graph(..., media=True)` is a separate
    graph per `T`; the 4-card preset compiles 12 of them. The 8-card preset's buckets are its own,
    so it is another set of recipes compiled and cached per host.
-2. **`img` / `img_span` in its `io`.** 42 MB a rank at `T = 2048` - allocated only when
-   `media=True` (this branch does gate it), so the cost is a real 42 MB against a KV pool that is
-   already tight at 8 cards.
+2. **`img` / `img_span` in its `io`, and the `img` buffer scales with the batch.** It is
+   `(hidden, max(TMAX, max_batch_size x max_image_tokens))` f32 - 168 MB a rank at batch 8, but the
+   8-card preset's `max_batch_size` is **64**, which would be **65536 columns = 1.34 GB a rank**
+   against a KV pool that is already tight at 8 cards. So a media-capable 8-card preset needs either
+   a smaller media batch or a cap on `img_columns`; it is not just "the same buffers, once".
+   Allocated only when `media=True` (this branch does gate it), so nothing is paid today.
 3. **the runner's `_prepare_media` wired to that preset's executor.** The 4-card path is
    `DeepSeekV41GaudiRunner.forward`/`enqueue`; the 8-card preset runs the distributed path
    (`enqueue_distributed`), which this branch wraps but has **not** been exercised with an image.
