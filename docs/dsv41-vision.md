@@ -518,8 +518,11 @@ a 1024-token span each), which is 168 MB a rank for the `img` buffer alone, allo
 fourth tripped the refusal above, failing the whole step - text rows batched with it included.
 That is why the buffer is a property of the batch: `max_batch_size` full-size spans is what the
 batch target needs, and the allocation, `img_shape` and the graph's `img_tokens` all read the one
-property so they cannot drift. A step whose packed spans still exceed it (more images than the
-batch, or a row carrying several) is refused by name.
+property so they cannot drift. **So the step limit at this preset is 8 full-size images per step**
+(one per row of a batch of 8), where `TMAX` allowed **3**; a step whose packed spans still exceed
+it - more images than the batch, or a row carrying several - is refused by name, and that refusal
+fails the whole step, text rows included. That is a stated size, not a discovered one: the buffer is
+`max_batch_size` full-size spans because that is the batch target.
 
 Served on modules 4-7 after the fix: four distinct colours in one step **60/60** (was 5/40),
 four identical images **48/48**, 6 concurrent **24/24**, **8 concurrent 24/24**, two concurrent
@@ -652,22 +655,33 @@ prefill row used **plan row 0's** mask:
 * with the image in **row 1**, its own image tokens were never masked, so its n-grams spanned the
   image.
 
-`set_media`'s spans are now rebased to the pass's plan row (`media_row`, set in `prefill_row`,
-`None` for decode). Re-measured after the fix: text beside a 128x128 image **0/10** wrong, beside a
-1024x1024 image **0/10**, text+text 0/10. This is the case the review's blocker pointed at from the
-other side - a row offset that assumed the step-wide layout - and it is why the served
-"text beside an image" number in the first version of this note was luck rather than a result.
+`set_media`'s spans are now rebased to the pass's plan row, which every fill names as an argument
+(`media_row`; `None` for decode). Re-measured after the fix: text beside a 128x128 image **0/10**
+wrong, beside a 1024x1024 image **0/10**, text+text 0/10. This is the case the review's blocker
+pointed at from the other side - a row offset that assumed the step-wide layout - and it is why the
+served "text beside an image" number in the first version of this note was luck rather than a
+result.
 
-**The third place `media_row` is set is the speculative path, and it used to be set nowhere.**
-`fill_with` rebases by `media_row`; `prefill_row` sets `Some(r)`, `decode_pass` sets `None`, and
-`speculate` set neither while calling `fill_with` directly. So after an image prefill, the next
-speculative decode step would have rebased row `r`'s span onto row 0 and left row `r` unmasked -
-and the drafting fill, which takes no media at all (`ds41::fill_draft`), would have disagreed with
-it in the same step. `speculate` now clears it, because its verify rows are concatenated, so a
-`Rows` index *is* the plan row. **Reachability: `--draft-tokens > 0`, which the vision preset has
-at 0** - so this was latent, not live. The drafting fill taking no media remains open and is
-recorded rather than fixed: it is the same class of bug (a fill that does not know about images)
-on the one path where it cannot be measured without turning drafting on.
+**And the state that could be forgotten is gone: the mask row is an argument to every fill.**
+`fill_tokens` keys the mask by the row of the step it is filling, so a prefill fill must rebase its
+plan row's spans onto 0 and a decode or speculative fill must not - and the faults in this section
+were all one fault, a fill that did not know its row. It used to be a `media_row` field set at three
+call sites: `prefill_row` (`Some(r)`), `decode_pass` (`None`) and, after the review found it, the
+top of `speculate` (`None` - its verify rows are concatenated, so a `Rows` index *is* the plan row;
+without that it inherited the last prefill row's `Some(r)`, rebased row `r`'s spans onto row 0 and
+left row `r` unmasked, while the drafting fill disagreed in the same step). **There is no field
+now.** `fill` and `fill_with` take `media_row: Option<usize>`, and each of the five fills names it
+at its own call site: the decode fill `None`, the speculative verify fill `None`, the prefill
+chunk fill and both replay fills `Some(r)` (the replay chunk runs a plan row, so it takes that row
+as an argument rather than inheriting it). A fill that forgets its row no longer compiles, which is
+a stronger guarantee than a test - the review asked for a RED test here, and there is no CPU test
+that can reach this decision, because it lives in the pyo3 executor and needs a device; the state
+that could go stale was deleted instead.
+
+Two things stay open and are recorded rather than fixed. `ds41::fill_draft` takes no media at all,
+so the **drafting** fill never masks an image span - reachable only with `--draft-tokens > 0`, and
+the vision preset has 0, so it is latent. And the drafting fill is the one fill still outside this
+argument, which is why it is named here rather than assumed.
 
 ## The 8-card preset: `media=False`, and what turning it on takes
 

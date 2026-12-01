@@ -346,14 +346,6 @@ pub(crate) struct Ds41Executor {
     /// Engram hash (an image takes no part in an n-gram). The row is part of the key: the mask is
     /// applied by position and two rows of a batched step share the position axis.
     media_spans: Vec<(usize, i64, i64)>,
-    /// The **plan row** the pass being filled is running, for a prefill step. `fill_tokens` keys
-    /// the mask by the row of the step it is filling, and a prefill pass has exactly one row
-    /// (`Rows` index 0) - but `media_spans` is keyed by plan row. Without this, every prefill row
-    /// used **plan row 0's** spans: with an image in row 0 and a text row after it, the text row's
-    /// positions 2..186 were marked DEAD and hashed as pad (measured: the text request answered
-    /// "2.0." to "the capital of France"), and with the image in row 1 its own tokens were never
-    /// masked. Decode leaves it `None`: there the `Rows` index *is* the plan row.
-    media_row: Option<usize>,
     /// Whether the row being run splices - which is what selects the splicing embed graph, **not**
     /// the mask. The mask is on for every step of a prompt that has an image, including the
     /// chunks that hold none of it; those must take the plain graph, or the kernel re-splices the
@@ -926,12 +918,21 @@ impl Ds41Executor {
         positions: &[i64],
         tokens: Option<&[i64]>,
         floor: Option<i64>,
+        media_row: Option<usize>,
     ) -> PyResult<ds41::Counts> {
-        self.fill_with(py, k, shape, rows, positions, tokens, true, floor, false)
+        self.fill_with(py, k, shape, rows, positions, tokens, true, floor, false, media_row)
     }
 
     /// `fill` (`with_tokens`) or the positions' tables only (`prepare`). `prepped`: host copy `k` already
     /// holds the step's position-only tables (`fill_prep`, taken by `take_prep`), so the fill skips them.
+    ///
+    /// `media_row` is the **plan row** this fill is for, and every caller names it. `fill_tokens` keys
+    /// the Engram mask by the row of the step it is filling; a prefill pass holds exactly one row
+    /// (`Rows` index 0) while `media_spans` is keyed by plan row, so a prefill fill must rebase that
+    /// row's spans onto 0, and a decode or speculative fill must not (there the `Rows` index *is* the
+    /// plan row, and the verify rows of a speculative step are concatenated). It is an argument
+    /// rather than a field because a field can be left set: it was, three times - every prefill row
+    /// used plan row 0's mask, and the speculative path inherited the last prefill row's.
     #[allow(clippy::too_many_arguments)]
     fn fill_with(
         &mut self,
@@ -944,6 +945,7 @@ impl Ds41Executor {
         with_tokens: bool,
         floor: Option<i64>,
         prepped: bool,
+        media_row: Option<usize>,
     ) -> PyResult<ds41::Counts> {
         let start = Instant::now();
         let rows = rows.view();
@@ -981,7 +983,7 @@ impl Ds41Executor {
         let host_tables = engram_host_slices(&host_guards)?;
         // the mask keyed by THIS pass's row: a prefill pass holds one row (index 0), so its plan
         // row's spans are rebased to 0; decode's `Rows` index already is the plan row
-        let media = ds41::rebase_media(&self.media_spans, self.media_row);
+        let media = ds41::rebase_media(&self.media_spans, media_row);
         let fill = |host: &mut [u8], tables: &ds41::Tables| {
             if prepped {
                 ds41::fill_prepped(
@@ -1352,11 +1354,11 @@ impl Ds41Executor {
             )));
         }
         // Both fills below are decode-shaped: the verify rows are concatenated (`column = r *
-        // width`), so a `Rows` index *is* the plan row and the mask must not be rebased. Without
-        // this the `Some(r)` that `prefill_row` leaves behind would filter to row r's spans,
-        // rebase them onto row 0, and leave row r unmasked - and the drafting fill, which takes
-        // no media at all, would disagree with it in the same step.
-        self.media_row = None;
+        // width`), so a `Rows` index *is* the plan row and the mask must not be rebased - hence
+        // the `None` at the verify fill. (A prefill row's `Some(r)` cannot leak here: the mask row
+        // is an argument to every fill, not a field that the last pass leaves set.) The drafting
+        // fill takes no media at all - `ds41::fill_draft` has no mask - which is recorded, not
+        // fixed: it is the one fill that still does not know about images.
         let (mut drafting, mut verify) = (StepRows::new(), StepRows::new());
         for r in 0..b {
             let blocks = self.blocks(plan, r)?;
@@ -1417,7 +1419,7 @@ impl Ds41Executor {
         // the target step's position tables while the device drafts: only its tokens wait for the drafts
         let tv = self.bucket(b * width, false)?;
         let k2 = self.take_image(py)?;
-        let counts = self.fill_with(py, k2, (tv, false), &verify, &positions, None, false, None, false)?;
+        let counts = self.fill_with(py, k2, (tv, false), &verify, &positions, None, false, None, false, None)?;
         let drafts = {
             let draft = self.draft.as_ref().expect("checked above");
             let glue = self.glue.get();
@@ -1651,7 +1653,6 @@ impl Ds41Executor {
             )));
         }
         let t = self.bucket(n, false)?;
-        self.media_row = None;
         let mut rows = StepRows::new();
         for r in 0..n {
             let blocks = self.blocks(plan, r)?;
@@ -1668,7 +1669,7 @@ impl Ds41Executor {
             );
         }
         let k = self.take_image(py)?;
-        let counts = self.fill(py, k, (t, false), &rows, positions, tokens, None)?;
+        let counts = self.fill(py, k, (t, false), &rows, positions, tokens, None, None)?;
         self.set_counts(&counts);
         self.registers[R_COLUMN] = 0;
         self.registers[R_MEDIA] = u64::from(self.media_splice);
@@ -1698,7 +1699,6 @@ impl Ds41Executor {
         mut scored: Option<&mut [Scored]>,
     ) -> PyResult<Outputs> {
         let sequence = plan.sequence_ids[r];
-        self.media_row = Some(r);
         let ids: Vec<i64> = plan.token_ids
             [plan.token_indptr[r] as usize..plan.token_indptr[r + 1] as usize]
             .iter()
@@ -1747,7 +1747,7 @@ impl Ds41Executor {
                 let kept = (n as i64).min((p + n as i64 - p.max(floor)).max(0)) as usize;
                 let logits = (last && kept > 0).then(|| kept - 1);
                 let t = self.replay_chunk(
-                    py, sequence, chunk, &positions, &rows, &before, kept, floor, logits,
+                    py, sequence, r, chunk, &positions, &rows, &before, kept, floor, logits,
                     next_spec, prep_spec.take(), &splices,
                 )?;
                 self.seen(py, sequence, p, chunk)?;
@@ -1772,7 +1772,7 @@ impl Ds41Executor {
                 let k = self.image_for(py, prepared)?;
                 let counts = self.fill_with(
                     py, k, (t, true), &rows, &positions, Some(chunk), true, None,
-                    prepared.is_some(),
+                    prepared.is_some(), Some(r),
                 )?;
                 self.set_counts(&counts);
                 // Launch the next chunk's gather now so it runs under this chunk's blocking submit.
@@ -1829,6 +1829,7 @@ impl Ds41Executor {
         &mut self,
         py: Python<'_>,
         sequence: u64,
+        plan_row: usize,
         tokens: &[i64],
         positions: &[i64],
         rows: &StepRows,
@@ -1849,6 +1850,7 @@ impl Ds41Executor {
         let k = self.image_for(py, prepared)?;
         let counts = self.fill_with(
             py, k, (t, true), rows, positions, Some(tokens), true, None, prepared.is_some(),
+            Some(plan_row),
         )?;
         self.set_counts(&counts);
         // The full-chunk fill consumed this chunk's prefetch; launch the next chunk's gather to overlap
@@ -1899,6 +1901,7 @@ impl Ds41Executor {
             &positions[skip..],
             Some(&tokens[skip..]),
             Some(floor),
+            Some(plan_row),
         )?;
         self.set_counts(&counts);
         self.registers[R_SKIP] = skip as u64;
@@ -2132,7 +2135,6 @@ impl Ds41Executor {
             pf_prep_on: std::env::var("RESIN_DS41_PREP").map(|v| v == "1").unwrap_or(false),
             context,
             media_spans: Vec::new(),
-            media_row: None,
             media_splice: false,
             media_splices: Vec::new(),
             media_ok: media,
