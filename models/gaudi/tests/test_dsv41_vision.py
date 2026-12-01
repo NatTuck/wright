@@ -62,7 +62,51 @@ def tiny() -> VisionConfig:
 
 
 # --------------------------------------------------------------------------- geometry
-def test_the_token_span_matches_the_release_processor() -> None:
+def test_the_splicing_embed_graph_is_built_with_the_buffer_width():
+    """``img`` must be as wide as the model's buffer, not as wide as the step's bucket.
+
+    A batched prefill packs every splicing row's features into one ``img`` buffer, so a row's
+    block starts at ``off`` past its own chunk - up to ``rows * chunk`` columns. Declared at the
+    bucket, a span whose block ended past it read outside the tensor and ``rg_splice_f32``
+    silently wrote nothing for those columns: a 4-row image step then had one row whose embed was
+    zeros, and the model answered "Blue" - the unspliced answer. Measured on the card at the
+    serving shape (``models/gaudi/tests/test_splice_real.py``): correct while
+    ``off + count <= tokens``, 184 columns untouched past it.
+    """
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[3]
+    model = (root / "models/gaudi/resin_models_gaudi/deepseek_v41/model.py").read_text()
+    assert "img_tokens=TMAX" in model, (
+        "the embed_img graph must be built with the img buffer's width (TMAX), not the bucket's"
+    )
+    layers = (root / "models/gaudi/resin_models_gaudi/deepseek_v41/layers.py").read_text()
+    assert 'lg.input("img", (H, max(tokens, img_tokens or tokens)), F32)' in layers, (
+        "the splicing embed graph must declare img at max(bucket, buffer width)"
+    )
+
+
+def test_the_runner_refuses_a_block_that_cannot_fit_img():
+    """A packed block past the buffer is refused by name, not silently spliced short."""
+    from dataclasses import replace
+
+    r, _ = _media_runner()
+    # two rows whose spans pack to 2 * 1200 columns, past the fake buffer's 2048
+    spans = [(2, 1200)]
+    a = replace(_prompt(spans, hidden=4), digest="a")
+    b = replace(_prompt(spans, hidden=4), digest="b")
+    r._prepared.update({"a": a, "b": b})
+    plan = SimpleNamespace(
+        media=[_payload("a", spans), _payload("b", spans)],
+        phase="PREFILL",
+        context_lengths=[0, 0],
+        token_indptr=[0, 1300, 2600],
+    )
+    with pytest.raises(NotImplementedError, match="packed image columns"):
+        r._prepare_media(plan)
+
+
+
     """``span_length``/``span_types`` against the checkpoint's ``image_processor`` functions."""
     import importlib.util
 
@@ -707,7 +751,7 @@ def _media_runner(hidden=4):
 
     r.device = Device()
     r.executor = Executor()
-    r.model = SimpleNamespace(io={"img": 1, "img_span": 2, "img_span_len": 3 * 65, "img_shape": (4, 64)})
+    r.model = SimpleNamespace(io={"img": 1, "img_span": 2, "img_span_len": 3 * 65, "img_shape": (4, 2048)}, x=[8, 9, 10])
     return r, uploaded
 
 

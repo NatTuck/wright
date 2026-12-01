@@ -1779,9 +1779,10 @@ impl Ds41Executor {
                 let column = last && !all && self.one_column;
                 self.registers[R_COLUMN] = if column { (n - 1) as u64 } else { 0 };
                 self.registers[R_MEDIA] = u64::from(self.media_splice);
+                let sections = self.sections(0, self.n_layers, logits);
                 let pass = Pass {
                     shape: (t, true),
-                    sections: self.sections(0, self.n_layers, logits),
+                    sections,
                 };
                 self.pass(py, k, &pass, 0, &splices, &[], "prefill")?;
                 self.seen(py, sequence, p, chunk)?;

@@ -239,7 +239,10 @@ class LayerGraph(GlmLayerGraph):
         return self.input("arena", (ROW_BYTES, ARENA_BLOCK_ROWS, blocks), U8)
 
 
-def embed_graph(device: Device, dims: Dims, tokens: int, vocab: int, media: bool = False) -> Graph:
+def embed_graph(
+    device: Device, dims: Dims, tokens: int, vocab: int, media: bool = False,
+    img_tokens: int = 0,
+) -> Graph:
     """The embedding as 4 identical streams.
 
     ``media`` splices an image span into the embedding before the hyper-connections read it: the
@@ -253,6 +256,14 @@ def embed_graph(device: Device, dims: Dims, tokens: int, vocab: int, media: bool
     flat (3 * (MAX_SPANS + 1),) i32 table: [nspans, 0, 0], then one [first, count, off] per
     span, with ``off`` the span's start inside the packed block. Several images in one chunk is several
     rows; a step with no image never takes this graph at all.
+
+    ``img`` is declared at the **model's buffer width** (``img_tokens``), not at this graph's
+    ``tokens``: a batched step packs every splicing row's features into one buffer, so a row's
+    block starts at ``off`` past its own chunk - up to ``rows * chunk`` columns. Declared at the
+    bucket instead, a span whose block ended past ``tokens`` read outside the tensor and the
+    kernel silently wrote nothing for it: a 4-row image step then had one row whose embed was
+    zeros (the model answered "Blue" - the unspliced answer). Measured on the card:
+    ``off + count <= tokens`` correct, past it 184 columns untouched.
     """
     if not media:
         from resin_models_gaudi.glm5_3_flash.layers import embed_graph as glm_embed
@@ -275,7 +286,7 @@ def embed_graph(device: Device, dims: Dims, tokens: int, vocab: int, media: bool
         "rg_splice_f32",
         [
             e32,
-            lg.input("img", (H, T), F32),
+            lg.input("img", (H, max(tokens, img_tokens or tokens)), F32),
             lg.input("img_span", (3 * (MAX_SPANS + 1),), I32),
         ],
         [spliced],

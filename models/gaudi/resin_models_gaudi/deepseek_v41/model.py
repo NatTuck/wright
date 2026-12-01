@@ -1495,7 +1495,10 @@ class DeepSeekV41Gaudi:
             T, qb = s.T, s.qb
             graphs["embed", s] = L.embed_graph(dev, d, T, cfg.vocab_size)
             if self.media:
-                graphs["embed_img", s] = L.embed_graph(dev, d, T, cfg.vocab_size, media=True)
+                graphs["embed_img", s] = L.embed_graph(
+                    dev, d, T, cfg.vocab_size, media=True,
+                    img_tokens=TMAX,  # the `img` buffer's real width (see `_buffers`)
+                )
             graphs["ffn", s] = L.ffn_graph(dev, d, T, paged=s.prefill and T >= PAGED_T)
             graphs["head", s] = L.head_graph(dev, d, T)
             if self.cut is not None and s.prefill:

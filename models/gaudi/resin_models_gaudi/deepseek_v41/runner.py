@@ -449,6 +449,15 @@ class DeepSeekV41GaudiRunner:
             tables[r] = table
             blocks.append(features)
             off += len(features)
+            if off > self.model.io["img_shape"][1]:
+                # the `img` buffer is (hidden, TMAX) and the graph declares it that wide: a block
+                # past it would read outside the tensor and the kernel would silently splice
+                # nothing (measured: the row's embed came back zeros and the model answered as if
+                # there were no image). Refuse by name instead.
+                raise NotImplementedError(
+                    f"{off} packed image columns for this step exceed the {self.model.io['img_shape'][1]}-column "
+                    "`img` buffer: split the batch or the chunk"
+                )
             # a checksum of the features, so a gate can tell "the tower produced different
             # features for the same image" from "the same features were spliced and the model
             # answered differently" - the two are indistinguishable from the answers alone
