@@ -2688,7 +2688,7 @@ class DeepSeekV41Gaudi:
             engram = (
                 np.asarray(h.token_map, np.int64).tolist(),
                 int(h.pad_id),
-                int(h.pad_token),
+                int(cfg.engram_pad_token_id),
                 np.asarray(h.multipliers, np.int64).ravel().tolist(),
                 cfg.engram_max_ngram_size,
                 cfg.engram_n_heads,
