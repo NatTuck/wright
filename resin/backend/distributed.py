@@ -19,9 +19,9 @@ from resin.backend.metrics import RunnerMetrics
 from resin.backend.plan_transport import PlanTransport
 from resin.backend.step_transport import (
     GlooStepTransport,
+    Refusal,
     StepTransport,
     refused_message,
-    refused_rows,
 )
 from resin.backend.step_transport import first_error as _first_error
 from resin.backend.topology import ParallelGroups, RankGroup
@@ -288,7 +288,7 @@ class DistributedWorker:
         timed = metrics is not None and domain and self.groups.topology.attn_dp > 1
         started = perf_counter() if timed else 0.0
         try:
-            failure = gate(*args)
+            verdict = gate(*args)
         except KeyboardInterrupt:
             self.failure = self.failure or "interrupted"
             raise
@@ -299,12 +299,12 @@ class DistributedWorker:
             if timed:
                 assert metrics is not None
                 metrics.observe(perf_counter() - started)
-        if failure:
-            # a refusal every rank made of the same rows: contained, with the rows the engine fails
-            rows = refused_rows(failure)
-            if rows is not None:
-                raise DistributedExecutionError(failure, rows=rows)
-            raise DistributedExecutionError(failure)
+        # a refusal every rank made of the same rows: contained, the rows out of band (the transport
+        # decided unanimity; the text plays no part). Anything else is fatal.
+        if isinstance(verdict, Refusal):
+            raise DistributedExecutionError(verdict.message, rows=verdict.rows)
+        if verdict:
+            raise DistributedExecutionError(verdict)
 
     @property
     def _driver_group(self) -> RankGroup:
@@ -578,7 +578,8 @@ class DistributedWorker:
         except KeyboardInterrupt as exc:
             error, interrupt = "interrupted", exc
         except BaseException as exc:
-            error = _message(exc)
+            # the exception's message, not `Type: message`: a Python class name is not for a client
+            error = str(exc) or type(exc).__name__
             # a refusal names its rows: the gate contains it only if every rank refused the same ones
             rows = getattr(exc, "_resin_failed_rows", None)
             if isinstance(rows, list) and rows:
