@@ -405,12 +405,57 @@ fn an_all_refused_chain_ends() {
     assert_eq!(model.released, vec![a.id(), b.id()]);
 }
 
-/// The live handler for a refused row (the final step of a chain, `complete_batch` with no
-/// continuation): its output is NOT committed, its pages are retired, its sequence released, and
-/// its lease keeps the failure instead of being overwritten as a completion. Replacing this
-/// handler with `if false` commits a failed request's tokens -- the mutation this test kills.
+/// A PARTIAL refusal (one of two rows) in a continuing step, then the successor's completion: the
+/// refused row's output must not be committed and its lease must keep the failure, while the
+/// survivor's output is committed. (The all-refused case cannot see this: there `terminal` masks
+/// the `refused` branch, so this is the test that kills the mutation of that branch.)
 #[test]
-fn a_refused_row_s_output_is_never_committed_at_the_final_step() {
+fn a_partial_refusals_output_is_not_committed_at_the_final_step() {
+    let mut engine = chain_engine();
+    engine.enable_metrics().unwrap();
+    let mut model = Model::default();
+    let a = engine.submit(input(vec![1], 40)).unwrap();
+    let b = engine.submit(input(vec![2], 40)).unwrap();
+    let next = start_chain(&mut engine, &mut model);
+    assert!(engine.retain_continuation(&next));
+    let following = engine.continuation_plan().unwrap().unwrap();
+    engine
+        .complete_continuing_step_with(
+            &mut model,
+            Err(Error::rejected_rows("row 1: bad token", vec![1])),
+            Ok,
+        )
+        .unwrap();
+    assert!(b.done() && b.failure().is_some());
+    assert!(!a.done());
+    assert!(!engine.poisoned());
+    // the continuing arm counts the refused request as an aborted one, so
+    // `completed + aborted == accepted` holds on this path too (M21)
+    assert_eq!(engine.metrics_snapshot().unwrap().aborted_requests, 1);
+    let out = model.forward(following).unwrap();
+    engine
+        .complete_step_with(&mut model, Ok(out.view()), Ok)
+        .unwrap();
+    assert_eq!(
+        b.take_result().unwrap(),
+        Vec::<u32>::new(),
+        "the refused row's output was committed into its lease"
+    );
+    assert!(b.failure().is_some(), "the refused row's lease lost its failure");
+    // the survivor's output was committed normally
+    drain(&mut engine, &mut model);
+    assert!(a.done() && a.failure().is_none());
+    assert!(!a.take_result().unwrap().is_empty());
+    assert_eq!(engine.cache_writer_leased_pages(), Some(0));
+}
+
+/// The driver's own order after a PARTIAL refusal in a continuing step: dispatch on
+/// `continuation_plan()` (Some: the successor continues; None: it completes the batch), then assert
+/// the refused row is retired and not re-queued, and the engine drains at once. This is the shape
+/// that kills the mutations of `complete_batch`'s refused branch, `rows_allow`'s `!refused`, and
+/// the final step's retire.
+#[test]
+fn a_partial_refusal_drains_without_requeueing_the_refused_row() {
     let mut engine = chain_engine();
     let mut model = Model::default();
     let a = engine.submit(input(vec![1], 40)).unwrap();
@@ -418,30 +463,51 @@ fn a_refused_row_s_output_is_never_committed_at_the_final_step() {
     let next = start_chain(&mut engine, &mut model);
     assert!(engine.retain_continuation(&next));
     let following = engine.continuation_plan().unwrap().unwrap();
-    // refuse every row of the retained batch; the chain ends here
     engine
         .complete_continuing_step_with(
             &mut model,
-            Err(Error::rejected_rows("every row: bad token", vec![0, 1])),
+            Err(Error::rejected_rows("row 1: bad token", vec![1])),
             Ok,
         )
         .unwrap();
-    assert!(a.done() && b.done());
-    assert!(a.failure().is_some() && b.failure().is_some());
-    // the successor's completion is the final step of the chain: neither refused row's output is
-    // committed, so neither result gains a token
-    let out = model.forward(following).unwrap();
-    engine
-        .complete_step_with(&mut model, Ok(out.view()), Ok)
-        .unwrap();
-    let tokens_a = a.take_result().unwrap();
-    let tokens_b = b.take_result().unwrap();
-    assert!(tokens_a.is_empty() && tokens_b.is_empty(), "{tokens_a:?} {tokens_b:?}");
-    while engine.has_work() {
-        engine.step(&mut model).unwrap();
+    assert!(b.done() && b.failure().is_some());
+    let leased = engine.cache_writer_leased_pages();
+    // the driver's dispatch: plan the successor if the engine retained the chain, else complete
+    for _ in 0..8 {
+        match engine.continuation_plan().unwrap() {
+            Some(next) => {
+                let out = model.forward(next).unwrap();
+                engine
+                    .complete_continuing_step_with(&mut model, Ok(out.view()), Ok)
+                    .unwrap();
+            }
+            None => {
+                let out = model.forward(following).unwrap();
+                engine
+                    .complete_step_with(&mut model, Ok(out.view()), Ok)
+                    .unwrap();
+                break;
+            }
+        }
     }
-    assert!(!engine.has_in_flight_step());
+    assert!(!engine.poisoned());
+    // the refused row is not re-queued: it failed, and only the survivor may still be waiting
+    assert!(b.done());
+    assert!(engine.ready_request_count() <= 1);
+    // and it is never scheduled again: every remaining step is the survivor's
+    let before = model.plans.len();
+    drain(&mut engine, &mut model);
+    for plan in &model.plans[before..] {
+        assert!(
+            !plan.sequence_ids.contains(&b.id()),
+            "a refused request was scheduled again"
+        );
+    }
+    // the lease came back once, and only once, at the successor's completion
     assert_eq!(engine.cache_writer_leased_pages(), Some(0));
+    assert!(leased.unwrap() > 0);
+    assert!(a.done() && a.failure().is_none());
+    assert_eq!(model.released.iter().filter(|&&id| id == b.id()).count(), 1);
 }
 
 /// `Error::rows` is the refused rows of a `rejected_rows` error and empty otherwise.

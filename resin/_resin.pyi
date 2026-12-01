@@ -686,6 +686,11 @@ class Engine:
         Pages whose writer lease is out (one per in-flight step).
         """
     @property
+    def has_continuation(self, /) -> bool:
+        """
+        Whether the chain may continue now (a continuation is retained and the queue allows one).
+        """
+    @property
     def cache_layout(self, /) -> CacheLayout |None: ...
     @property
     def cache_occupied_block_count(self, /) -> int |None: ...

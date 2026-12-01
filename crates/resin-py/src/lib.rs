@@ -1586,21 +1586,29 @@ impl Engine {
         };
         // `accepted` is the caller's default (a harvested completion ran on the device, so its
         // failure is post-accept), and an explicit post-accept marker makes it so too. A refusal
-        // that names its rows is the runner's explicit promise that no row's state changed, and it
-        // must win over both -- or the marker is lost and the refusal quarantines the engine.
+        // that names its rows is the runner's promise that no row's state changed, and it wins over
+        // the CALLER's default -- but not over the runner's own explicit post-accept marker: a
+        // runner that says both "state changed" and "these rows are refused" is self-contradictory,
+        // and the conservative reading is the post-accept one. Re-queuing survivors over state that
+        // changed is the worse failure.
         let named_rows = runner_error_failed_rows(py, &error).unwrap_or_else(|malformed| {
             log::error!(target: "resin::engine", "{malformed}");
             Vec::new()
         });
-        let accepted = (accepted || runner_error_is_post_accept(py, &error))
-            && named_rows.is_empty();
+        let accepted =
+            runner_error_is_post_accept(py, &error) || (accepted && named_rows.is_empty());
         let failure = runner.failed_with_rows(error, accepted, named_rows);
         // A continuing completion must NOT complete through `complete_step_with`: the driver
         // enqueued the successor before it harvested this step, and that successor's append range is
         // leased inside this batch's lease. `complete_step_with`'s refusal arm returns the lease --
-        // under kernels that are still writing it. The continuing path keeps it until the successor
+        // under kernels that are still writing them. The continuing path keeps it until the successor
         // completes, which is the engine's own rule ("a next forward was already accepted").
-        let continuing = continuing && self.core.has_continuation();
+        //
+        // The question is whether the driver DID enqueue a successor, which is exactly the
+        // `continuing` parameter (its callers pass it only after the enqueue). NOT
+        // `has_continuation()`: that answers "may the chain continue now", and the queue changes the
+        // answer -- one submitted request would flip it to false and return the lease under the
+        // successor that is in flight.
         let result = if continuing {
             self.core
                 .complete_continuing_step_with(&mut runner, Err(failure), Ok)
@@ -2075,6 +2083,13 @@ impl Engine {
     #[getter]
     fn cache_writer_leased_pages(&self) -> Option<usize> {
         self.core.cache_writer_leased_pages()
+    }
+
+    /// Whether the chain may continue NOW: a continuation is retained and the queue allows one.
+    /// (Not the same as "the driver enqueued a successor", which is a step's own fact.)
+    #[getter]
+    fn has_continuation(&self) -> bool {
+        self.core.has_continuation()
     }
 
     #[getter]

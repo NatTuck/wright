@@ -585,3 +585,61 @@ def test_a_refusal_in_an_overlapped_completion_keeps_the_writer_lease():
         engine.step()
     assert engine.cache_writer_leased_pages == 0
     runner.shutdown()
+
+
+def test_a_submitted_request_does_not_flip_a_continuing_harvest_into_returning_the_lease():
+    """L1: the route must be the driver's fact ("I enqueued a successor"), not the queue's opinion
+    ("the chain may continue now"). With another request queued the engine runs the step
+    synchronously -- no successor is enqueued, `continuing` is false, and returning the lease is
+    right. The trap was routing on `has_continuation()`, which is ALSO false here but for a
+    different reason: on a step that DID enqueue, one queued request would flip it and return the
+    lease under a successor still in flight. Routed on `continuing`, the two cases are distinct."""
+    runner = AsyncRunner()
+    engine = Engine(runner)
+    request = engine.submit([1], sampling_params=SamplingParams(max_output_tokens=24))
+    assert [event.token_id for event in engine.step()] == [2]
+    assert engine.step() == []
+    assert engine.overlap_pending
+    # the queue now holds another request: the chain may not continue
+    other = engine.submit([2], sampling_params=SamplingParams(max_output_tokens=4))
+    assert not engine.has_continuation
+    completion = runner.pending[0]
+    error = RefusedRowsError("row 0: token 2147483647 is outside the vocabulary")
+    error._resin_failed_rows = [0]
+    completion.error = error
+    assert engine.step() == []
+    assert not engine.poisoned
+    assert request.done and request.failure is not None
+    # no successor was enqueued for this step, so nothing holds the lease: it is free
+    assert engine.cache_writer_leased_pages == 0
+    while engine.has_work() or engine.overlap_pending:
+        engine.step()
+    assert engine.cache_writer_leased_pages == 0
+    assert not other.done or other.failure is None
+    runner.shutdown()
+
+
+def test_a_post_accept_marker_beats_the_runner_s_own_named_rows():
+    """L2: a runner that says both "state changed" (_resin_post_accept) and "these rows are refused"
+    is self-contradictory. The conservative reading is the post-accept one: the step is fatal, not
+    contained -- re-queuing survivors over state that changed is the worse failure."""
+
+    class Contradictory(RuntimeError):
+        _resin_post_accept = True
+        _resin_failed_rows: list[int]
+
+    def forward(plan):
+        error = Contradictory("state changed and rows refused")
+        error._resin_failed_rows = [0]
+        raise error
+
+    class ContradictoryRunner(AsyncRunner):
+        def forward(self, plan):
+            return forward(plan)
+
+    engine = Engine(ContradictoryRunner(), enable_overlap=False)
+    request = engine.submit([1], sampling_params=SamplingParams(max_output_tokens=2))
+    with pytest.raises(Contradictory):
+        engine.step()
+    assert engine.poisoned, "a post-accept failure must not be contained"
+    assert not request.done
