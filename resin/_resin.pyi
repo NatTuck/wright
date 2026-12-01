@@ -1710,6 +1710,12 @@ class RequestLease:
     @property
     def done(self, /) -> bool: ...
     @property
+    def failure(self, /) -> str | None:
+        """
+        Why the engine failed this request (None: it completed, was cancelled, or is still
+        running). A failed request's answer is not a shorter answer: report this instead.
+        """
+    @property
     def id(self, /) -> int: ...
     @property
     def prompt_logprobs(self, /) -> list[TokenLogprobs |None] |None:
