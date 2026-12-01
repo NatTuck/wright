@@ -2730,7 +2730,7 @@ mod tests {
                 before,
             };
             let mut host = vec![0u8; tables.nbytes];
-            fill_tokens(&model, &tables, &mut host, &rows, t, Some(tokens), &[])?;
+            fill_tokens(&model, &tables, &mut host, &rows, t, Some(tokens), &[], &[])?;
             Ok(host)
         };
         let check = |host: &[u8], before: &[i64], tokens: &[i64], case: &str| {
@@ -2801,7 +2801,7 @@ mod tests {
         };
         let (result, warnings) = capture_warnings(|| {
             let mut host = vec![0u8; tables.nbytes];
-            fill_tokens(&model, &tables, &mut host, &rows, t, Some(&tokens), &[])
+            fill_tokens(&model, &tables, &mut host, &rows, t, Some(&tokens), &[], &[])
         });
         result.expect("a recorded token must not fail the step");
         assert_eq!(warnings.len(), older_n, "{warnings:?}");
