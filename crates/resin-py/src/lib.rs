@@ -1227,15 +1227,19 @@ struct PythonRunner<'a, 'py> {
 }
 impl PythonRunner<'_, '_> {
     fn failed(&mut self, error: PyErr, accepted: bool) -> core::Error {
-        // the exception's message, not its display: `ValueError: row 0 ...` is a Python type name in
-        // a client-facing 500 body
-        let message = error.value(self.py).to_string();
         // a malformed marker is the runner's bug and fails loudly (the original error is kept: the
         // engine reports it, and the malformed one goes to the log)
         let rows = runner_error_failed_rows(self.py, &error).unwrap_or_else(|malformed| {
             log::error!(target: "resin::engine", "{malformed}");
             Vec::new()
         });
+        self.failed_with_rows(error, accepted, rows)
+    }
+
+    /// `failed` with the refused rows already read, so a caller that must let a named refusal win
+    /// over its own post-accept default can decide `accepted` from them.
+    fn failed_with_rows(&mut self, error: PyErr, accepted: bool, rows: Vec<usize>) -> core::Error {
+        let message = error.value(self.py).to_string();
         self.error = Some(error);
         if accepted {
             core::Error::execution(message)
@@ -1443,7 +1447,7 @@ impl Engine {
         let plan = match Py::new(py, planning::from_core(plan)) {
             Ok(plan) => plan,
             Err(error) => {
-                self.fail_output(py, error, false)?;
+                self.fail_output(py, error, false, false)?;
                 return Ok(events);
             }
         };
@@ -1456,7 +1460,7 @@ impl Engine {
                         Err(error) => {
                             self.failed_executions.push(output.unbind());
                             // a contained refusal (or a raised error, which did not return)
-                            self.fail_output(py, error, true)?;
+                            self.fail_output(py, error, true, false)?;
                             return Ok(events);
                         }
                     };
@@ -1476,12 +1480,12 @@ impl Engine {
                         }
                     }
                 }
-                Err(error) => self.fail_output(py, error, false)?,
+                Err(error) => self.fail_output(py, error, false, false)?,
             }
         } else {
             match self.runner_forward.bind(py).call1((&plan,)) {
                 Ok(output) => events.extend(self.consume_output(py, &plan, &output, false)?),
-                Err(error) => self.fail_output(py, error, false)?,
+                Err(error) => self.fail_output(py, error, false, false)?,
             }
         }
         Ok(events)
@@ -1560,7 +1564,13 @@ impl Engine {
         })
     }
 
-    fn fail_output(&mut self, py: Python<'_>, error: PyErr, accepted: bool) -> PyResult<()> {
+    fn fail_output(
+        &mut self,
+        py: Python<'_>,
+        error: PyErr,
+        accepted: bool,
+        continuing: bool,
+    ) -> PyResult<()> {
         let forward = self.runner_forward.clone_ref(py);
         let release = self
             .runner_release
@@ -1574,9 +1584,29 @@ impl Engine {
             logprobs: None,
             prompt_logprobs: None,
         };
-        let accepted = accepted || runner_error_is_post_accept(py, &error);
-        let failure = runner.failed(error, accepted);
-        let result = self.core.complete_step_with(&mut runner, Err(failure), Ok);
+        // `accepted` is the caller's default (a harvested completion ran on the device, so its
+        // failure is post-accept), and an explicit post-accept marker makes it so too. A refusal
+        // that names its rows is the runner's explicit promise that no row's state changed, and it
+        // must win over both -- or the marker is lost and the refusal quarantines the engine.
+        let named_rows = runner_error_failed_rows(py, &error).unwrap_or_else(|malformed| {
+            log::error!(target: "resin::engine", "{malformed}");
+            Vec::new()
+        });
+        let accepted = (accepted || runner_error_is_post_accept(py, &error))
+            && named_rows.is_empty();
+        let failure = runner.failed_with_rows(error, accepted, named_rows);
+        // A continuing completion must NOT complete through `complete_step_with`: the driver
+        // enqueued the successor before it harvested this step, and that successor's append range is
+        // leased inside this batch's lease. `complete_step_with`'s refusal arm returns the lease --
+        // under kernels that are still writing it. The continuing path keeps it until the successor
+        // completes, which is the engine's own rule ("a next forward was already accepted").
+        let continuing = continuing && self.core.has_continuation();
+        let result = if continuing {
+            self.core
+                .complete_continuing_step_with(&mut runner, Err(failure), Ok)
+        } else {
+            self.core.complete_step_with(&mut runner, Err(failure), Ok)
+        };
         match result {
             // The engine contained the failure (a refusal that names its rows: those requests failed
             // and the rest were re-queued), so the step is done and the server goes on; the HTTP layer
@@ -1603,8 +1633,10 @@ impl Engine {
             },
             Err(error) => {
                 self.failed_executions.push(pending.completion);
-                // the enqueued step's result failed: contained (the rows' requests failed) or raised
-                self.fail_output(py, error, true)?;
+                // the enqueued step's result failed: contained (the rows' requests failed) or raised.
+                // `continuing` routes it through the path that keeps the batch's lease under the
+                // successor the driver already enqueued.
+                self.fail_output(py, error, true, continuing)?;
                 Ok(Vec::new())
             }
         }
@@ -2036,6 +2068,13 @@ impl Engine {
     #[getter]
     fn cache_free_parent_count(&self) -> Option<usize> {
         self.core.cache_free_parent_count()
+    }
+
+    /// Pages whose writer lease is out (one per in-flight step): the observable a test needs to
+    /// prove a refusal did not return the lease under a running successor.
+    #[getter]
+    fn cache_writer_leased_pages(&self) -> Option<usize> {
+        self.core.cache_writer_leased_pages()
     }
 
     #[getter]
