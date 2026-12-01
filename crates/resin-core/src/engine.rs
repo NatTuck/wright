@@ -841,6 +841,13 @@ impl<P: Clone> EngineCore<P> {
             .as_ref()
             .map(|r| r.pool().occupied_block_count())
     }
+    /// Pages whose writer lease is out (one per in-flight step): the observable a containment test
+    /// needs to prove a refusal did not return the lease under a running step.
+    pub fn cache_writer_leased_pages(&self) -> Option<usize> {
+        self.kv_resources
+            .as_ref()
+            .map(|r| r.pool().writer_leased_pages())
+    }
     pub fn prefix_cache_stats(&self) -> Option<(usize, u64, u64, u64)> {
         self.kv_resources
             .as_ref()
@@ -1223,31 +1230,47 @@ impl<P: Clone> EngineCore<P> {
         error: &Error,
     ) -> Result<Vec<E>> {
         let message = error.to_string();
-        // the refused requests come out of the batch first; the batch keeps its lease and its
-        // other rows until every cleanup step has succeeded
+        // Partition the batch once. A terminal row (a stop token inside a retained chain) is
+        // neither a survivor nor a failure: its answer was delivered, so it is retired here and
+        // not re-queued (re-queuing it empties `generated` and the next step dies on its resident
+        // progress). A refused row fails its request; a row that is both was already answered,
+        // and the refusal must not overwrite a delivered answer with a failure.
         let mut refused = Vec::new();
-        for index in (0..batch.rows.len()).rev() {
-            if error.rows().contains(&index) {
-                refused.push(batch.rows.remove(index).request);
+        let mut retired = Vec::new();
+        let mut survivors = Vec::new();
+        for (index, row) in batch.rows.drain(..).enumerate() {
+            if row.terminal {
+                retired.push(row.request);
+            } else if error.rows().contains(&index) {
+                refused.push(row.request);
+            } else {
+                survivors.push(row.request);
             }
         }
+        batch.rows.clear();
         let mut failed = Vec::with_capacity(refused.len());
-        for request in refused.iter_mut() {
+        let mut released = Vec::with_capacity(refused.len() + retired.len());
+        for request in refused.iter_mut().chain(retired.iter_mut()) {
             if let Err(failure) = self.retire_request_cache(request) {
                 // the engine cannot serve from here; the batch's other rows stay quarantined for
                 // `close` to count, and the refused ones are gone (a poisoned engine never retires)
                 return self.quarantine(batch, "refused row's cache retirement failed", failure);
             }
+            released.push(request.id);
+        }
+        for request in &refused {
             failed.push(request.id);
             fail_request_lease(&request.lease, &message);
         }
-        if !failed.is_empty()
-            && let Err(failure) = execution_call("release", || runner.release(&failed))
+        // the terminal rows' leases were already completed by the step that finished them; the
+        // refused ones are the only new failures
+        if !released.is_empty()
+            && let Err(failure) = execution_call("release", || runner.release(&released))
         {
             return self.quarantine(batch, "runner release failed for refused rows", failure);
         }
+        // the writer lease returns LAST, after the runner's release and the cache retirement
         self.release_kv_access(batch.resources.take());
-        let survivors = batch.rows.into_iter().map(|row| row.request).collect();
         self.scheduler.restore_rejected(survivors);
         if let Some(metrics) = &mut self.metrics {
             metrics.abort_n(failed.len());
@@ -1292,6 +1315,7 @@ impl<P: Clone> EngineCore<P> {
         let rows_allow = batch.rows.len() == plan.sequence_ids.len()
             && batch.rows.iter().all(|row| {
                 !row.terminal
+                    && !row.refused
                     && row
                         .request
                         .max_output_tokens
@@ -1487,19 +1511,77 @@ impl<P: Clone> EngineCore<P> {
             // successor's completion discards their output and retires them, and the batch -- with its
             // lease and its pages -- lives until that completion returns it in the normal order.
             //
-            // Only while a successor can actually be planned: the batch is put back in flight, and
-            // only a continuation plan advances it. When the queue forbids a continuation there is no
-            // successor to hand the lease to, so the refusal is fatal as it was.
+            // The queue's say is not consulted: it decides WHEN a successor is planned, not whether
+            // this batch may continue, and the engine's caller plans the successor before it harvests
+            // this step. What matters is that the batch stays in flight, so the lease cannot return
+            // under the successor.
             Err(error)
                 if error.kind == ErrorKind::Rejected
                     && !error.rows().is_empty()
-                    && self.queue_allows_continuation()
                     && error.rows().iter().all(|&row| row < batch.rows.len()) =>
             {
                 self.fail_refused_rows(&mut batch, &error)?;
-                // the template survives as the chain's continuation, so the successor still finds it
-                self.continuation = Some(template);
                 self.in_flight = Some(batch);
+                // The chain continues while a row of it may: `retain_continuation` decides. When it
+                // refuses because every live row was refused, there is no successor to hand the lease
+                // to, so the batch ends here through the ordinary completion, which retires the
+                // refused rows and returns the lease in the normal order. (A batch that still has a
+                // live row keeps its lease: a successor will be planned for it.)
+                let every_live_refused = self
+                    .in_flight
+                    .iter()
+                    .flat_map(|batch| batch.rows.iter())
+                    .filter(|row| !row.terminal)
+                    .all(|row| row.refused);
+                if self.retain_continuation(&template) || !every_live_refused {
+                    return Ok(Vec::new());
+                }
+                let mut batch = self
+                    .in_flight
+                    .take()
+                    .ok_or_else(|| Error::internal("the contained batch vanished"))?;
+                // Every live row was refused and nothing continues the chain: retire the batch the
+                // way a completing step would -- release the refused sequences, return the writer
+                // lease, and leave the engine idle. No output is fabricated for rows whose step
+                // was refused.
+                let mut released = Vec::new();
+                for row in batch.rows {
+                    let mut request = row.request;
+                    if request.lease.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failure.is_some() {
+                        if let Err(failure) = self.retire_request_cache(&mut request) {
+                            return self.quarantine(
+                                Batch {
+                                    prepared_at: None,
+                                    launch_share: None,
+                                    rows: Vec::new(),
+                                    resources: batch.resources,
+                                },
+                                "refused row's cache retirement failed",
+                                failure,
+                            );
+                        }
+                        released.push(request.id);
+                    }
+                }
+                if !released.is_empty()
+                    && let Err(failure) = execution_call("release", || runner.release(&released))
+                {
+                    return self.quarantine(
+                        Batch {
+                            prepared_at: None,
+                            launch_share: None,
+                            rows: Vec::new(),
+                            resources: batch.resources,
+                        },
+                        "runner release failed for refused rows",
+                        failure,
+                    );
+                }
+                self.release_kv_access(batch.resources.take());
+                let idle = !self.has_work();
+                if let Some(metrics) = &mut self.metrics {
+                    metrics.set_idle(idle, Instant::now());
+                }
                 return Ok(Vec::new());
             }
             // A next forward was already accepted: even a previous-step
@@ -2094,10 +2176,17 @@ impl<P: Clone> EngineCore<P> {
             scores[start..start + updates.len()].clone_from_slice(&updates);
         }
         if let Some(mut template) = continuation {
+            // A refused row's request failed at the completion that refused it; retire the row here
+            // so the chain does not carry it (and spin on it): its pages go back, its sequence is
+            // released, and it leaves the template.
+            let mut refused_releases = Vec::new();
             for (slot, (row, retire)) in batch.rows.iter_mut().zip(retired).enumerate() {
                 if row.refused {
-                    // failed by the runner at the previous completion; its output was never
-                    // this step's to commit, and the next step's release retires it
+                    row.terminal = true;
+                    refused_releases.push(row.request.id);
+                    if let Err(failure) = self.retire_request_cache(&mut row.request) {
+                        return self.quarantine(batch, "refused row's cache retirement failed", failure);
+                    }
                     continue;
                 }
                 if retire {
@@ -2120,6 +2209,12 @@ impl<P: Clone> EngineCore<P> {
                         .last()
                         .expect("decode continuation has generated tokens");
                 }
+            }
+            if !refused_releases.is_empty()
+                && let Err(failure) =
+                    execution_call("release", || runner.release(&refused_releases))
+            {
+                return self.quarantine(batch, "runner release failed for refused rows", failure);
             }
             // The next report times this continuation from this commit.
             batch.prepared_at = Some(committed_at);

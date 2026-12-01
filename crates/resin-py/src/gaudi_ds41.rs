@@ -393,6 +393,11 @@ pub(crate) struct Ds41Executor {
     verification: Option<Py<Ds41Verification>>,
     /// enqueued steps that continued the previous one (`DeepSeekV41GaudiRunner.continuations`)
     continuations: u64,
+    /// consecutive verify steps at which every row accepted no draft: the signature of a drafter
+    /// column with no finite logit (an all-NaN Markov column), which drafts token 0 and is always
+    /// rejected. Logged when a run STARTS, not per step: one row accepting nothing is routine, and
+    /// a per-step warning would drown the diagnostics that matter.
+    draft_rejections: u64,
     /// a tensor-parallel model's rank group (`attach_ranks`)
     ranks: Option<Ranked>,
     scoring: Option<ScoreSide>,
@@ -2194,6 +2199,7 @@ impl Ds41Executor {
             draft,
             verification: None,
             continuations: 0,
+            draft_rejections: 0,
             ranks: None,
             scoring,
             card_gate: None,
@@ -2559,24 +2565,26 @@ impl Ds41Verification {
                 .stats;
             let (accepted, rows) = stats.accept(&flat, &samples, b, width);
             let counts: Vec<usize> = accepted.iter().map(|&a| a as usize + 1).collect();
-            // A row that drafted and had NOTHING accepted has a drafter with nothing to draft from:
-            // the all-NaN Markov column an out-of-bounds anchor gather or an unwritten rank slice
-            // produces drafts token 0 (ds_argmax's clamp), which the target never confirms. The clamp
-            // keeps the token in the vocabulary -- the boundary check accepts it -- so this is the
-            // signal that remains: name the rows, once per step, so the producer is visible.
-            let rejected: Vec<usize> = (0..b)
-                .filter(|&r| accepted[r] == 0 && width > 1)
-                .collect();
-            if !rejected.is_empty() {
-                log::warn!(
-                    target: "resin::ds41",
-                    "drafts: {} of {b} rows accepted nothing (first: row {} at position {}); a drafter \
-                     column with no finite logit drafts token 0, which the target rejects -- an anchor \
-                     the Markov embedding cannot gather, or a rank slice nobody wrote",
-                    rejected.len(),
-                    rejected[0],
-                    v.starts[rejected[0]],
-                );
+            // A step where EVERY row accepted nothing is the signature of a drafter with nothing
+            // to draft from: the all-NaN Markov column an out-of-bounds anchor gather or an
+            // unwritten rank slice produces drafts token 0 (ds_argmax's clamp), which the target
+            // never confirms. One row accepting nothing is routine (a hard token), so the signal
+            // is the whole batch, and it is counted rather than logged per step: the count is read
+            // by the metrics snapshot and logged only when it changes a run's picture.
+            if b > 1 && accepted.iter().all(|&a| a == 0) {
+                let run = executor.draft_rejections;
+                executor.draft_rejections = run.saturating_add(1);
+                if run == 0 {
+                    log::warn!(
+                        target: "resin::ds41",
+                        "drafts: every row of a {b}-row verify accepted nothing; a drafter column \
+                         with no finite logit drafts token 0, which the target always rejects -- an \
+                         anchor the Markov embedding cannot gather, or a rank slice nobody wrote. \
+                         (Logged once per run; this count is in the executor's metrics.)"
+                    );
+                }
+            } else {
+                executor.draft_rejections = 0;
             }
             {
                 let mut context = executor.context.borrow_mut(py);

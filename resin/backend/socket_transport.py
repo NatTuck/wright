@@ -23,7 +23,7 @@ import math
 import numpy as np
 
 from resin.backend.command_transport import decode_command, encode_command
-from resin.backend.step_transport import first_error
+from resin.backend.step_transport import Refusal, gate_text, gate_verdict
 from resin.backend.topology import ParallelGroups
 
 _CMD = 2
@@ -110,24 +110,26 @@ class SocketStepTransport:
         frame.finish()
         return command
 
-    def _collect(self, kind: int, error: str | None, what: str) -> str | None:
+    def _collect(self, kind: int, error: str | None, what: str) -> Refusal | str | None:
         replies = self._channel.gather(kind, self._seq, self.timeout, what)
         errors = [error]
         errors.extend(
             (payload.tobytes().decode() or "failed") if status else None
             for _, status, payload in replies
         )
-        return first_error(self.groups.replica, errors)
+        # the same rule as the Gloo transport: a unanimous refusal is contained, with its rows out
+        # of band; anything else is the first rank's failure, its marker stripped
+        return gate_verdict(self.groups.replica, errors)
 
     def _reply(self, kind: int, error: str | None, what: str) -> str | None:
         self._send(kind, self._seq, int(error is not None), _text(error), what)
         return None if error is None else f"rank {self.groups.rank}: {error}"
 
-    def prepared(self, step_id: int, error: str | None) -> str | None:
+    def prepared(self, step_id: int, error: str | None) -> Refusal | str | None:
         what = f"GO of step {step_id}"
         if self._driver:
             try:
-                failure = self._collect(_PREPARED, error, f"PREPARED of step {step_id}")
+                verdict = self._collect(_PREPARED, error, f"PREPARED of step {step_id}")
             except BaseException as exc:
                 # Stop the followers that are still there before raising.
                 text = f"rank {self.groups.rank}: {type(exc).__name__}: {exc}"
@@ -136,8 +138,11 @@ class SocketStepTransport:
                 except BaseException:
                     pass
                 raise
-            self._send(_GO, self._seq, int(failure is not None), _text(failure), what)
-            return failure
+            # a refusal is not a failure the followers act on: every rank's own engine contains it,
+            # so GO carries no failure; a real failure goes to the followers as text
+            failed = verdict is not None and not isinstance(verdict, Refusal)
+            self._send(_GO, self._seq, int(failed), _text(gate_text(verdict)), what)
+            return verdict
         self._reply(_PREPARED, error, f"PREPARED of step {step_id}")
         frame = self._channel.receive(self.timeout, what)
         kind, seq, status, payload = frame
@@ -152,13 +157,13 @@ class SocketStepTransport:
             )
         return (payload.tobytes().decode() or "failed") if status else None
 
-    def finished(self, step_id: int, error: str | None) -> str | None:
+    def finished(self, step_id: int, error: str | None) -> Refusal | str | None:
         what = f"ACCEPTED of step {step_id}"
         if self._driver:
             return self._collect(_ACCEPTED, error, what)
         return self._reply(_ACCEPTED, error, what)
 
-    def acknowledge(self, error: str | None) -> str | None:
+    def acknowledge(self, error: str | None) -> Refusal | str | None:
         if self._driver:
             return self._collect(_DONE, error, "DONE")
         return self._reply(_DONE, error, "DONE")

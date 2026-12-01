@@ -10,7 +10,9 @@
 // +inf above finite above -inf, absent below all), so it is an integer compare and no NaN can reach a max.
 // The result is a token of the vocabulary, 0 <= r < V, always: a column whose logits are NaN throughout --
 // an anchor the Markov embedding cannot gather, a slice a rank never wrote -- drafts a token the target can
-// embed, and flags itself.
+// embed (token 0). That is silent here by design -- the clamp keeps the index in range, so nothing downstream
+// can tell -- and the host names it instead: a verify step at which every row accepts nothing is the
+// signature, logged once per run (Ds41Verification::settle).
 //
 // The previous kernel compared floats and reduced 3.0e38 -- which v_convert_f32_to_i32_b saturates to
 // i32::MAX -- when no lane's best equalled the reduced maximum. That is the production failure's token.

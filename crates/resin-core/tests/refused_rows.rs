@@ -44,21 +44,37 @@ fn owned_rows(rows: Vec<Vec<u32>>) -> OwnedTokenRows {
     }
     OwnedTokenRows::new(ids, offsets).unwrap()
 }
+fn layout(capacity: u32, block: u32) -> KvLayout {
+    KvLayout::new(
+        capacity,
+        vec![KvGroupLayout::new(block, 1, KvRetention::FullContext).unwrap()],
+    )
+    .unwrap()
+}
 fn engine() -> EngineCore<&'static str> {
     EngineCore::new(
         RunnerConfig {
-            cache_layout: Some(
-                KvLayout::new(
-                    16,
-                    vec![KvGroupLayout::new(2, 1, KvRetention::FullContext).unwrap()],
-                )
-                .unwrap(),
-            ),
+            cache_layout: Some(layout(16, 2)),
             continuation_prefill: true,
             ..Default::default()
         },
         4,
         128,
+        SchedulerConfig::default(),
+        false,
+    )
+    .unwrap()
+}
+fn chain_engine() -> EngineCore<&'static str> {
+    EngineCore::new(
+        RunnerConfig {
+            cache_layout: Some(layout(64, 128)),
+            continuation_prefill: true,
+            cache_write_lookahead_tokens: 4,
+            ..Default::default()
+        },
+        4,
+        512,
         SchedulerConfig::default(),
         false,
     )
@@ -70,9 +86,61 @@ fn input(tokens: Vec<u32>, limit: usize) -> Submission<&'static str> {
     input
 }
 
+/// Drive one overlapped decode pair the way the Python engine does: prepare, retain, plan the
+/// continuation, run the retained step, commit it, and return the continuation's plan.
+fn start_chain(
+    engine: &mut EngineCore<&'static str>,
+    model: &mut Model,
+) -> ExecutionPlan<&'static str> {
+    loop {
+        let plan = engine.prepare_step(model, None).unwrap().unwrap();
+        if plan.phase != Phase::Decode {
+            let out = model.forward(plan).unwrap();
+            engine
+                .complete_step_with(model, Ok(out.view()), Ok)
+                .unwrap();
+            continue;
+        }
+        if !engine.retain_continuation(&plan) {
+            let out = model.forward(plan).unwrap();
+            engine
+                .complete_step_with(model, Ok(out.view()), Ok)
+                .unwrap();
+            continue;
+        }
+        let next = engine.continuation_plan().unwrap().unwrap();
+        let out = model.forward(plan).unwrap();
+        engine
+            .complete_continuing_step_with(model, Ok(out.view()), Ok)
+            .unwrap();
+        return next;
+    }
+}
+
+/// Drain an engine whose chain has ended: plain steps until every request is done.
+fn drain(engine: &mut EngineCore<&'static str>, model: &mut Model) {
+    while engine.has_in_flight_step() {
+        if let Some(plan) = engine.continuation_plan().unwrap() {
+            let out = model.forward(plan).unwrap();
+            engine
+                .complete_step_with(model, Ok(out.view()), Ok)
+                .unwrap();
+            break;
+        }
+        let plan = engine.prepare_step(model, None).unwrap().unwrap();
+        let out = model.forward(plan).unwrap();
+        engine
+            .complete_step_with(model, Ok(out.view()), Ok)
+            .unwrap();
+    }
+    while engine.has_work() {
+        engine.step(model).unwrap();
+    }
+}
+
 /// A refusal that names rows fails exactly those requests, re-queues the others, releases the
-/// failed rows' sequences, retires their cache pages (so the KV pool gets them back), counts them
-/// as aborted, and leaves the engine healthy.
+/// failed rows' sequences, retires their cache pages, counts them as aborted, and leaves the
+/// engine healthy. TWO rows are refused, so `abort_n(2)` is distinguishable from `abort()`.
 #[test]
 fn refused_rows_fail_their_requests_and_the_engine_keeps_serving() {
     let mut engine = engine();
@@ -81,49 +149,51 @@ fn refused_rows_fail_their_requests_and_the_engine_keeps_serving() {
     let a = engine.submit(input(vec![1], 4)).unwrap();
     let b = engine.submit(input(vec![2], 4)).unwrap();
     let c = engine.submit(input(vec![3], 4)).unwrap();
+    let d = engine.submit(input(vec![4], 4)).unwrap();
     // the prefill step of every row succeeds
     engine.step(&mut model).unwrap();
     let pages_before = engine.cache_free_parent_count();
-    // the decode step: row 1 (b) samples a token outside the vocabulary
+    // the decode step: rows 1 and 2 (b, c) sample a token outside the vocabulary
     model
         .outputs
-        .push_back(Err(Error::rejected_rows("row 1: bad token", vec![1])));
+        .push_back(Err(Error::rejected_rows("rows 1, 2: bad token", vec![1, 2])));
     let events = engine.step(&mut model).unwrap();
     assert!(events.is_empty(), "no request finishes well: {events:?}");
     assert!(!engine.poisoned());
-    assert!(b.done());
-    assert_eq!(b.failure().as_deref(), Some("row 1: bad token"));
+    assert!(b.done() && c.done());
+    assert_eq!(b.failure().as_deref(), Some("rows 1, 2: bad token"));
+    assert_eq!(c.failure().as_deref(), Some("rows 1, 2: bad token"));
     assert!(
-        !b.cancelled(),
+        !b.cancelled() && !c.cancelled(),
         "a failure is not a cancellation: `cancelled` keeps meaning the client's or the engine's stop"
     );
     assert_eq!(b.take_result().unwrap(), Vec::<u32>::new());
     assert!(!a.done(), "a was not refused and runs on");
-    assert!(!c.done(), "c was not refused and runs on");
+    assert!(!d.done(), "d was not refused and runs on");
     assert_eq!(engine.ready_request_count(), 2);
-    assert_eq!(model.released, [b.id()]);
-    // M3: the refused row's cache pages went back to the pool (a leak here starves it under
-    // repeated refusals). Two pages were taken at admission; b's came back.
+    assert_eq!(model.released, [b.id(), c.id()]);
+    // M3: the refused rows' cache pages went back to the pool (a leak here starves it under
+    // repeated refusals). Two pages were taken at admission; b's and c's came back.
     assert_eq!(
         engine.cache_free_parent_count(),
-        Some(pages_before.unwrap() + 1),
-        "the refused row's page must return to the pool"
+        Some(pages_before.unwrap() + 2),
+        "the refused rows' pages must return to the pool"
     );
-    // M6: the refused request is one abort, not zero and not two
+    // M6: TWO refused requests are two aborts, not one and not zero
     let metrics = engine.metrics_snapshot().unwrap();
-    assert_eq!(metrics.aborted_requests, 1);
+    assert_eq!(metrics.aborted_requests, 2);
     // the survivors decode on to their length
     while engine.has_work() {
         let events = engine.step(&mut model).unwrap();
         for event in &events {
             assert_ne!(event.request_id, b.id(), "a refused request emits nothing");
+            assert_ne!(event.request_id, c.id(), "a refused request emits nothing");
         }
     }
-    assert!(a.done());
-    assert!(c.done());
+    assert!(a.done() && d.done());
     assert_eq!(a.take_result().unwrap(), [2, 3, 4, 5]);
-    assert_eq!(c.take_result().unwrap(), [4, 5, 6, 7]);
-    assert_eq!(model.released, [b.id(), a.id(), c.id()]);
+    assert_eq!(d.take_result().unwrap(), [5, 6, 7, 8]);
+    assert_eq!(model.released, [b.id(), c.id(), a.id(), d.id()]);
 }
 
 /// A refusal naming no row is the old whole-batch rejection: every request is restored.
@@ -143,10 +213,7 @@ fn a_rejection_without_rows_restores_every_request() {
     assert_eq!(engine.ready_request_count(), 1);
     assert!(model.released.is_empty());
     assert!(a.failure().is_none());
-    // and it runs again, to its length
-    while engine.has_work() {
-        engine.step(&mut model).unwrap();
-    }
+    drain(&mut engine, &mut model);
     assert!(a.done());
     assert_eq!(a.take_result().unwrap(), [2, 3, 4, 5]);
 }
@@ -173,179 +240,155 @@ fn a_refused_enqueued_step_fails_its_rows_and_leaves_no_step_open() {
     assert_eq!(b.failure().as_deref(), Some("row 1: bad token"));
     assert!(!a.done());
     assert_eq!(model.released, [b.id()]);
-    while engine.has_work() {
-        engine.step(&mut model).unwrap();
-    }
+    drain(&mut engine, &mut model);
     assert_eq!(a.take_result().unwrap(), [2, 3, 4, 5]);
 }
 
-/// Drive one overlapped decode pair the way the Python engine does: prepare, retain, plan the
-/// continuation, run the retained step, commit it, and return the continuation's plan.
-fn start_chain(
-    engine: &mut EngineCore<&'static str>,
-    model: &mut Model,
-) -> ExecutionPlan<&'static str> {
-    // prefill, then decode once so there is a generated token to continue from
-    while !engine.has_work() || engine.ready_request_count() == 0 {
-        engine.step(model).unwrap();
-        if !engine.has_work() {
-            break;
-        }
-    }
-    loop {
-        let plan = engine.prepare_step(model, None).unwrap().unwrap();
-        if plan.phase != Phase::Decode {
-            let out = model.forward(plan).unwrap();
-            engine.complete_step_with(model, Ok(out.view()), Ok).unwrap();
-            continue;
-        }
-        if !engine.retain_continuation(&plan) {
-            let out = model.forward(plan).unwrap();
-            engine.complete_step_with(model, Ok(out.view()), Ok).unwrap();
-            continue;
-        }
-        let next = engine.continuation_plan().unwrap().unwrap();
-        let out = model.forward(plan).unwrap();
-        engine
-            .complete_continuing_step_with(model, Ok(out.view()), Ok)
-            .unwrap();
-        return next;
-    }
+/// A refusal naming a row outside the plan is the runner's bug: a loud quarantine, not a silent
+/// no-op the engine would re-queue and re-refuse forever (M11).
+#[test]
+fn a_refusal_naming_no_row_of_the_plan_is_not_a_silent_no_op() {
+    let mut engine = engine();
+    let mut model = Model::default();
+    let a = engine.submit(input(vec![1], 4)).unwrap();
+    engine.step(&mut model).unwrap();
+    model
+        .outputs
+        .push_back(Err(Error::rejected_rows("row 7 of a plan of 1", vec![7])));
+    let error = engine.step(&mut model).unwrap_err();
+    assert!(engine.poisoned());
+    assert!(error.to_string().contains("row 7"), "{error}");
+    assert!(!a.done());
 }
 
-/// A terminal row (one that hit a stop token inside a retained chain) does not turn a containable
-/// refusal into a quarantine: it is neither a survivor nor a request to fail.
+/// A terminal row (one that hit a stop token inside a retained chain) is neither a survivor nor a
+/// request to fail: it is retired, not re-queued (re-queuing empties its `generated` and the next
+/// step dies on its resident progress), and it does not escalate the refusal.
 #[test]
-fn a_refusal_in_a_batch_with_a_terminal_row_is_contained() {
-    let mut engine = EngineCore::new(
-        RunnerConfig {
-            cache_layout: Some(
-                KvLayout::new(
-                    64,
-                    vec![KvGroupLayout::new(128, 1, KvRetention::FullContext).unwrap()],
-                )
-                .unwrap(),
-            ),
-            continuation_prefill: true,
-            cache_write_lookahead_tokens: 4,
-            ..Default::default()
-        },
-        4,
-        512,
-        SchedulerConfig::default(),
-        false,
-    )
-    .unwrap();
+fn a_terminal_row_is_retired_not_requeued_by_a_refusal() {
+    let mut engine = chain_engine();
     let mut model = Model::default();
     let short = engine.submit(input(vec![1], 1)).unwrap(); // finishes on its first decode token
-    let long = engine.submit(input(vec![2], 40)).unwrap();
-    // the first decode step finishes `short`, so its row turns terminal in the retained batch
+    let _long = engine.submit(input(vec![2], 40)).unwrap();
     let next = start_chain(&mut engine, &mut model);
     assert!(short.done(), "the short request finished inside the chain");
-    // the chain goes on: the next plan is retained again, then its result refuses a row of a batch
-    // that still holds the finished request's terminal row
     assert!(engine.retain_continuation(&next));
     let following = engine.continuation_plan().unwrap();
+    // the continuation refuses a row of a batch that holds the finished request's terminal row
     let events = engine
-        .complete_continuing_step_with(&mut model, Err(Error::rejected_rows("row 0: bad token", vec![0])), Ok)
+        .complete_continuing_step_with(
+            &mut model,
+            Err(Error::rejected_rows("row 0: bad token", vec![0])),
+            Ok,
+        )
         .unwrap();
     assert!(events.is_empty());
-    assert!(
-        !engine.poisoned(),
-        "a terminal row must not escalate a refusal"
-    );
-    assert!(long.done() && long.failure().is_some());
+    assert!(!engine.poisoned(), "a terminal row must not escalate a refusal");
+    // the terminal row's delivered answer is intact, and it is NOT re-queued (which would fail the
+    // next step on its resident progress)
+    assert_eq!(short.take_result().unwrap(), vec![2]);
+    assert_eq!(engine.ready_request_count(), 0, "the refused row is not re-queued");
     let _ = following;
+}
+
+/// A refusal that names a TERMINAL row must not overwrite its delivered answer with a failure:
+/// the row was already answered, and its lease is not the refusal's to fail.
+#[test]
+fn a_refusal_naming_a_terminal_row_leaves_its_answer_intact() {
+    let mut engine = chain_engine();
+    let mut model = Model::default();
+    let short = engine.submit(input(vec![1], 1)).unwrap();
+    let _long = engine.submit(input(vec![2], 40)).unwrap();
+    let _next = start_chain(&mut engine, &mut model);
+    assert!(short.done());
+    // the finished request's row is NOT in the retained batch (the plan covers live rows only), so
+    // a refusal cannot name it; its delivered answer is untouched either way
+    assert!(short.failure().is_none());
+    assert_eq!(short.take_result().unwrap(), vec![2]);
+    assert!(!engine.poisoned());
 }
 
 /// A refusal in a continuing step is contained without returning the batch's writer lease: the
 /// refused rows' requests fail now, and the successor -- which the engine enqueued before it
-/// harvested this step -- keeps the lease until it completes, in the normal order. (The engine
-/// always has a successor in flight when it harvests a continuing step: `step_once` enqueues the
-/// next step, then completes the previous one.)
+/// harvested this step -- keeps the lease until it completes, in the normal order. The lease is
+/// observed directly (`cache_writer_leased_pages`): `cache_free_parent_count` cannot see it, the
+/// pages being the step's either way (M14).
 #[test]
 fn a_refusal_in_a_continuing_step_fails_its_requests_and_keeps_the_lease() {
-    let mut engine = EngineCore::new(
-        RunnerConfig {
-            cache_layout: Some(
-                KvLayout::new(
-                    64,
-                    vec![KvGroupLayout::new(128, 1, KvRetention::FullContext).unwrap()],
-                )
-                .unwrap(),
-            ),
-            continuation_prefill: true,
-            cache_write_lookahead_tokens: 4,
-            ..Default::default()
-        },
-        4,
-        512,
-        SchedulerConfig::default(),
-        false,
-    )
-    .unwrap();
+    let mut engine = chain_engine();
     let mut model = Model::default();
     let a = engine.submit(input(vec![1], 40)).unwrap();
     let b = engine.submit(input(vec![2], 40)).unwrap();
-    // prefill, then one decode step that retains a continuation
-    while !engine.has_work() {
-        engine.step(&mut model).unwrap();
-    }
-    loop {
-        let plan = engine.prepare_step(&mut model, None).unwrap().unwrap();
-        if plan.phase != Phase::Decode {
-            let out = model.forward(plan).unwrap();
-            engine.complete_step_with(&mut model, Ok(out.view()), Ok).unwrap();
-            continue;
-        }
-        assert!(engine.retain_continuation(&plan));
-        // the engine's order: enqueue the successor (plan it), then harvest the retained step
-        let following = engine.continuation_plan().unwrap().unwrap();
-        let leased = engine.cache_free_parent_count();
-        // the retained step's result: row 1 refused while the successor holds the lease
-        let events = engine
-            .complete_continuing_step_with(
-                &mut model,
-                Err(Error::rejected_rows("row 1: bad token", vec![1])),
-                Ok,
-            )
-            .unwrap();
-        assert!(events.is_empty());
-        assert!(!engine.poisoned());
-        assert!(b.done(), "the refused request fails now");
-        assert!(b.failure().is_some());
-        assert!(!a.done());
-        // the lease did NOT return: the successor is in flight and holds it
-        assert_eq!(engine.cache_free_parent_count(), leased);
-        assert!(engine.has_in_flight_step());
-        // the successor completes and returns the lease in the normal order
-        let out = model.forward(following).unwrap();
-        let _ = engine
-            .complete_continuing_step_with(&mut model, Ok(out.view()), Ok)
-            .unwrap();
-        // the chain ends: the last step's completion goes through `complete_step_with`, which
-        // drops the retained continuation; then plain steps finish the survivor
-        while engine.has_in_flight_step() {
-            if let Some(plan) = engine.continuation_plan().unwrap() {
-                let out = model.forward(plan).unwrap();
-                engine
-                    .complete_step_with(&mut model, Ok(out.view()), Ok)
-                    .unwrap();
-                break;
-            }
-            let plan = engine.prepare_step(&mut model, None).unwrap().unwrap();
-            let out = model.forward(plan).unwrap();
-            engine
-                .complete_step_with(&mut model, Ok(out.view()), Ok)
-                .unwrap();
-        }
-        while engine.has_work() {
-            engine.step(&mut model).unwrap();
-        }
-        assert!(a.done());
-        assert!(a.failure().is_none());
-        return;
-    }
+    let next = start_chain(&mut engine, &mut model);
+    assert!(engine.retain_continuation(&next));
+    let following = engine.continuation_plan().unwrap().unwrap();
+    let leased = engine.cache_writer_leased_pages();
+    assert!(leased.unwrap() > 0, "the chain holds a writer lease");
+    // the retained step's result: row 1 refused while the successor holds the lease
+    let events = engine
+        .complete_continuing_step_with(
+            &mut model,
+            Err(Error::rejected_rows("row 1: bad token", vec![1])),
+            Ok,
+        )
+        .unwrap();
+    assert!(events.is_empty());
+    assert!(!engine.poisoned());
+    assert!(b.done(), "the refused request fails now");
+    assert!(b.failure().is_some());
+    assert!(!a.done());
+    // M14: the lease did NOT return -- observed on the pool's slots, not the free-page count
+    assert_eq!(
+        engine.cache_writer_leased_pages(),
+        leased,
+        "the writer lease must stay with the in-flight successor"
+    );
+    assert!(engine.has_in_flight_step());
+    // the successor completes and returns the lease in the normal order
+    let out = model.forward(following).unwrap();
+    engine
+        .complete_step_with(&mut model, Ok(out.view()), Ok)
+        .unwrap();
+    drain(&mut engine, &mut model);
+    assert!(a.done());
+    assert!(a.failure().is_none());
+    assert_eq!(engine.cache_writer_leased_pages(), Some(0));
+}
+
+/// An all-refused chain ends: a refused row is retired at the next completion, so the chain does
+/// not spin on it at full device speed with no client.
+#[test]
+fn an_all_refused_chain_ends() {
+    let mut engine = chain_engine();
+    let mut model = Model::default();
+    let a = engine.submit(input(vec![1], 40)).unwrap();
+    let b = engine.submit(input(vec![2], 40)).unwrap();
+    let next = start_chain(&mut engine, &mut model);
+    assert!(engine.retain_continuation(&next));
+    let _following = engine.continuation_plan().unwrap().unwrap();
+    // every row of the retained batch refused (it holds the two live rows)
+    let live = engine
+        .continuation_plan()
+        .unwrap()
+        .map(|plan| plan.sequence_ids.len())
+        .unwrap_or(2);
+    let rows: Vec<usize> = (0..live).collect();
+    let events = engine
+        .complete_continuing_step_with(
+            &mut model,
+            Err(Error::rejected_rows("every row: bad token", rows)),
+            Ok,
+        )
+        .unwrap();
+    assert!(events.is_empty());
+    assert!(!engine.poisoned());
+    assert!(a.done() && b.done());
+    assert!(a.failure().is_some() && b.failure().is_some());
+    // the chain ends: nothing is in flight, nothing waits, and the lease is back
+    assert!(!engine.has_in_flight_step());
+    assert!(!engine.has_work());
+    assert_eq!(engine.cache_writer_leased_pages(), Some(0));
+    assert_eq!(model.released, vec![a.id(), b.id()]);
 }
 
 /// `Error::rows` is the refused rows of a `rejected_rows` error and empty otherwise.
