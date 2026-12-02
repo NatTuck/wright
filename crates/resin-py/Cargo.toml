@@ -28,7 +28,10 @@ sha2 = "0.10"
 sha3 = "0.10"
 tokio = { version = "1", features = ["net", "rt-multi-thread", "signal", "sync"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+# `libc` is used by the unconditionally-built `logging` (libc::time/localtime_r/tm) and by the
+# `cfg(unix)`-gated `slab_table` (mmap/munmap/PROT_*, pid_t), so it is a unix dependency, not a Linux
+# one: on macOS the linux-scoped entry left the crate unable to compile at all.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [features]

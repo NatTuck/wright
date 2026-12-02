@@ -21,7 +21,7 @@ mod gaudi;
 mod gaudi_ds41;
 #[cfg(all(feature = "gaudi", target_os = "linux"))]
 mod gaudi_exec;
-#[cfg(feature = "gaudi")]
+#[cfg(all(feature = "gaudi", target_os = "linux"))]
 mod gaudi_gate;
 #[cfg(all(feature = "gaudi", target_os = "linux"))]
 mod gaudi_glm;
@@ -2126,7 +2126,7 @@ mod _resin {
         QwenDraftTables, QwenFill, qwen_philox_uniform,
     };
 
-    #[cfg(feature = "gaudi")]
+    #[cfg(all(feature = "gaudi", target_os = "linux"))]
     #[pymodule_export]
     use crate::gaudi_gate::{CardGate, GateCounts};
 
