@@ -32,7 +32,12 @@ static inline int64 e4m3_scale_byte(float64 amax)
     e = e + carry;
     q = v_i32_sel_eq_i32_b(q, (int64)16, (int64)8, q);
     const int64 byte = v_i32_sel_eq_i32_b(e, (int64)-6, q, ((e + 7) << 3) | (q - 8));
-    return v_i32_min_b(byte, (int64)0x7E);
+    // 0x77 is the largest E4M3 byte that is FINITE ON THE DEVICE: 0x77 = 240, and the device's e4m3fn
+    // decodes the whole E=15 bin (0x78..0x7E, and 0xF8..0xFE) as +/-inf/NaN (manual ch3 SS3.4, MEASURED),
+    // so clamping at 0x7E (= 448 by the OCP reading) still writes a NaN scale byte for an inf row max --
+    // the same cross-request poison this file's index clamp was added for. 240 is also what the latent
+    // gather's contract assumes.
+    return v_i32_min_b(byte, (int64)0x77);
 }
 
 // the e2m1 magnitude code (0..7) of |v| under scale s, ties to the even code (as ds_fq4.c e2m1s)
@@ -148,7 +153,7 @@ void main(tensor arena, tensor rows, tensor lat, tensor ix, tensor sink)
             const int64 eb = ((as_int64(rr) >> 23) & 255);
             const int64 man_nonzero = v_i32_sel_eq_i32_b(as_int64(rr) & 0x7FFFFF, (int64)0, (int64)0, (int64)1);
             // The index scale is an E8M0 byte = ee + 127, and it was NOT clamped, while the latent's E4M3
-            // scale above is (`v_i32_min_b(byte, 0x7E)`). The two bytes are not interchangeable: an inf/NaN
+            // scale above is (`v_i32_min_b(byte, 0x77)`). The two bytes are not interchangeable: an inf/NaN
             // row max has exponent byte 255, so ee = 128 and the store wrote **255** -- the E8M0 NaN code --
             // into a page every later reader decodes, the same defect class as the window store's unclamped
             // FP8 (mla_store.c). 253 and 254 are no better: multiplied by the largest e2m1 code (6) they
