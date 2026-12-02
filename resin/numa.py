@@ -168,7 +168,7 @@ def bind(
         yield Binding(device=device, node=node, reason=reason)
         return
 
-    previous_policy = None
+    previous_policy: tuple[int, list[int]] | None = None
     memory_policy = None
     reason = None
     if node is not None:
@@ -197,7 +197,9 @@ def bind(
             _fallback(reason, strict)
             yield Binding(device=device, node=node, reason=reason)
             return
-        if previous_policy is not None:
+        # `previous_policy` is only set when `node` is, so the second test is redundant at run time --
+        # it is what lets the type checker see the `node` that `_numa_set_policy` is given is an int.
+        if previous_policy is not None and node is not None:
             try:
                 _numa_set_policy(_MEMORY_MODES[memory], [node])
                 policy_changed = True
@@ -217,7 +219,8 @@ def bind(
         # failures must surface: continuing with a silently changed parent policy
         # would place subsequent ranks incorrectly.
         try:
-            if policy_changed:
+            # `policy_changed` is only set after a successful set, which needs a policy to restore.
+            if policy_changed and previous_policy is not None:
                 _numa_set_policy(*previous_policy)
         finally:
             if affinity_changed:
