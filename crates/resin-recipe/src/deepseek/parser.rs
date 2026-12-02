@@ -8,6 +8,18 @@ tokens! { DeepSeekV41Tokens {
     thinking_end => [THINKING_END], dsml => [DSML],
 }}
 
+/// How many *consecutive* response control tokens the grammar may ignore before the turn is declared
+/// broken. #2 made every marker the model should not have emitted a warning, and that is right for a
+/// marker: a turn the model has already spent is not worth discarding over one. A run is a different
+/// thing -- it is the model not producing a turn at all, and the client cannot tell it from a slow first
+/// token. #8 dropped 2,270 `bos` tokens over 18 s, the parser ignored every one, and the client got
+/// silence and then a fresh document.
+///
+/// 16 is four speculative steps at the production draft width (`--spec-draft-n-max 3`, four tokens a
+/// step), so no sample of a working model produces it; and at the ~120 tok/s #8 measured it is ~130 ms,
+/// so the client learns the turn is dead before it has waited a second.
+const MAX_IGNORED_CONTROL_RUN: usize = 16;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Stage {
     Reasoning,
@@ -144,6 +156,8 @@ pub struct DeepSeekV41Grammar {
     first_parameter: bool,
     /// The parameter being parsed is a repeat of one already emitted; its value is dropped.
     skip_parameter: bool,
+    /// Consecutive response control tokens that were ignored (`MAX_IGNORED_CONTROL_RUN` ends the turn).
+    ignored_run: usize,
     ended: bool,
 }
 
@@ -184,6 +198,7 @@ impl DeepSeekV41Parser {
                 announced: false,
                 first_parameter: true,
                 skip_parameter: false,
+                ignored_run: 0,
                 ended: false,
             },
             decoder,
@@ -270,6 +285,12 @@ impl DeepSeekV41Grammar {
         events: &mut EventSink,
     ) -> Result<(), Error> {
         let (calls, invoke, parameter) = TAGS;
+        // Text is the model producing a turn, so whatever run of ignored markers preceded it is over.
+        // EMPTY text is not: `Parser::run` flushes the decoder before every control token, and an empty
+        // flush would otherwise reset the run on every token of it.
+        if !text.is_empty() {
+            self.ignored_run = 0;
+        }
         self.buffer.push(text, special);
         loop {
             match self.stage {
@@ -451,6 +472,9 @@ impl Grammar for DeepSeekV41Grammar {
         self.push(text, false, events)
     }
     fn control(&mut self, id: u32, events: &mut EventSink) -> Result<(), Error> {
+        // Whether this control token was only a warning. The four ignored branches set it; the rest act
+        // on the turn and end any run.
+        let mut ignored = false;
         if id == self.tokens.eos {
             match self.stage {
                 Stage::Content | Stage::Broken => {
@@ -491,23 +515,39 @@ impl Grammar for DeepSeekV41Grammar {
             if self.stage == Stage::Reasoning {
                 self.stage = Stage::Content;
             } else {
+                ignored = true;
                 events.warn("DeepSeek emitted a stray thinking-end marker; ignored");
             }
         } else if id == self.tokens.dsml {
             self.push(AttributedText::plain(DSML), true, events)?;
         } else if id == self.tokens.bos {
             // no content and no structure: dropped, but worth saying out loud
+            ignored = true;
             events.warn("DeepSeek emitted a sentence-begin token mid-response; ignored");
         } else if id == self.tokens.thinking_start {
             // A reasoning block re-opened. Inside one it is redundant. Outside one the stage is
             // deliberately left alone: switching to Reasoning would make `push` re-label
             // everything after it -- including a tool call -- as reasoning text, which is silent
             // corruption where the old code at least failed loudly.
+            ignored = true;
             events.warn("DeepSeek emitted a stray thinking-start marker; ignored");
         } else {
             // Unreachable while `is_control` names exactly the five ids handled above; kept so a
             // sixth token field cannot pass through here unnamed.
+            ignored = true;
             events.warn(format!("unexpected response control token {id} ignored"));
+        }
+        if !ignored {
+            self.ignored_run = 0;
+        } else {
+            self.ignored_run += 1;
+            if self.ignored_run >= MAX_IGNORED_CONTROL_RUN {
+                return Err(Error::new(format!(
+                    "the model emitted {} consecutive response control tokens it cannot use (last: id {id}); \
+                     it is not producing a turn, so the request is failed instead of being dropped token by token",
+                    self.ignored_run
+                )));
+            }
         }
         Ok(())
     }

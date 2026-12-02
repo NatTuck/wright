@@ -736,3 +736,64 @@ fn v41_namespaces_and_double_encoded_arguments_preserve_control_provenance() {
         1
     );
 }
+
+#[test]
+fn a_run_of_ignored_control_tokens_fails_the_request() {
+    // #8: 2,270 consecutive BOS tokens over 18 s. One stray marker is a warning (#2: a turn the model
+    // already spent is not worth discarding over a marker it should not have emitted). A RUN is not a
+    // marker -- it is the model not producing a turn at all, and the client cannot tell it from a slow
+    // first token. So a run has to end the request, loudly, instead of being dropped indefinitely.
+    let mut parser = parser(false);
+    let mut fed = 0usize;
+    let error = loop {
+        fed += 1;
+        match parser.semantic_feed(&[TOKENS.bos]) {
+            Ok(events) => assert!(events.is_empty(), "a dropped marker produced an event"),
+            Err(error) => break error,
+        }
+        assert!(fed < 4096, "a run of {fed} dropped markers never failed");
+    };
+    assert!(
+        (8..=64).contains(&fed),
+        "the run failed at {fed}: it must be well above a handful of strays and far below the 2,270 \
+         #8 dropped"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("consecutive"),
+        "the failure does not name the run: {message}"
+    );
+    assert!(
+        message.contains(&TOKENS.bos.to_string()),
+        "the failure does not name the token: {message}"
+    );
+}
+
+#[test]
+fn a_short_run_of_ignored_control_tokens_is_still_a_warning() {
+    // The other side of the same rule: #2's behaviour is unchanged for the case it was written for.
+    let mut parser = parser(false);
+    for _ in 0..4 {
+        assert!(parser.semantic_feed(&[TOKENS.bos]).unwrap().is_empty());
+    }
+    let events = parser.semantic_feed(&ids("hi")).unwrap();
+    assert_eq!(semantic(&events).1, "hi");
+    assert!(
+        parser.warnings().iter().any(|w| w.contains("sentence-begin")),
+        "the stray markers stopped being reported"
+    );
+}
+
+#[test]
+fn text_between_ignored_control_tokens_resets_the_run() {
+    // A long turn may carry a stray marker now and then; only an unbroken run is the broken model.
+    let mut parser = parser(false);
+    for _ in 0..6 {
+        for _ in 0..8 {
+            assert!(parser.semantic_feed(&[TOKENS.bos]).unwrap().is_empty());
+        }
+        parser.semantic_feed(&ids("x")).unwrap();
+    }
+    let events = parser.semantic_feed(&[TOKENS.bos]).unwrap();
+    assert!(events.is_empty());
+}
