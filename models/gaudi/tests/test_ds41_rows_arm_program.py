@@ -63,7 +63,7 @@ def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1, mode="all", l
     retracted number sets: a take is a PREFIX, so a selection appended to the score list is truncated away
     whenever the step needs fewer groups than the plan has. `legacy=True` reproduces that ordering (the
     selection folded back into `ixp`) so the gate can be shown to fail on it."""
-    _sel, M.IX_SELECT = M.IX_SELECT, "rows"  # the module constant the driver gates on (env at import)
+    _sel, M.IX_ROWS = M.IX_ROWS, True  # the module constant the driver gates on (env at import)
     T, S, KT, run, qb = fx["T"], fx["S"], fx["KT"], fx["run"], fx["qb"]
     B = fx["B"]
     d = fx["d"]
@@ -194,7 +194,7 @@ def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1, mode="all", l
     device.sync()
     got = device.d2h(m.io["ix_list"], (T, run), np.int32)
     slab_np = device.d2h(slab, (T, KT), np.float32)
-    M.IX_SELECT = _sel
+    M.IX_ROWS = _sel
     for a in allocs:
         device.free(a)
     return got, slab_np

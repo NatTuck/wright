@@ -1,4 +1,4 @@
-"""Fast tools for the rows arm (RESIN_IX_SELECT=rows): no boots, seconds, one card or none.
+"""Fast tools for the rows arm (the default; `tiled-is-slow` is the slow chain): no boots, seconds, one card or none.
 
 The driver's failures have each cost a 4-minute guard boot because the 5-second harness could not see `_op`'s
 name bindings. These tests do. They construct the driver's ops for every group plan and assert every name an op

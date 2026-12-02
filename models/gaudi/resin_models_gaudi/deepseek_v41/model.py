@@ -83,7 +83,24 @@ INDEX_KEYS = 2048  # index keys per index slot
 # each row's top-k is an independent problem, so the workspace is K_vis x R x 4 and the selection is one launch
 # instead of one merge per key tile. MEASURED at the production width: tiled whole index path 7.61 us/col
 # (merge 7.58, every other stage 0.02), rows one-pass selection 3.68 us/col at R=512 / 4.31 at R=128.
-IX_SELECT = os.environ.get("RESIN_IX_SELECT", "tiled")
+#
+# "rows" is the DEFAULT and the only arm production runs. The slow arm is reachable only by naming it
+# explicitly, and a wrong value is a startup error rather than a silent fall back to it:
+#   unset, empty          -> rows
+#   RESIN_IX_SELECT=tiled-is-slow -> the tiled chain, kept for bisection
+#   anything else         -> raise (including "rows": it is the default, so naming it is a mistake)
+_ROWS, _SLOW = "rows", "tiled-is-slow"
+_selected = os.environ.get("RESIN_IX_SELECT")
+if _selected in (None, ""):
+    _selected = _ROWS
+elif _selected != _SLOW:
+    raise RuntimeError(
+        f"RESIN_IX_SELECT={_selected!r} is not a valid selection arm: leave it unset for the default "
+        f"({_ROWS}), or set {_SLOW!r} to run the slow tiled chain (bisection only)"
+    )
+IX_ROWS = _selected == _ROWS
+IX_SELECT = _selected  # the arm's name, for logging
+
 # the candidate-pruned selection is gated per step by the fill (Counts::pfsel, above 32768 visible keys);
 # RESIN_IX_PREFILTER=0 forces the plain one-pass selection everywhere (measured a wash end to end)
 IX_PREFILTER = os.environ.get("RESIN_IX_PREFILTER", "1") != "0"
@@ -966,10 +983,11 @@ class DeepSeekV41Gaudi:
             return out
 
         def row_ops():
-            """The rows arm (RESIN_IX_SELECT=rows): (1) every key tile scored ONCE per step by the chain's own
-            score recipe into its slice of the full (kvis, T) slab -- gather+dequant+GEMM+head-reduce per tile,
-            the chain's launch count; (2) ONE candidate-pruned selection over the slab (prefilter=512, a
-            proven superset of the top-512's blocks). No running set, no assemble, no merge, no chunks."""
+            """The rows arm (the default; `tiled-is-slow` selects the slow chain): (1) every key tile
+            scored ONCE per step by the chain's own score recipe into its slice of the full (kvis, T)
+            slab -- gather+dequant+GEMM+head-reduce per tile, the chain's launch count; (2) ONE
+            candidate-pruned selection over the slab (prefilter=512, a proven superset of the top-512's
+            blocks). No running set, no assemble, no merge, no chunks."""
             stride = self.ix_rec_stride(s)
             vis_b = self.table + tb.off[f"ix_vis{ratio}"]
             out = []
@@ -1034,7 +1052,7 @@ class DeepSeekV41Gaudi:
         # chain at 43% of device time and one launch per index layer, and `ixr_score` at 0.2% over a whole 93k
         # rung (measurements/prefill-pipeline/rows-ladder-f20406e.md has the inventory). Nothing else in the
         # rows arm consumes `cand_list`: with `ixsp` gone its only consumer is gone too.
-        rows_arm = IX_SELECT == "rows" and s.prefill
+        rows_arm = IX_ROWS and s.prefill
         if rows_arm:
             scores, plain_sel, pf_sel, ops_dense = row_ops()
             # THREE lists, not two: `ixp` is the score launches and ONLY those, because the step program TAKES
@@ -1440,7 +1458,7 @@ class DeepSeekV41Gaudi:
             "cmp_sink": buf(256),
             "cmp_stored": buf(256),
             # a part's sink each (prefill index launches); the rows arm needs two per key tile (qacc + place)
-            "ix_sink": buf(256 * max(8, 2 * (-(-self.kmax // INDEX_KEYS))) if IX_SELECT == "rows" else 256 * 8),
+            "ix_sink": buf(256 * max(8, 2 * (-(-self.kmax // INDEX_KEYS))) if IX_ROWS else 256 * 8),
             "ix_thr": buf(4 * 64 * T),
             # decode: each rank's rows of the Engram wkv product, and all of them gathered
             "eg_kv": buf(4 * self.eg_rows_r * MAX_T),
@@ -1476,11 +1494,11 @@ class DeepSeekV41Gaudi:
         # ONLY allocated for the rows arm -- on the tiled path it is 268 MB per rank of dead memory, taken out
         # of the KV pool's budget for nothing.
         self.ix_row_R = ix_row_chunk(self.kmax)
-        self.ix_slab = buf(4 * self.kmax * TMAX) if IX_SELECT == "rows" else 0  # (kvis, T) f32: 3.05 GiB at 400k
+        self.ix_slab = buf(4 * self.kmax * TMAX) if IX_ROWS else 0  # (kvis, T) f32: 3.05 GiB at 400k
         # the prefilter selection's packed-entry count per column (8*512 = 4096, constant): a const upload.
         # ix_visb (the block count per column) is the table's own, written by the fill for the bmax arm.
-        self.ix_visc = buf(4 * TMAX) if IX_SELECT == "rows" else 0
-        if IX_SELECT == "rows":
+        self.ix_visc = buf(4 * TMAX) if IX_ROWS else 0
+        if IX_ROWS:
             # the packed-entry count a prefiltered selection scans: 8 entries per kept block. A stale 8*512 here
             # would stop the second pass 64 blocks short of the 576 blocks the prefilter keeps.
             self.device.h2d(self.ix_visc, np.full(TMAX, 8 * PREFILTER_BLOCKS, np.int32))
@@ -1644,7 +1662,7 @@ class DeepSeekV41Gaudi:
                 # IX_CHAIN_G tiles into ONE launch carrying the running top-512 device-resident; recipe 0 starts
                 # fresh (carry=False), later recipes fold the incoming running set (carry=True). One slot per
                 # query block (s.blocks); the record stride is ix_rec_stride for 256-aligned section bases.
-                    if IX_SELECT == "rows" and s.prefill:
+                    if IX_ROWS and s.prefill:
                         # the rows arm: the chain's own per-tile score body, G=IX_CHAIN_G tiles per recipe (dep-
                         # chained, each tile's qacc_o writing a graph-local (C, T) that ix_tile_place copies into
                         # its row range of the full (kvis, T) slab), then ONE candidate-pruned selection over the
@@ -1939,7 +1957,7 @@ class DeepSeekV41Gaudi:
             _np.save(f"{_td2}/ix_cpos_{tag}_r{self.rank}.npy", dev.d2h(self.io["ix_cpos"], (_kc * SPARSE_BATCH,), np.int32).reshape(SPARSE_BATCH, _kc)[0])
             _np.save(f"{_td2}/ixlist2_{tag}_r{self.rank}.npy", dev.d2h(self.io["ix_list"], (L.INDEX_TOP * MAX_T,), np.int32).reshape(MAX_T, L.INDEX_TOP)[0])
             _np.save(f"{_td2}/ixlistfull_{tag}_r{self.rank}.npy", dev.d2h(self.io["ix_list"], (L.INDEX_TOP * TMAX,), np.int32).reshape(TMAX, L.INDEX_TOP))
-            if IX_SELECT == "rows":
+            if IX_ROWS:
                 # the selection's INPUT: the slab the score wrote. A column's rows are contiguous (the slab is
                 # (kmax, TMAX) FCD-first), so this is one 2 MiB copy per column -- the cheapest way to tell "the
                 # score never wrote it" from "the selection read nothing".
