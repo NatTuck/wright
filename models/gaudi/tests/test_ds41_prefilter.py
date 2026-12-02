@@ -82,7 +82,9 @@ def _selection(device, recipes, d, T, K, score, vis, prefilter=0):
                  "ix_visc": _malloc_upload(device, np.full(T, KC, np.int32))}
     else:
         g = L.index_select_plain_graph(device, d, T, K)
-        extra = {}
+        # the plain graph publishes its threshold for the dense arm's mask; binding it is
+        # required for the launch (it was missing, so every prefilter test died in bind)
+        extra = {"ix_thr_out": _malloc_upload(device, np.zeros((T, 64), np.int32))}
     binds = {"ix_score": _malloc_upload(device, score), "ix_vis": _malloc_upload(device, vis),
              "ix_list": _malloc_upload(device, np.zeros((T, L.INDEX_TOP), np.int32)),
              "ix_lslots": _malloc_upload(device, np.zeros((T, 8), np.int32)), "_T": T, **extra}
@@ -177,7 +179,9 @@ def _time(device, recipes, d, T, K, score, vis, prefilter):
                  "ix_visc": _malloc_upload(device, np.full(T, KC, np.int32))}
     else:
         g = L.index_select_plain_graph(device, d, T, K)
-        extra = {}
+        # the plain graph publishes its threshold for the dense arm's mask; binding it is
+        # required for the launch (it was missing, so every prefilter test died in bind)
+        extra = {"ix_thr_out": _malloc_upload(device, np.zeros((T, 64), np.int32))}
     binds = {"ix_score": _malloc_upload(device, score), "ix_vis": _malloc_upload(device, vis),
              "ix_list": _malloc_upload(device, np.zeros((T, L.INDEX_TOP), np.int32)),
              "ix_lslots": _malloc_upload(device, np.zeros((T, 8), np.int32)), **extra}

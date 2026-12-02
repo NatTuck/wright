@@ -174,6 +174,27 @@ void main(tensor score, tensor vis, tensor thr, tensor cnt, tensor gsum, tensor 
                 if (g > va)
                     FLUSH(vb, va, g, vA)
             }
+            // The tail past the last listed entry is -1: "no block". Without this the entries
+            // keep whatever the scratch tensor held (zero, for a fresh graph tensor), and
+            // ix_bgather -- which treats only L < 0 as padding -- packs block 0's keys into
+            // every unused slot with positions 0..7, all below vis, so ix_cfix cannot mask
+            // them. Block 0's scores are REAL scores and often above the cut, so the packed
+            // set carries many duplicates of them and the 512th-largest over the packed slab
+            // lands ABOVE the column's true cut: the threshold is too high, and true top-512
+            // keys sitting in kept blocks fall off the list. Pure loss -- missing > 0,
+            // spurious == 0. Measured on the host: column vis=1243, packed cut 1.298 against
+            // a true cut of 0.258. It bites exactly the columns whose visible block count is
+            // below KS, i.e. the first ~8*KS tokens of every prefill. Guarded to NM == 1:
+            // with several members each writes a disjoint range and a tail fill would
+            // clobber the later ones.
+            if (NM == 1) {
+                const int nfill = st + tt < KS ? st + tt : KS;
+                for (int s = nfill; s < KS; s += 64) {
+                    int5 fc = {s, c, 0, 0, 0};
+                    const int last = (KS - s) > 64 ? 63 : (KS - s - 1);
+                    v_i32_st_tnsr_partial(fc, list, (int64)-1, last, 0);
+                }
+            }
 #ifndef MAP
             if (NM == 1) {  // slot lane 7: the tie cut (ties at or before it are listed)
                 const int cut = st + tt <= KS ? 0x7FFFFFFF : st >= KS ? -1 : 0;
