@@ -26,10 +26,23 @@ def device():
 
 @pytest.fixture(scope="session")
 def recipes(device, tmp_path_factory):
-    """The recipe cache: compile once per graph shape, reuse across tests."""
+    """The recipe cache: compile once per graph shape, reuse across tests.
+
+    Set ``RESIN_GAUDI_TEST_CACHE`` to keep the compiled graphs across pytest processes too:
+    RecipeCache artifacts are keyed by graph identity (``{name}-{identity[:32]}.recipe``,
+    where the identity covers the kernel digests and glue), so a stable directory can never
+    serve a stale recipe for a changed kernel -- a rebuilt kernel is a new identity. Without
+    the variable the cache is per-session, which recompiles every shape in every process.
+    """
+    import os
+    from pathlib import Path
+
     from resin_models_gaudi.synapse.graph import RecipeCache
 
-    return RecipeCache(device, tmp_path_factory.mktemp("recipes"))
+    store = os.environ.get("RESIN_GAUDI_TEST_CACHE")
+    root = Path(store) if store else tmp_path_factory.mktemp("recipes")
+    root.mkdir(parents=True, exist_ok=True)
+    return RecipeCache(device, root)
 
 
 @pytest.fixture(scope="session")
