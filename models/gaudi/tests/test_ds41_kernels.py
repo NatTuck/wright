@@ -2761,3 +2761,79 @@ def test_mx4_decs_stack_equals_the_plain_dequant(device, recipes):
         for a in alloc:
             device.free(a)
         g.destroy()
+
+
+def test_mla_store_never_writes_a_nan_code(device, recipes):
+    """A non-finite latent must not reach the FP8 encoder: e4m3 0x7F is the NaN code, and this store writes
+    a whole 128-row window page from one chunk, so one NaN request leaves a page of NaN codes in the shared
+    arena that every later request reusing the block decodes as NaN.
+
+    #8 is exactly that: the first non-finite residual appears at layer 20, every layer above it stores its
+    window KV from that residual, and the dumped arena holds 66 page-aligned 65,536-byte runs of 0x7F at
+    layer offsets 21..42 of one slab. The latent store (`ds_store_f4`) clamps its scale and cannot do this;
+    this one has no guard at all -- `token_scale(NaN)` is 1e-30 (max_b is `x >= y ? x : y`), so `inv` is
+    enormous and `NaN * inv` is NaN.
+
+    RED on the unclamped kernel: every stored byte is 0x7F.
+    """
+    import numpy as np
+
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import BF16, F32, I32, U8
+
+    PR, NB, D, T = 1024, 16, 576, 1
+
+    def run(bad):
+        g = Graph(device, "t_ds41_mla_store")
+        at = g.input("arena", (512, PR, NB), U8)
+        g.node(
+            "rg_mla_store_p2_f32",
+            [
+                at,
+                g.input("rows", (8, T), I32),
+                g.input("kn", (D, T), F32),
+                g.input("ix_none", (128, T), BF16),
+            ],
+            [g.input("sink", (64, 1), I32)],
+        )
+        kn = np.zeros((T, D), np.float32)
+        kn[0, 0] = bad
+        kn[0, 1] = 1.0
+        arrays = {
+            "arena": np.zeros((NB, PR, 512), np.uint8),
+            "sink": np.zeros((1, 64), np.int32),
+            # lat row 0, no rope, no index, the scale row 1, its first scale entry
+            "rows": np.array([[0, -1, -1, 1, 0] + [0] * 3], np.int32),
+            "kn": kn,
+            "ix_none": np.zeros((T, 128), np.uint16),
+        }
+        addr = {}
+        recipe = recipes.compile(g)
+        try:
+            for name, a in arrays.items():
+                addr[name] = device.malloc(max(a.nbytes, 256))
+                device.h2d(addr[name], np.ascontiguousarray(a))
+                recipe.bind(name, addr[name])
+            recipe.launch()
+            device.sync()
+            arena = device.d2h(addr["arena"], (NB, PR, 512), np.uint8)
+        finally:
+            for a in addr.values():
+                device.free(a)
+            g.destroy()
+        return arena[0, 0].copy(), arena[0, 1, 0:4].copy()
+
+    for bad in (np.inf, np.nan):
+        codes, scale_bytes = run(bad)
+        n = int(np.count_nonzero(codes == 0x7F))
+        assert n == 0, (
+            f"a latent of {bad} wrote {n} e4m3 0x7F (NaN) codes into the window page; "
+            f"the first 8 bytes are {codes[:8].tolist()}"
+        )
+        # the scale is an f32 in the arena: read all four bytes, not byte 0 (which is 0x00 for inf, NaN
+        # and every power of two, so a one-byte comparison could never fail)
+        scale = float(np.frombuffer(scale_bytes.tobytes(), np.float32)[0])
+        assert np.isfinite(scale) and scale > 0.0, (
+            f"a latent of {bad} wrote a non-finite row scale {scale!r} "
+            f"(bytes {scale_bytes.tolist()}) into the window page"
+        )

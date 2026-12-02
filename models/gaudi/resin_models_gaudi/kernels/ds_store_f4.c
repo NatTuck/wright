@@ -147,7 +147,14 @@ void main(tensor arena, tensor rows, tensor lat, tensor ix, tensor sink)
             const float64 rr = m * (1.0f / 6.0f);
             const int64 eb = ((as_int64(rr) >> 23) & 255);
             const int64 man_nonzero = v_i32_sel_eq_i32_b(as_int64(rr) & 0x7FFFFF, (int64)0, (int64)0, (int64)1);
-            const int64 ee = eb - 127 + man_nonzero;  // ceil(log2(m/6))
+            // The index scale is an E8M0 byte = ee + 127, and it was NOT clamped, while the latent's E4M3
+            // scale above is (`v_i32_min_b(byte, 0x7E)`). The two bytes are not interchangeable: an inf/NaN
+            // row max has exponent byte 255, so ee = 128 and the store wrote **255** -- the E8M0 NaN code --
+            // into a page every later reader decodes, the same defect class as the window store's unclamped
+            // FP8 (mla_store.c). 253 and 254 are no better: multiplied by the largest e2m1 code (6) they
+            // decode to 5.1e38 and 1.0e39, both past f32's 3.4e38. So clamp at 252, where
+            // 6 * 2^(252-127) = 2.55e38 still decodes finite.
+            const int64 ee = v_i32_min_b(eb - 127 + man_nonzero, (int64)(252 - 127));  // ceil(log2(m/6))
             const float64 s = as_float64((ee + 127) << 23);
             float64 cf = e2m1_code(v, s);
             cf = v_f32_sel_less_f32_b(v, 0.0f, cf + 8.0f, cf);

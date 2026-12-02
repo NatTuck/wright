@@ -19,6 +19,26 @@
 
 #define ROW(r) (r) & pm, (r) >> psh
 
+// A non-finite latent must never reach the FP8 encoder. e4m3 0x7F is the NaN code, and this store writes a
+// whole 128-row window page from one chunk, so a single NaN or inf in the residual leaves a page of NaN
+// codes in the SHARED arena, which every later request that reuses the block decodes as NaN. That is #8: a
+// dumped arena held 66 page-aligned 65,536-byte runs of 0x7F at layer offsets 21..42 of one slab, written by
+// the one request whose residual went non-finite at layer 20; every later request that landed on those pages
+// collapsed to token 0. So the store saturates, as the manual's "saturate at 240, not 448" says, and the row
+// max is guarded as well -- `token_scale(NaN)` is 1e-30 (max_b is `x >= y ? x : y`), which makes `inv`
+// enormous and a finite product overflow past the clamp's intent, while an `inf` max makes the scale itself
+// non-finite and poisons the scale byte.
+static inline float64 finite_max(float64 amax)
+{
+    const float64 nan = v_f32_sel_eq_f32_b(amax, amax, amax, 0.0f);      // NaN -> 0
+    return v_f32_sel_less_f32_b(nan, 1.0e30f, nan, 1.0e30f);             // inf -> 1e30
+}
+// v_f32_max_b is `x >= y ? x : y`, so max(NaN, -240) is -240: the clamp is also the NaN guard.
+static inline float64 sat8(float64 v)
+{
+    return v_f32_min_b(v_f32_max_b(v, -(float64)FP8_MAX), (float64)FP8_MAX);
+}
+
 void main(tensor arena, tensor rows, tensor kn, tensor ix, tensor sink)
 {
     const int5 off = get_index_space_offset();
@@ -52,6 +72,7 @@ void main(tensor arena, tensor rows, tensor kn, tensor ix, tensor sink)
                 amax = v_f32_max_b(amax, v_f32_abs_b(x[k]));
             }
             NL_REDUCE_MAX(amax, IDX, amax);
+            amax = finite_max(amax);
 #ifdef POW2
             const float64 s = token_scale(amax);
             const float64 inv = token_inv(s);
@@ -61,9 +82,9 @@ void main(tensor arena, tensor rows, tensor kn, tensor ix, tensor sink)
             const float64 inv = nl_recip(s);
 #endif
             int5 dc = {0, ROW(lat), 0, 0};
-            v_f8_st_tnsr(dc, arena, pack_lin(x[0] * inv, x[1] * inv, x[2] * inv, x[3] * inv));
+            v_f8_st_tnsr(dc, arena, pack_lin(sat8(x[0] * inv), sat8(x[1] * inv), sat8(x[2] * inv), sat8(x[3] * inv)));
             dc[0] = 256;
-            v_f8_st_tnsr(dc, arena, pack_lin(x[4] * inv, x[5] * inv, x[6] * inv, x[7] * inv));
+            v_f8_st_tnsr(dc, arena, pack_lin(sat8(x[4] * inv), sat8(x[5] * inv), sat8(x[6] * inv), sat8(x[7] * inv)));
             int5 sc = {4 * sidx, ROW(srow), 0, 0};  // lane 0's 4 bytes: the scale
             v_f8_st_tnsr_partial(sc, arena, __builtin_bit_cast(minifloat256, s), 3, 0);
         }
@@ -82,10 +103,11 @@ void main(tensor arena, tensor rows, tensor kn, tensor ix, tensor sink)
             const float64 b = v_f32_ld_tnsr_b(ic, ix);
             float64 m;
             NL_REDUCE_MAX(v_f32_max_b(v_f32_abs_b(a), v_f32_abs_b(b)), IDX, m);
+            m = finite_max(m);
             const float64 s = token_scale(m);
             const float64 inv = token_inv(s);
             int5 dc = {(idx & 3) * 128, ROW(idx >> 2), 0, 0};
-            v_f8_st_tnsr_partial(dc, arena, pack_lin(a * inv, b * inv, 0.0f, 0.0f), 127, 0);
+            v_f8_st_tnsr_partial(dc, arena, pack_lin(sat8(a * inv), sat8(b * inv), 0.0f, 0.0f), 127, 0);
             rc[0] = 5;
             const int irow = s_i32_ld_g(gen_addr(rc, rows));
             rc[0] = 6;
