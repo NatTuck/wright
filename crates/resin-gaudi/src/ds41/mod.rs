@@ -460,7 +460,7 @@ pub fn fill_prep(
     let mut pos = vec![0i64; t];
     pos[..n].copy_from_slice(positions);
     let mut prof = FillProf::new();
-    prep_tables(tables, host, &pos, cs_all, &mut prof)
+    prep_tables(tables, host, &pos, n, cs_all, &mut prof)
 }
 
 /// `fill` over a host copy whose position-only tables were written by `fill_prep` (same `positions`).
@@ -500,6 +500,7 @@ fn prep_tables(
     tables: &Tables,
     host: &mut [u8],
     pos: &[i64],
+    n_real: usize,
     cs_all: [&[f32]; 2],
     prof: &mut FillProf,
 ) -> Result<(), String> {
@@ -513,9 +514,11 @@ fn prep_tables(
         }
     }
     let mut w = words(host, tables.nbytes)?;
-    let n = pos.len();
     w.set(tables.meta, 0, pos[0]);
-    w.set(tables.meta, 1, n as i64);
+    // n_real, not pos.len(): `pos` is the PADDED bucket vector, and every consumer masks columns at or past
+    // meta[1] as a bucket-tail padding token (moe_route.c:5, moe_cnt.c:24, moe_asg.c:71) or counts its
+    // 256-position groups from it (gx_mask.c:29). The bucket here is what e918842 introduced.
+    w.set(tables.meta, 1, n_real as i64);
     w.set(tables.meta, 2, 0);
     w.set(tables.meta, 3, 0);
     for r in 0..2 {
@@ -608,7 +611,7 @@ fn fill_impl(
     } else {
         let mut pos = vec![0i64; t];
         pos[..n].copy_from_slice(positions);
-        prep_tables(tables, host, &pos, cs_all, &mut prof)?;
+        prep_tables(tables, host, &pos, n, cs_all, &mut prof)?;
     }
     let mut w = words(host, tables.nbytes)?;
     let qb = tables.qb.max(1);
@@ -2029,6 +2032,115 @@ mod tests {
         // and the fill still wrote its own tables (so this is a moved zero, not a missing one)
         let word = |off: usize| i32::from_le_bytes(host[off..off + 4].try_into().unwrap());
         assert_eq!(word(tables.blk[0] + 4), 32);
+    }
+
+    /// DEV-ONLY (the regression this pins is not on main: `e918842` is not an ancestor of `953a08b`).
+    /// The fill must publish the REAL column count in `meta[1]`, not the bucket. `moe_route` masks every
+    /// column at or past `meta[1]` as a bucket-tail padding token ("Padding tokens (t >= meta[1], a prefill
+    /// chunk's bucket tail) get ids -1 and weights 0", `moe_route.c:5`), `moe_cnt` and `moe_asg` clamp their
+    /// token ranges to it, and `gx_mask` derives its 256-position group count from it. With the bucket there
+    /// the masking is dead and up to T - n_real phantom columns are routed, counted and packed on every
+    /// prefill chunk. A partial bucket is the case that fires: 28 real columns in a 32-column bucket.
+    #[test]
+    fn a_partial_buckets_meta_is_the_real_column_count_not_the_bucket() {
+        let model = Model {
+            heads: 8,
+            index_heads: 32,
+            sliding_window: 128,
+            layer_rows: vec![],
+            owners: vec![],
+            pending: vec![],
+            pages: 1,
+            kmax: 4096,
+            kc: 0,
+            candidate: None,
+            engram: None,
+            radix_min: 20480,
+            prefilter_blocks: 0,
+            prefilter_min: 0,
+            dense_keys: 0,
+        };
+        // the `blk_is_per_ratio` fixture: a valid prefill step of 32 columns
+        let tables = Tables {
+            t: 32,
+            prefill: true,
+            qb: 32,
+            win_slots: 1,
+            win_pages: 3,
+            groups2: 17,
+            ix_slots: 8,
+            ix_tp: 1,
+            ix_lpg: 1,
+            ix_chain_g: 8,
+            ix_rows: 2048,
+            nbytes: 200000,
+            // the real table image puts meta at 256 (the probe on the checkpoint's geometry); at 0
+            // it collides with this fixture's other default-offset tables, which clobber it
+            meta: 256,
+            cs: [1000, 20000],
+            cs_inv: [40000, 60000],
+            slots: 80000,
+            ix_vis: [81000, 82000],
+            ix_visb: 83000,
+            ix_visb2: 84000,
+            cmp_blocks: [85000, 86000],
+            blk: [90000, 91000],
+            // the fill writes 8*T words of `wslots`; at this fixture's default 0 that would run over meta
+            wslots: 140000,
+            zero: vec![(150000, 160000)],
+            ..Tables::default()
+        };
+        let zero = [0i64];
+        let real = [28i64];
+        let rows = Rows {
+            column: &zero,
+            pos0: &zero,
+            real: &real,
+            window_first: &zero,
+            window_indptr: &[0, 1],
+            window: &[0],
+            window_ids: &[0],
+            history_indptr: &[0, 1],
+            history: &[0],
+            before_indptr: &[0, 0],
+            before: &[],
+        };
+        let cs = vec![0f32; 32 * 128];
+        let mut host = vec![0u8; 200000];
+        // 28 real columns in a 32-column bucket, from position 0
+        fill(
+            &model,
+            &tables,
+            &mut host,
+            &rows,
+            &(0..28).collect::<Vec<i64>>(),
+            None,
+            false,
+            None,
+            [&cs, &cs],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let word = |off: usize| i32::from_le_bytes(host[off..off + 4].try_into().unwrap());
+        println!(
+            "DEBUG meta = [{}, {}, {}, {}]  t={} nbytes={}",
+            word(tables.meta),
+            word(tables.meta + 4),
+            word(tables.meta + 8),
+            word(tables.meta + 12),
+            tables.t,
+            tables.nbytes
+        );
+        assert_eq!(word(tables.meta), 0, "meta[0] is the step's first position");
+        assert_eq!(
+            word(tables.meta + 4),
+            28,
+            "meta[1] is n_real: moe_route/moe_cnt/moe_asg mask t >= meta[1] as bucket-tail padding, and \
+             gx_mask counts its 256-position groups from it; the bucket here is 32"
+        );
+        assert_eq!(word(tables.meta + 8), 0, "meta[2]");
+        assert_eq!(word(tables.meta + 12), 0, "meta[3]");
     }
 
     #[test]
