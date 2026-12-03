@@ -332,6 +332,16 @@ class Reference(_Model):
         cols = np.flatnonzero(col_row >= 0)
         live = col_row >= 0
         cr, cp = col_row[cols], pos[cols]
+        # The bounded attention stream's window gather table, from its CONSUMERS' contract: wslots (T, 8)
+        # i32, lane 4 = the column's visible key count klen = pos + 1, because the causal window includes
+        # the column's own position (ds_gather_win_blk.c:6-8, layers.py:2247-2248: "field 4 = each
+        # column's visible key count"), and the gather bounds every window key by it (ds_gather_win_blk.c:
+        # 9-11,19-21: "pos >= the column's visible count klen ... is an INVALID key"; "field 4 = visible
+        # key count klen of step-column s"). The kernel's own test pins the same value:
+        # test_ds41_tile_stream.py:184-185 `wslots[:, 4] = pos + 1`. Lanes 0-3, 5-7 are unread (0), and a
+        # column with no row is bucket-tail padding, which keeps klen 0.
+        v["wslots"][:] = 0
+        v["wslots"][cols, 4] = pos[cols] + 1
         block = cp // PAGE_TOKENS - wfirst[cr]
         win = np.zeros(T, np.int64)
         win_id = np.zeros(T, np.int64)
@@ -366,6 +376,27 @@ class Reference(_Model):
         shift = np.zeros((T, 8), np.int64)
         shift[cols, 0] = shift[cols, 3] = 1
         np.add(rows0[None], shift[None] * off, out=v["rows"], casting="unsafe")
+        if s.prefill:
+            # Every layer's GLOBAL positional window page table, from its consumer's contract:
+            # ds_gather_win_blk.c:18-19 -- "lat_pages (WP,) i32 [lat_pages[pos>>7] = first latent row,
+            # -1 = zeros]" -- so entry pp is the first latent arena row of THIS layer's 129-row page
+            # holding absolute positions [128*pp .. +127], and -1 is a page the row does not hold (the
+            # gather reads zeros there, which is the cold state, not an error). Prefill only: the tile
+            # stream is prefill. A page past the row's own block list reads as the block's first row 0
+            # -- the fill's shared `padded(..., 0)` convention, which is why wrow is zero-padded.
+            pg_lo = max(0, positions[0] - (cfg.sliding_window - 1)) // PAGE_TOKENS
+            pg_hi = min(int(last[0]) // PAGE_TOKENS, self.pages - 1)
+            if pg_hi >= pg_lo:
+                pgs = np.arange(pg_lo, pg_hi + 1)
+                blk = pgs - wfirst[0]
+                ok = (blk >= 0) & (blk < wlen)
+                for layer, layer_off in enumerate(self._layer_rows):
+                    table = v[f"win_pos.{layer}"]
+                    table[:] = -1
+                    table[pgs[ok]] = wrow[0, blk[ok]] + layer_off
+            else:
+                for layer in range(len(self._layer_rows)):
+                    v[f"win_pos.{layer}"][:] = -1
         # compressor: ratio-2 groups (completed at odd positions) and pending tokens, ratio-1 entries
         odd = cols[cp % 2 == 1]
         gr = col_row[odd]
