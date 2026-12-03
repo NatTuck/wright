@@ -628,6 +628,117 @@ async fn score_options_are_explicit_normalized_request_fields() {
     }
 }
 
+/// The request the actor received, read back out of the response text that
+/// `recording_router` echoes. Either protocol carries it the same way.
+fn recorded_request(path: &str, body: &Value) -> Value {
+    let content = if path.ends_with("completions") {
+        &body["choices"][0]["message"]["content"]
+    } else {
+        &body["output"][0]["content"][0]["text"]
+    };
+    serde_json::from_str(content.as_str().expect("recording router echoes JSON"))
+        .expect("recorded request parses")
+}
+
+/// A numeric `reasoning_effort` is what DSv4.1's recipe takes (`1..=100`), so both protocols
+/// must carry it to the actor as the number it was sent as. Chat used to reject the body
+/// outright and Responses silently dropped the number, running the default budget.
+#[tokio::test]
+async fn numeric_reasoning_effort_reaches_the_engine_from_both_protocols() {
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": 50,
+            }),
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "model": "test-model",
+                "input": "hi",
+                "reasoning": {"effort": 50},
+            }),
+        ),
+    ] {
+        let (status, response) = json_response(
+            recording_router(1),
+            Request::post(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {response}");
+        let recorded = recorded_request(path, &response);
+        assert_eq!(recorded["reasoning_effort"], json!(50), "{path}");
+    }
+}
+
+/// The Responses echo repeats the request, so a number must come back a number rather than
+/// a string or a null. A client reading its own request back must see what it sent.
+#[tokio::test]
+async fn responses_echoes_a_numeric_reasoning_effort_as_a_number() {
+    let (status, body) = json_response(
+        recording_router(1),
+        Request::post("/v1/responses")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "test-model",
+                    "input": "hi",
+                    "reasoning": {"effort": 50},
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["reasoning"]["effort"], json!(50));
+}
+
+/// The named levels keep working on both protocols; widening the wire type must not have
+/// turned them into numbers or dropped them.
+#[tokio::test]
+async fn named_reasoning_effort_still_reaches_the_engine_from_both_protocols() {
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "high",
+            }),
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "model": "test-model",
+                "input": "hi",
+                "reasoning": {"effort": "high"},
+            }),
+        ),
+    ] {
+        let (status, response) = json_response(
+            recording_router(1),
+            Request::post(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {response}");
+        assert_eq!(
+            recorded_request(path, &response)["reasoning_effort"],
+            json!("high"),
+            "{path}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn chat_completions_returns_reasoning_text_and_usage() {
     let request = Request::post("/v1/chat/completions")

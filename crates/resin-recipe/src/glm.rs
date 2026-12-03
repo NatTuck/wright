@@ -20,7 +20,7 @@ const TOOL_SUFFIX: &str = "</tools>\n\nFor each function call, output the functi
 #[serde(default, deny_unknown_fields)]
 pub struct Glm53FlashRecipeParams {
     pub add_generation_prompt: Option<bool>,
-    pub reasoning_effort: Option<String>,
+    pub reasoning_effort: Option<crate::ReasoningEffort>,
     pub clear_thinking: Option<bool>,
     #[serde(skip_serializing)]
     pub media_config: Option<crate::media::glm::Config>,
@@ -220,7 +220,9 @@ fn tool_block(
 }
 
 impl crate::Recipe for Glm53FlashRecipe {
-    /// Any other `reasoning_effort` selects Max.
+    /// Any unrecognised *name* selects Max; a numeric budget is refused, because this
+    /// template only has named levels and mapping a number to one would run an effort the
+    /// client did not ask for.
     fn reasoning_efforts(&self) -> &'static [&'static str] {
         &["low", "high", "max"]
     }
@@ -238,10 +240,21 @@ impl crate::Recipe for Glm53FlashRecipe {
     fn render(&self, request: &Value) -> Result<Prompt, Error> {
         let request = crate::recipe::request("GLM-5.3-Flash", &self.params, request)?;
         let messages = messages(&request, "GLM-5.3-Flash")?;
-        let effort = match option(&request, "reasoning_effort").and_then(Value::as_str) {
-            Some("low") => "Low",
-            Some("high") => "High",
-            _ => "Max",
+        // The wire carries a numeric budget as well as a name, but this template only has
+        // named levels: a number cannot select one, so it is refused rather than mapped to a
+        // level the client did not ask for.
+        let effort = match option(&request, "reasoning_effort") {
+            Some(Value::String(name)) => match name.as_str() {
+                "low" => "Low",
+                "high" => "High",
+                _ => "Max",
+            },
+            Some(_) => {
+                return Err(Error::new(
+                    "GLM-5.3-Flash reasoning_effort must be a level name (low, high, or max)",
+                ));
+            }
+            None => "Max",
         };
         let clear_thinking = option(&request, "clear_thinking")
             .and_then(Value::as_bool)
