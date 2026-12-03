@@ -63,7 +63,6 @@ def model(max_seq_len: int = 40_000):
     m._hash = EngramHash(
         token_map=rng.integers(0, 100_000, cfg.vocab_size, dtype=np.int64),
         pad_id=7,
-        pad_token=0,  # any token the map holds; only the runner's record reads it
         multipliers=rng.integers(1, 1 << 62, (layers, n), dtype=np.int64),
         primes=rng.integers(1000, 1 << 20, (layers, n - 1, cfg.engram_n_heads), dtype=np.int64),
         offsets=rng.integers(0, 1 << 20, (layers, (n - 1) * cfg.engram_n_heads), dtype=np.int64),
