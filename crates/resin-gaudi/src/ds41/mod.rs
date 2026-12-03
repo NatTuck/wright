@@ -2133,15 +2133,6 @@ mod tests {
         )
         .unwrap();
         let word = |off: usize| i32::from_le_bytes(host[off..off + 4].try_into().unwrap());
-        println!(
-            "DEBUG meta = [{}, {}, {}, {}]  t={} nbytes={}",
-            word(tables.meta),
-            word(tables.meta + 4),
-            word(tables.meta + 8),
-            word(tables.meta + 12),
-            tables.t,
-            tables.nbytes
-        );
         assert_eq!(word(tables.meta), 0, "meta[0] is the step's first position");
         assert_eq!(
             word(tables.meta + 4),

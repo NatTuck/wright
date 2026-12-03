@@ -581,10 +581,14 @@ class DeepSeekV41Gaudi:
         state = self.geo.state_bytes(capacity)
         self.state_rows = state // (4 * STATE_FLOATS)
         # The arena's block count is a graph shape, so the capacity is fixed here -- but the arena itself is
-        # allocated *after* the recipes compile. A recipe compiles with its own workspace on the card (the
-        # largest is 6.6 GiB), and with the arena already resident a cold recipe cache has nowhere to put it:
+        # allocated *after* the recipes compile. A recipe's workspace is ONE allocation per context, grown by
+        # freeing the old one first (``runtime.cpp``:410-417), and on a cold recipe cache those compiles need
+        # room: with the arena already resident one has nowhere to put its workspace and dies with
         # ``synDeviceMalloc ... status=26``. Compiling first gives every compile the card's free memory, and
-        # the arena is then sized from what is actually left.
+        # the arena is then sized from what is actually left. (This comment used to justify the reserve floor
+        # with "a recipe compiles with its own workspace on the card (the largest is 6.6 GiB)". Measured: the
+        # grown workspace is 4.1 GiB after all 612 LM recipes compile, and the tower is not compiled at boot at
+        # all -- so that sentence was wrong twice over. See ``workspace_reserve`` for the slot's real shape.)
         self.tables = {s: _Tables(s, self) for s in self.shapes}
         size = max(t.nbytes for t in self.tables.values())
         self.table = self._malloc(size)
@@ -660,18 +664,27 @@ class DeepSeekV41Gaudi:
         (``runtime.cpp``:410-417 — ``synDeviceFree`` then ``synDeviceMalloc``; ``rg_register_recipe`` grows it to
         each recipe's ``synWorkspaceGetSize``). So the recipe-workspace peak is a SINGLE SLOT — the largest
         workspace of any recipe ever compiled on the context — not a sum over recipes, and the floor below and a
-        vision model's tower scratch are the SAME slot. Measured on a 4-card 512k boot: the grown workspace is
-        4.1 GiB after all 612 LM recipes compile, and the tower is not compiled at boot at all (``runner.py``:
-        "built on the first image, so a text server never loads it"), so the tower's ~6.7 GiB grid is the larger
-        occupant of that one slot, not an addition to it. (An earlier version of this comment justified the floor
-        with "the largest [recipe workspace] is 6.6 GiB" — the measurement refutes that twice over, and summing
-        the two cost the KV pool 6.69 GiB, which is what kept a 512k config from holding 8 sequences.)
+        vision model's tower scratch are the SAME slot. The reserve's other term is the step TABLES, and those
+        are ordinary device buffers, additive to whatever occupies the slot: ``computed`` below is the tables,
+        not a workspace, which is why it sits inside the sum while the floor does not. Measured on a 4-card 512k
+        boot: the grown workspace is 4.1 GiB after all 612 LM recipes compile, and the tower is not compiled at
+        boot at all (``runner.py``: "built on the first image, so a text server never loads it"), so the tower's
+        ~6.7 GiB grid is the larger occupant of that one slot, not an addition to it. (An earlier version of
+        this comment justified the floor with "the largest [recipe workspace] is 6.6 GiB" — the measurement
+        refutes that twice over, and summing the two cost the KV pool 6.69 GiB, which is what kept a 512k config
+        from holding 8 sequences.)
 
         Hence ``max(WORKSPACE_RESERVE, computed + vision)`` and not ``max(...) + vision``: the floor is a
         conservative bound on that single slot, and the tower's scratch joins the COMPUTED tables inside the max
         because it supersedes the floor rather than adding to it. It must not be ``max(WORKSPACE_RESERVE,
         computed, vision)`` either: that drops the reserve below the arena's own need (the arena scales with the
-        pool the reserve leaves) and re-breaks a 1280x1280 image, which is the case this term exists for."""
+        pool the reserve leaves) and re-breaks a 1280x1280 image, which is the case this term exists for.
+
+        THE MARGIN IS TIGHT, and that is a known fragility rather than a comfortable pass: on that same 4-card
+        512k boot the reserve leaves ~2.84 GiB free after the arena, and the tower's 93x93 grid (6.69 GiB) fits
+        only because growing its workspace frees the LM's 4.1 GiB first — 6.94 GiB available against 6.69 GiB
+        needed, 0.25 GiB, about 4 %. Any future term that grows the arena or the step tables by more than
+        ~0.25 GiB at that config re-breaks a 1280x1280 image, so re-check this arithmetic before adding one."""
         pairs = max((L.INDEX_RUN + self.ix_rows(s)) * s.T for s in self.shapes)
         decode = [s for s in self.shapes if not s.prefill]
         bpairs = max((L.INDEX_BLOCKS + self.ix_tp(s) * L.BLOCK_TILE) * s.T for s in decode)
