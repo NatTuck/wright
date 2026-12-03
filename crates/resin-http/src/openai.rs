@@ -21,7 +21,8 @@ use tokio::sync::mpsc;
 use crate::{
     AppState, ModelMetadata, Models,
     protocol::{
-        ConversationRequest, GenerationEvent, RequestFailure, ResponseAccumulator, json_error,
+        ConversationRequest, GenerationEvent, ReasoningEffort, RequestFailure, ResponseAccumulator,
+        json_error,
     },
     request_log::RequestReceipt,
     ui::index_html,
@@ -69,7 +70,7 @@ pub(crate) struct ChatRequest {
     prompt_logprobs: bool,
     routed_dp_rank: Option<Value>,
     stop: Option<OneOrManyStrings>,
-    reasoning_effort: Option<String>,
+    reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     stream: bool,
     #[serde(default)]
@@ -502,12 +503,18 @@ fn responses_request(
             "max_output_tokens must be positive unless prompt_logprobs is enabled",
         ));
     }
+    // `effort` is a named level or a model-specific integer budget, so both shapes are carried.
+    // Dropping an unrecognised shape would run a different budget than the one asked for.
     let reasoning_effort = body
         .reasoning
         .as_ref()
         .and_then(|reasoning| reasoning.get("effort"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+        .filter(|effort| !effort.is_null())
+        .map(|effort| {
+            serde_json::from_value(effort.clone())
+                .map_err(|_| invalid_request("reasoning.effort must be a name or a number"))
+        })
+        .transpose()?;
     if let Some(reasoning) = body.reasoning.take() {
         body.extra.insert("reasoning".to_owned(), reasoning);
     }
