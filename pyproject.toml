@@ -33,6 +33,7 @@ gaudi-dev = [
   "hypothesis>=6.140,<7",
   "maturin>=1.9,<2",
   "pytest>=8,<9",
+  "pytest-timeout>=2.3,<3",
   "ruff>=0.16,<0.17",
   "ty>=0.0.90",
 ]
@@ -43,6 +44,7 @@ dev = [
   "resin-models-gaudi",
   "maturin>=1.9,<2",
   "pytest>=8,<9",
+  "pytest-timeout>=2.3,<3",
   "ruff>=0.16,<0.17",
   "huggingface-hub>=0.35",
   "safetensors>=0.5",
@@ -84,6 +86,11 @@ known-first-party = [
 ]
 
 [tool.pytest.ini_options]
+# A hung test must fail, not hang the job. Several suites spawn workers with `mp.spawn(..., join=True)`
+# and no timeout of their own, so a stalled worker blocks forever -- that is the 17 minutes of silence
+# CI showed on test_control_plane.py, a 3.2 s test locally. The thread method prints the stalled test's
+# stack, which names the worker rather than the suite.
+timeout = 180
 pythonpath = [".", "models/gaudi", "models/torch"]
 testpaths = [
   "tests",
