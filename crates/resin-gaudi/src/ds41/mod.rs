@@ -1697,6 +1697,160 @@ pub fn replays(cut: bool, replay: i64, floor: i64, scored: bool) -> bool {
     cut && replay > 0 && floor > 0 && !scored
 }
 
+/// A run of 32-bit words of the arena to set to zero: from arena row `row`, byte `4 * word` into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZeroRun {
+    pub row: i64,
+    /// the first 32-bit word of the run, within the row (0..128)
+    pub word: i64,
+    pub words: u32,
+}
+
+/// The arena rows a replayed chunk must zero: the WINDOW latent pages of the layers at and after the cut,
+/// for the positions before `floor` that the chunk skips (``replays``).
+///
+/// A replayed chunk runs the layers after the cut over its KEPT columns only, so the upper layers' window KV
+/// of the skipped positions ``[positions[0], floor)`` is never written -- while every kept column's sliding
+/// window reaches back 127 positions and reads them (``ds_gather_win_blk`` trusts the arena: a page's first
+/// row comes from ``win_pos[pos >> 7]``, and the token's 512 fp8 codes are page row ``pos & 127`` with its f32
+/// scale in the page's 129th row at byte ``4 * (pos & 127)``). A cold run is benign only because the arena is
+/// zeroed once at startup; after the first block reuse those rows hold a previous owner's bytes, and one
+/// reused row holding e4m3 NaN codes poisons the first layer after the cut (issue #8: every logit NaN, the
+/// sampler's token 0, a BOS storm). So every replayed chunk restores the cold invariant for the span it skips:
+/// both the code rows AND their scale words, because ``0.0 * NaN`` is NaN.
+///
+/// The rows come from the row's own block table (``rows.window`` from ``window_first``), by the same
+/// arithmetic the fill's ``win_pos`` uses. A page the row does not hold (a non-resident block) is skipped
+/// exactly as the gather skips it (``win_pos`` is -1 there: an invalid key) -- this never names a -1 row.
+/// Runs are per page: a span crossing a page boundary is two runs, since the scale row is per page.
+pub fn skipped_window_zeroes(
+    model: &Model,
+    rows: &Rows<'_>,
+    positions: &[i64],
+    floor: i64,
+    cut: usize,
+    arena_rows: i64,
+) -> Result<Vec<ZeroRun>, String> {
+    if cut >= model.layer_rows.len() {
+        return Err(format!("cut layer {cut} has no window page"));
+    }
+    let mut out = Vec::new();
+    if positions.is_empty() {
+        return Ok(out);
+    }
+    let pos0 = positions[0];
+    if floor <= pos0 {
+        return Ok(out);
+    }
+    let page = PAGE_TOKENS;
+    let r_count = rows.len();
+    if r_count == 0 {
+        return Err("a replayed chunk needs a row".into());
+    }
+    let window_width = (0..r_count)
+        .map(|k| Rows::part(rows.window, rows.window_indptr, k).len())
+        .max()
+        .unwrap_or(0);
+    let window = |k: usize| Rows::part(rows.window, rows.window_indptr, k);
+    for pg in pos0.div_euclid(page)..=(floor - 1).div_euclid(page) {
+        // the positions of this page that the chunk skips
+        let lo = pg * page;
+        let r_first = (pos0 - lo).max(0);
+        let r_last = (floor - 1 - lo).min(page - 1);
+        if r_first > r_last {
+            continue;
+        }
+        // The fill's own `win_pos` arithmetic (`padded(win0, window_width, block, 0)`), with two differences
+        // that cannot change an answer here. It omits the fill's `(pg as usize) < wp` guard: a page past the
+        // table is one the gather reads as -1, so zeroing it changes nothing. And the pad value is 0, so a
+        // block inside `window_width` but past row 0's own list reads as "page at arena row 0" (the null
+        // slab) rather than non-resident -- pre-existing and shared with the fill, and it does not fire here
+        // because every column of a chunk has the same window width, so row 0's list is the whole width.
+        let block = pg - rows.window_first[0];
+        if block < 0 || block as usize >= window_width {
+            continue; // not the row's page: the gather reads -1 here, nothing to zero
+        }
+        let base = padded(window(0), window_width, block, 0)?;
+        if base < 0 {
+            continue; // a null page: an invalid key to the gather, as above
+        }
+        for &offset in &model.layer_rows[cut..] {
+            let first = base + offset;
+            // the token rows r_first ..= r_last, 128 words each
+            for r in r_first..=r_last {
+                out.push(ZeroRun {
+                    row: first + r,
+                    word: 0,
+                    words: 128,
+                });
+            }
+            // their scales: f32 at byte 4*r of the page's 129th row
+            out.push(ZeroRun {
+                row: first + 128,
+                word: r_first,
+                words: u32::try_from(r_last - r_first + 1).map_err(|_| "a page of 128 tokens")?,
+            });
+        }
+    }
+    for run in &out {
+        if run.row < 0 || run.row >= arena_rows || run.word < 0 || run.word + run.words as i64 > 128 {
+            return Err(format!(
+                "a zero run outside the arena: row {} word {} + {} of {arena_rows} rows",
+                run.row, run.word, run.words
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// The `zero_win` program of a replayed chunk: one section of a `Take` of the first ``registers[register]``
+/// of its memsets (``skipped_window_zeroes``, each a 32-bit-word memset at the arena address of its run), so
+/// a step that takes 0 runs makes no call. The executor runs it ahead of the kept pass's sections, after
+/// pass 1 and before any kept column's window gather reads a skipped row. None: no runs.
+// The arguments are the chunk's own: its rows, its positions, its floor, the cut, the arena the runs address
+// and the register that takes them -- the same set `Ds41Fill::zero_win` and the executor both pass through.
+#[allow(clippy::too_many_arguments)]
+pub fn zero_win_program(
+    model: &Model,
+    rows: &Rows<'_>,
+    positions: &[i64],
+    floor: i64,
+    cut: usize,
+    arena: u64,
+    arena_rows: i64,
+    registers: usize,
+    register: crate::step::Register,
+) -> Result<Option<(crate::step::Program, usize, usize)>, String> {
+    let runs = skipped_window_zeroes(model, rows, positions, floor, cut, arena_rows)?;
+    if runs.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = crate::step::Builder::new(registers);
+    builder.section("zero_win")?;
+    builder.take(register)?;
+    for run in &runs {
+        let offset = run
+            .row
+            .checked_mul(512)
+            .and_then(|bytes| bytes.checked_add(4 * run.word))
+            .ok_or_else(|| format!("a zero run overflows: row {} word {}", run.row, run.word))?;
+        let dst = arena
+            .checked_add(offset as u64)
+            .ok_or_else(|| format!("the arena address {arena:#x} + {offset} overflows"))?;
+        builder.push(crate::step::Op::Memset {
+            dst: dst.into(),
+            value: 0,
+            count: u64::from(run.words).into(),
+        })?;
+    }
+    builder.end()?;
+    let program = builder.finish()?;
+    let section = program
+        .section("zero_win")
+        .ok_or_else(|| "the zero_win program has no zero_win section".to_owned())?;
+    Ok(Some((program, section, runs.len())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1992,6 +2146,368 @@ mod tests {
         );
         assert!(!replays(false, 256, 2044, false), "no cut");
         assert!(!replays(true, 0, 2044, false), "no replay span");
+    }
+
+    /// A three-layer model's window geometry for the zero tests: layer pages at 0, 129, 258 rows of a block;
+    /// one WINDOW block of 129 * 3 = 387 rows per 1024-row arena block (the real geometry rounds it up, which
+    /// does not matter to the arithmetic under test).
+    fn zero_model(layer_rows: Vec<i64>) -> Model {
+        Model {
+            heads: 8,
+            index_heads: 32,
+            sliding_window: 128,
+            layer_rows,
+            owners: vec![],
+            pending: vec![],
+            pages: 1,
+            kmax: 4096,
+            kc: 0,
+            candidate: None,
+            engram: None,
+            radix_min: 20480,
+            prefilter_blocks: 0,
+            prefilter_min: 0,
+            dense_keys: 0,
+        }
+    }
+
+    /// A one-row `Rows` borrowing its owner: `one(&column, &indptr, window, window_first)`.
+    fn one<'a>(
+        column: &'a [i64],
+        indptr: &'a [i64],
+        window: &'a [i64],
+        window_first: &'a [i64],
+    ) -> Rows<'a> {
+        Rows {
+            column,
+            pos0: &[0],
+            real: &[1],
+            window_first,
+            window_indptr: indptr,
+            window,
+            window_ids: window,
+            history_indptr: &[0, 0],
+            history: &[],
+            before_indptr: &[0, 0],
+            before: &[],
+        }
+    }
+
+    /// #8: the issue's own chunk. A 296-column chunk from 1,536 with the floor at 1,576 skips positions
+    /// 1,536..1,575 (page 12, rows 0..39 of the page); the cut is layer 20. Every layer from the cut on
+    /// gets its 40 code rows zeroed and its 40 scale words (bytes 0..160 of the page's 129th row) -- and
+    /// NOT the 88 scales of the page's other tokens, whose rows a kept column's window still reads.
+    #[test]
+    fn a_replayed_chunk_zeroes_the_skipped_spans_window_rows_and_their_scales() {
+        let layers = 40;
+        let model = zero_model((0..layers).map(|l| l * 129).collect());
+        // logical page 12 is the row's first window block, at arena row 5_000
+        let (column, indptr, window, first) = ([0i64], [0, 2], [5_000i64, 5_387], [12i64]);
+        let rows = one(&column, &indptr, &window, &first);
+        let positions: Vec<i64> = (1536..1832).collect();
+        let runs = skipped_window_zeroes(&model, &rows, &positions, 1576, 20, 1024 * 64).unwrap();
+        // per layer >= 20: 40 code rows + 1 scale run
+        assert_eq!(runs.len(), 20 * 41, "20 layers x (40 rows + 1 scale run)");
+        for (l, layer) in (20..layers).enumerate() {
+            let base = 5_000 + layer * 129;
+            let mine = &runs[l * 41..(l + 1) * 41];
+            for (r, run) in mine[..40].iter().enumerate() {
+                assert_eq!(
+                    *run,
+                    ZeroRun {
+                        row: base + r as i64,
+                        word: 0,
+                        words: 128
+                    },
+                    "layer {layer} row {r}"
+                );
+            }
+            assert_eq!(
+                mine[40],
+                ZeroRun {
+                    row: base + 128,
+                    word: 0,
+                    words: 40
+                },
+                "layer {layer}: scales 0..40 of the 129th row, the 88 others untouched"
+            );
+        }
+        // nothing below the cut is touched
+        assert!(runs.iter().all(|run| run.row >= 5_000 + 20 * 129));
+    }
+
+    /// A span that crosses a page boundary is two runs per layer, since each page has its own scale row.
+    #[test]
+    fn a_skipped_span_across_a_page_boundary_is_two_runs_per_layer() {
+        let model = zero_model(vec![0, 129]);
+        // logical pages 3 and 4 are the row's blocks 0 and 1
+        let (column, indptr, window, first) = ([0i64], [0, 2], [2_000i64, 2_387], [3i64]);
+        let rows = one(&column, &indptr, &window, &first);
+        // positions 380..640 with the floor at 520: skips 380..519 = page 2's rows 124..127 (not the row's:
+        // skipped as the gather skips it, never a -1 address), page 3 whole, and page 4's rows 0..7
+        let positions: Vec<i64> = (380..640).collect();
+        let runs = skipped_window_zeroes(&model, &rows, &positions, 520, 1, 1024 * 64).unwrap();
+        // the cut is layer 1, whose page is 129 rows into the block
+        let page3: Vec<_> = runs
+            .iter()
+            .filter(|run| (2_129..2_258).contains(&run.row))
+            .collect();
+        let page4: Vec<_> = runs
+            .iter()
+            .filter(|run| (2_516..2_645).contains(&run.row))
+            .collect();
+        assert_eq!(page3.len(), 129, "page 3: 128 code rows + 1 scale run for layer 1");
+        assert_eq!(
+            page3[128],
+            &ZeroRun {
+                row: 2_129 + 128,
+                word: 0,
+                words: 128
+            }
+        );
+        assert!(
+            page3[..128]
+                .iter()
+                .enumerate()
+                .all(|(r, run)| run.row == 2_129 + r as i64)
+        );
+        assert_eq!(page4.len(), 9, "page 4: 8 code rows + 1 scale run");
+        assert_eq!(
+            page4[8],
+            &ZeroRun {
+                row: 2_516 + 128,
+                word: 0,
+                words: 8
+            }
+        );
+        assert!(
+            page4[..8]
+                .iter()
+                .enumerate()
+                .all(|(r, run)| run.row == 2_516 + r as i64)
+        );
+        assert_eq!(runs.len(), 129 + 9, "nothing for page 2, which the row does not hold");
+    }
+
+    /// A page the row does not hold is skipped, never named: a -1 row would be a memset of the void. A
+    /// block row of 0 is the null slab, a valid all-zero page to the gather (``lat0 = offset``), and is
+    /// named like any other -- zeroing it changes nothing and costs the same as any other page.
+    #[test]
+    fn a_page_the_row_does_not_hold_is_skipped_never_a_null_row() {
+        let model = zero_model(vec![0, 129]);
+        let positions: Vec<i64> = (1508..1700).collect();
+        // the row's blocks start at page 12, but the chunk starts at page 11's row 100
+        let (column, indptr, window, first) = ([0i64], [0, 2], [5_000i64, 5_258], [12i64]);
+        let rows = one(&column, &indptr, &window, &first);
+        let runs = skipped_window_zeroes(&model, &rows, &positions, 1600, 1, 1024 * 64).unwrap();
+        // 1508..1599: page 11 (rows 100..127) is not the row's, page 12 (rows 0..63) is
+        assert_eq!(runs.len(), 64 + 1);
+        assert!(
+            runs[..64]
+                .iter()
+                .enumerate()
+                .all(|(r, run)| run.row == 5_129 + r as i64)
+        );
+        assert_eq!(
+            runs[64],
+            ZeroRun {
+                row: 5_000 + 129 + 128,
+                word: 0,
+                words: 64
+            }
+        );
+        // and a page before the row's first block is not the row's either
+        let (window, first) = ([5_000i64, 5_258], [13i64]);
+        let rows = one(&column, &indptr, &window, &first);
+        let runs = skipped_window_zeroes(&model, &rows, &positions, 1600, 1, 1024 * 64).unwrap();
+        assert!(runs.is_empty(), "a page before window_first is nobody's to zero");
+    }
+
+    /// Nothing to skip (the floor at or below the chunk's start, or no positions): no runs, so the
+    /// kept pass takes nothing.
+    #[test]
+    fn no_skipped_span_no_runs() {
+        let model = zero_model(vec![0, 129]);
+        let (column, indptr, window, first) = ([0i64], [0, 1], [5_000i64], [12i64]);
+        let rows = one(&column, &indptr, &window, &first);
+        assert!(
+            skipped_window_zeroes(&model, &rows, &[1536, 1537], 1536, 1, 1024)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(skipped_window_zeroes(&model, &rows, &[], 1576, 1, 1024)
+            .unwrap()
+            .is_empty());
+    }
+
+    /// The program the executor runs: one section whose calls are the runs' memsets, in order, each of
+    /// 32-bit words at its run's byte address; and the register takes them as a prefix, so 0 takes none.
+    #[test]
+    fn the_zero_win_programs_calls_are_the_runs_and_a_zero_count_takes_none() {
+        use crate::step::Call;
+        const N: usize = 22; // the registers the executor's programs take
+        let model = zero_model(vec![0, 129, 258]);
+        let (column, indptr, window, first) = ([0i64], [0, 1], [5_000i64], [12i64]);
+        let rows = one(&column, &indptr, &window, &first);
+        let positions: Vec<i64> = (1536..1832).collect();
+        let arena = 0x1_0000_0000u64;
+        let (program, section, count) =
+            zero_win_program(&model, &rows, &positions, 1576, 1, arena, 1 << 20, N, 21)
+                .unwrap()
+                .expect("runs");
+        assert_eq!(count, 82, "2 layers x (40 rows + 1 scale run)");
+        let registers = [0u64; N];
+        let none = program.calls(&[section], &registers).unwrap();
+        assert!(none.is_empty(), "a chunk that takes no runs makes no call");
+        let mut registers = [0u64; N];
+        registers[21] = count as u64;
+        let calls = program.calls(&[section], &registers).unwrap();
+        let memsets: Vec<_> = calls
+            .iter()
+            .map(|call| match call {
+                Call::Memset { dst, value, count } => (*dst, *value, *count),
+                other => panic!("not a memset: {other:?}"),
+            })
+            .collect();
+        let runs = skipped_window_zeroes(&model, &rows, &positions, 1576, 1, 1 << 20).unwrap();
+        let want: Vec<_> = runs
+            .iter()
+            .map(|run| (arena + (run.row * 512 + 4 * run.word) as u64, 0, u64::from(run.words)))
+            .collect();
+        assert_eq!(memsets, want, "each run: its address, value 0, its words");
+        // a partial take is a prefix: the first 41 (layer 1's) only
+        registers[21] = 41;
+        assert_eq!(program.calls(&[section], &registers).unwrap().len(), 41);
+    }
+
+    /// A run is checked against the arena: a row past its end is an error, never a memset of the void.
+    #[test]
+    fn a_run_past_the_arena_is_an_error() {
+        let model = zero_model(vec![0, 129]);
+        let (column, indptr, window, first) = ([0i64], [0, 1], [5_000i64], [12i64]);
+        let rows = one(&column, &indptr, &window, &first);
+        let positions: Vec<i64> = (1536..1600).collect();
+        assert!(skipped_window_zeroes(&model, &rows, &positions, 1576, 1, 1024).is_err());
+    }
+
+    /// #8: the DEVICE gate's own scenario in host arithmetic -- the runs applied to a host arena poisoned
+    /// exactly as `models/gaudi/tests/test_ds41_replay_zero.py` poisons it, in the same order, with the same
+    /// assertions. The gate fails on the card at layer 21's first KEPT row (``base + 21 * 129 + 40``); this
+    /// test says whether the runs themselves do it or whether the card does.
+    #[test]
+    fn the_device_gates_scenario_in_host_arithmetic() {
+        const BASE: i64 = 5_632; // one WINDOW block: 43 x 129 rows, rounded up to 128-row blocks
+        const ROW_WORDS: usize = 128;
+        const SENTINEL: u32 = 0xDEAD_BEEF;
+        const KEPT: u32 = 0x5A5A_5A5A;
+        const TAIL: u32 = 0xA5A5_A5A5;
+        let layers = 43usize; // 40 layers + 3 DSpark stages
+        let cut = 20usize;
+        let model = zero_model((0..layers as i64).map(|l| l * 129).collect());
+        let arena_rows = BASE * 4;
+        // logical page 12 is the row's window block, at arena row 5_632
+        let (column, indptr, window, first) = ([0i64], [0, 1], [BASE], [12i64]);
+        let rows = one(&column, &indptr, &window, &first);
+        let positions: Vec<i64> = (1536..1832).collect();
+        let runs = skipped_window_zeroes(&model, &rows, &positions, 1576, cut, arena_rows).unwrap();
+        // the issue's own numbers, ASSERTED rather than narrated: 23 layers x (40 code rows + 1 scale run)
+        assert_eq!(runs.len(), 943, "23 layers x (40 rows + 1 scale run)");
+        let mut want = Vec::with_capacity(runs.len());
+        for &off in &model.layer_rows[cut..] {
+            for r in 0..40 {
+                want.push(ZeroRun {
+                    row: BASE + off + r,
+                    word: 0,
+                    words: 128,
+                });
+            }
+            want.push(ZeroRun {
+                row: BASE + off + 128,
+                word: 0,
+                words: 40,
+            });
+        }
+        assert_eq!(runs, want, "every skipped code row and its page's skipped scale words, in order");
+        // the rows no run may ever name: each layer's first KEPT row, layer 21's being 8381
+        assert_eq!(BASE + 21 * 129 + 40, 8381);
+        for &layer in &[20i64, 21, 22, 42] {
+            let kept = BASE + layer * 129 + 40;
+            assert!(
+                !runs.iter().any(|run| run.row == kept),
+                "a run names layer {layer}'s first kept row ({kept})"
+            );
+        }
+        assert!(
+            !runs.iter().any(|run| run.row == 8381),
+            "a run names row 8381, layer 21's first kept row"
+        );
+        // and a scale run stops at the skipped tokens: word 40 on belongs to the KEPT columns
+        for &off in &model.layer_rows[cut..] {
+            let scale = runs
+                .iter()
+                .find(|run| run.row == BASE + off + 128)
+                .expect("a scale run per layer");
+            assert_eq!(
+                (scale.word, scale.words),
+                (0, 40),
+                "layer {off}: only the 40 skipped scale words, never a kept column's"
+            );
+        }
+        println!("{} runs, none of them row 8381", runs.len());
+        let mut arena = vec![0u32; (arena_rows as usize) * ROW_WORDS];
+        let put = |arena: &mut Vec<u32>, row: i64, word: usize, value: u32, words: usize| {
+            let at = (row as usize) * ROW_WORDS + word;
+            arena[at..at + words].fill(value);
+        };
+        // the skipped rows and scale words carry the previous owner's bytes
+        for &off in &model.layer_rows[cut..] {
+            for r in 0..40 {
+                put(&mut arena, BASE + off + r, 0, SENTINEL, ROW_WORDS);
+            }
+            put(&mut arena, BASE + off + 128, 0, SENTINEL, 40);
+        }
+        // the first kept row and the page's tail carry another owner's live bytes
+        for &off in &model.layer_rows[cut..] {
+            put(&mut arena, BASE + off + 40, 0, KEPT, ROW_WORDS);
+            put(&mut arena, BASE + off + 100, 0, TAIL, ROW_WORDS);
+        }
+        // the program's memsets, in order
+        for run in &runs {
+            let at = (run.row as usize) * ROW_WORDS + run.word as usize;
+            arena[at..at + run.words as usize].fill(0);
+        }
+        // the gate's own assertions
+        for &off in &model.layer_rows[cut..] {
+            let page = (BASE + off) as usize;
+            for r in 0..40 {
+                let row = &arena[(page + r) * ROW_WORDS..(page + r + 1) * ROW_WORDS];
+                assert!(
+                    row.iter().all(|&w| w == 0),
+                    "layer {off}: skipped row {r} survived: {:?}",
+                    &row[..4]
+                );
+            }
+            let scales = &arena[(page + 128) * ROW_WORDS..(page + 129) * ROW_WORDS];
+            assert!(
+                scales[..40].iter().all(|&w| w == 0),
+                "layer {off}: skipped scales survived"
+            );
+            assert!(
+                scales[40..].iter().all(|&w| w == 0),
+                "layer {off}: a neighbour's scale was touched"
+            );
+            let kept = &arena[(page + 40) * ROW_WORDS..(page + 41) * ROW_WORDS];
+            assert!(
+                kept.iter().all(|&w| w == KEPT),
+                "layer {off}: the first kept row was overwritten: {:?}",
+                &kept[..8]
+            );
+            let tail = &arena[(page + 100) * ROW_WORDS..(page + 101) * ROW_WORDS];
+            assert!(
+                tail.iter().all(|&w| w == TAIL),
+                "layer {off}: the page's tail was overwritten"
+            );
+        }
     }
 
     /// An independent transcription of the OCP E4M3 (bias 7) decode, for the LUT oracle (not the

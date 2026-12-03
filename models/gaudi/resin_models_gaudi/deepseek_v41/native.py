@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from resin_models_gaudi.deepseek_v41.cache import WINDOW_GROUP
+from resin_models_gaudi.deepseek_v41.cache import ARENA_BLOCK_ROWS, WINDOW_GROUP
 from resin_models_gaudi.deepseek_v41.model import (
     _SAMPLE_LAST,
     _SAMPLE_TABLE,
@@ -196,6 +196,9 @@ def build_executor(runner):
             "engram_n": m.cfg.engram_max_ngram_size - 1,
             "engram_host": m.engram == "host",
             "spin_ns": int(runtime._SPIN_WAIT * 1e9),
+            # the KV arena: a replayed chunk zeroes its skipped span's upper-layer window rows here (issue #8)
+            "arena": m.arena,
+            "arena_rows": m.arena_blocks * ARENA_BLOCK_ROWS,
         },
         draft=draft,
         scoring=scoring,

@@ -80,7 +80,10 @@ pub(crate) const R_KEPT: usize = 17;
 /// prompt logprobs: the first scored column of a download, and its bytes per rank
 pub(crate) const R_SCORE_COL: usize = 18;
 pub(crate) const R_SCORE_BYTES: usize = 19;
-pub(crate) const REGISTERS: usize = 21;
+/// bounded replay: how many of the `zero_win` section's memsets the chunk takes (0: none; a non-replayed
+/// chunk never runs the section). The section zeroes the skipped span's upper-layer window rows (issue #8).
+pub(crate) const R_ZERO: usize = 21;
+pub(crate) const REGISTERS: usize = 22;
 
 /// The I/O program's sections.
 const IO_SECTIONS: [&str; 8] = [
@@ -393,6 +396,10 @@ pub(crate) struct Ds41Executor {
     decode_buckets: Vec<usize>,
     /// a prefill chunk's most tokens
     tmax: usize,
+    /// the KV arena's device address and its rows (512 bytes each): bounded replay zeroes a skipped span's
+    /// upper-layer window rows there (`zero_win`), a 32-bit-word memset per run
+    arena: u64,
+    arena_rows: i64,
     /// tensor parallel: a head of one column all-gathers that column alone
     one_column: bool,
     max_batch_size: usize,
@@ -1901,6 +1908,32 @@ impl Ds41Executor {
         self.check_sampled(&out.tokens, &sources, &rows, &positions)
     }
 
+    /// The `zero_win` program of a replayed chunk (``ds41::zero_win_program``): the skipped span's window rows
+    /// of the layers at and after the cut -- their 512 fp8 codes AND their f32 scale words, both, because
+    /// ``0.0 * NaN`` is NaN -- zeroed by `rg_memset32`, the startup memset's own primitive, so the row comes
+    /// out as a cold start's. Built per chunk (the runs' addresses are the chunk's own block table) and run
+    /// ahead of the kept pass's sections. None: nothing to zero.
+    fn zero_win(
+        &self,
+        rows: &StepRows,
+        positions: &[i64],
+        floor: i64,
+    ) -> PyResult<Option<(Arc<step::Program>, usize, usize)>> {
+        ds41::zero_win_program(
+            &self.model,
+            &rows.view(),
+            positions,
+            floor,
+            self.cut.unwrap_or(usize::MAX),
+            self.arena,
+            self.arena_rows,
+            REGISTERS,
+            R_ZERO as step::Register,
+        )
+        .map(|built| built.map(|(p, s, n)| (Arc::new(p), s, n)))
+        .map_err(PyValueError::new_err)
+    }
+
     /// `launch_replay`: every column through the layers before the cut and the cut owner's store; then the last
     /// `kept` columns, compacted, through the cut layer and every later one, the injection and the head
     /// (`logits` relative to the kept columns) at their own bucket, no window reaching before `floor`. Returns
@@ -2003,7 +2036,15 @@ impl Ds41Executor {
             shape: (tk, true),
             sections: self.sections(cut, self.n_layers, logits.map(Some)),
         };
-        self.pass(py, k2, &pass, 0, &[compact], &[], "replay kept")?;
+        // the skipped span's upper-layer window rows are zero before the kept columns' windows read them
+        let mut before: Vec<(Arc<step::Program>, usize)> = Vec::with_capacity(2);
+        if let Some((program, section, runs)) = self.zero_win(rows, positions, floor)? {
+            self.registers[R_ZERO] = runs as u64;
+            before.push((program, section));
+        }
+        before.push(compact);
+        self.pass(py, k2, &pass, 0, &before, &[], "replay kept")?;
+        self.registers[R_ZERO] = 0;
         Ok(Some(tk))
     }
 }
@@ -2044,6 +2085,8 @@ impl Ds41Executor {
     const R_SCORE_COL: usize = R_SCORE_COL;
     #[classattr]
     const R_SCORE_BYTES: usize = R_SCORE_BYTES;
+    #[classattr]
+    const R_ZERO: usize = R_ZERO;
 
     /// `shapes`: per (columns, prefill) a dict of `step` and `io` (`GaudiProgram`s) and `compact` (kept bucket ->
     /// the io section). `image`: (device table, pinned host copies, stride, first event slot); `staging`: (pinned
@@ -2248,6 +2291,8 @@ impl Ds41Executor {
             prefill_buckets: item(&model, "prefill_buckets")?,
             decode_buckets: item(&model, "decode_buckets")?,
             tmax: item(&model, "tmax")?,
+            arena: item(&model, "arena")?,
+            arena_rows: item(&model, "arena_rows")?,
             one_column: item(&model, "one_column")?,
             max_batch_size: item(&model, "max_batch_size")?,
             max_seq_len: item(&model, "max_seq_len")?,

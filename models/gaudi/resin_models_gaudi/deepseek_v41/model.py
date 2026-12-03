@@ -160,7 +160,11 @@ _R_MEDIA = 20
 # per index ratio, a prefill step's dense attention and its prefiltered selection
 _R_DENSE = {1: 8, 2: 9}
 _R_PF = {1: 10, 2: 11}
-_REGISTERS = 21
+# bounded replay (issue #8): how many of the executor's `zero_win` memsets a replayed chunk takes -- the
+# skipped span's upper-layer window rows and their scales, zeroed before the kept columns' windows read them.
+# The executor builds that program per chunk; the step program never reads this slot, but its count must cover it.
+_R_ZERO = 21
+_REGISTERS = 22
 # Bytes kept out of the arena for the step tables and the recipes' workspaces. A recipe compiles with its own
 # workspace on the card and keeps it: after the 281 graphs of this model compile, 6.3 GiB of a card's free memory
 # is gone (measured: 20.2 GiB free at attach, 13.9 GiB left after the compile), and it stays gone for the process.
