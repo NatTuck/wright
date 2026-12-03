@@ -1150,6 +1150,13 @@ class StillImageRecipe:
     def tokenizer(self):
         return self._recipe.tokenizer
 
+    @property
+    def reasoning_efforts(self):
+        # `model_capabilities` (below) reports the recipe's reasoning_effort levels, and it is called on
+        # the served path (`serving.py:903,1059,1071,1338,1507,1919`), so a media recipe must answer it
+        # like `TextOnlyRecipe` does (its `reasoning_efforts` property, above).
+        return self._recipe.reasoning_efforts
+
     def render(self, messages, *, tools=(), options=None):
         prompt = self._recipe.render(messages, tools=tools, options=options)
         media = prompt.media
