@@ -656,25 +656,31 @@ class DeepSeekV41Gaudi:
         block maxima are tiled (the chain keeps a device-resident running top-512 / top-2048), so no term grows
         with the context as a published (kb, TMAX) array — the candidate block list is bounded (INDEX_BLOCKS, T).
 
-        A vision model adds the tower's own recipe workspace. The tower's per-layer attention holds
-        `(patches, patches, heads)` scores in f32 and the softmax in bf16 — 96 bytes a (key, query) pair — and
-        a recipe's workspace is a **single per-context allocation** (`grow_workspace`), so the tower's largest
-        grid and the LM's step tables both come out of this reserve. It was not counted, and the arena took the
-        rest: on a 4-card boot that left ~3 GiB free after the 13.4 GiB pool, so a 92x92 grid (a 1280x1280
-        image, 6.5 GiB) failed `synDeviceMalloc(&c->ws)` at request time and took the rank down, while the same
-        grid compiles in 2.2 s on an idle card. Reserving the largest grid the processor can plan
-        (`max_image_tokens` 1024 -> ~93x93 patches) makes full-size images work; the pool gives up ~6.7 GiB of
-        13.4, which is 10M tokens against the 4.1M an 8-sequence 512k config needs."""
+        **A recipe's workspace is ONE allocation per context, and growing it frees the old one first**
+        (``runtime.cpp``:410-417 — ``synDeviceFree`` then ``synDeviceMalloc``; ``rg_register_recipe`` grows it to
+        each recipe's ``synWorkspaceGetSize``). So the recipe-workspace peak is a SINGLE SLOT — the largest
+        workspace of any recipe ever compiled on the context — not a sum over recipes, and the floor below and a
+        vision model's tower scratch are the SAME slot. Measured on a 4-card 512k boot: the grown workspace is
+        4.1 GiB after all 612 LM recipes compile, and the tower is not compiled at boot at all (``runner.py``:
+        "built on the first image, so a text server never loads it"), so the tower's ~6.7 GiB grid is the larger
+        occupant of that one slot, not an addition to it. (An earlier version of this comment justified the floor
+        with "the largest [recipe workspace] is 6.6 GiB" — the measurement refutes that twice over, and summing
+        the two cost the KV pool 6.69 GiB, which is what kept a 512k config from holding 8 sequences.)
+
+        Hence ``max(WORKSPACE_RESERVE, computed + vision)`` and not ``max(...) + vision``: the floor is a
+        conservative bound on that single slot, and the tower's scratch joins the COMPUTED tables inside the max
+        because it supersedes the floor rather than adding to it. It must not be ``max(WORKSPACE_RESERVE,
+        computed, vision)`` either: that drops the reserve below the arena's own need (the arena scales with the
+        pool the reserve leaves) and re-breaks a 1280x1280 image, which is the case this term exists for."""
         pairs = max((L.INDEX_RUN + self.ix_rows(s)) * s.T for s in self.shapes)
         decode = [s for s in self.shapes if not s.prefill]
         bpairs = max((L.INDEX_BLOCKS + self.ix_tp(s) * L.BLOCK_TILE) * s.T for s in decode)
-        base = max(
-            WORKSPACE_RESERVE,
-            8 * pairs + 8 * L.INDEX_RUN * TMAX + 4 * bpairs + (1 << 30),
-        )
+        computed = 8 * pairs + 8 * L.INDEX_RUN * TMAX + 4 * bpairs + (1 << 30)
+        # The vision tower's grid is the larger occupant of the SAME single workspace slot (see above), so it
+        # joins the computed tables inside the max. Summing it to the max double-counted the slot by 6.69 GiB.
         if self.media:
-            base += self.vision_grid_reserve()
-        return base
+            return max(WORKSPACE_RESERVE, computed + self.vision_grid_reserve())
+        return max(WORKSPACE_RESERVE, computed)
 
     def vision_grid_reserve(self) -> int:
         """The tower's attention scratch for the largest grid the checkpoint's processor can plan.
