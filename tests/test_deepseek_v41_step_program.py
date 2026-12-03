@@ -137,6 +137,8 @@ def model(nranks: int):
         ],
         inject=op("i", "j"),
         embed=op("tok", "emb"),
+        # a text step's program: the model's own default (`DeepSeekV41Gaudi.embed_img`), no image embed graph
+        embed_img=None,
         head=op("x", "logits"),
         store=op("st", "kv"),
         ixg=[],
