@@ -217,13 +217,21 @@ def test_model_capabilities_come_from_the_preset_and_its_recipe(name, tmp_path):
 
     spec = MODEL_SPECS[name]
     _byte_tokenizer().save(str(tmp_path / "tokenizer.json"))
+    if spec.media and spec.family == "qwen3_5":
+        # The media recipe path takes the tower's image processor config from the checkpoint
+        # (deploy/models.py:1203-1210) and raises without it, which is intended -- `warm_engine`'s own
+        # note says a missing one should cost the image feature, not the server. The fixture supplies it.
+        (tmp_path / "preprocessor_config.json").write_text("{}")
     recipe = create_recipe(spec, tmp_path, tokenizer_checkpoint=tmp_path)
     capabilities = model_capabilities(spec, recipe)
     assert capabilities.function_calling and capabilities.reasoning
     # The dense Qwen3.5 recipe ignores reasoning_effort, thus it has no levels.
     expected = None if spec.recipe == "qwen3_5" else THINKING_LEVELS[spec.family]
     assert capabilities.thinking_levels == expected
-    assert capabilities.input_modalities == ("text",) and not spec.media
+    # The preset is the source of truth for modalities, and some presets carry the vision tower now
+    # (`media=True` on deepseek_v41-gaudi2-tp4 and qwen3_5-gaudi2), so the expectation is derived from
+    # the preset rather than assuming every preset is text-only.
+    assert capabilities.input_modalities == (("text", "image") if spec.media else ("text",))
     assert capabilities.output_modalities == ("text",)
     media = model_capabilities(replace(spec, media=True), recipe)
     assert media.input_modalities == ("text", "image")
