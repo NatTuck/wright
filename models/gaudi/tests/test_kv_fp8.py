@@ -273,3 +273,84 @@ def _check_gather(device, arena, tmp_path, stored, pages, f8, kind, sig):
             "one bf16 step off:",
             [(as_f32(got[tuple(i)]), as_f32(want[tuple(i)])) for i in mism[:2]],
         )
+
+
+def _store_one_k_page(device, arena, tmp_path, k_values, *, fp8=1):
+    """One column at position 0, one K group, FP8 K page: store ``k_values`` (256 f32) and read back the
+    page's first 256 code bytes and its slot-0 f32 scale (page row 64, bytes 0..4)."""
+    from resin_models_gaudi.synapse.graph import Graph, RecipeCache
+    from resin_models_gaudi.synapse.runtime import BF16, I32, U8
+
+    nt = 1
+    rows = np.full((8, nt), -1, np.int64)
+    rows[0, 0] = 0  # K group 0: FP8 unit = 2 * page + slot = 0 (position 0 -> page 0, slot 0)
+    bits = bf16_bits(np.asarray(k_values, np.float32).reshape(1, 256))
+    graph = Graph(device, "t_kv_store8_scale")
+    pool = graph.input("arena", (ROW, BLOCK_ROWS, BLOCKS), U8)
+    table = graph.input("rows", (8, nt), I32)
+    positions = graph.input("pos", (nt,), I32)
+    kv = [graph.input(f"x{j}", (256, nt), BF16) for j in range(8)]
+    graph.node(
+        "rg_kv_store8_f32",
+        [pool, table, positions, *kv],
+        [graph.input("sink", (64, 1), I32)],
+        struct.pack("i", fp8),
+    )
+    recipe = RecipeCache(device, tmp_path).compile(graph)
+    buffers = {
+        "rows": rows.T.astype(np.int32),
+        "pos": np.zeros(nt, np.int32),
+        "sink": np.zeros((1, 64), np.int32),
+        **{f"x{j}": (bits if j == 0 else np.zeros_like(bits)) for j in range(8)},
+    }
+    addresses = {name: device.malloc(a.nbytes) for name, a in buffers.items()}
+    for name, a in buffers.items():
+        device.h2d(addresses[name], np.ascontiguousarray(a))
+    recipe.bind_all({"arena": arena, **addresses})
+    recipe.launch()
+    device.sync()
+    stored = device.d2h(arena, (BLOCKS * BLOCK_ROWS, ROW), np.uint8)
+    for a in addresses.values():
+        device.free(a)
+    graph.destroy()
+    return stored[0, 0:256].copy(), stored[64, 0:4].copy()
+
+
+def test_kv_store8_row_scale_stays_finite_for_an_inf_row(device, arena, tmp_path):
+    """An inf row max must not store an inf SCALE: kv_gather8 multiplies the page's codes by it, so the
+    poison is cross-request, exactly the class the window store (mla_store) and ds_store_f4 were fixed for.
+
+    RED on the unguarded kernel: the scale word is inf, and a later read of the page computes
+    ``code * inf`` = inf for every key in it.
+    """
+    from resin_models_gaudi.loading.convert import E4M3
+
+    k = np.zeros(256, np.float32)
+    k[0], k[1] = np.inf, 1.0
+    codes, scale_bytes = _store_one_k_page(device, arena, tmp_path, k)
+    scale = float(np.frombuffer(scale_bytes.tobytes(), np.float32)[0])
+    assert np.isfinite(scale) and scale > 0.0, (
+        f"an inf row max stored the scale {scale!r} (bytes {scale_bytes.tolist()}); "
+        "every later reader of that page multiplies by it"
+    )
+    values = E4M3[codes] * np.float32(scale)
+    assert np.isfinite(values).all(), (
+        f"a later read of the page yields {int((~np.isfinite(values)).sum())} non-finite keys"
+    )
+
+
+def test_kv_store8_codes_stay_finite_for_a_non_finite_row(device, arena, tmp_path):
+    """The CODES are safe by CLIP8's operand order (``v_f32_min_b`` is ``x <= y ? x : y``, so NaN maps to
+    +240 and the product cannot escape +-FP8_MAX), not by a guard -- and nothing tested it. This pins it:
+    no stored byte may be in the device's inf/NaN bins (0x78..0x7F and 0xF8..0xFF; 240 = 0x77 is the
+    largest device-finite e4m3, manual ch3).
+    """
+    for bad in (np.inf, np.nan):
+        k = np.zeros(256, np.float32)
+        k[0], k[1] = bad, 1.0
+        codes, _ = _store_one_k_page(device, arena, tmp_path, k)
+        poison = ((codes >= 0x78) & (codes <= 0x7F)) | (codes >= 0xF8)
+        assert not poison.any(), (
+            f"a {bad} row wrote {int(poison.sum())} poison e4m3 bytes (first at {int(np.flatnonzero(poison)[0])}, "
+            f"byte {int(codes[np.flatnonzero(poison)[0]]):#04x}); the first 8 bytes are {codes[:8].tolist()}"
+        )
