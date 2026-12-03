@@ -1218,6 +1218,16 @@ pub fn engram_gather_into(
             .ok_or_else(|| format!("Engram row {id} is outside the host table"))?;
         let codes = &weight[row * 256..row * 256 + 256];
         let scales = &scale[row * 8..row * 8 + 8];
+        // e8m0 byte 255 is NaN by the format (manual ch3): reject, never substitute. The card path
+        // (`engram_table`) and the numpy oracle (`engram_rows`) already check their own rows; this HOST
+        // gather -- the production path for `--engram host` -- had no check at all. DEFENSIVE, not a live
+        // bug: the shipped checkpoint's 6.1e9 scale bytes are all in 116..123, zero 255s (scanned). A 255
+        // is a corrupt or hand-built `.scale` tensor.
+        if scales.contains(&0xFF) {
+            return Err(format!(
+                "Engram row {row} has an e8m0 0xFF (NaN) scale; reject at load, never substitute"
+            ));
+        }
         let out_row = &mut out[r * 256..r * 256 + 256];
         // hoist the LUT row per 32-code block (one scale lookup, not one per code)
         for (blk, &sc) in scales.iter().enumerate() {
@@ -2622,6 +2632,28 @@ mod tests {
         }
     }
 
+
+    /// The HOST Engram gather must reject an e8m0 0xFF (NaN) scale, as the card path (`engram_table`) and
+    /// the numpy oracle (`engram_rows`) already do. This is the production path for `--engram host`.
+    /// DEFENSIVE, not a live bug: the shipped checkpoint's 6.1e9 scale bytes are all in 116..123, zero
+    /// 255s (scanned). A 255 is a corrupt or hand-built `.scale` tensor, and substituting a value for it
+    /// would be the landmine the manual warns about.
+    #[test]
+    fn the_host_engram_gather_rejects_a_nan_scale_byte() {
+        let weight = vec![0u8; 256]; // one row of codes
+        let mut scale = vec![120u8; 8]; // a valid e8m0 row
+        let mut out = vec![0f32; 256];
+        // a valid row gathers
+        engram_gather_into(&weight, &scale, &[0], &mut out).expect("a valid row gathers");
+        // one 0xFF scale byte is e8m0 NaN: reject, never substitute
+        scale[3] = 0xFF;
+        let err = engram_gather_into(&weight, &scale, &[0], &mut out)
+            .expect_err("a 0xFF scale byte must be rejected");
+        assert!(
+            err.contains("0xFF"),
+            "the error must name the NaN scale byte: {err}"
+        );
+    }
     /// An independent transcription of the OCP E4M3 (bias 7) decode, for the LUT oracle (not the
     /// production helper): sign first, 0x7F/0xFF read as 0, subnormal exponent 0, magnitude to 448.
     fn ref_ocp(code: u8) -> f64 {
