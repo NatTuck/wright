@@ -31,7 +31,7 @@ pub use metrics::{
 pub use metrics_encoder::{MetricsEncodeError, MetricsEncoder};
 pub use protocol::{
     ConversationRequest, FinishReason, GeneratedTokenLogprob, GenerationEvent, GenerationJob,
-    PromptProgress, TokenLogprob,
+    PromptProgress, ReasoningEffort, TokenLogprob,
 };
 
 pub const EVENT_QUEUE_CAPACITY: usize = 64;

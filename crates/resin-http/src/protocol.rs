@@ -4,6 +4,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+/// The effort a request asks for: a named level (`low`, `high`, `max`) or a model-specific
+/// integer budget. The recipe owns what it accepts — DSv4.1 takes an integer in 1..=100 as
+/// well as the three names, while GLM and GPT-OSS take names only — so the wire carries either
+/// shape and the recipe is the validator. Serialising is untagged for the same reason: the
+/// engine receives this as the JSON value the client sent, so a number must stay a number.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ReasoningEffort {
+    Name(String),
+    Number(serde_json::Number),
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ConversationRequest {
     pub id: String,
@@ -21,7 +33,7 @@ pub struct ConversationRequest {
     pub prompt_logprobs: bool,
     pub routed_dp_rank: Option<usize>,
     pub stop: Vec<String>,
-    pub reasoning_effort: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub extra: BTreeMap<String, Value>,
     /// Render the prompt and report its tokens (`GenerationEvent::Tokenized`) without
     /// generating: the tokens a generation request with the same body would submit.
