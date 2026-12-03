@@ -11,9 +11,9 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from test_ds41_prefilter import PREFILTER_BLOCKS, _selection, dims
 
 from resin_models_gaudi.deepseek_v41 import layers as L
-from test_ds41_prefilter import PREFILTER_BLOCKS, _selection, dims
 
 
 def _check(score, vis, got):

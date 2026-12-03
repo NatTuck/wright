@@ -51,15 +51,14 @@ def test_refuses_a_qwen_size_with_no_runner(tmp_path):
         detect(qwen(tmp_path / "a", 8192, 80))
 
 
-DS41 = {
-    "model_type": "deepseek_v41",
-    "quantization_config": {
-        "quant_method": "fp8",
-        "weight_block_size": [32, 32],
-        "scale_fmt": "ue8m0",
-        "expert_dtype": "fp4",
-    },
+DS41_QUANT = {
+    "quant_method": "fp8",
+    "weight_block_size": [32, 32],
+    "scale_fmt": "ue8m0",
+    "expert_dtype": "fp4",
 }
+
+DS41 = {"model_type": "deepseek_v41", "quantization_config": DS41_QUANT}
 
 
 def test_detects_deepseek_v41_at_its_own_block_size(tmp_path):
@@ -77,7 +76,7 @@ def test_refuses_deepseek_v41_at_the_wrong_block(tmp_path):
     wrong = {
         **DS41,
         "quantization_config": {
-            **DS41["quantization_config"],
+            **DS41_QUANT,
             "weight_block_size": [128, 128],
         },
     }

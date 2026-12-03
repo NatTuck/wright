@@ -22,10 +22,10 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from test_ds41_index_chain import _malloc_upload
+from test_ds41_prefilter import PREFILTER_BLOCKS, _run, _selection, dims
 
 from resin_models_gaudi.deepseek_v41 import layers as L
-from test_ds41_index_chain import _malloc_upload
-from test_ds41_prefilter import PREFILTER_BLOCKS, _run, _selection, _visb, dims
 
 
 def _sel(device, recipes, d, T, K, score, vis, prefilter=0):

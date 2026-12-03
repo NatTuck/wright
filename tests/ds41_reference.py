@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
@@ -78,12 +78,14 @@ class Reference(_Model):
             if "eg_gather" in ops:
                 ops["eg_gather"].run(lib)
                 if ccl:
-                    dev.allreduce(self.io["eg_emb"], 256 * J * T)
+                    dev.allreduce(cast(int, self.io["eg_emb"]), 256 * J * T)
             ops["eg"].run(lib)
             if "eg_gate" in ops:
                 if ccl:
                     dev.allgather(
-                        self.io["eg_kv"], self.io["eg_kv_all"], self.eg_rows_r * T
+                        cast(int, self.io["eg_kv"]),
+                        cast(int, self.io["eg_kv_all"]),
+                        self.eg_rows_r * T,
                     )
                 ops["eg_gate"].run(lib)
         ratio = self.cfg.compress_ratios[layer]
