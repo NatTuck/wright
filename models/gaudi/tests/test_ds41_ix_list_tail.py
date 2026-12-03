@@ -94,9 +94,7 @@ def selection(device, recipes, T, K, score, vis, prefilter=NBL):
     recipe = recipes.compile(g)
     allocated = []
     try:
-        for name, address in []:
-            pass
-        for name, (_r, _c, dtype) in shapes.items():
+        for name in shapes:
             array = values[name]
             address = device.malloc(max(array.nbytes, 256))
             allocated.append(address)
@@ -153,15 +151,41 @@ def test_unwritten_tail_does_not_alias_block_zero(device, recipes, K, T):
     score, vis = slab(rng, T, K, vis)
 
     got = selection(device, recipes, T, K, score, vis)
+
+    # The tail mechanism, directly and first: a column's list is a set of positions, so no position may
+    # appear twice. An unwritten tail aliases to block 0, so block 0's eight keys land in the padding
+    # slots over and over and whichever of them survive the cut are listed repeatedly -- a duplicate is
+    # the bug's own signature, visible without going through the cut at all. (Naming position 0 would not
+    # do: position 0 is only duplicated when its own score is above the cut.)
+    dupes = []
+    for t in range(T):
+        listed = [int(p) for p in got[t].tolist() if p >= 0]
+        if len(set(listed)) != len(listed):
+            dupes.append((t, len(listed) - len(set(listed))))
+    print(f"\nTAIL K={K} T={T} NBL={NBL}: {len(dupes)} columns list a position twice (must be 0); "
+          f"first={dupes[:3]}", flush=True)
+    assert not dupes, (
+        f"{len(dupes)}/{T} columns list the same position more than once, i.e. the unwritten tail "
+        f"aliased block 0: {dupes[:3]}"
+    )
+
+    # And the consequence the bug has: the packed set's 512th-largest lands above the true cut, so the
+    # column loses real top-512 keys (pure loss -- missing > 0, spurious == 0).
     bad = disagreements(score, vis, got)
-    print(f"\nTAIL K={K} T={T} NBL={NBL}: {T - len(bad)}/{T} columns exact; bad={bad[:3]}", flush=True)
+    print(f"TAIL K={K} T={T} NBL={NBL}: {T - len(bad)}/{T} columns exact; bad={bad[:3]}", flush=True)
     assert not bad, f"{len(bad)}/{T} columns disagree with numpy: {bad[:3]}"
 
 
 @pytest.mark.parametrize("K,T", [(32768, 64)], ids=["K32k"])
-def test_RED_control_nbl_below_the_bound(device, recipes, K, T):
-    """RED control: NBL = 64 < 512 breaks the block bound, so the above-cut sets MUST differ. If
-    this passes, the gate cannot see the failure mode it exists for."""
+def test_RED_control_the_oracle_sees_a_broken_selection(device, recipes, K, T):
+    """Sensitivity control for the ORACLE, not for the tail: NBL = 64 < 512 breaks the block bound
+    (`KS` must cover the 512 blocks a full cut can span), so the selection is wrong by construction
+    and `disagreements` MUST report it -- in this arm as out-of-range positions, because the list is
+    truncated rather than padded. It fires identically on the base and the fixed kernel, which is the
+    point: it proves the oracle can see a wrong list at all.
+
+    The tail mechanism's own RED is the base kernel failing the main test above (`above-cut`, missing
+    keys, spurious 0), recorded in this PR; this control cannot stand in for it and does not claim to."""
     rng = np.random.default_rng(11)
     vis = rng.integers(1000, K + 1, T).astype(np.int32)
     vis = np.minimum(vis, K).astype(np.int32)
