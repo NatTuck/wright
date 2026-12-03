@@ -2838,6 +2838,74 @@ def test_mla_store_never_writes_a_nan_code(device, recipes):
             f"(bytes {scale_bytes.tolist()}) into the window page"
         )
 
+
+def test_mla_store_non_ix8_index_keys_stay_finite(device, recipes):
+    """The non-IX8 index branch stores the keys as RAW bf16 BYTES (`v_f8_st_tnsr(dc, arena,
+    __builtin_bit_cast(minifloat256, r))`), so a non-finite key puts 0x7F -- the e4m3 NaN byte -- into the
+    index page, and every later reader of that page decodes it as poison.
+
+    DSv4.1 never takes this branch: it passes rows[1] = rows[2] = -1, so `idx < 0`. But the kernel is
+    `rg_mla_store_p2_f32`, which IS the store DSv4.1 builds, so the branch is compiled into the shipped
+    recipe and a future model that passes a non-negative index row inherits the hole. Latent, not live.
+
+    RED on the unguarded branch: the page holds 0x7F.
+    """
+    import numpy as np
+
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import BF16, F32, I32, U8
+
+    PR, NB, D, T = 1024, 16, 576, 1
+
+    def run(bad):
+        g = Graph(device, "t_ds41_mla_store_ix")
+        at = g.input("arena", (512, PR, NB), U8)
+        g.node(
+            "rg_mla_store_p2_f32",
+            [
+                at,
+                g.input("rows", (8, T), I32),
+                g.input("kn", (D, T), F32),
+                g.input("ix", (128, T), BF16),
+            ],
+            [g.input("sink", (64, 1), I32)],
+        )
+        ix = np.zeros((T, 128), np.uint16)
+        # the value as bf16 bits: exponent all ones for inf, + a mantissa bit for NaN
+        ix[0, 0] = 0x7F80 if bad == np.inf else 0x7FC0
+        arrays = {
+            "arena": np.zeros((NB, PR, 512), np.uint8),
+            "sink": np.zeros((1, 64), np.int32),
+            # lat -1 (no latent store), index row 0, its scale row 1: the non-IX8 branch runs
+            "rows": np.array([[-1, 0, 1, 0, 0, 0, 0, 0]], np.int32),
+            "kn": np.zeros((T, D), np.float32),
+            "ix": ix,
+        }
+        addr = {}
+        recipe = recipes.compile(g)
+        try:
+            for name, a in arrays.items():
+                addr[name] = device.malloc(max(a.nbytes, 256))
+                device.h2d(addr[name], np.ascontiguousarray(a))
+                recipe.bind(name, addr[name])
+            recipe.launch()
+            device.sync()
+            arena = device.d2h(addr["arena"], (NB, PR, 512), np.uint8)
+        finally:
+            for a in addr.values():
+                device.free(a)
+            g.destroy()
+        # the whole page the branch writes: the raw bf16 bytes land in the row's second half
+        return arena[0, 0].copy()
+
+    for bad in (np.inf, np.nan):
+        page = run(bad)
+        poison = ((page >= 0x78) & (page <= 0x7F)) | (page >= 0xF8)
+        assert not poison.any(), (
+            f"a {bad} index key wrote {int(poison.sum())} poison bytes into the index page "
+            f"(first byte {int(page[np.flatnonzero(poison)[0]]):#04x}); the first 8 are {page[:8].tolist()}"
+        )
+
 def test_ds_store_f4_index_scale_is_never_a_nan_byte(device, recipes):
     """A non-finite index key must not write an E8M0 0xFF (NaN) scale byte into the arena.
 

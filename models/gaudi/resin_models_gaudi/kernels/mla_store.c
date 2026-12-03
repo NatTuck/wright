@@ -115,10 +115,25 @@ void main(tensor arena, tensor rows, tensor kn, tensor ix, tensor sink)
             int5 sc = {4 * ie, ROW(irow), 0, 0};
             v_f8_st_tnsr_partial(sc, arena, __builtin_bit_cast(minifloat256, s), 3, 0);
 #else
+            // No IX8: the index keys go in as their RAW bf16 BYTES (the reader bit-casts them back), so a
+            // non-finite key would sit in the page as 0x7F/0x80 -- the e4m3 inf/NaN bytes -- and poison
+            // every later reader of it. Sanitize the lanes first: NaN -> 0 and |x| > 1e30 -> 0, the same
+            // bound finite_max uses, applied at the lane level because there is no scale to clamp here.
+            // Finite keys round-trip bit-exactly (bf16 -> f32 -> bf16 is exact), so a valid key is
+            // unchanged. DSv4.1 never takes this branch -- it passes rows[1] = rows[2] = -1, so idx < 0 --
+            // but the branch is compiled into rg_mla_store_p2_f32, the store DSv4.1 builds, so it is
+            // guarded rather than left to a caller's invariant. Pinned by
+            // test_mla_store_non_ix8_index_keys_stay_finite.
             int5 ic = {0, n, 0, 0, 0};
-            const bfloat128 r = v_bf16_ld_tnsr_b(ic, ix);
+            const float128 rv = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(ic, ix), SW_LINEAR);
+            float64 r0 = rv.v1, r1 = rv.v2;
+            r0 = v_f32_sel_eq_f32_b(r0, r0, r0, 0.0f);
+            r0 = v_f32_sel_less_f32_b(v_f32_abs_b(r0), 1.0e30f, r0, 0.0f);
+            r1 = v_f32_sel_eq_f32_b(r1, r1, r1, 0.0f);
+            r1 = v_f32_sel_less_f32_b(v_f32_abs_b(r1), 1.0e30f, r1, 0.0f);
+            const bfloat128 clean = cvt_bf16_lin(r0, r1);
             int5 dc = {(idx & 1) * 256, ROW(idx >> 1), 0, 0};
-            v_f8_st_tnsr(dc, arena, __builtin_bit_cast(minifloat256, r));
+            v_f8_st_tnsr(dc, arena, __builtin_bit_cast(minifloat256, clean));
 #endif
         }
     }
