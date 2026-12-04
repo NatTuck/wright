@@ -24,6 +24,10 @@ use crate::step_channel::{io_error, wait_frame};
 pub(crate) const COMMAND: u8 = 2;
 /// The round's reports, follower to driver.
 pub(crate) const REPORT: u8 = 3;
+/// The driver is closing: the follower must not step again. Its payload is the reason, empty
+/// for an orderly stop. A round's `Command::Shutdown` is not this: that one still steps, and the
+/// engine's own gate carries the stop to every rank.
+pub(crate) const CLOSING: u8 = 4;
 
 /// A peer that reads none of its frames for this long has failed.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -135,6 +139,11 @@ impl Driver {
         }
     }
 
+    /// The ranks this driver writes to.
+    pub(crate) fn followers(&self) -> impl Iterator<Item = u16> + '_ {
+        self.peers.iter().map(|peer| peer.rank)
+    }
+
     /// Queue one frame for the follower of `rank`; `flush` writes it.
     pub(crate) fn send(&mut self, rank: u16, kind: u8, payload: &[u8]) -> Result<(), String> {
         let index = self
@@ -161,6 +170,22 @@ impl Driver {
         Ok(())
     }
 
+    /// Tell every follower that the driver is closing, and why.
+    pub(crate) fn closing(&mut self, error: Option<&str>) -> Result<(), String> {
+        let payload = error.unwrap_or_default().as_bytes();
+        self.seq += 1;
+        let header = Header {
+            kind: CLOSING,
+            rank: 0,
+            status: 0,
+            seq: self.seq,
+        };
+        for outbox in &mut self.boxes {
+            outbox.queue(header, payload);
+        }
+        self.flush()
+    }
+
     /// One frame from every follower: the round's reports, in follower order.
     ///
     /// The step gate synchronises the ranks, so a follower's report follows its step by
@@ -170,9 +195,10 @@ impl Driver {
         py: Python<'_>,
         deadline: Instant,
         what: &str,
-    ) -> Result<Vec<Vec<u8>>, String> {
+    ) -> Result<(Vec<Vec<u8>>, Option<String>), String> {
         let mut payloads: Vec<Option<Vec<u8>>> = (0..self.peers.len()).map(|_| None).collect();
         let mut waiting = self.peers.len();
+        let mut closing = None;
         while waiting > 0 {
             let mut progressed = false;
             for (index, peer) in self.peers.iter_mut().enumerate() {
@@ -189,6 +215,14 @@ impl Driver {
                     }
                 };
                 let Some(frame) = frame else { continue };
+                if frame.header.kind == CLOSING {
+                    // The follower stopped on its own account: its reason is the round's.
+                    payloads[index] = Some(Vec::new());
+                    waiting -= 1;
+                    progressed = true;
+                    closing = Some(String::from_utf8_lossy(&frame.payload).into_owned());
+                    continue;
+                }
                 if frame.header.kind != REPORT {
                     return Err(format!(
                         "inference protocol error: rank {} sent frame kind {} where a report \
@@ -221,10 +255,13 @@ impl Driver {
                 py.check_signals().map_err(|error| error.to_string())?;
             }
         }
-        Ok(payloads
-            .into_iter()
-            .map(|payload| payload.unwrap_or_default())
-            .collect())
+        Ok((
+            payloads
+                .into_iter()
+                .map(|payload| payload.unwrap_or_default())
+                .collect(),
+            closing,
+        ))
     }
 
     pub(crate) fn close(&mut self) {
@@ -245,22 +282,40 @@ impl Follower {
         Self { peer, seq: 0 }
     }
 
-    /// The round's commands, waiting until `deadline`.
-    pub(crate) fn receive(
-        &mut self,
-        py: Python<'_>,
-        deadline: Option<Instant>,
-        what: &str,
-    ) -> Result<Vec<u8>, String> {
-        let frame = wait_frame(py, &mut self.peer, deadline, what)
+    /// Everything the driver has sent: one frame waited for, then every frame that has arrived.
+    ///
+    /// Draining rather than reading exactly one is what makes a close safe: a follower that read
+    /// only one frame a round could read a stale one and step after the driver had stopped.
+    pub(crate) fn drain(&mut self, py: Python<'_>) -> Result<(Vec<Vec<u8>>, Option<String>), String> {
+        let first = wait_frame(py, &mut self.peer, None, "the round's commands")
             .map_err(|error| error.to_string())?;
-        if frame.header.kind != COMMAND {
-            return Err(format!(
-                "inference protocol error: the driver sent frame kind {} where commands were due",
-                frame.header.kind
-            ));
+        let mut frames = vec![first];
+        loop {
+            match self.peer.try_frame() {
+                Ok(Some(frame)) => frames.push(frame),
+                Ok(None) => break,
+                // The driver wrote its last frame and closed: what it sent is still the answer.
+                Err(_) => break,
+            }
         }
-        Ok(frame.payload)
+        let mut commands = Vec::new();
+        let mut closing = None;
+        for frame in frames {
+            match frame.header.kind {
+                COMMAND => commands.push(frame.payload),
+                CLOSING => {
+                    let text = String::from_utf8_lossy(&frame.payload).into_owned();
+                    closing = Some(text);
+                    break;
+                }
+                kind => {
+                    return Err(format!(
+                        "inference protocol error: the driver sent frame kind {kind}"
+                    ));
+                }
+            }
+        }
+        Ok((commands, closing))
     }
 
     /// Send the round's reports to the driver.
@@ -301,11 +356,13 @@ mod tests {
         driver.send(1, COMMAND, b"admit").unwrap();
         driver.flush().unwrap();
         Python::attach(|py| {
-            let commands = follower.receive(py, Some(deadline), "commands").unwrap();
-            assert_eq!(commands, b"admit");
+            let (frames, closing) = follower.drain(py).unwrap();
+            assert_eq!(frames, vec![b"admit".to_vec()]);
+            assert!(closing.is_none());
             follower.send(b"tokens").unwrap();
-            let reports = driver.exchange(py, deadline, "reports").unwrap();
+            let (reports, closed) = driver.exchange(py, deadline, "reports").unwrap();
             assert_eq!(reports, vec![b"tokens".to_vec()]);
+            assert!(closed.is_none());
         });
     }
 
@@ -336,6 +393,23 @@ mod tests {
             (frames[1].header.seq, &frames[1].payload[..]),
             (2, &b"small"[..])
         );
+    }
+
+    #[test]
+    fn closing_reaches_a_follower_that_is_one_round_behind() {
+        let (mut driver, mut follower) = pair();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        driver.send(1, COMMAND, b"stale").unwrap();
+        driver.flush().unwrap();
+        driver.closing(Some("the frontend failed")).unwrap();
+        Python::attach(|py| {
+            // One wait returns the stale round's frame; the drain takes the close with it, so a
+            // follower never steps on a round the driver has already left.
+            let (frames, closing) = follower.drain(py).unwrap();
+            assert_eq!(frames, vec![b"stale".to_vec()]);
+            assert_eq!(closing.as_deref(), Some("the frontend failed"));
+        });
+        drop(deadline);
     }
 
     #[test]

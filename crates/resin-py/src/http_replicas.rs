@@ -257,7 +257,7 @@ impl ReplicaServer {
             self.seq += 1;
             let _ = py.detach(|| send(&self.peer, FAILED, self.seq, message.as_bytes()));
             if let Some(inference) = &mut self.inference {
-                let _ = inference.close();
+                let _ = inference.close(None);
             }
             if let Some(session) = &mut self.session {
                 session.close();
@@ -323,7 +323,7 @@ impl ReplicaServer {
                     .map_err(|error| PyValueError::new_err(error.to_string()))?;
                 if ingress.shutdown {
                     session.close();
-                    inference.close().map_err(PyRuntimeError::new_err)?;
+                    inference.close(None).map_err(PyRuntimeError::new_err)?;
                     self.engine.bind(py).borrow_mut().close(py)?;
                     self.seq += 1;
                     let seq = self.seq;
@@ -359,7 +359,10 @@ impl ReplicaServer {
                 }
                 reports.extend(stepped?);
             }
-            let cancel = session.process(reports);
+            let mut cancel = session.process(reports);
+            // This replica's clients read their own channels: deliver, then cancel whoever's
+            // channel refused an event.
+            cancel.extend(session.flush());
             inference
                 .cancel(py, &cancel)
                 .map_err(PyRuntimeError::new_err)?;

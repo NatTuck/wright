@@ -684,7 +684,7 @@ impl Session {
         let mut cancel = Vec::new();
         for report in rest {
             match report {
-                Report::Steps(_) | Report::Admitted { .. } => {}
+                Report::Steps(_) | Report::Admitted { .. } | Report::Metrics(_) => {}
                 Report::Refused {
                     client_id,
                     message,

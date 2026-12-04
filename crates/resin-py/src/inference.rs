@@ -6,8 +6,8 @@
 //! request id rewritten to the client id, the committed steps' rows, and the engine facts a
 //! frontend needs but cannot see (cached prompt tokens, prompt logprobs, a refused row).
 //!
-//! Nothing here names an HTTP type -- no request body, no protocol event, no socket -- and
-//! `resin_http` is not a dependency of this module. The cross-rank payload is these types and
+//! Nothing here names an HTTP type -- no request body, no protocol event, no socket -- and the
+//! HTTP crate is not a dependency of this module. The cross-rank payload is these types and
 //! nothing else; [`crate::inference_link`] only frames them.
 
 use std::collections::HashMap;
@@ -150,8 +150,11 @@ pub(crate) enum Command {
     Pause(Vec<u64>),
     /// These streams' clients caught up: schedule them again.
     Resume(Vec<u64>),
-    /// The frontend is gone: stop, and release everything.
-    Shutdown,
+    /// Send this rank's own figures with the next round's reports.
+    Metrics,
+    /// The frontend is gone: stop, and release everything. `error` names why, when the frontend
+    /// is going because it failed rather than because it was asked to stop.
+    Shutdown { error: Option<String> },
 }
 
 /// What the inference thread reports. Model output and engine facts; a request id in a report is
@@ -179,6 +182,9 @@ pub(crate) enum Report {
     /// The engine failed the request after running it (its runner refused the row): the answer
     /// is absent, not shorter, and this names why.
     Failed { client_id: u64, message: String },
+    /// This rank's own figures: its engine's snapshot and its replica's runners. A frontend
+    /// publishes every rank's, so the frontend needs the ones it cannot see.
+    Metrics(Vec<Vec<u8>>),
     /// The prompt's logprobs, after the request ended.
     PromptLogprobs {
         client_id: u64,
@@ -196,8 +202,10 @@ pub(crate) struct Routed {
 /// One round's outcome.
 pub(crate) struct Round {
     pub(crate) reports: Vec<Report>,
-    /// The ranks agreed to stop: the frontend closed, or a rank asked to.
+    /// The frontend is going away: no more rounds.
     pub(crate) stopping: bool,
+    /// Why the frontend went, when it failed rather than being asked to stop.
+    pub(crate) failure: Option<String>,
 }
 
 /// One request this rank's engine is running.
@@ -283,6 +291,10 @@ pub(crate) struct Inference {
     by_engine: HashMap<u64, u64>,
     /// The frontend asked to stop, or a rank did.
     stopping: bool,
+    /// Why the frontend went, when it failed rather than being asked to stop.
+    failure: Option<String>,
+    /// The frontend asked for this rank's figures with the next round's reports.
+    metrics_due: bool,
     closed: bool,
 }
 
@@ -303,6 +315,8 @@ impl Inference {
             clients: HashMap::new(),
             by_engine: HashMap::new(),
             stopping: false,
+            failure: None,
+            metrics_due: false,
             closed: false,
         })
     }
@@ -324,35 +338,81 @@ impl Inference {
         &mut self,
         py: Python<'_>,
         commands: Vec<Routed>,
+        metrics: Option<Vec<Vec<u8>>>,
     ) -> Result<Round, String> {
         if self.closed {
             return Err("the inference loop is closed".to_owned());
         }
         let mut local = Vec::new();
+        let mut shutdown = None;
         match &mut self.link {
             Link::Follower(follower) => {
-                let payload = follower.receive(py, None, "the round's commands")?;
-                local = decode_commands(&payload)?;
+                let (frames, closing) = follower.drain(py)?;
+                for payload in frames {
+                    local.extend(decode_commands(&payload)?);
+                }
+                if closing.is_some() {
+                    // The driver is closing: no rank steps again, so the engine's own close
+                    // gate is the next collective.
+                    return Ok(Round {
+                        reports: Vec::new(),
+                        stopping: true,
+                        failure: closing.filter(|text| !text.is_empty()),
+                    });
+                }
             }
             _ => {
+                // One frame per follower per round, even an empty one: a follower reads one
+                // frame a round, so a round with nothing to say still has to say it.
+                let mut outgoing = Vec::new();
+                if let Link::Driver(driver) = &self.link {
+                    outgoing = driver
+                        .followers()
+                        .map(|rank| (rank, Vec::<Command>::new()))
+                        .collect();
+                }
                 for Routed { rank, command } in commands {
+                    if matches!(command, Command::Metrics) {
+                        for (_, list) in outgoing.iter_mut() {
+                            list.push(Command::Metrics);
+                        }
+                        continue;
+                    }
+                    if let Command::Shutdown { error } = &command {
+                        shutdown = Some(error.clone());
+                        for (_, list) in outgoing.iter_mut() {
+                            list.push(command.clone());
+                        }
+                        continue;
+                    }
                     if rank == self.rank {
                         local.push(command);
-                    } else {
-                        if let Link::Driver(driver) = &mut self.link {
-                            let payload = encode_commands(std::slice::from_ref(&command))?;
-                            driver.send(rank, COMMAND, &payload)?;
-                        }
+                    } else if let Some((_, list)) =
+                        outgoing.iter_mut().find(|(peer, _)| *peer == rank)
+                    {
+                        list.push(command);
                     }
                 }
                 if let Link::Driver(driver) = &mut self.link {
-                    driver.flush()?;
+                    // A follower that has already stopped cannot take its commands; what it
+                    // says about why arrives with its next report.
+                    for (rank, list) in outgoing {
+                        let payload = encode_commands(&list)?;
+                        let _ = driver.send(rank, COMMAND, &payload);
+                    }
+                    let _ = driver.flush();
                 }
             }
         }
         let mut reports = Vec::new();
         for command in local {
+            if let Command::Shutdown { error } = &command {
+                shutdown = Some(error.clone());
+            }
             self.apply(py, command, &mut reports)?;
+        }
+        if let Some(metrics) = metrics {
+            reports.push(Report::Metrics(metrics));
         }
         let stopping = self.step(py, &mut reports)?;
         if stopping {
@@ -363,9 +423,16 @@ impl Inference {
                 // The step gate synchronises the ranks, so a follower's report follows its step
                 // by microseconds; the deadline only covers a follower that has failed.
                 let deadline = std::time::Instant::now() + FOLLOW_TIMEOUT;
-                let payloads = driver.exchange(py, deadline, "the round's reports")?;
+                let (payloads, closed) = driver.exchange(py, deadline, "the round's reports")?;
                 for payload in payloads {
                     reports.extend(decode_reports(&payload)?);
+                }
+                if closed.is_some() {
+                    return Ok(Round {
+                        reports,
+                        stopping: true,
+                        failure: closed.filter(|text| !text.is_empty()),
+                    });
                 }
             }
             Link::Follower(follower) => {
@@ -375,7 +442,11 @@ impl Inference {
             }
             Link::Alone => {}
         }
-        Ok(Round { reports, stopping })
+        Ok(Round {
+            reports,
+            stopping,
+            failure: self.failure.clone().or(shutdown.flatten()),
+        })
     }
 
     /// Admit one request on this rank's engine; the reports say whether it was taken.
@@ -437,8 +508,15 @@ impl Inference {
                 self.pause(py, &ids, false)?;
                 Ok(())
             }
-            Command::Shutdown => {
+            Command::Metrics => {
+                self.metrics_due = true;
+                Ok(())
+            }
+            Command::Shutdown { error } => {
                 self.stopping = true;
+                if error.is_some() {
+                    self.failure = error;
+                }
                 Ok(())
             }
         }
@@ -679,7 +757,12 @@ impl Inference {
 
     /// Cancel every request this rank runs. The frontend is going away; the engine is closed by
     /// its own collective gate afterwards.
-    pub(crate) fn close(&mut self) -> Result<(), String> {
+    pub(crate) fn close(&mut self, error: Option<&str>) -> Result<(), String> {
+        // A follower cannot see the frontend fail: tell it, so that both ranks stop for the
+        // same reason instead of one of them reading a closed socket.
+        if let Link::Driver(driver) = &mut self.link {
+            let _ = driver.closing(error);
+        }
         let clients = std::mem::take(&mut self.clients);
         self.by_engine.clear();
         self.closed = true;
@@ -796,11 +879,17 @@ impl NativeInference {
 
     /// One round of the loop on a rank that the frontend does not drive. Returns whether the
     /// ranks agreed to stop, after which every rank closes its engine.
-    fn round(&self, py: Python<'_>) -> PyResult<bool> {
+    #[pyo3(signature = (*, metrics = None))]
+    fn round(
+        &self,
+        py: Python<'_>,
+        metrics: Option<Vec<Vec<u8>>>,
+    ) -> PyResult<(bool, Option<String>, bool)> {
         let mut inference = self.core();
+        let wanted = std::mem::take(&mut inference.metrics_due);
         inference
-            .round(py, Vec::new())
-            .map(|round| round.stopping)
+            .round(py, Vec::new(), metrics)
+            .map(|round| (round.stopping, round.failure, wanted))
             .map_err(PyRuntimeError::new_err)
     }
 
@@ -811,8 +900,11 @@ impl NativeInference {
     }
 
     /// Cancel every request and close the sockets. The engine's own close gate follows.
-    fn close(&self) -> PyResult<()> {
-        self.core().close().map_err(PyRuntimeError::new_err)
+    #[pyo3(signature = (*, error = None))]
+    fn close(&self, error: Option<String>) -> PyResult<()> {
+        self.core()
+            .close(error.as_deref())
+            .map_err(PyRuntimeError::new_err)
     }
 
     /// Requests this rank's engine is running.
@@ -883,12 +975,15 @@ mod tests {
             Command::Cancel(vec![1, 2]),
             Command::Pause(vec![3]),
             Command::Resume(vec![4]),
-            Command::Shutdown,
+            Command::Metrics,
+            Command::Shutdown {
+                error: Some("a reason".to_owned()),
+            },
         ];
         let bytes = encode_commands(&commands).unwrap();
         assert_eq!(&bytes[..8], WIRE_MAGIC);
         let decoded = decode_commands(&bytes).unwrap();
-        assert_eq!(decoded.len(), 5);
+        assert_eq!(decoded.len(), 6);
         match &decoded[0] {
             Command::Admit(admit) => {
                 assert_eq!(admit.client_id, 7);
@@ -903,7 +998,11 @@ mod tests {
             }
             other => panic!("wanted an admission, got {other:?}"),
         }
-        assert!(matches!(decoded[4], Command::Shutdown));
+        assert!(matches!(decoded[4], Command::Metrics));
+        match &decoded[5] {
+            Command::Shutdown { error } => assert_eq!(error.as_deref(), Some("a reason")),
+            other => panic!("wanted a shutdown, got {other:?}"),
+        }
     }
 
     #[test]
@@ -926,6 +1025,7 @@ mod tests {
                     target_logprobs: Vec::new(),
                 }),
             }]),
+            Report::Metrics(vec![b"one".to_vec(), b"two".to_vec()]),
             Report::Ended { client_id: 2 },
             Report::Failed {
                 client_id: 3,
@@ -942,7 +1042,7 @@ mod tests {
         ];
         let bytes = encode_reports(&reports).unwrap();
         let decoded = decode_reports(&bytes).unwrap();
-        assert_eq!(decoded.len(), 5);
+        assert_eq!(decoded.len(), 6);
         match &decoded[1] {
             Report::Tokens(tokens) => {
                 assert_eq!(tokens[0].request_id, 1);
@@ -951,7 +1051,11 @@ mod tests {
             }
             other => panic!("wanted tokens, got {other:?}"),
         }
-        match &decoded[4] {
+        match &decoded[2] {
+            Report::Metrics(rows) => assert_eq!(rows.len(), 2),
+            other => panic!("wanted metrics, got {other:?}"),
+        }
+        match &decoded[5] {
             Report::PromptLogprobs { scores, .. } => assert_eq!(scores.len(), 2),
             other => panic!("wanted prompt logprobs, got {other:?}"),
         }
@@ -961,7 +1065,7 @@ mod tests {
     fn a_payload_that_is_not_this_protocol_is_refused() {
         assert!(decode_commands(b"").is_err());
         assert!(decode_commands(b"RSNINFR\0").is_err());
-        let mut bytes = encode_commands(&[Command::Shutdown]).unwrap();
+        let mut bytes = encode_commands(&[Command::Shutdown { error: None }]).unwrap();
         bytes[8] = 99;
         assert!(decode_commands(&bytes).unwrap_err().contains("version"));
         let mut bytes = encode_reports(&[Report::Ended { client_id: 1 }]).unwrap();

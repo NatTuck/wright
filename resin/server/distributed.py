@@ -13,6 +13,7 @@ the first failure), so a serving round is one call, not nine collectives.
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING
 
 from resin._resin import (
@@ -55,6 +56,8 @@ class DistributedHttpCoordinator:
         self.closed = False
         self.running = False
         self._shutdown = False
+        # Only a rank whose engine collects metrics has figures to report.
+        self._metrics = engine.local.metrics_enabled
         self.inference = None
         error = None
         try:
@@ -81,16 +84,32 @@ class DistributedHttpCoordinator:
         """
         self._shutdown = True
 
-    def close(self):
-        """Root startup/shutdown cleanup; peers must be in their serve loop."""
-        self._close()
+    def close(self, error=None):
+        """Root startup/shutdown cleanup; peers must be in their serve loop.
+
+        `error` names why the frontend is going, when it failed rather than being asked to
+        stop: the ranks that cannot see it are told, so that they stop for the same reason.
+        """
+        self._close(error, quiet=True)
 
     def _vote(self, stage, error):
+        """One startup/shutdown agreement across the replica's drivers.
+
+        `driver_vote` returns every rank's record and failure rather than raising, so a rank
+        that failed is named here and every rank stops for the same reason.
+        """
         try:
-            self.engine.worker.driver_vote(f"http {stage}", error=error)
+            _, errors = self.engine.worker.driver_vote(f"http {stage}", error=error)
         except DistributedExecutionError as exc:
             return str(exc)
-        return None
+        return next(
+            (
+                f"HTTP {stage} failed on rank {rank}: {error}"
+                for rank, error in zip(self.group.ranks, errors, strict=True)
+                if error is not None
+            ),
+            None,
+        )
 
     def _start(self, engine, stream_interval):
         """Join this rank's end of the link and build its inference loop."""
@@ -111,21 +130,37 @@ class DistributedHttpCoordinator:
         assert self.inference is not None
         self.running = True
         failure = None
+        failure_text = None
+        # This rank's own figures, when the frontend asks for them: it publishes every rank's.
+        metrics = None
         try:
             while not self.closed:
                 if self._shutdown:
                     self.inference.request_stop()
-                if self.inference.round():
+                stopping, failure, wanted = self.inference.round(metrics=metrics)
+                metrics = None
+                if wanted and self._metrics:
+                    try:
+                        metrics = list(self.metrics())
+                    except BaseException as exc:
+                        # A rank that cannot report its own figures has failed: say so through
+                        # the engine, whose own gate is how every rank learns of a failure.
+                        failure_text = f"metrics snapshot failed: {exc}"
+                        self.engine._record_failure(failure_text)
+                        metrics = None
+                if stopping:
+                    failure_text = failure or failure_text
                     break
         except BaseException as exc:
             failure = str(exc)
-        self._close(failure)
+        self._close(failure or failure_text)
 
     def metrics(self):
-        """The frontend's metrics snapshots: its own engine, and every physical rank's runner.
+        """The frontend's own figures: its engine, and every physical rank's runner.
 
-        Every rank's runners publish through the replica transport, so this is the frontend's
-        own explicit collective -- the one scrape-triggered snapshot, once a second.
+        Each driver's own snapshot and its replica's runners publish through the replica
+        transport, so this is a per-rank explicit collective -- the one scrape-triggered
+        snapshot, once a second. The other drivers' arrive over the inference link.
         """
         snapshot = self.engine.local._metrics_prometheus_protobuf(
             model_name=self.model,
@@ -147,16 +182,20 @@ class DistributedHttpCoordinator:
             ),
         ]
 
-    def _close(self, failure=None):
-        """Close collectively even when native admission or parsing has failed."""
+    def _close(self, failure=None, *, quiet=False):
+        """Close collectively even when native admission or parsing has failed.
+
+        `quiet` reports the failure without raising it, for a caller that is already unwinding
+        and must not mask the error it is unwinding from.
+        """
         if self.closed:
-            if failure:
+            if failure and not quiet:
                 raise DistributedExecutionError(failure)
             return
         error = None
         try:
             if self.inference is not None:
-                self.inference.close()
+                self.inference.close(error=failure)
         except BaseException as exc:
             error = str(exc)
         failure = failure or error
@@ -167,5 +206,5 @@ class DistributedHttpCoordinator:
         finally:
             self.closed = True
             self.running = False
-        if failure:
+        if failure and not quiet:
             raise DistributedExecutionError(failure)

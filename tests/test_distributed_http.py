@@ -11,8 +11,6 @@ import urllib.error
 import urllib.request
 from datetime import timedelta
 from pathlib import Path
-from types import SimpleNamespace
-
 import pytest
 import torch
 import torch.distributed as dist
@@ -145,8 +143,9 @@ def _serve_rank(rank, world_size, directory, port, case):
                 enable_metrics=case in ("normal", "metrics_failure"),
             )
             recipe = RankRecipe(rank, "normal")
-            if case == "initialize" and groups.drivers.local_rank == 1:
-                # Native session initialization snapshots an optional tokenizer.
+            if case == "initialize" and groups.drivers.local_rank == 0:
+                # The frontend renders its own prompts, so its recipe's vocabulary is what
+                # a broken recipe breaks.
                 class BrokenRecipe(RankRecipe):
                     @property
                     def tokenizer(self):
@@ -201,51 +200,13 @@ def _serve_rank(rank, world_size, directory, port, case):
 
                 def unexpected_object_collective(*args, **kwargs):
                     raise AssertionError(
-                        "serving rounds must use typed buffer collectives"
+                        "a serving round must not serialize Python objects"
                     )
 
                 patch.setattr(
                     dist, "broadcast_object_list", unexpected_object_collective
                 )
                 patch.setattr(dist, "all_gather_object", unexpected_object_collective)
-            if (
-                case in ("ingress_decode", "ingress_copy")
-                and groups.drivers.local_rank == 1
-            ):
-                assert server._coordinator is not None
-                wire = server._coordinator._wire
-                broadcast = wire.broadcast
-
-                def malformed_ingress(payload):
-                    encoded = broadcast(payload)
-                    if case == "ingress_copy" and encoded:
-                        raise MemoryError("injected HTTP receive copy failure")
-                    return b"invalid packet" if encoded else encoded
-
-                patch.setattr(wire, "broadcast", malformed_ingress)
-            if case == "event_encode" and groups.drivers.local_rank == 1:
-                assert server._coordinator is not None
-                session = server._coordinator.session
-                assert session is not None
-
-                def fail_encoding():
-                    raise MemoryError("injected HTTP event encoding failure")
-
-                def process(tokens):
-                    packet = session.process(tokens)
-                    return (
-                        SimpleNamespace(to_bytes=fail_encoding)
-                        if packet.to_bytes()
-                        else packet
-                    )
-
-                patch.setattr(
-                    server._coordinator,
-                    "session",
-                    SimpleNamespace(
-                        admit=session.admit, close=session.close, process=process
-                    ),
-                )
             if groups.drivers.local_rank == 0:
 
                 def stop():
@@ -327,7 +288,7 @@ def _assert_distributed_metrics(base):
             break
         time.sleep(0.05)
     else:
-        raise AssertionError("distributed request metrics did not publish")
+        raise AssertionError(f"distributed request metrics did not publish: {text}")
     assert {int(labels["rank"]): value for labels, value in requests} == {0: 2, 2: 6}
     assert {
         int(labels["attn_dp_rank"]): value
@@ -351,9 +312,6 @@ def _assert_distributed_metrics(base):
         ("normal", 4),
         ("metrics_failure", 4),
         ("fatal", 2),
-        ("ingress_decode", 2),
-        ("ingress_copy", 2),
-        ("event_encode", 2),
         ("initialize", 2),
         ("bind", 2),
         ("whitespace", 2),
@@ -385,18 +343,11 @@ def test_distributed_http_routes_real_replica_engines(tmp_path, case, world_size
         if case in (
             "normal",
             "fatal",
-            "ingress_decode",
-            "ingress_copy",
-            "event_encode",
         ):
             _wait_ready(base, tmp_path)
         if case == "fatal":
             with pytest.raises(urllib.error.HTTPError) as failure:
                 _post(base, 1, content="explode")
-            assert failure.value.code == 500
-        elif case in ("ingress_decode", "ingress_copy", "event_encode"):
-            with pytest.raises(urllib.error.HTTPError) as failure:
-                _post(base, 1)
             assert failure.value.code == 500
         elif case == "normal":
             for rank in (0, 1):
@@ -489,28 +440,19 @@ def test_distributed_http_routes_real_replica_engines(tmp_path, case, world_size
         assert any(any(record["calls"]) for record in records)
         assert all(len(record["calls"]) < 1000 for record in records)
     elif case == "metrics_failure":
+        # A rank that cannot report its own figures has failed, and every rank stops for that
+        # reason -- including the replica's other ranks, which hear it in the close.
         assert all(
-            "injected metrics snapshot failure" in records[rank]["error"]
-            for rank in (0, 2)
+            "injected metrics snapshot failure" in record["error"] for record in records
         )
-        assert all(records[rank]["error"] is None for rank in (1, 3))
         assert all(
             record["engine_closed"]
             for record in records
             if record["engine_closed"] is not None
         )
     elif case == "bind":
-        assert "bind" in records[0]["error"]
-        assert records[1]["error"] is None
-    elif case in ("ingress_decode", "ingress_copy"):
-        assert all("HTTP ingress failed" in record["error"] for record in records)
-        assert all(not record["calls"] for record in records)
-        assert all(record["engine_closed"] for record in records)
-    elif case == "event_encode":
-        assert all(
-            "HTTP event encoding failure" in record["error"] for record in records
-        )
-        assert all(record["engine_closed"] for record in records)
+        # The frontend cannot listen, and every rank stops for the same reason.
+        assert all("bind" in record["error"] for record in records)
     elif case in (
         "whitespace",
         "flags",

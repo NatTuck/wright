@@ -17,7 +17,7 @@ use resin_http::{GenerationEvent, GenerationJob, MetricsEndpoint};
 use tokio::sync::{mpsc, watch};
 
 use crate::http_session::Session;
-use crate::inference::{Command, NativeInference, Routed};
+use crate::inference::{Command, NativeInference, Report, Routed};
 
 /// Bytes one client's output may hold before its stream is paused. 256 kB is roughly a
 /// thousand tokens -- about ten to fourteen seconds of generation -- so a client has to stop
@@ -310,6 +310,10 @@ fn serve(
     let mut open = 0usize;
     let mut next_rank = 0usize;
     let mut next_metrics = Instant::now();
+    // The other ranks' own figures, collected over the link between publishes.
+    let mut rank_metrics: Vec<Vec<u8>> = Vec::new();
+    // The frontend's own, refreshed once a second.
+    let mut own_metrics: Vec<Vec<u8>> = Vec::new();
     // The frontend's name for each request, and the rank that runs it.
     let mut names = HashMap::<u64, String>::new();
     let mut placed = HashMap::<u64, u16>::new();
@@ -403,11 +407,17 @@ fn serve(
             open += 1;
             Python::attach(|py| session.admit(py, client_id, job));
         }
+        if collect_metrics {
+            commands.push(Routed {
+                rank: 0,
+                command: Command::Metrics,
+            });
+        }
         let stopping = disconnected || *shutdown.borrow();
         if stopping {
             commands.push(Routed {
                 rank: 0,
-                command: Command::Shutdown,
+                command: Command::Shutdown { error: None },
             });
         }
         // Hand the round's rendered admissions to the ranks that run them, then step.
@@ -420,7 +430,7 @@ fn serve(
                 command: Command::Admit(admit),
             });
         }
-        let round = Python::attach(|py| inference.bind(py).borrow().core().round(py, commands));
+        let round = Python::attach(|py| inference.bind(py).borrow().core().round(py, commands, None));
         let round = match round {
             Ok(round) => round,
             Err(error) => {
@@ -430,16 +440,40 @@ fn serve(
                 return Err(message);
             }
         };
-        let cancel = session.process(round.reports);
+        // Every rank's own figures: the ones this frontend cannot see arrive over the link.
+        let mut reports = Vec::with_capacity(round.reports.len());
+        for report in round.reports {
+            match report {
+                Report::Metrics(rows) => rank_metrics.extend(rows),
+                other => reports.push(other),
+            }
+        }
+        let cancel = session.process(reports);
         cancel_next.extend(cancel);
         let events = session.take_events();
         if !events.is_empty() {
             let _ = dispatch_tx.send(Dispatch::Events(events));
         }
         if let Some(endpoint) = metrics {
-            endpoint
-                .publish(collect_metrics_snapshots(coordinator, collect_metrics))
-                .map_err(|error| error.to_string())?;
+            // The frontend's own figures once a second, and every other rank's as they arrive:
+            // publishing one without the other would drop a rank from the exposition.
+            if collect_metrics {
+                match metrics_snapshots(coordinator) {
+                    Ok(own) => own_metrics = own,
+                    Err(error) => {
+                        // A rank that cannot report its own figures is a rank that has failed.
+                        session.fail_all(&error);
+                        return Err(error);
+                    }
+                }
+            }
+            let mut snapshots = std::mem::take(&mut rank_metrics);
+            snapshots.extend(own_metrics.iter().cloned());
+            if !snapshots.is_empty() {
+                endpoint
+                    .publish(snapshots)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         if round.stopping || stopping {
             return Ok(());
@@ -450,24 +484,15 @@ fn serve(
     }
 }
 
-/// The ranks' metrics snapshots, when this round asked for them. Every rank's runners publish
-/// through the replica transport, so this is rank 0's own collective.
-fn collect_metrics_snapshots(coordinator: &Py<PyAny>, collect: bool) -> Vec<Vec<u8>> {
-    if !collect {
-        return Vec::new();
-    }
+/// The ranks' metrics snapshots. Every rank's runners publish through the replica transport,
+/// so this is the frontend's own explicit collective, once a second.
+fn metrics_snapshots(coordinator: &Py<PyAny>) -> Result<Vec<Vec<u8>>, String> {
     Python::attach(|py| {
-        match coordinator
+        coordinator
             .bind(py)
             .call_method0("metrics")
             .and_then(|value| value.extract::<Vec<Vec<u8>>>())
-        {
-            Ok(snapshots) => snapshots,
-            Err(error) => {
-                eprintln!("[resin-http] metrics snapshot failed: {error}");
-                Vec::new()
-            }
-        }
+            .map_err(|error| format!("metrics snapshot failed: {error}"))
     })
 }
 
