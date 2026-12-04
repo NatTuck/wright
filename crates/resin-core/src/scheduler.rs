@@ -18,6 +18,12 @@ pub trait Schedulable {
     fn phase(&self) -> Phase;
     fn is_running(&self) -> bool;
     fn set_running(&mut self, running: bool);
+    /// A paused request keeps its KV and its place in the queue, but it is not scheduled
+    /// and does not hold one of the `max_running_requests` slots. The frontend pauses a
+    /// stream whose client has stopped reading, and resumes it once the client drains, so
+    /// that a slow client costs memory rather than a destroyed request or a stalled batch.
+    fn is_paused(&self) -> bool;
+    fn set_paused(&mut self, paused: bool);
     fn turn_ordinal(&self) -> u128;
     fn set_turn_ordinal(&mut self, turn: u128);
 }
@@ -253,6 +259,7 @@ impl<T: Schedulable> Scheduler<T> {
             }
             let waiting = self.ready.iter().filter(|item| {
                 !item.is_running()
+                    && !item.is_paused()
                     && item.batch_key() == anchor.batch_key()
                     && item.phase() == anchor.phase()
             });
@@ -266,6 +273,7 @@ impl<T: Schedulable> Scheduler<T> {
                     .enumerate()
                     .filter(|(_, item)| {
                         !item.is_running()
+                            && !item.is_paused()
                             && item.priority() == max_priority
                             && item.batch_key() == anchor.batch_key()
                             && item.phase() == anchor.phase()
@@ -287,6 +295,7 @@ impl<T: Schedulable> Scheduler<T> {
                 .and_then(Schedulable::batch_key);
             let waiting = self.ready.iter().filter(|item| {
                 !item.is_running()
+                    && !item.is_paused()
                     && item.phase() == Phase::Prefill
                     && (running_count == 0 || item.batch_key() == running_key)
             });
@@ -301,6 +310,7 @@ impl<T: Schedulable> Scheduler<T> {
                     .enumerate()
                     .filter(|(_, item)| {
                         !item.is_running()
+                            && !item.is_paused()
                             && item.priority() == max_priority
                             && item.batch_key() == anchor.batch_key()
                             && item.phase() == Phase::Prefill
@@ -317,7 +327,9 @@ impl<T: Schedulable> Scheduler<T> {
             return running;
         }
 
-        let waiting = self.ready.iter();
+        // Catch-all: nothing is running and nothing was admitted above. Paused requests stay
+        // out of it too, or a paused stream would be scheduled anyway by this path.
+        let waiting = self.ready.iter().filter(|item| !item.is_paused());
         let Some(max_priority) = waiting.clone().map(Schedulable::priority).max() else {
             return Vec::new();
         };
@@ -329,7 +341,8 @@ impl<T: Schedulable> Scheduler<T> {
             .iter()
             .enumerate()
             .filter(|(_, item)| {
-                item.priority() == max_priority
+                !item.is_paused()
+                    && item.priority() == max_priority
                     && item.batch_key() == anchor.batch_key()
                     && item.phase() == anchor.phase()
             })
@@ -437,6 +450,7 @@ mod tests {
         key: Option<u64>,
         phase: Phase,
         running: bool,
+        paused: bool,
         turn: u128,
     }
 
@@ -461,6 +475,14 @@ mod tests {
             self.running = running;
         }
 
+        fn is_paused(&self) -> bool {
+            self.paused
+        }
+
+        fn set_paused(&mut self, paused: bool) {
+            self.paused = paused;
+        }
+
         fn turn_ordinal(&self) -> u128 {
             self.turn
         }
@@ -477,6 +499,7 @@ mod tests {
             key,
             phase,
             running: false,
+            paused: false,
             turn: 0,
         }
     }

@@ -397,6 +397,10 @@ struct Request<P> {
     batch_key: Option<u64>,
     turn_ordinal: u128,
     running: bool,
+    /// Set while the frontend holds this stream back because its client is not reading.
+    /// A paused request keeps its KV and its position and does not hold a running slot;
+    /// clearing the flag resumes it exactly where it stopped.
+    paused: bool,
     prompt: Vec<u32>,
     cache_prompt: Option<Vec<u32>>,
     atomic_prefill_spans: Vec<(u32, u32)>,
@@ -518,6 +522,14 @@ impl<P> Schedulable for Request<P> {
 
     fn set_running(&mut self, running: bool) {
         self.running = running;
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
     }
 
     fn turn_ordinal(&self) -> u128 {
@@ -801,7 +813,35 @@ impl<P: Clone> EngineCore<P> {
         self.context_length.get()
     }
     pub fn has_work(&self) -> bool {
-        self.in_flight.is_some() || !self.scheduler.is_empty()
+        self.in_flight.is_some()
+            || self
+                .scheduler
+                .iter()
+                .any(|request| !request.is_paused())
+    }
+
+    /// Pause or resume a request the frontend is holding back, because its client stopped
+    /// reading (see [`Schedulable::is_paused`]).
+    ///
+    /// Pausing gives up the request's running slot but keeps its KV and its position, so a
+    /// slow client costs memory instead of a destroyed request or a stalled batch. Resuming
+    /// only clears the flag: the request becomes an ordinary waiting one, and admission picks
+    /// it up from `resident_tokens`, which never moved. Returns false when the request is no
+    /// longer in the scheduler.
+    pub fn set_paused(&mut self, request_id: u64, paused: bool) -> bool {
+        let Some(index) = self
+            .scheduler
+            .position(|request| request.id == request_id)
+        else {
+            return false;
+        };
+        let mut request = self.scheduler.remove(index);
+        request.set_paused(paused);
+        if paused {
+            request.set_running(false);
+        }
+        self.scheduler.restore(index, request);
+        true
     }
     pub fn active_request_count(&self) -> usize {
         self.scheduler.len()
@@ -1063,6 +1103,7 @@ impl<P: Clone> EngineCore<P> {
             batch_key,
             turn_ordinal: 0,
             running: false,
+            paused: false,
             prompt: token_ids,
             cache_prompt,
             atomic_prefill_spans,
@@ -3053,6 +3094,7 @@ mod tests {
             batch_key: None,
             turn_ordinal: 0,
             running: false,
+            paused: false,
             prompt: prompt.to_vec(),
             cache_prompt: None,
             atomic_prefill_spans: Vec::new(),

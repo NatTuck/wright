@@ -1213,3 +1213,107 @@ fn failure_after_next_enqueue_keeps_transferred_lease_quarantined() {
         assert!(engine.close(&mut model).is_err());
     }
 }
+
+/// Pausing a stream is the frontend's answer to a client that stopped reading: it must stop
+/// producing tokens without giving up its place, and it must not lose or repeat a token.
+#[test]
+fn a_paused_request_is_not_scheduled_and_resumes_where_it_stopped() {
+    let mut engine = engine(0, 8);
+    let mut model = Model::default();
+    let request = engine.submit(input(vec![1], 8)).unwrap();
+
+    // Run until it is decoding.
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        seen.extend(
+            engine
+                .step(&mut model)
+                .unwrap()
+                .into_iter()
+                .map(|event| event.token_id),
+        );
+    }
+    assert!(!seen.is_empty(), "the request decodes before it is paused");
+
+    // Paused: no tokens, and the engine reports nothing to do.
+    assert!(engine.set_paused(request.id(), true));
+    assert!(
+        engine.step(&mut model).unwrap().is_empty(),
+        "a paused request produces no tokens"
+    );
+    assert!(!engine.has_work(), "a paused request is not work");
+
+    // Resumed: it continues from where it stopped.
+    assert!(engine.set_paused(request.id(), false));
+    assert!(
+        !engine.step(&mut model).unwrap().is_empty(),
+        "a resumed request produces tokens again"
+    );
+
+    // Finish it, then check the whole sequence arrived in order, nothing lost or repeated.
+    for _ in 0..16 {
+        if request.done() {
+            break;
+        }
+        engine.step(&mut model).unwrap();
+    }
+    assert!(request.done(), "the resumed request reaches its limit");
+    let result = request.take_result().unwrap();
+    assert_eq!(
+        result,
+        (0..result.len() as u32)
+            .map(|step| 2 + step)
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A paused stream must stop holding one of the `max_running_requests` slots, or a slow
+/// client would starve the batch it is no longer contributing to.
+#[test]
+fn a_paused_request_gives_up_its_running_slot() {
+    let mut engine = EngineCore::new(
+        RunnerConfig {
+            cache_layout: Some(
+                KvLayout::new(
+                    16,
+                    vec![KvGroupLayout::new(2, 1, KvRetention::FullContext).unwrap()],
+                )
+                .unwrap(),
+            ),
+            continuation_prefill: true,
+            ..Default::default()
+        },
+        1,
+        128,
+        SchedulerConfig::default(),
+        false,
+    )
+    .unwrap();
+    let mut model = Model::default();
+    let first = engine.submit(input(vec![1], 8)).unwrap();
+    let second = engine.submit(input(vec![2], 8)).unwrap();
+
+    // With one slot, only `first` runs.
+    let running: Vec<u64> = engine
+        .step(&mut model)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.request_id)
+        .collect();
+    assert!(!running.is_empty());
+    assert!(running.iter().all(|id| *id == first.id()));
+
+    // Pausing it frees the slot for `second`, and produces nothing for `first`.
+    assert!(engine.set_paused(first.id(), true));
+    let after: Vec<u64> = engine
+        .step(&mut model)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.request_id)
+        .collect();
+    assert!(!after.is_empty(), "the freed slot admits the waiting request");
+    assert!(
+        after.iter().all(|id| *id == second.id()),
+        "the paused request takes no step"
+    );
+}
