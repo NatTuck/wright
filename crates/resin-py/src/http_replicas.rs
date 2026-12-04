@@ -268,7 +268,7 @@ impl ReplicaServer {
                         .map_err(|error| io_error("sending CLOSED".into(), error))?;
                     return Ok(());
                 }
-                core.admit(&ingress, 0)?;
+                core.admit(py, &ingress, 0)?;
                 admitted = true;
                 snapshot |= ingress.collect_metrics;
             }
@@ -661,6 +661,10 @@ pub(crate) fn run(
             let client = clients.remove(&id).expect("a client");
             let replica = &mut replicas[client.replica];
             replica.outstanding = replica.outstanding.saturating_sub(1);
+            eprintln!(
+                "[resin-http] {id}: the client's stream closed after {:.1} s; cancelling the request",
+                client.started.elapsed().as_secs_f64()
+            );
             ingress[client.replica].canceled.push(id);
         }
         stopping |= *shutdown.borrow();
@@ -865,13 +869,35 @@ fn receive(
                     // Backpressure stays with one client: a client that falls behind is
                     // dropped, and its request is cancelled on the replica next round.
                     // A progress update is optional: a full queue drops only the update.
+                    //
+                    // The two ways `try_send` fails mean different things and are reported
+                    // apart, because they need different fixes: a full queue is a consumer
+                    // that could not keep up, a closed one is a client that has gone away.
+                    // The client only ever sees "the inference stream ended before
+                    // completion", which names neither.
                     behind = match event {
                         GenerationEvent::FirstToken => false,
                         GenerationEvent::PromptProgress(_) => {
                             let _ = client.events.try_send(event);
                             false
                         }
-                        event => client.events.try_send(event).is_err(),
+                        event => match client.events.try_send(event) {
+                            Ok(()) => false,
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                eprintln!(
+                                    "[resin-http] {id}: the client's event queue is full (no \
+                                     capacity left); cancelling the request"
+                                );
+                                true
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                eprintln!(
+                                    "[resin-http] {id}: the client's event queue is closed; \
+                                     cancelling the request"
+                                );
+                                true
+                            }
+                        },
                     };
                 }
                 if (terminal || behind) && clients.remove(&id).is_some() {

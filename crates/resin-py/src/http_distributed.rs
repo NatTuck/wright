@@ -1,7 +1,7 @@
 //! The shared HTTP frontend keeps client channels; replica sessions own inference.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     thread,
     time::{Duration, Instant},
 };
@@ -24,6 +24,10 @@ use tokio::sync::{mpsc, watch};
 pub(crate) struct HttpIngress {
     pub(crate) requests: Vec<ConversationRequest>,
     pub(crate) canceled: Vec<String>,
+    /// Streams whose client fell behind: the owning rank stops scheduling them. They keep
+    /// their KV and their place, so `resumed` continues them where they stopped.
+    pub(crate) paused: Vec<String>,
+    pub(crate) resumed: Vec<String>,
     #[pyo3(get)]
     pub(crate) shutdown: bool,
     #[pyo3(get)]
@@ -54,6 +58,8 @@ impl HttpIngress {
     fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let bytes = if self.requests.is_empty()
             && self.canceled.is_empty()
+            && self.paused.is_empty()
+            && self.resumed.is_empty()
             && !self.shutdown
             && self.error.is_none()
             && !self.collect_metrics
@@ -125,6 +131,97 @@ impl HttpEvents {
     }
 }
 
+/// Bytes one client's output may hold before its stream is paused. 256 kB is roughly a
+/// thousand tokens -- about ten to fourteen seconds of generation -- so a client has to stop
+/// reading for a long time before its stream stops being scheduled.
+const CLIENT_BUFFER_BYTES: usize = 256 * 1024;
+
+/// Pause once the buffer is this full. The gap to `CLIENT_BUFFER_BYTES` covers the events
+/// still produced between deciding to pause and the pause reaching the owning rank.
+const CLIENT_BUFFER_HIGH_WATER: usize = CLIENT_BUFFER_BYTES - 8 * 1024;
+
+/// Resume once the buffer has drained this far, so a client reading slowly does not make the
+/// stream flap between paused and running every round.
+const CLIENT_BUFFER_LOW_WATER: usize = 64 * 1024;
+
+/// A client that takes nothing for this long is gone; its stream is closed. Longer than the
+/// clients' own timeouts, so a client that gives up disconnects first and this never fires.
+const CLIENT_STALL_TIMEOUT: Duration = Duration::from_secs(360);
+
+/// A rough byte cost for one event, for the buffer water marks. Exact sizes do not matter;
+/// the point is that a tool-call delta or a logprobs frame is not counted as a text token.
+fn event_bytes(event: &GenerationEvent) -> usize {
+    match event {
+        GenerationEvent::TextDelta { delta, logprobs } => delta.len() + logprobs.len() * 16,
+        GenerationEvent::ReasoningDelta(delta) => delta.len(),
+        GenerationEvent::ToolCallStart { id, name, .. } => id.len() + name.len(),
+        GenerationEvent::ToolCallArgumentsDelta { delta, .. } => delta.len(),
+        GenerationEvent::Logprobs(tokens) => tokens.len() * 32,
+        GenerationEvent::PromptLogprobs(tokens) => tokens.len() * 32,
+        GenerationEvent::PromptProgress(_) => 64,
+        _ => 32,
+    }
+}
+
+/// One HTTP client's output: the channel to its writer, plus whatever the writer has not
+/// taken yet.
+///
+/// Delivery never fails a request. A client that stops reading has its stream paused -- the
+/// request keeps its KV, stops holding a running slot, and resumes when the client drains --
+/// and is only closed when it has taken nothing for [`CLIENT_STALL_TIMEOUT`]. This is the
+/// whole reason the buffering lives here rather than in the step loop: nothing a client does
+/// can lengthen a step.
+struct Client {
+    events: mpsc::Sender<GenerationEvent>,
+    pending: VecDeque<GenerationEvent>,
+    pending_bytes: usize,
+    paused: bool,
+    /// The stream produced its terminal event; the client goes once that is delivered.
+    finished: bool,
+    /// When this client last took a byte, so a stream that never drains can be closed.
+    last_progress: Instant,
+}
+
+impl Client {
+    fn new(events: mpsc::Sender<GenerationEvent>) -> Self {
+        Self {
+            events,
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            paused: false,
+            finished: false,
+            last_progress: Instant::now(),
+        }
+    }
+
+    /// Move as much of `pending` into the channel as the writer takes now.
+    fn flush(&mut self) {
+        let mut progress = false;
+        while let Some(event) = self.pending.pop_front() {
+            let bytes = event_bytes(&event);
+            match self.events.try_send(event) {
+                Ok(()) => {
+                    self.pending_bytes = self.pending_bytes.saturating_sub(bytes);
+                    progress = true;
+                }
+                Err(mpsc::error::TrySendError::Full(event)) => {
+                    self.pending.push_front(event);
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    // The writer is gone; nothing more can be delivered.
+                    self.pending.clear();
+                    self.pending_bytes = 0;
+                    break;
+                }
+            }
+        }
+        if progress {
+            self.last_progress = Instant::now();
+        }
+    }
+}
+
 pub(crate) fn run(
     coordinator: Py<PyAny>,
     mut jobs: mpsc::Receiver<GenerationJob>,
@@ -132,9 +229,11 @@ pub(crate) fn run(
     replicas: usize,
     metrics: Option<MetricsEndpoint>,
 ) -> Result<(), String> {
-    let mut clients = HashMap::<String, mpsc::Sender<GenerationEvent>>::new();
+    let mut clients = HashMap::<String, Client>::new();
     let mut disconnected = false;
     let mut canceled_next = Vec::new();
+    let mut paused_next = Vec::new();
+    let mut resumed_next = Vec::new();
     let mut next_rank = 0;
     let mut next_metrics = Instant::now();
     let mut started = HashMap::<String, Instant>::new();
@@ -151,7 +250,26 @@ pub(crate) fn run(
         canceled.extend(
             clients
                 .iter()
-                .filter_map(|(id, client)| client.is_closed().then_some(id.clone())),
+                .filter_map(|(id, client)| client.events.is_closed().then_some(id.clone())),
+        );
+        // A client that has taken nothing for the stall timeout is gone. This is the only
+        // path that ends a stream the client did not end itself.
+        canceled.extend(
+            clients
+                .iter()
+                .filter(|(_, client)| {
+                    !client.pending.is_empty()
+                        && client.last_progress.elapsed() >= CLIENT_STALL_TIMEOUT
+                })
+                .map(|(id, client)| {
+                    eprintln!(
+                        "[resin-http] {id}: the client took nothing for {} s with {} bytes \
+                         pending; closing the stream",
+                        CLIENT_STALL_TIMEOUT.as_secs(),
+                        client.pending_bytes
+                    );
+                    id.clone()
+                }),
         );
         for id in &canceled {
             clients.remove(id);
@@ -185,7 +303,7 @@ pub(crate) fn run(
                         endpoint.observe_queue_time(job.enqueued_at.elapsed().as_secs_f64());
                         started.insert(job.request.id.clone(), job.enqueued_at);
                     }
-                    clients.insert(job.request.id.clone(), job.events);
+                    clients.insert(job.request.id.clone(), Client::new(job.events));
                     admissions.push(job.request);
                 }
                 Ok(_) => {}
@@ -199,6 +317,8 @@ pub(crate) fn run(
         let ingress = HttpIngress {
             requests: admissions,
             canceled,
+            paused: std::mem::take(&mut paused_next),
+            resumed: std::mem::take(&mut resumed_next),
             shutdown: disconnected || *shutdown.borrow() || ingress_error.is_some(),
             error: ingress_error,
             collect_metrics,
@@ -215,7 +335,7 @@ pub(crate) fn run(
             Err(error) => {
                 let message = format!("distributed HTTP execution failed: {error}");
                 for client in clients.values() {
-                    let _ = client.try_send(GenerationEvent::Error {
+                    let _ = client.events.try_send(GenerationEvent::Error {
                         message: message.clone(),
                     });
                 }
@@ -229,6 +349,8 @@ pub(crate) fn run(
                 .publish(output.metrics)
                 .map_err(|error| error.to_string())?;
         }
+        // Buffer this round's events. Nothing here can block or fail: a client that is behind
+        // is paused below, which stops its stream being scheduled rather than ending it.
         for (id, event) in output.events {
             if let Some(endpoint) = &metrics
                 && let Some(since) = started.get(&id)
@@ -246,27 +368,47 @@ pub(crate) fn run(
             if matches!(event, GenerationEvent::FirstToken) {
                 continue;
             }
-            let terminal = matches!(
+            let Some(client) = clients.get_mut(&id) else {
+                continue;
+            };
+            if matches!(
                 event,
                 GenerationEvent::Finished { .. } | GenerationEvent::Error { .. }
-            );
-            if let Some(client) = clients.get(&id) {
-                // Backpressure remains local to one client. Cancel its owner
-                // on the next round instead of delaying every active replica.
-                // A progress update is optional: a full queue drops only the update.
-                let optional = matches!(event, GenerationEvent::PromptProgress(_));
-                if client.try_send(event).is_err() && !optional {
-                    clients.remove(&id);
-                    if !terminal {
-                        canceled_next.push(id.clone());
-                    }
-                }
+            ) {
+                client.finished = true;
             }
-            if terminal {
-                clients.remove(&id);
-                started.remove(&id);
+            // A progress update is optional: a full buffer drops only the update.
+            if matches!(event, GenerationEvent::PromptProgress(_))
+                && client.pending_bytes >= CLIENT_BUFFER_HIGH_WATER
+            {
+                continue;
+            }
+            client.pending_bytes += event_bytes(&event);
+            client.pending.push_back(event);
+        }
+        // Deliver what the writers will take, then decide pause and resume from what is left.
+        for (id, client) in clients.iter_mut() {
+            client.flush();
+            if !client.paused && client.pending_bytes >= CLIENT_BUFFER_HIGH_WATER {
+                client.paused = true;
+                eprintln!(
+                    "[resin-http] {id}: the client is {} bytes behind; pausing the stream",
+                    client.pending_bytes
+                );
+                paused_next.push(id.clone());
+            } else if client.paused && client.pending_bytes <= CLIENT_BUFFER_LOW_WATER {
+                client.paused = false;
+                resumed_next.push(id.clone());
             }
         }
+        // A stream whose terminal event has been delivered is done.
+        clients.retain(|id, client| {
+            let done = client.finished && client.pending.is_empty();
+            if done {
+                started.remove(id);
+            }
+            !done
+        });
         if closed {
             return Ok(());
         }

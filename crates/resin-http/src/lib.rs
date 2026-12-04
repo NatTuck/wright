@@ -21,6 +21,7 @@ use axum::{
     extract::DefaultBodyLimit,
     http::{HeaderMap, StatusCode},
     routing::{get, post},
+    serve::ListenerExt,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -377,6 +378,16 @@ pub async fn serve_models_with_drain(
     shutdown: impl Future<Output = Duration>,
 ) -> std::io::Result<()> {
     let (stop, stopped) = oneshot::channel::<()>();
+    // Streaming responses write one small SSE frame at a time. With Nagle on (the default)
+    // the kernel holds each of those writes until the previous one is acknowledged, which
+    // turns a steady token stream into bursts ~40 ms apart and hands every downstream
+    // reader -- a proxy, a client -- that jitter for free. Disable it per accepted
+    // connection; axum leaves this opt-in.
+    let listener = listener.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            log::warn!("failed to set TCP_NODELAY on an incoming connection: {error}");
+        }
+    });
     let server = axum::serve(listener, router_for(models, routes, metrics))
         .with_graceful_shutdown(async {
             let _ = stopped.await;

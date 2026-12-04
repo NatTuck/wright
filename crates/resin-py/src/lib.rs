@@ -1327,6 +1327,13 @@ impl Engine {
         self.core.set_step_reports(true);
     }
 
+    /// Pause or resume a stream by engine request id. The frontend holds a stream back when
+    /// its client stops reading, and resumes it once the client drains; the request keeps its
+    /// KV and its position either way. Returns false when the request has already finished.
+    pub(crate) fn set_paused_request(&mut self, request_id: u64, paused: bool) -> bool {
+        self.core.set_paused(request_id, paused)
+    }
+
     pub(crate) fn take_step_reports(&mut self) -> Vec<core::StepReport> {
         self.core.take_step_reports()
     }

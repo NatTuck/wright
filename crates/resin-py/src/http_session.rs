@@ -622,6 +622,26 @@ impl Session {
             tokens,
         )
     }
+    /// Pause or resume the requests the frontend is holding back, named by HTTP request id.
+    /// Ids routed to another rank are not active here and are ignored. A paused request keeps
+    /// its KV and its position; resuming continues it where it stopped.
+    pub fn set_paused(&mut self, py: Python<'_>, ids: &[String], paused: bool) -> PyResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let targets: Vec<u64> = self
+            .active
+            .iter()
+            .filter_map(|(&request_id, request)| {
+                ids.contains(&request.http_id).then_some(request_id)
+            })
+            .collect();
+        let engine = self.engine.bind(py);
+        for request_id in targets {
+            engine.borrow_mut().set_paused_request(request_id, paused);
+        }
+        Ok(())
+    }
     pub fn cancel(&mut self, ids: &[String]) -> PyResult<()> {
         let remove = self
             .active
@@ -1159,8 +1179,14 @@ impl SessionCore {
         })
     }
 
-    /// Admit the requests of `ingress` routed to `rank`, then cancel its cancelled ones.
-    pub(crate) fn admit(&mut self, ingress: &HttpIngress, rank: usize) -> PyResult<()> {
+    /// Admit the requests of `ingress` routed to `rank`, apply the streams the frontend
+    /// paused or resumed, then cancel its cancelled ones.
+    pub(crate) fn admit(
+        &mut self,
+        py: Python<'_>,
+        ingress: &HttpIngress,
+        rank: usize,
+    ) -> PyResult<()> {
         for request in ingress
             .requests
             .iter()
@@ -1177,6 +1203,8 @@ impl SessionCore {
                 enqueued_at: Instant::now(),
             });
         }
+        self.session.set_paused(py, &ingress.paused, true)?;
+        self.session.set_paused(py, &ingress.resumed, false)?;
         self.cancel(&ingress.canceled)
     }
 
@@ -1274,8 +1302,8 @@ impl NativeHttpSession {
         })
     }
     #[pyo3(signature = (ingress, *, rank = 0))]
-    fn admit(&self, ingress: &HttpIngress, rank: usize) -> PyResult<()> {
-        self.core().admit(ingress, rank)
+    fn admit(&self, py: Python<'_>, ingress: &HttpIngress, rank: usize) -> PyResult<()> {
+        self.core().admit(py, ingress, rank)
     }
     fn cancel(&self, ids: Vec<String>) -> PyResult<()> {
         self.core().cancel(&ids)
