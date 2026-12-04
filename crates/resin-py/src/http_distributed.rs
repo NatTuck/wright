@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -148,6 +149,34 @@ const CLIENT_BUFFER_LOW_WATER: usize = 64 * 1024;
 /// clients' own timeouts, so a client that gives up disconnects first and this never fires.
 const CLIENT_STALL_TIMEOUT: Duration = Duration::from_secs(360);
 
+/// How long the dispatcher waits for work before doing a delivery pass anyway, so that a
+/// stall timeout and a stalled client's retry happen without the step loop's help.
+const DISPATCH_TICK: Duration = Duration::from_millis(10);
+
+/// What the step loop hands the dispatcher. Sending never blocks: the channel is unbounded
+/// and the dispatcher is the only consumer.
+enum Dispatch {
+    /// A request was admitted: from now on this client's events arrive here.
+    Open {
+        id: String,
+        events: mpsc::Sender<GenerationEvent>,
+    },
+    /// One round's events, in the order the replica produced them.
+    Events(Vec<(String, GenerationEvent)>),
+}
+
+/// What the dispatcher tells the step loop, taken once per round.
+#[derive(Default)]
+struct Control {
+    /// Streams whose client fell behind: stop scheduling them, keeping their KV.
+    paused: Vec<String>,
+    /// Streams that caught up: schedule them again.
+    resumed: Vec<String>,
+    /// Clients that left the frontend. `true` means the request must also be cancelled on its
+    /// replica; `false` means it simply finished.
+    removed: Vec<(String, bool)>,
+}
+
 /// A rough byte cost for one event, for the buffer water marks. Exact sizes do not matter;
 /// the point is that a tool-call delta or a logprobs frame is not counted as a text token.
 fn event_bytes(event: &GenerationEvent) -> usize {
@@ -168,9 +197,7 @@ fn event_bytes(event: &GenerationEvent) -> usize {
 ///
 /// Delivery never fails a request. A client that stops reading has its stream paused -- the
 /// request keeps its KV, stops holding a running slot, and resumes when the client drains --
-/// and is only closed when it has taken nothing for [`CLIENT_STALL_TIMEOUT`]. This is the
-/// whole reason the buffering lives here rather than in the step loop: nothing a client does
-/// can lengthen a step.
+/// and is only closed when it has taken nothing for [`CLIENT_STALL_TIMEOUT`].
 struct Client {
     events: mpsc::Sender<GenerationEvent>,
     pending: VecDeque<GenerationEvent>,
@@ -222,6 +249,97 @@ impl Client {
     }
 }
 
+/// Owns every client's output, on a thread of its own.
+///
+/// Nothing here is on the step loop's thread, so nothing a client does -- reading slowly,
+/// stopping entirely, disconnecting -- can lengthen a step. The step loop hands over a round's
+/// events and reads back the pause/resume decisions once per round.
+fn dispatch(rx: std::sync::mpsc::Receiver<Dispatch>, control: Arc<Mutex<Control>>) {
+    let mut clients = HashMap::<String, Client>::new();
+    loop {
+        let mut inbox = Vec::new();
+        match rx.recv_timeout(DISPATCH_TICK) {
+            Ok(message) => inbox.push(message),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        while let Ok(message) = rx.try_recv() {
+            inbox.push(message);
+        }
+        for message in inbox {
+            match message {
+                Dispatch::Open { id, events } => {
+                    clients.insert(id, Client::new(events));
+                }
+                Dispatch::Events(batch) => {
+                    for (id, event) in batch {
+                        let Some(client) = clients.get_mut(&id) else {
+                            continue;
+                        };
+                        if matches!(
+                            event,
+                            GenerationEvent::Finished { .. } | GenerationEvent::Error { .. }
+                        ) {
+                            client.finished = true;
+                        }
+                        // A progress update is optional: a full buffer drops only the update.
+                        if matches!(event, GenerationEvent::PromptProgress(_))
+                            && client.pending_bytes >= CLIENT_BUFFER_HIGH_WATER
+                        {
+                            continue;
+                        }
+                        client.pending_bytes += event_bytes(&event);
+                        client.pending.push_back(event);
+                    }
+                }
+            }
+        }
+
+        // Deliver what the writers will take, then decide pause and resume from what is left.
+        let mut paused = Vec::new();
+        let mut resumed = Vec::new();
+        let mut removed = Vec::new();
+        for (id, client) in clients.iter_mut() {
+            client.flush();
+            if !client.paused && client.pending_bytes >= CLIENT_BUFFER_HIGH_WATER {
+                client.paused = true;
+                eprintln!(
+                    "[resin-http] {id}: the client is {} bytes behind; pausing the stream",
+                    client.pending_bytes
+                );
+                paused.push(id.clone());
+            } else if client.paused && client.pending_bytes <= CLIENT_BUFFER_LOW_WATER {
+                client.paused = false;
+                resumed.push(id.clone());
+            }
+            if client.events.is_closed() {
+                removed.push((id.clone(), true));
+            } else if !client.pending.is_empty()
+                && client.last_progress.elapsed() >= CLIENT_STALL_TIMEOUT
+            {
+                eprintln!(
+                    "[resin-http] {id}: the client took nothing for {} s with {} bytes \
+                     pending; closing the stream",
+                    CLIENT_STALL_TIMEOUT.as_secs(),
+                    client.pending_bytes
+                );
+                removed.push((id.clone(), true));
+            } else if client.finished && client.pending.is_empty() {
+                removed.push((id.clone(), false));
+            }
+        }
+        for (id, _) in &removed {
+            clients.remove(id);
+        }
+        if !paused.is_empty() || !resumed.is_empty() || !removed.is_empty() {
+            let mut control = control.lock().unwrap_or_else(|error| error.into_inner());
+            control.paused.append(&mut paused);
+            control.resumed.append(&mut resumed);
+            control.removed.append(&mut removed);
+        }
+    }
+}
+
 pub(crate) fn run(
     coordinator: Py<PyAny>,
     mut jobs: mpsc::Receiver<GenerationJob>,
@@ -229,11 +347,18 @@ pub(crate) fn run(
     replicas: usize,
     metrics: Option<MetricsEndpoint>,
 ) -> Result<(), String> {
-    let mut clients = HashMap::<String, Client>::new();
+    let (dispatch_tx, dispatch_rx) = std::sync::mpsc::channel();
+    let control = Arc::new(Mutex::new(Control::default()));
+    let dispatcher = thread::Builder::new()
+        .name("wright-http-dispatch".into())
+        .spawn({
+            let control = Arc::clone(&control);
+            move || dispatch(dispatch_rx, control)
+        })
+        .map_err(|error| format!("starting the HTTP dispatch thread: {error}"))?;
+
     let mut disconnected = false;
-    let mut canceled_next = Vec::new();
-    let mut paused_next = Vec::new();
-    let mut resumed_next = Vec::new();
+    let mut open = 0usize;
     let mut next_rank = 0;
     let mut next_metrics = Instant::now();
     let mut started = HashMap::<String, Instant>::new();
@@ -245,49 +370,33 @@ pub(crate) fn run(
         if collect_metrics {
             next_metrics = Instant::now() + Duration::from_secs(1);
         }
-        let mut admissions = Vec::new();
-        let mut canceled = std::mem::take(&mut canceled_next);
-        canceled.extend(
-            clients
-                .iter()
-                .filter_map(|(id, client)| client.events.is_closed().then_some(id.clone())),
-        );
-        // A client that has taken nothing for the stall timeout is gone. This is the only
-        // path that ends a stream the client did not end itself.
-        canceled.extend(
-            clients
-                .iter()
-                .filter(|(_, client)| {
-                    !client.pending.is_empty()
-                        && client.last_progress.elapsed() >= CLIENT_STALL_TIMEOUT
-                })
-                .map(|(id, client)| {
-                    eprintln!(
-                        "[resin-http] {id}: the client took nothing for {} s with {} bytes \
-                         pending; closing the stream",
-                        CLIENT_STALL_TIMEOUT.as_secs(),
-                        client.pending_bytes
-                    );
-                    id.clone()
-                }),
-        );
-        for id in &canceled {
-            clients.remove(id);
-            started.remove(id);
+        // Take the dispatcher's decisions for this round.
+        let (paused, resumed, removed) = {
+            let mut control = control.lock().unwrap_or_else(|error| error.into_inner());
+            (
+                std::mem::take(&mut control.paused),
+                std::mem::take(&mut control.resumed),
+                std::mem::take(&mut control.removed),
+            )
+        };
+        let mut canceled = Vec::new();
+        for (id, cancel) in removed {
+            open = open.saturating_sub(1);
+            started.remove(&id);
+            if cancel {
+                canceled.push(id);
+            }
         }
+        let mut admissions = Vec::new();
         let mut ingress_error = None;
         for _ in 0..super::http::ADMISSIONS_PER_STEP.saturating_mul(replicas) {
             if *shutdown.borrow()
-                || clients.len() >= super::http::MAX_ACTIVE_REQUESTS.saturating_mul(replicas)
+                || open >= super::http::MAX_ACTIVE_REQUESTS.saturating_mul(replicas)
             {
                 break;
             }
             match jobs.try_recv() {
                 Ok(mut job) if !job.events.is_closed() => {
-                    if clients.contains_key(&job.request.id) {
-                        ingress_error = Some("HTTP request IDs must be unique strings".to_owned());
-                        break;
-                    }
                     let rank = job.request.routed_dp_rank.unwrap_or_else(|| {
                         let rank = next_rank;
                         next_rank = (next_rank + 1) % replicas;
@@ -303,7 +412,12 @@ pub(crate) fn run(
                         endpoint.observe_queue_time(job.enqueued_at.elapsed().as_secs_f64());
                         started.insert(job.request.id.clone(), job.enqueued_at);
                     }
-                    clients.insert(job.request.id.clone(), Client::new(job.events));
+                    // The dispatcher owns the client from here; the step loop only names it.
+                    let _ = dispatch_tx.send(Dispatch::Open {
+                        id: job.request.id.clone(),
+                        events: job.events,
+                    });
+                    open += 1;
                     admissions.push(job.request);
                 }
                 Ok(_) => {}
@@ -317,8 +431,8 @@ pub(crate) fn run(
         let ingress = HttpIngress {
             requests: admissions,
             canceled,
-            paused: std::mem::take(&mut paused_next),
-            resumed: std::mem::take(&mut resumed_next),
+            paused,
+            resumed,
             shutdown: disconnected || *shutdown.borrow() || ingress_error.is_some(),
             error: ingress_error,
             collect_metrics,
@@ -334,11 +448,18 @@ pub(crate) fn run(
             Ok(output) => output,
             Err(error) => {
                 let message = format!("distributed HTTP execution failed: {error}");
-                for client in clients.values() {
-                    let _ = client.events.try_send(GenerationEvent::Error {
-                        message: message.clone(),
-                    });
+                let mut batch = Vec::new();
+                for id in started.keys() {
+                    batch.push((
+                        id.clone(),
+                        GenerationEvent::Error {
+                            message: message.clone(),
+                        },
+                    ));
                 }
+                let _ = dispatch_tx.send(Dispatch::Events(batch));
+                drop(dispatch_tx);
+                let _ = dispatcher.join();
                 return Err(message);
             }
         };
@@ -349,8 +470,8 @@ pub(crate) fn run(
                 .publish(output.metrics)
                 .map_err(|error| error.to_string())?;
         }
-        // Buffer this round's events. Nothing here can block or fail: a client that is behind
-        // is paused below, which stops its stream being scheduled rather than ending it.
+        // Hand the round's events to the dispatcher and return to the next step immediately.
+        let mut batch = Vec::with_capacity(output.events.len());
         for (id, event) in output.events {
             if let Some(endpoint) = &metrics
                 && let Some(since) = started.get(&id)
@@ -368,51 +489,17 @@ pub(crate) fn run(
             if matches!(event, GenerationEvent::FirstToken) {
                 continue;
             }
-            let Some(client) = clients.get_mut(&id) else {
-                continue;
-            };
-            if matches!(
-                event,
-                GenerationEvent::Finished { .. } | GenerationEvent::Error { .. }
-            ) {
-                client.finished = true;
-            }
-            // A progress update is optional: a full buffer drops only the update.
-            if matches!(event, GenerationEvent::PromptProgress(_))
-                && client.pending_bytes >= CLIENT_BUFFER_HIGH_WATER
-            {
-                continue;
-            }
-            client.pending_bytes += event_bytes(&event);
-            client.pending.push_back(event);
+            batch.push((id, event));
         }
-        // Deliver what the writers will take, then decide pause and resume from what is left.
-        for (id, client) in clients.iter_mut() {
-            client.flush();
-            if !client.paused && client.pending_bytes >= CLIENT_BUFFER_HIGH_WATER {
-                client.paused = true;
-                eprintln!(
-                    "[resin-http] {id}: the client is {} bytes behind; pausing the stream",
-                    client.pending_bytes
-                );
-                paused_next.push(id.clone());
-            } else if client.paused && client.pending_bytes <= CLIENT_BUFFER_LOW_WATER {
-                client.paused = false;
-                resumed_next.push(id.clone());
-            }
+        if !batch.is_empty() {
+            let _ = dispatch_tx.send(Dispatch::Events(batch));
         }
-        // A stream whose terminal event has been delivered is done.
-        clients.retain(|id, client| {
-            let done = client.finished && client.pending.is_empty();
-            if done {
-                started.remove(id);
-            }
-            !done
-        });
         if closed {
+            drop(dispatch_tx);
+            let _ = dispatcher.join();
             return Ok(());
         }
-        if clients.is_empty() {
+        if open == 0 {
             thread::sleep(Duration::from_millis(1));
         }
     }
