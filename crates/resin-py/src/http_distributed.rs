@@ -46,11 +46,11 @@ enum Dispatch {
     /// A request was admitted: from now on this client's events arrive here.
     Open {
         client_id: u64,
-        /// The channel the session writes its protocol events into.
-        queue: mpsc::Receiver<GenerationEvent>,
         /// The channel the frontend's writer reads, which the dispatcher fills.
         events: mpsc::Sender<GenerationEvent>,
     },
+    /// One round's events, in the order the session produced them.
+    Events(Vec<(u64, GenerationEvent)>),
 }
 
 /// What the dispatcher tells the step loop, taken once per round.
@@ -87,7 +87,6 @@ fn event_bytes(event: &GenerationEvent) -> usize {
 /// request keeps its KV, stops holding a running slot, and resumes when the client drains --
 /// and is only closed when it has taken nothing for [`CLIENT_STALL_TIMEOUT`].
 struct Client {
-    queue: mpsc::Receiver<GenerationEvent>,
     events: mpsc::Sender<GenerationEvent>,
     pending: VecDeque<GenerationEvent>,
     pending_bytes: usize,
@@ -99,9 +98,8 @@ struct Client {
 }
 
 impl Client {
-    fn new(queue: mpsc::Receiver<GenerationEvent>, events: mpsc::Sender<GenerationEvent>) -> Self {
+    fn new(events: mpsc::Sender<GenerationEvent>) -> Self {
         Self {
-            queue,
             events,
             pending: VecDeque::new(),
             pending_bytes: 0,
@@ -111,24 +109,24 @@ impl Client {
         }
     }
 
-    /// Take everything the session has produced since the last pass.
-    fn receive(&mut self) {
-        while let Ok(event) = self.queue.try_recv() {
-            if matches!(
-                event,
-                GenerationEvent::Finished { .. } | GenerationEvent::Error { .. }
-            ) {
-                self.finished = true;
-            }
-            // A progress update is optional: a full buffer drops only the update.
-            if matches!(event, GenerationEvent::PromptProgress(_))
-                && self.pending_bytes >= CLIENT_BUFFER_HIGH_WATER
-            {
-                continue;
-            }
-            self.pending_bytes += event_bytes(&event);
-            self.pending.push_back(event);
+    /// Take one of the session's events for this client.
+    fn receive(&mut self, event: GenerationEvent) {
+        if matches!(
+            event,
+            GenerationEvent::Finished { .. }
+                | GenerationEvent::Error { .. }
+                | GenerationEvent::Rejected { .. }
+        ) {
+            self.finished = true;
         }
+        // A progress update is optional: a full buffer drops only the update.
+        if matches!(event, GenerationEvent::PromptProgress(_))
+            && self.pending_bytes >= CLIENT_BUFFER_HIGH_WATER
+        {
+            return;
+        }
+        self.pending_bytes += event_bytes(&event);
+        self.pending.push_back(event);
     }
 
     /// Move as much of `pending` into the channel as the writer takes now.
@@ -178,12 +176,15 @@ fn dispatch(rx: std::sync::mpsc::Receiver<Dispatch>, control: Arc<Mutex<Control>
         }
         for message in inbox {
             match message {
-                Dispatch::Open {
-                    client_id,
-                    queue,
-                    events,
-                } => {
-                    clients.insert(client_id, Client::new(queue, events));
+                Dispatch::Open { client_id, events } => {
+                    clients.insert(client_id, Client::new(events));
+                }
+                Dispatch::Events(batch) => {
+                    for (client_id, event) in batch {
+                        if let Some(client) = clients.get_mut(&client_id) {
+                            client.receive(event);
+                        }
+                    }
                 }
             }
         }
@@ -194,7 +195,6 @@ fn dispatch(rx: std::sync::mpsc::Receiver<Dispatch>, control: Arc<Mutex<Control>
         let mut resumed = Vec::new();
         let mut removed = Vec::new();
         for (client_id, client) in clients.iter_mut() {
-            client.receive();
             client.flush();
             if !client.paused && client.pending_bytes >= CLIENT_BUFFER_HIGH_WATER {
                 client.paused = true;
@@ -222,9 +222,6 @@ fn dispatch(rx: std::sync::mpsc::Receiver<Dispatch>, control: Arc<Mutex<Control>
                 removed.push((*client_id, true));
             } else if client.finished && client.pending.is_empty() {
                 removed.push((*client_id, false));
-            } else if client.queue.is_closed() && client.pending.is_empty() {
-                // The session has forgotten this request: it failed or was refused.
-                removed.push((*client_id, true));
             }
         }
         for (client_id, _) in &removed {
@@ -371,7 +368,7 @@ fn serve(
             {
                 break;
             }
-            let mut job = match jobs.try_recv() {
+            let job = match jobs.try_recv() {
                 Ok(job) => job,
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -399,15 +396,10 @@ fn serve(
             next_client_id += 1;
             names.insert(client_id, job.request.id.clone());
             placed.insert(client_id, rank as u16);
-            // The session writes protocol events here; the dispatcher buffers them and fills
-            // the frontend's channel as it takes them.
-            let (queue, inbox) = mpsc::channel(resin_http::EVENT_QUEUE_CAPACITY);
-            let events = std::mem::replace(&mut job.events, queue);
-            let _ = dispatch_tx.send(Dispatch::Open {
-                client_id,
-                queue: inbox,
-                events,
-            });
+            // The session keeps the client's channel; the dispatcher buffers what the client
+            // has not taken and fills that channel as it does.
+            let events = job.events.clone();
+            let _ = dispatch_tx.send(Dispatch::Open { client_id, events });
             open += 1;
             Python::attach(|py| session.admit(py, client_id, job));
         }
@@ -440,6 +432,10 @@ fn serve(
         };
         let cancel = session.process(round.reports);
         cancel_next.extend(cancel);
+        let events = session.take_events();
+        if !events.is_empty() {
+            let _ = dispatch_tx.send(Dispatch::Events(events));
+        }
         if let Some(endpoint) = metrics {
             endpoint
                 .publish(collect_metrics_snapshots(coordinator, collect_metrics))

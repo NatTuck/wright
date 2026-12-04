@@ -872,7 +872,9 @@ fn engines_actor(
                 model.session.poll_rendered(py);
                 for admit in model.session.take_admits() {
                     let reports = model.inference.submit(py, admit)?;
-                    model.session.process(reports);
+                    let mut cancel = model.session.process(reports);
+                    cancel.extend(model.session.flush());
+                    model.inference.cancel(py, &cancel)?;
                 }
                 let gone = model.session.take_disconnected();
                 model.inference.cancel(py, &gone).map(drop)
@@ -912,7 +914,8 @@ fn engines_actor(
         if !produced && !others {
             thread::sleep(Duration::from_micros(50));
         }
-        let cancel = driven[index].session.process(reports);
+        let mut cancel = driven[index].session.process(reports);
+        cancel.extend(driven[index].session.flush());
         Python::attach(|py| driven[index].inference.cancel(py, &cancel)).map_err(|error| {
             format!("cancelling a request of {} failed: {error}", driven[index].model)
         })?;

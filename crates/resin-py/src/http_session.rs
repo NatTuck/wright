@@ -143,22 +143,15 @@ impl StreamOutput {
             || self.events.len() >= EVENT_QUEUE_CAPACITY / 2
     }
 
-    fn flush(&mut self, sender: &mpsc::Sender<GenerationEvent>) -> bool {
-        if self.events.is_empty() && self.scores.is_empty() {
-            return true;
-        }
+    /// Move what is ready into the round's events, in order.
+    fn flush(&mut self, out: &mut Vec<GenerationEvent>) {
         let has_output = self.has_output();
-        let delivered = self
-            .events
-            .drain(..)
-            .all(|event| sender.try_send(event).is_ok())
-            && (self.scores.is_empty()
-                || sender
-                    .try_send(GenerationEvent::Logprobs(std::mem::take(&mut self.scores)))
-                    .is_ok());
-        self.sent_output |= has_output && delivered;
+        out.extend(self.events.drain(..));
+        if !self.scores.is_empty() {
+            out.push(GenerationEvent::Logprobs(std::mem::take(&mut self.scores)));
+        }
+        self.sent_output |= has_output;
         self.tokens = 0;
-        delivered
     }
 }
 
@@ -170,7 +163,6 @@ struct ActiveRequest {
     scores: Option<OutputScores>,
     prompt_logprobs: bool,
     prompt_ids: Vec<u32>,
-    events: mpsc::Sender<GenerationEvent>,
     started: Instant,
     first_token_at: Option<Instant>,
     input_tokens: usize,
@@ -193,30 +185,21 @@ struct ActiveRequest {
     progress_pending: Option<usize>,
 }
 
-/// Event queue slots a progress event leaves free: progress is dropped before it can delay
-/// output or make a client look slow.
-const PROGRESS_RESERVE: usize = 8;
-
 impl ActiveRequest {
-    /// Send a `PromptProgress` event for `processed` prompt tokens. The count never goes back
+    /// Queue a `PromptProgress` event for `processed` prompt tokens. The count never goes back
     /// (a prefix restore can recompute some cached tokens) and stops after the first token.
-    fn send_progress(&mut self, processed: usize) {
-        if !self.return_progress
-            || self.first_token_at.is_some()
-            || self.events.capacity() <= PROGRESS_RESERVE
-        {
+    fn send_progress(&mut self, processed: usize, out: &mut Vec<GenerationEvent>) {
+        if !self.return_progress || self.first_token_at.is_some() {
             return;
         }
         let processed = processed.max(self.progress_sent).min(self.input_tokens);
         self.progress_sent = processed;
-        let _ = self
-            .events
-            .try_send(GenerationEvent::PromptProgress(PromptProgress {
-                total: self.input_tokens,
-                cache: self.cached_tokens,
-                processed,
-                time_ms: self.admitted_at.elapsed().as_millis() as u64,
-            }));
+        out.push(GenerationEvent::PromptProgress(PromptProgress {
+            total: self.input_tokens,
+            cache: self.cached_tokens,
+            processed,
+            time_ms: self.admitted_at.elapsed().as_millis() as u64,
+        }));
     }
 
     fn log_prefill_done(&mut self) {
@@ -345,7 +328,12 @@ fn describe_rate(rate: f64) -> String {
 /// lifecycle lines report, `PromptProgress` events for the requests that asked for them, and
 /// (with `log`) one line per step naming the requests it ran. The reports come from host data
 /// the engine keeps at each commit, so none of this touches the step loop.
-fn apply_steps(active: &mut HashMap<u64, ActiveRequest>, reports: Vec<StepReport>, log: bool) {
+fn apply_steps(
+    active: &mut HashMap<u64, ActiveRequest>,
+    reports: Vec<StepReport>,
+    log: bool,
+    progress_out: &mut Vec<(u64, GenerationEvent)>,
+) {
     let mut progress = false;
     for report in reports {
         let seconds = report.elapsed.as_secs_f64();
@@ -441,9 +429,13 @@ fn apply_steps(active: &mut HashMap<u64, ActiveRequest>, reports: Vec<StepReport
     }
     // One event per request for this pass: its newest step.
     if progress {
-        for request in active.values_mut() {
+        for (client_id, request) in active.iter_mut() {
             if let Some(processed) = request.progress_pending.take() {
-                request.send_progress(processed);
+                let mut out = Vec::new();
+                request.send_progress(processed, &mut out);
+                for event in out {
+                    progress_out.push((*client_id, event));
+                }
             }
         }
     }
@@ -463,6 +455,11 @@ pub(crate) struct Session {
     renderer: Option<Renderer>,
     /// Rendered requests the caller has not handed to an engine yet.
     pending: Vec<Admit>,
+    /// This round's protocol events, in order, for the caller to deliver.
+    outbox: Vec<(u64, GenerationEvent)>,
+    /// Each client's channel. It outlives the request, so that the request's last events --
+    /// its terminal one above all -- reach a client whose request has just ended.
+    sinks: HashMap<u64, mpsc::Sender<GenerationEvent>>,
 }
 
 /// A thread that renders a session's jobs, so that a long prompt's tokenization does not hold the
@@ -529,6 +526,8 @@ impl Session {
             renderer: None,
             emit_first_token: false,
             pending: Vec::new(),
+            outbox: Vec::new(),
+            sinks: HashMap::new(),
         })
     }
     /// Requests in the session: admitted, and admitted but still rendering.
@@ -623,6 +622,7 @@ impl Session {
         } = prepared;
         let input_tokens = prompt.len();
         let prompt_ids = prompt.clone();
+        self.sinks.insert(client_id, job.events);
         self.pending.push(Admit {
             client_id,
             prompt,
@@ -638,7 +638,6 @@ impl Session {
                 scores,
                 prompt_logprobs,
                 prompt_ids,
-                events: job.events,
                 started: job.enqueued_at,
                 first_token_at: None,
                 input_tokens,
@@ -678,7 +677,9 @@ impl Session {
         }
         if !steps.is_empty() {
             let log = log::log_enabled!(target: HTTP, log::Level::Info);
-            apply_steps(&mut self.active, steps, log);
+            let mut progress = Vec::new();
+            apply_steps(&mut self.active, steps, log, &mut progress);
+            self.outbox.extend(progress);
         }
         let mut cancel = Vec::new();
         for report in rest {
@@ -698,11 +699,14 @@ impl Session {
                     } else {
                         log::error!(target: HTTP, "{}: {message}", request.log_id);
                     }
-                    let _ = request.events.try_send(if invalid {
-                        GenerationEvent::Rejected { message }
-                    } else {
-                        GenerationEvent::Error { message }
-                    });
+                    self.outbox.push((
+                        client_id,
+                        if invalid {
+                            GenerationEvent::Rejected { message }
+                        } else {
+                            GenerationEvent::Error { message }
+                        },
+                    ));
                 }
                 Report::Tokens(tokens) => {
                     if let Some(&client_id) = tokens.first().map(|token| &token.request_id)
@@ -724,7 +728,8 @@ impl Session {
                         metrics.observe_completed(request.started.elapsed().as_secs_f64());
                     }
                     request.log_failed("the engine refused its row");
-                    let _ = request.events.try_send(GenerationEvent::Error { message });
+                    self.outbox
+                        .push((client_id, GenerationEvent::Error { message }));
                 }
                 Report::PromptLogprobs { client_id, scores } => {
                     let Some(request) = self.active.get_mut(&client_id) else {
@@ -740,9 +745,8 @@ impl Session {
                             score.map(|score| self.vocabulary.token(id, score.logprob))
                         })
                         .collect();
-                    let _ = request
-                        .events
-                        .try_send(GenerationEvent::PromptLogprobs(scores));
+                    self.outbox
+                        .push((client_id, GenerationEvent::PromptLogprobs(scores)));
                 }
             }
         }
@@ -761,10 +765,17 @@ impl Session {
             request.log_id,
             request.started.elapsed().as_secs_f64() * 1e3,
         );
-        let _ = request.events.try_send(GenerationEvent::Started {
-            input_tokens: input_tokens as usize,
-        });
-        request.send_progress(cached_tokens as usize);
+        self.outbox.push((
+            client_id,
+            GenerationEvent::Started {
+                input_tokens: input_tokens as usize,
+            },
+        ));
+        let mut out = Vec::new();
+        request.send_progress(cached_tokens as usize, &mut out);
+        for event in out {
+            self.outbox.push((client_id, event));
+        }
     }
 
     /// Feed one request's tokens to its parser, stops and scores; finish it when it ends.
@@ -779,17 +790,19 @@ impl Session {
         let metrics = self.metrics.as_ref();
         let stream_interval = self.stream_interval;
         let emit_first_token = self.emit_first_token;
+        let mut first_token = false;
+        let mut finished = ended.then_some(CompletionReason::Length);
+        let mut cancel = false;
+        let mut queued: Vec<GenerationEvent> = Vec::new();
         let request = self.active.get_mut(&client_id)?;
         if !tokens.is_empty() && request.first_token_at.is_none() {
             request.first_token_at = Some(Instant::now());
             if let Some(metrics) = metrics {
                 metrics.observe_first_token(request.started.elapsed().as_secs_f64());
             } else if emit_first_token {
-                let _ = request.events.try_send(GenerationEvent::FirstToken);
+                first_token = true;
             }
         }
-        let mut finished = ended.then_some(CompletionReason::Length);
-        let mut cancel = false;
         let mut scores = std::mem::take(&mut request.stream.scores);
         let parsed = (|| -> PyResult<Vec<GenerationEvent>> {
             let mut output = std::mem::take(&mut request.stream.events);
@@ -865,28 +878,31 @@ impl Session {
             Ok(events) => {
                 request.stream.events = events;
                 request.stream.scores = scores;
-                !request.stream.ready(stream_interval, finished.is_some())
-                    || request.stream.flush(&request.events)
+                if request.stream.ready(stream_interval, finished.is_some()) {
+                    request.stream.flush(&mut queued);
+                }
+                true
             }
             Err(error) => {
                 let message = format_python_error("response parser failed", error);
                 log::warn!(target: HTTP, "{}: {message}", request.log_id);
-                let _ = request.events.try_send(GenerationEvent::Error { message });
+                queued.push(GenerationEvent::Error { message });
                 false
             }
         };
+        if first_token {
+            queued.push(GenerationEvent::FirstToken);
+        }
         if !delivered {
-            // A full output queue belongs to this client only. Never wait
-            // for it from the one inference actor and stall every request.
-            request.log_cancelled("the client is not reading its output");
+            // The parser failed: this client's stream ends here, and only its own.
+            request.log_cancelled("the response parser failed");
+            self.outbox.extend(queued.into_iter().map(|event| (client_id, event)));
             self.active.remove(&client_id);
             return Some(client_id);
         }
         if let Some(reason) = finished {
             if let Some(sequence) = request.stops.matched() {
-                let _ = request
-                    .events
-                    .try_send(GenerationEvent::StopSequence(sequence.to_owned()));
+                queued.push(GenerationEvent::StopSequence(sequence.to_owned()));
             }
             let reason = match reason {
                 CompletionReason::Stop => FinishReason::Stop,
@@ -898,7 +914,7 @@ impl Session {
             if log::log_enabled!(target: HTTP, log::Level::Info) {
                 request.log_finished(reason, request.stops.matched());
             }
-            let _ = request.events.try_send(GenerationEvent::Finished {
+            queued.push(GenerationEvent::Finished {
                 reason,
                 input_tokens: request.input_tokens,
                 cached_tokens: request.cached_tokens,
@@ -913,15 +929,16 @@ impl Session {
             });
             self.active.remove(&client_id);
         }
+        self.outbox.extend(queued.into_iter().map(|event| (client_id, event)));
         cancel.then_some(client_id)
     }
 
     /// The clients whose frontend channel closed: the caller cancels their requests.
     pub fn take_disconnected(&mut self) -> Vec<u64> {
         let gone: Vec<u64> = self
-            .active
+            .sinks
             .iter()
-            .filter_map(|(&client_id, request)| request.events.is_closed().then_some(client_id))
+            .filter_map(|(&client_id, sink)| sink.is_closed().then_some(client_id))
             .collect();
         for client_id in &gone {
             if let Some(request) = self.active.remove(client_id) {
@@ -930,9 +947,38 @@ impl Session {
         }
         gone
     }
+    /// This round's protocol events, in order, for a caller that delivers them itself.
+    pub fn take_events(&mut self) -> Vec<(u64, GenerationEvent)> {
+        std::mem::take(&mut self.outbox)
+    }
+    /// Deliver this round's events to the clients' own channels, as a frontend that writes to
+    /// them directly does. Returns the clients whose channel refused an event: their requests
+    /// are cancelled, and never anybody else's.
+    pub fn flush(&mut self) -> Vec<u64> {
+        let mut refused = Vec::new();
+        for (client_id, event) in std::mem::take(&mut self.outbox) {
+            let Some(sink) = self.sinks.get(&client_id) else {
+                continue;
+            };
+            if sink.try_send(event).is_err() && !refused.contains(&client_id) {
+                refused.push(client_id);
+            }
+        }
+        for client_id in &refused {
+            self.sinks.remove(client_id);
+            if let Some(request) = self.active.remove(client_id) {
+                request.log_cancelled("the client is not reading its output");
+            }
+        }
+        // A client whose request has ended keeps its channel only while events are pending.
+        let active = &self.active;
+        self.sinks.retain(|client_id, _| active.contains_key(client_id));
+        refused
+    }
     /// Forget these clients; the caller cancels their requests on the engine.
     pub fn cancel(&mut self, client_ids: &[u64]) {
         for client_id in client_ids {
+            self.sinks.remove(client_id);
             if let Some(request) = self.active.remove(client_id) {
                 request.log_cancelled("by the frontend");
             }
@@ -940,16 +986,21 @@ impl Session {
     }
     /// The round could not run: every client is told why, and no request is left to serve.
     pub fn fail_all(&mut self, message: &str) {
-        for (_, request) in self.active.drain() {
-            let _ = request.events.try_send(GenerationEvent::Error {
-                message: message.to_owned(),
-            });
+        for (client_id, _) in self.active.drain() {
+            self.outbox.push((
+                client_id,
+                GenerationEvent::Error {
+                    message: message.to_owned(),
+                },
+            ));
         }
         self.pending.clear();
     }
     pub fn close(&mut self) {
         self.active.clear();
         self.pending.clear();
+        self.sinks.clear();
+        self.outbox.clear();
     }
 }
 
