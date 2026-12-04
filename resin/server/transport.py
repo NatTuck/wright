@@ -1,75 +1,104 @@
-"""Opaque native HTTP packets over driver-group Gloo byte collectives."""
+"""The inference link: how a replica's driver and its other ranks reach each other.
+
+The ranks of one request replica exchange one frame each way per round -- the frontend's
+commands in, the engine's reports out -- over Unix sockets in a private directory. Nothing here
+is a step barrier: the engine's own step gate already agrees the phase, so a command that
+arrives a round late is applied a round late.
+
+The sockets are the step channel's, so the run token and the same-user check are the ones the
+step transport already uses. Only startup uses a collective: rank 0 offers a path and a token,
+and every rank learns every failure so that they stop together.
+"""
 
 from __future__ import annotations
 
-import numpy as np
-import torch
+import contextlib
+import os
+import secrets
+import shutil
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from resin.backend.distributed import DistributedExecutionError, DistributedWorker
+from resin.backend.step_transport import first_error, socket_directory
+
+if TYPE_CHECKING:
+    from resin.backend.topology import RankGroup
+
+__all__ = ["InferenceLink", "open_inference_link"]
 
 
-class HttpTransport:
-    def __init__(self, worker: DistributedWorker):
-        self.worker = worker
-        group = worker.groups.drivers
-        if group is None:
-            raise ValueError("HTTP transport requires a replica driver")
-        self.group = group
-        self.distributed = worker.groups.distributed
+@dataclass(frozen=True)
+class InferenceLink:
+    """One rank's end of the link: the keyword arguments `_Inference` joins with."""
 
-    def vote(self, stage, values=(), *, error=None):
-        records, errors = self.worker.driver_vote(f"http {stage}", values, error=error)
-        failure = next(
-            (
-                f"HTTP {stage} failed on rank {rank}: {error}"
-                for rank, error in zip(self.group.ranks, errors, strict=True)
-                if error is not None
-            ),
-            None,
-        )
-        if failure:
-            raise DistributedExecutionError(failure)
-        return records
+    path: str | None = None
+    token: bytes | None = None
+    followers: tuple[int, ...] = ()
+    rank: int = 0
 
-    def _buffers(self, stage, size, payload, *, gather=False):
-        send, receive, error = None, None, None
+    def arguments(self) -> dict[str, object]:
+        """The link's arguments for `_Inference`, or nothing when this rank serves alone."""
+        if self.path is None:
+            return {}
+        return {
+            "path": self.path,
+            "token": self.token,
+            "followers": list(self.followers),
+            "rank": self.rank,
+        }
+
+
+def _message(error: BaseException) -> str:
+    return f"{type(error).__name__}: {error}"
+
+
+@contextlib.contextmanager
+def open_inference_link(
+    worker: DistributedWorker, group: RankGroup, *, timeout: float
+) -> Iterator[InferenceLink]:
+    """This rank's end of its replica's link; a collective over the replica's drivers.
+
+    A driver group of one rank serves alone: no socket, no token, no collective. The socket's
+    directory lives until the `with` block ends, so the ranks' `_Inference` constructors can
+    join inside it.
+    """
+    local = group.local_rank
+    if group.size == 1:
+        yield InferenceLink()
+        return
+    distributed = worker.groups.distributed
+    directory, error = None, None
+    offer: list = [None]
+    if local == 0:
         try:
-            # Gloo writes outside inference_mode, including during decode.
-            with torch.inference_mode(False):
-                send = torch.zeros(size, dtype=torch.uint8, device="cpu")
-                if payload:
-                    send.numpy()[: len(payload)] = np.frombuffer(payload, np.uint8)
-                if gather and self.group.local_rank == 0:
-                    receive = [torch.empty_like(send) for _ in self.group.ranks]
+            directory = socket_directory("wright-inference-")
+            offer = [
+                (
+                    os.path.join(directory, "inference"),
+                    secrets.token_bytes(16),
+                    None,
+                )
+            ]
         except BaseException as exc:
-            error = str(exc)
-        # Allocation/copy failure must be visible before any peer enters payload IO.
-        self.vote(f"{stage} buffers", error=error)
-        assert send is not None
-        return send, receive
-
-    def broadcast(self, payload: bytes) -> bytes:
-        lengths = self.vote("ingress length", (len(payload),))
-        size = lengths[0][0]
-        if self.group.size == 1 or size == 0:
-            return payload
-        send, _ = self._buffers("ingress", size, payload)
-        self.distributed.broadcast(send, src=self.group.source, group=self.group.handle)
-        return payload if self.group.local_rank == 0 else send.numpy().tobytes()
-
-    def gather(self, payload: bytes, *, error=None) -> list[bytes]:
-        lengths = self.vote("events", (len(payload),), error=error)
-        size = max(row[0] for row in lengths)
-        if self.group.size == 1 or size == 0:
-            return []
-        send, receive = self._buffers("events", size, payload, gather=True)
-        self.distributed.gather(
-            send, gather_list=receive, dst=self.group.source, group=self.group.handle
-        )
-        if receive is None:
-            return []
-        # Rank zero keeps its native packet; only remote bytes require decoding.
-        return [
-            tensor.numpy()[: length[0]].tobytes()
-            for tensor, length in zip(receive[1:], lengths[1:], strict=True)
-        ]
+            error = _message(exc)
+            offer = [(None, None, error)]
+    try:
+        distributed.broadcast_object_list(offer, src=group.source, group=group.handle)
+        path, token, failure = offer[0]
+        error = failure
+        if failure is None and (path is None or token is None):
+            error = "rank 0 offered no socket for the inference link"
+        # Every rank learns every setup failure, so that all of them stop together.
+        errors = [None] * group.size
+        distributed.all_gather_object(errors, error, group=group.handle)
+        failure = first_error(group, errors)
+        if failure:
+            raise DistributedExecutionError(
+                f"the inference link did not start: {failure}"
+            )
+        yield InferenceLink(path, token, tuple(range(1, group.size)), local)
+    finally:
+        if directory is not None:
+            shutil.rmtree(directory, ignore_errors=True)

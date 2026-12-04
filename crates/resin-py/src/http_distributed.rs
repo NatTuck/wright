@@ -1,4 +1,9 @@
-//! The shared HTTP frontend keeps client channels; replica sessions own inference.
+//! The HTTP thread: it owns the clients, renders their prompts and turns the engine's reports
+//! into protocol events. The engine side is [`crate::inference`], on this same thread, and
+//! nothing here crosses a rank: the inference loop owns that.
+//!
+//! A client's events reach it through one bounded channel that the dispatcher drains into a
+//! per-client buffer, so a client that stops reading is paused rather than dropped.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -7,130 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
-use resin_http::{ConversationRequest, GenerationEvent, GenerationJob, MetricsEndpoint};
-use serde::{Deserialize, Serialize};
+use pyo3::prelude::*;
+use resin_http::{GenerationEvent, GenerationJob, MetricsEndpoint};
 use tokio::sync::{mpsc, watch};
 
-/// Native ingress stays typed across the Python coordinator. Only transport
-/// between ranks encodes it; JSON never becomes a Python object graph.
-#[pyclass(
-    name = "_HttpIngress",
-    frozen,
-    skip_from_py_object,
-    module = "resin._resin"
-)]
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct HttpIngress {
-    pub(crate) requests: Vec<ConversationRequest>,
-    pub(crate) canceled: Vec<String>,
-    /// Streams whose client fell behind: the owning rank stops scheduling them. They keep
-    /// their KV and their place, so `resumed` continues them where they stopped.
-    pub(crate) paused: Vec<String>,
-    pub(crate) resumed: Vec<String>,
-    #[pyo3(get)]
-    pub(crate) shutdown: bool,
-    #[pyo3(get)]
-    pub(crate) error: Option<String>,
-    #[pyo3(get)]
-    pub(crate) collect_metrics: bool,
-}
-
-#[pymethods]
-impl HttpIngress {
-    #[new]
-    #[pyo3(signature = (*, shutdown = false))]
-    fn new(shutdown: bool) -> Self {
-        Self {
-            shutdown,
-            ..Self::default()
-        }
-    }
-
-    #[staticmethod]
-    fn from_bytes(data: &[u8]) -> PyResult<Self> {
-        if data.is_empty() {
-            return Ok(Self::default());
-        }
-        serde_json::from_slice(data).map_err(|error| PyValueError::new_err(error.to_string()))
-    }
-
-    fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let bytes = if self.requests.is_empty()
-            && self.canceled.is_empty()
-            && self.paused.is_empty()
-            && self.resumed.is_empty()
-            && !self.shutdown
-            && self.error.is_none()
-            && !self.collect_metrics
-        {
-            Vec::new()
-        } else {
-            serde_json::to_vec(self).map_err(|error| PyValueError::new_err(error.to_string()))?
-        };
-        Ok(PyBytes::new(py, &bytes))
-    }
-}
-
-#[pyclass(
-    name = "_HttpEvents",
-    frozen,
-    skip_from_py_object,
-    module = "resin._resin"
-)]
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct HttpEvents {
-    pub(crate) events: Vec<(String, GenerationEvent)>,
-    pub(crate) metrics: Vec<Vec<u8>>,
-}
-
-#[pymethods]
-impl HttpEvents {
-    #[new]
-    fn new() -> Self {
-        Self::default()
-    }
-
-    #[staticmethod]
-    fn from_bytes(data: &[u8]) -> PyResult<Self> {
-        if data.is_empty() {
-            return Ok(Self::default());
-        }
-        serde_json::from_slice(data).map_err(|error| PyValueError::new_err(error.to_string()))
-    }
-
-    fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let bytes = if self.events.is_empty() && self.metrics.is_empty() {
-            Vec::new()
-        } else {
-            serde_json::to_vec(self).map_err(|error| PyValueError::new_err(error.to_string()))?
-        };
-        Ok(PyBytes::new(py, &bytes))
-    }
-
-    fn with_metrics(&self, snapshots: Vec<Vec<u8>>) -> Self {
-        Self {
-            events: self.events.clone(),
-            metrics: snapshots,
-        }
-    }
-
-    #[staticmethod]
-    fn combine(packets: Vec<PyRef<'_, Self>>) -> Self {
-        Self {
-            metrics: packets
-                .iter()
-                .flat_map(|packet| packet.metrics.iter().cloned())
-                .collect(),
-            events: packets
-                .iter()
-                .flat_map(|packet| packet.events.iter().cloned())
-                .collect(),
-        }
-    }
-}
+use crate::http_session::Session;
+use crate::inference::{Command, NativeInference, Routed};
 
 /// Bytes one client's output may hold before its stream is paused. 256 kB is roughly a
 /// thousand tokens -- about ten to fourteen seconds of generation -- so a client has to stop
@@ -158,23 +45,24 @@ const DISPATCH_TICK: Duration = Duration::from_millis(10);
 enum Dispatch {
     /// A request was admitted: from now on this client's events arrive here.
     Open {
-        id: String,
+        client_id: u64,
+        /// The channel the session writes its protocol events into.
+        queue: mpsc::Receiver<GenerationEvent>,
+        /// The channel the frontend's writer reads, which the dispatcher fills.
         events: mpsc::Sender<GenerationEvent>,
     },
-    /// One round's events, in the order the replica produced them.
-    Events(Vec<(String, GenerationEvent)>),
 }
 
 /// What the dispatcher tells the step loop, taken once per round.
 #[derive(Default)]
 struct Control {
     /// Streams whose client fell behind: stop scheduling them, keeping their KV.
-    paused: Vec<String>,
+    paused: Vec<u64>,
     /// Streams that caught up: schedule them again.
-    resumed: Vec<String>,
+    resumed: Vec<u64>,
     /// Clients that left the frontend. `true` means the request must also be cancelled on its
     /// replica; `false` means it simply finished.
-    removed: Vec<(String, bool)>,
+    removed: Vec<(u64, bool)>,
 }
 
 /// A rough byte cost for one event, for the buffer water marks. Exact sizes do not matter;
@@ -199,6 +87,7 @@ fn event_bytes(event: &GenerationEvent) -> usize {
 /// request keeps its KV, stops holding a running slot, and resumes when the client drains --
 /// and is only closed when it has taken nothing for [`CLIENT_STALL_TIMEOUT`].
 struct Client {
+    queue: mpsc::Receiver<GenerationEvent>,
     events: mpsc::Sender<GenerationEvent>,
     pending: VecDeque<GenerationEvent>,
     pending_bytes: usize,
@@ -210,14 +99,35 @@ struct Client {
 }
 
 impl Client {
-    fn new(events: mpsc::Sender<GenerationEvent>) -> Self {
+    fn new(queue: mpsc::Receiver<GenerationEvent>, events: mpsc::Sender<GenerationEvent>) -> Self {
         Self {
+            queue,
             events,
             pending: VecDeque::new(),
             pending_bytes: 0,
             paused: false,
             finished: false,
             last_progress: Instant::now(),
+        }
+    }
+
+    /// Take everything the session has produced since the last pass.
+    fn receive(&mut self) {
+        while let Ok(event) = self.queue.try_recv() {
+            if matches!(
+                event,
+                GenerationEvent::Finished { .. } | GenerationEvent::Error { .. }
+            ) {
+                self.finished = true;
+            }
+            // A progress update is optional: a full buffer drops only the update.
+            if matches!(event, GenerationEvent::PromptProgress(_))
+                && self.pending_bytes >= CLIENT_BUFFER_HIGH_WATER
+            {
+                continue;
+            }
+            self.pending_bytes += event_bytes(&event);
+            self.pending.push_back(event);
         }
     }
 
@@ -255,7 +165,7 @@ impl Client {
 /// stopping entirely, disconnecting -- can lengthen a step. The step loop hands over a round's
 /// events and reads back the pause/resume decisions once per round.
 fn dispatch(rx: std::sync::mpsc::Receiver<Dispatch>, control: Arc<Mutex<Control>>) {
-    let mut clients = HashMap::<String, Client>::new();
+    let mut clients = HashMap::<u64, Client>::new();
     loop {
         let mut inbox = Vec::new();
         match rx.recv_timeout(DISPATCH_TICK) {
@@ -268,68 +178,57 @@ fn dispatch(rx: std::sync::mpsc::Receiver<Dispatch>, control: Arc<Mutex<Control>
         }
         for message in inbox {
             match message {
-                Dispatch::Open { id, events } => {
-                    clients.insert(id, Client::new(events));
-                }
-                Dispatch::Events(batch) => {
-                    for (id, event) in batch {
-                        let Some(client) = clients.get_mut(&id) else {
-                            continue;
-                        };
-                        if matches!(
-                            event,
-                            GenerationEvent::Finished { .. } | GenerationEvent::Error { .. }
-                        ) {
-                            client.finished = true;
-                        }
-                        // A progress update is optional: a full buffer drops only the update.
-                        if matches!(event, GenerationEvent::PromptProgress(_))
-                            && client.pending_bytes >= CLIENT_BUFFER_HIGH_WATER
-                        {
-                            continue;
-                        }
-                        client.pending_bytes += event_bytes(&event);
-                        client.pending.push_back(event);
-                    }
+                Dispatch::Open {
+                    client_id,
+                    queue,
+                    events,
+                } => {
+                    clients.insert(client_id, Client::new(queue, events));
                 }
             }
         }
 
-        // Deliver what the writers will take, then decide pause and resume from what is left.
+        // Take what the session produced, deliver what the writers will take, then decide
+        // pause and resume from what is left.
         let mut paused = Vec::new();
         let mut resumed = Vec::new();
         let mut removed = Vec::new();
-        for (id, client) in clients.iter_mut() {
+        for (client_id, client) in clients.iter_mut() {
+            client.receive();
             client.flush();
             if !client.paused && client.pending_bytes >= CLIENT_BUFFER_HIGH_WATER {
                 client.paused = true;
                 eprintln!(
-                    "[resin-http] {id}: the client is {} bytes behind; pausing the stream",
+                    "[resin-http] client {client_id}: the client is {} bytes behind; pausing \
+                     the stream",
                     client.pending_bytes
                 );
-                paused.push(id.clone());
+                paused.push(*client_id);
             } else if client.paused && client.pending_bytes <= CLIENT_BUFFER_LOW_WATER {
                 client.paused = false;
-                resumed.push(id.clone());
+                resumed.push(*client_id);
             }
             if client.events.is_closed() {
-                removed.push((id.clone(), true));
+                removed.push((*client_id, true));
             } else if !client.pending.is_empty()
                 && client.last_progress.elapsed() >= CLIENT_STALL_TIMEOUT
             {
                 eprintln!(
-                    "[resin-http] {id}: the client took nothing for {} s with {} bytes \
-                     pending; closing the stream",
+                    "[resin-http] client {client_id}: the client took nothing for {} s with {} \
+                     bytes pending; closing the stream",
                     CLIENT_STALL_TIMEOUT.as_secs(),
                     client.pending_bytes
                 );
-                removed.push((id.clone(), true));
+                removed.push((*client_id, true));
             } else if client.finished && client.pending.is_empty() {
-                removed.push((id.clone(), false));
+                removed.push((*client_id, false));
+            } else if client.queue.is_closed() && client.pending.is_empty() {
+                // The session has forgotten this request: it failed or was refused.
+                removed.push((*client_id, true));
             }
         }
-        for (id, _) in &removed {
-            clients.remove(id);
+        for (client_id, _) in &removed {
+            clients.remove(client_id);
         }
         if !paused.is_empty() || !resumed.is_empty() || !removed.is_empty() {
             let mut control = control.lock().unwrap_or_else(|error| error.into_inner());
@@ -340,13 +239,31 @@ fn dispatch(rx: std::sync::mpsc::Receiver<Dispatch>, control: Arc<Mutex<Control>
     }
 }
 
+/// Serve the clients of a distributed engine until shutdown.
 pub(crate) fn run(
     coordinator: Py<PyAny>,
+    recipe: Py<PyAny>,
+    stream_interval: u32,
     mut jobs: mpsc::Receiver<GenerationJob>,
     shutdown: watch::Receiver<bool>,
     replicas: usize,
     metrics: Option<MetricsEndpoint>,
 ) -> Result<(), String> {
+    let inference = Python::attach(|py| {
+        let loop_ = coordinator.bind(py).getattr("inference")?;
+        let loop_ = loop_.cast_into::<NativeInference>()?;
+        Ok::<_, PyErr>(loop_.unbind())
+    })
+    .map_err(|error| format!("the distributed inference loop is unavailable: {error}"))?;
+    let mut session = Python::attach(|py| {
+        let mut session = Session::new(py, recipe, stream_interval)?;
+        // a prompt renders beside the loop, not between two steps
+        session.render_aside(py)?;
+        Ok::<_, PyErr>(session)
+    })
+    .map_err(|error| format!("HTTP session preparation failed: {error}"))?;
+    session.metrics = metrics.clone();
+
     let (dispatch_tx, dispatch_rx) = std::sync::mpsc::channel();
     let control = Arc::new(Mutex::new(Control::default()));
     let dispatcher = thread::Builder::new()
@@ -357,19 +274,60 @@ pub(crate) fn run(
         })
         .map_err(|error| format!("starting the HTTP dispatch thread: {error}"))?;
 
+    let result = serve(
+        &coordinator,
+        &inference,
+        &mut session,
+        &mut jobs,
+        shutdown,
+        replicas,
+        metrics.as_ref(),
+        &dispatch_tx,
+        &control,
+    );
+    drop(dispatch_tx);
+    let _ = dispatcher.join();
+    session.close();
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            eprintln!("[resin-http] inference actor failed: {error}");
+            Err(error)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve(
+    coordinator: &Py<PyAny>,
+    inference: &Py<NativeInference>,
+    session: &mut Session,
+    jobs: &mut mpsc::Receiver<GenerationJob>,
+    shutdown: watch::Receiver<bool>,
+    replicas: usize,
+    metrics: Option<&MetricsEndpoint>,
+    dispatch_tx: &std::sync::mpsc::Sender<Dispatch>,
+    control: &Arc<Mutex<Control>>,
+) -> Result<(), String> {
     let mut disconnected = false;
     let mut open = 0usize;
-    let mut next_rank = 0;
+    let mut next_rank = 0usize;
     let mut next_metrics = Instant::now();
-    let mut started = HashMap::<String, Instant>::new();
+    // The frontend's name for each request, and the rank that runs it.
+    let mut names = HashMap::<u64, String>::new();
+    let mut placed = HashMap::<u64, u16>::new();
+    let mut next_client_id = 0u64;
+    // Clients the frontend dropped: cancelled on their rank in the next round.
+    let mut cancel_next = Vec::new();
     loop {
-        if let Some(endpoint) = &metrics {
+        if let Some(endpoint) = metrics {
             endpoint.set_queue_size(jobs.len());
         }
         let collect_metrics = metrics.is_some() && Instant::now() >= next_metrics;
         if collect_metrics {
             next_metrics = Instant::now() + Duration::from_secs(1);
         }
+        let mut commands = Vec::new();
         // Take the dispatcher's decisions for this round.
         let (paused, resumed, removed) = {
             let mut control = control.lock().unwrap_or_else(|error| error.into_inner());
@@ -379,124 +337,115 @@ pub(crate) fn run(
                 std::mem::take(&mut control.removed),
             )
         };
-        let mut canceled = Vec::new();
-        for (id, cancel) in removed {
+        for (client_id, cancel) in removed {
             open = open.saturating_sub(1);
-            started.remove(&id);
+            names.remove(&client_id);
             if cancel {
-                canceled.push(id);
+                cancel_next.push(client_id);
             }
         }
-        let mut admissions = Vec::new();
-        let mut ingress_error = None;
+        for client_id in cancel_next.drain(..) {
+            let rank = placed.remove(&client_id).unwrap_or(0);
+            commands.push(Routed {
+                rank,
+                command: Command::Cancel(vec![client_id]),
+            });
+        }
+        for client_id in paused {
+            let rank = placed.get(&client_id).copied().unwrap_or(0);
+            commands.push(Routed {
+                rank,
+                command: Command::Pause(vec![client_id]),
+            });
+        }
+        for client_id in resumed {
+            let rank = placed.get(&client_id).copied().unwrap_or(0);
+            commands.push(Routed {
+                rank,
+                command: Command::Resume(vec![client_id]),
+            });
+        }
+        // Take this round's jobs, render them, and place them.
         for _ in 0..super::http::ADMISSIONS_PER_STEP.saturating_mul(replicas) {
-            if *shutdown.borrow()
-                || open >= super::http::MAX_ACTIVE_REQUESTS.saturating_mul(replicas)
+            if *shutdown.borrow() || open >= super::http::MAX_ACTIVE_REQUESTS.saturating_mul(replicas)
             {
                 break;
             }
-            match jobs.try_recv() {
-                Ok(mut job) if !job.events.is_closed() => {
-                    let rank = job.request.routed_dp_rank.unwrap_or_else(|| {
-                        let rank = next_rank;
-                        next_rank = (next_rank + 1) % replicas;
-                        rank
-                    });
-                    if rank >= replicas {
-                        ingress_error =
-                            Some("routed_dp_rank is outside the attention-DP mesh".to_owned());
-                        break;
-                    }
-                    job.request.routed_dp_rank = Some(rank);
-                    if let Some(endpoint) = &metrics {
-                        endpoint.observe_queue_time(job.enqueued_at.elapsed().as_secs_f64());
-                        started.insert(job.request.id.clone(), job.enqueued_at);
-                    }
-                    // The dispatcher owns the client from here; the step loop only names it.
-                    let _ = dispatch_tx.send(Dispatch::Open {
-                        id: job.request.id.clone(),
-                        events: job.events,
-                    });
-                    open += 1;
-                    admissions.push(job.request);
-                }
-                Ok(_) => {}
+            let mut job = match jobs.try_recv() {
+                Ok(job) => job,
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     disconnected = true;
                     break;
                 }
+            };
+            if job.events.is_closed() {
+                continue;
             }
+            let rank = job.request.routed_dp_rank.unwrap_or_else(|| {
+                let rank = next_rank;
+                next_rank = (next_rank + 1) % replicas;
+                rank
+            });
+            if rank >= replicas {
+                // The frontend validated the routing header; a body field that names no rank
+                // is this request's error, not the round's.
+                let _ = job.events.try_send(GenerationEvent::Rejected {
+                    message: "routed_dp_rank is outside the attention-DP mesh".to_owned(),
+                });
+                continue;
+            }
+            let client_id = next_client_id;
+            next_client_id += 1;
+            names.insert(client_id, job.request.id.clone());
+            placed.insert(client_id, rank as u16);
+            // The session writes protocol events here; the dispatcher buffers them and fills
+            // the frontend's channel as it takes them.
+            let (queue, inbox) = mpsc::channel(resin_http::EVENT_QUEUE_CAPACITY);
+            let events = std::mem::replace(&mut job.events, queue);
+            let _ = dispatch_tx.send(Dispatch::Open {
+                client_id,
+                queue: inbox,
+                events,
+            });
+            open += 1;
+            Python::attach(|py| session.admit(py, client_id, job));
         }
-        let ingress = HttpIngress {
-            requests: admissions,
-            canceled,
-            paused,
-            resumed,
-            shutdown: disconnected || *shutdown.borrow() || ingress_error.is_some(),
-            error: ingress_error,
-            collect_metrics,
-        };
-        let result = Python::attach(|py| {
-            let object = coordinator.bind(py);
-            let output = object.call_method1("round", (ingress,))?;
-            let packet = output.cast::<HttpEvents>()?.borrow().clone();
-            let closed: bool = object.getattr("closed")?.extract()?;
-            Ok::<_, PyErr>((packet, closed))
-        });
-        let (output, closed) = match result {
-            Ok(output) => output,
+        let stopping = disconnected || *shutdown.borrow();
+        if stopping {
+            commands.push(Routed {
+                rank: 0,
+                command: Command::Shutdown,
+            });
+        }
+        // Hand the round's rendered admissions to the ranks that run them, then step.
+        Python::attach(|py| session.poll_rendered(py));
+        let rank_of = |client_id: u64| placed.get(&client_id).copied().unwrap_or(0);
+        for admit in session.take_admits() {
+            let rank = rank_of(admit.client_id);
+            commands.push(Routed {
+                rank,
+                command: Command::Admit(admit),
+            });
+        }
+        let round = Python::attach(|py| inference.bind(py).borrow().core().round(py, commands));
+        let round = match round {
+            Ok(round) => round,
             Err(error) => {
+                // Nothing is left to serve: tell every client why, then stop.
                 let message = format!("distributed HTTP execution failed: {error}");
-                let mut batch = Vec::new();
-                for id in started.keys() {
-                    batch.push((
-                        id.clone(),
-                        GenerationEvent::Error {
-                            message: message.clone(),
-                        },
-                    ));
-                }
-                let _ = dispatch_tx.send(Dispatch::Events(batch));
-                drop(dispatch_tx);
-                let _ = dispatcher.join();
+                session.fail_all(&message);
                 return Err(message);
             }
         };
-        if let Some(endpoint) = &metrics
-            && !output.metrics.is_empty()
-        {
+        let cancel = session.process(round.reports);
+        cancel_next.extend(cancel);
+        if let Some(endpoint) = metrics {
             endpoint
-                .publish(output.metrics)
+                .publish(collect_metrics_snapshots(coordinator, collect_metrics))
                 .map_err(|error| error.to_string())?;
         }
-        // Hand the round's events to the dispatcher and return to the next step immediately.
-        let mut batch = Vec::with_capacity(output.events.len());
-        for (id, event) in output.events {
-            if let Some(endpoint) = &metrics
-                && let Some(since) = started.get(&id)
-            {
-                match &event {
-                    GenerationEvent::FirstToken => {
-                        endpoint.observe_first_token(since.elapsed().as_secs_f64())
-                    }
-                    GenerationEvent::Finished { .. } => {
-                        endpoint.observe_completed(since.elapsed().as_secs_f64())
-                    }
-                    _ => {}
-                }
-            }
-            if matches!(event, GenerationEvent::FirstToken) {
-                continue;
-            }
-            batch.push((id, event));
-        }
-        if !batch.is_empty() {
-            let _ = dispatch_tx.send(Dispatch::Events(batch));
-        }
-        if closed {
-            drop(dispatch_tx);
-            let _ = dispatcher.join();
+        if round.stopping || stopping {
             return Ok(());
         }
         if open == 0 {
@@ -504,3 +453,25 @@ pub(crate) fn run(
         }
     }
 }
+
+/// The ranks' metrics snapshots, when this round asked for them. Every rank's runners publish
+/// through the replica transport, so this is rank 0's own collective.
+fn collect_metrics_snapshots(coordinator: &Py<PyAny>, collect: bool) -> Vec<Vec<u8>> {
+    if !collect {
+        return Vec::new();
+    }
+    Python::attach(|py| {
+        match coordinator
+            .bind(py)
+            .call_method0("metrics")
+            .and_then(|value| value.extract::<Vec<Vec<u8>>>())
+        {
+            Ok(snapshots) => snapshots,
+            Err(error) => {
+                eprintln!("[resin-http] metrics snapshot failed: {error}");
+                Vec::new()
+            }
+        }
+    })
+}
+

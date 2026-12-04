@@ -2274,10 +2274,9 @@ mod _resin {
     use crate::http_replicas::{ReplicaRouter, ReplicaServer};
 
     #[pymodule_export]
-    use crate::http_distributed::{HttpEvents, HttpIngress};
+    use crate::inference::NativeInference;
 
-    #[pymodule_export]
-    use crate::http_session::NativeHttpSession;
+
 
     #[pymodule_export]
     use crate::logging::{set_log_level, set_log_sink};

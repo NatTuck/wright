@@ -378,6 +378,32 @@ impl Inference {
         Ok(Round { reports, stopping })
     }
 
+    /// Admit one request on this rank's engine; the reports say whether it was taken.
+    pub(crate) fn submit(&mut self, py: Python<'_>, admit: Admit) -> Result<Vec<Report>, String> {
+        let mut reports = Vec::new();
+        self.admit(py, admit, &mut reports)?;
+        Ok(reports)
+    }
+
+    /// Cancel these clients' requests.
+    pub(crate) fn cancel(
+        &mut self,
+        py: Python<'_>,
+        client_ids: &[u64],
+    ) -> Result<Vec<Report>, String> {
+        let mut reports = Vec::new();
+        self.apply(py, Command::Cancel(client_ids.to_vec()), &mut reports)?;
+        Ok(reports)
+    }
+
+    /// One step on this rank's engine, with the reports only this rank can read. A frontend
+    /// that drives one engine directly uses this instead of [`Inference::round`].
+    pub(crate) fn run_step(&mut self, py: Python<'_>) -> Result<Vec<Report>, String> {
+        let mut reports = Vec::new();
+        self.step(py, &mut reports)?;
+        Ok(reports)
+    }
+
     /// Apply one command; anything it establishes is a report for this round.
     fn apply(
         &mut self,
@@ -504,7 +530,7 @@ impl Inference {
                 let stepped = stepper
                     .bind(py)
                     .call_method("step", (), Some(&kwargs))
-                    .map_err(|error| format!("the engine step failed: {error}"))?;
+                    .map_err(|error| message(py, error))?;
                 let events: Vec<Py<TokenEvent>> = stepped
                     .extract()
                     .map_err(|error| format!("the engine returned no token events: {error}"))?;
@@ -520,13 +546,34 @@ impl Inference {
                 let events = if engine.has_work() {
                     engine
                         .step(py, None, true)
-                        .map_err(|error| format!("the engine step failed: {error}"))?
+                        .map_err(|error| message(py, error))?
                 } else {
                     Vec::new()
                 };
                 (events, self.stopping)
             }
         };
+        // The steps come out of the engine before any client is forgotten, so that the round
+        // that finishes a request still reports the step that finished it.
+        let steps = self.engine.bind(py).borrow_mut().take_step_reports();
+        if !steps.is_empty() {
+            let translated = steps
+                .into_iter()
+                .filter_map(|mut report| {
+                    report.rows.retain_mut(|row| {
+                        let Some(&client_id) = self.by_engine.get(&row.request_id) else {
+                            return false;
+                        };
+                        row.request_id = client_id;
+                        true
+                    });
+                    (!report.rows.is_empty()).then_some(report)
+                })
+                .collect::<Vec<_>>();
+            if !translated.is_empty() {
+                reports.push(Report::Steps(translated));
+            }
+        }
         let mut grouped: HashMap<u64, Vec<EngineTokenEvent>> = HashMap::new();
         let mut ended = Vec::new();
         for event in events {
@@ -584,25 +631,6 @@ impl Inference {
         }
         for client_id in ended {
             self.finish(py, client_id, reports, true);
-        }
-        let reports_from_engine = self.engine.bind(py).borrow_mut().take_step_reports();
-        if !reports_from_engine.is_empty() {
-            let translated = reports_from_engine
-                .into_iter()
-                .filter_map(|mut report| {
-                    report.rows.retain_mut(|row| {
-                        let Some(&client_id) = self.by_engine.get(&row.request_id) else {
-                            return false;
-                        };
-                        row.request_id = client_id;
-                        true
-                    });
-                    (!report.rows.is_empty()).then_some(report)
-                })
-                .collect::<Vec<_>>();
-            if !translated.is_empty() {
-                reports.push(Report::Steps(translated));
-            }
         }
         Ok(stopping)
     }
@@ -671,6 +699,16 @@ impl Inference {
         }
         Ok(())
     }
+}
+
+/// A Python error's own message, without its exception type: a caller that re-raises it in a
+/// type of its own must not say "RuntimeError: RuntimeError: ...".
+fn message(py: Python<'_>, error: PyErr) -> String {
+    error
+        .value(py)
+        .str()
+        .map(|text| text.to_string())
+        .unwrap_or_else(|_| error.to_string())
 }
 
 /// A peer that sends no report for this long has failed.
@@ -764,6 +802,12 @@ impl NativeInference {
             .round(py, Vec::new())
             .map(|round| round.stopping)
             .map_err(PyRuntimeError::new_err)
+    }
+
+    /// Ask the ranks to stop at the next round boundary: a follower's request, which the
+    /// engine's own step gate carries to every rank.
+    fn request_stop(&self) {
+        self.core().stopping = true;
     }
 
     /// Cancel every request and close the sockets. The engine's own close gate follows.

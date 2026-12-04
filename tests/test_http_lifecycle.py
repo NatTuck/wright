@@ -766,7 +766,7 @@ def test_request_lifecycle_is_logged_under_the_client_request_id():
         "job-7: queued behind 0 requests: 1 messages, 0 tools, max_output_tokens 3"
         in text
     )
-    assert "job-7: admitted as engine request #" in text
+    assert "job-7: admitted as client #" in text
     assert "1 prompt tokens, 0 cached" in text
     assert "job-7: prefill done: 1 tokens computed (0 cached)" in text
     assert "first token" in text
