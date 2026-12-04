@@ -184,7 +184,9 @@ pub struct RunnerConfig {
     pub draft_tokens: u32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize,
+)]
 pub enum CompletionReason {
     Stop,
     Length,
@@ -197,7 +199,8 @@ impl CompletionReason {
         }
     }
 }
-#[derive(Clone, Debug)]
+/// One sampled token: model output, which a serving transport may carry between ranks.
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
 pub struct TokenEvent {
     pub request_id: u64,
     pub token_id: u32,
@@ -562,7 +565,7 @@ struct PreparedProgress {
 }
 
 /// One request's share of a committed step, for logging.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
 pub struct StepRow {
     pub request_id: u64,
     /// The first prompt or generated position this step ran.
@@ -576,7 +579,7 @@ pub struct StepRow {
 
 /// A committed step: what ran, for whom, and how long it took from plan to commit (a
 /// continued step: from the previous commit).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
 pub struct StepReport {
     /// Committed steps so far, from 1.
     pub step: u64,

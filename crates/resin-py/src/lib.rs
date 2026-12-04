@@ -37,6 +37,8 @@ mod http_output;
 mod http_replicas;
 mod http_session;
 mod http_stop;
+mod inference;
+mod inference_link;
 mod logging;
 mod media_payload;
 mod media_preprocess;

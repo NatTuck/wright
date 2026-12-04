@@ -1,6 +1,9 @@
 use std::num::NonZeroUsize;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The phase a step runs. A serving transport carries it between ranks, so it is archivable.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize,
+)]
 pub enum Phase {
     Prefill,
     Decode,

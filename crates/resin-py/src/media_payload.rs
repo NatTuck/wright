@@ -923,6 +923,16 @@ pub(crate) fn _media_to_buffers(
     py: Python<'_>,
     media: &Bound<'_, PyAny>,
 ) -> PyResult<(Py<PyBytes>, Py<PyTuple>)> {
+    let (metadata, buffers) = to_buffers(py, media)?;
+    Ok((PyBytes::new(py, &metadata).unbind(), tuple(py, buffers)?))
+}
+
+/// A media payload as its descriptor and the tensors it references: the form a request's media
+/// crosses a socket in, and the form the distributed plan transport already used.
+pub(crate) fn to_buffers(
+    py: Python<'_>,
+    media: &Bound<'_, PyAny>,
+) -> PyResult<(Vec<u8>, Vec<Py<PyAny>>)> {
     let mut buffers = Vec::new();
     let descriptor = if let Ok(value) = media.cast::<InklingMedia>() {
         let value = value.borrow();
@@ -1001,7 +1011,7 @@ pub(crate) fn _media_to_buffers(
         media: descriptor,
     })
     .map_err(error)?;
-    Ok((PyBytes::new(py, &metadata).unbind(), tuple(py, buffers)?))
+    Ok((metadata, buffers))
 }
 
 fn take_buffer<T: numpy::Element + Copy>(
@@ -1022,6 +1032,15 @@ fn take_buffer<T: numpy::Element + Copy>(
 #[pyfunction]
 #[pyo3(signature = (metadata, buffers: "Sequence[npt.NDArray[Any]]") -> "MediaInput")]
 pub(crate) fn _media_from_buffers(
+    py: Python<'_>,
+    metadata: &[u8],
+    buffers: Vec<Py<PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    from_buffers(py, metadata, buffers)
+}
+
+/// Rebuild a media payload from its descriptor and tensors.
+pub(crate) fn from_buffers(
     py: Python<'_>,
     metadata: &[u8],
     buffers: Vec<Py<PyAny>>,
