@@ -247,11 +247,13 @@ one. Pausing should be strictly better — it frees a slot — but it is not mea
    requests, and the event should be logged with where the KV went.
 6. **The replica-router path** (`http_replicas.rs`) still kills on a full queue. It has the same defect
    and only gained diagnostic logging here.
-7. **The local actor path** (`crates/resin-py/src/http.rs`) has the same queue policy as item 6: its
-   clients are written to directly, and a client whose channel is full has its request cancelled rather
-   than buffered. Only the distributed path buffers and pauses. Giving the actor the same dispatcher
-   thread the distributed frontend uses is the fix, and it is what makes pause reachable for a local
-   (non-distributed) deployment at all.
+7. ~~**The local actor path** (`crates/resin-py/src/http.rs`).~~ Landed: the policy is now one module,
+   `crates/resin-py/src/http_dispatch.rs` — `Client`, `Dispatch`, `Control`, the water marks, the stall
+   timeout and the delivery pass — and both frontends use it. The actor applies a pause directly, on its
+   own thread, through `Inference::set_paused`, because it already owns the engine. Its old test pinned
+   the cancel; it is now `test_slow_client_pauses_then_resumes_without_losing_a_token`. Note that
+   `Engine::set_paused_request` takes an *engine* request id, not a client id — a client id there
+   silently misses, which is the same class of mistake as the pause-dropped-while-in-flight bug.
 8. **No per-step pause re-assertion against a step that never completes.** `Inference` asserts a refused
    pause again after every step; a request whose step is stuck in the engine therefore keeps the intent
    unapplied until the engine returns. Bounded by the engine's own step timeout, which does not exist.
