@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-for name in clippy rust-tests hardware-free-tests lint; do
+for name in clippy rust-tests hardware-free-tests lint macos-cfg; do
   echo
   echo "=== $name ==="
   "scripts/ci/$name.sh"
