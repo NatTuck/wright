@@ -810,6 +810,8 @@ impl Inference {
 
     /// Cancel every request this rank runs. The frontend is going away; the engine is closed by
     /// its own collective gate afterwards.
+    // `error` reaches the link's peer, and there is no link off Linux.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     pub(crate) fn close(&mut self, error: Option<&str>) -> Result<(), String> {
         // A follower cannot see the frontend fail: tell it, so that both ranks stop for the
         // same reason instead of one of them reading a closed socket.
@@ -896,6 +898,8 @@ impl NativeInference {
         timeout = 600.0
     ))]
     #[allow(clippy::too_many_arguments)]
+    // `timeout` bounds the link's accept and connect, and there is no link off Linux.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     fn new(
         py: Python<'_>,
         engine: Py<Engine>,
