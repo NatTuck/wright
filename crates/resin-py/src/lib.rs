@@ -1336,6 +1336,7 @@ impl Engine {
         self.core.set_paused(request_id, paused)
     }
 
+
     pub(crate) fn take_step_reports(&mut self) -> Vec<core::StepReport> {
         self.core.take_step_reports()
     }
@@ -1988,6 +1989,14 @@ impl Engine {
     ) -> PyResult<bool> {
         self.close(py)?;
         Ok(false)
+    }
+
+    /// Pause or resume a stream by engine request id: the frontend's backpressure, and the
+    /// engine's own answer to a client that stopped reading. A paused stream is not scheduled,
+    /// holds no running slot and keeps its KV, so resuming continues it where it stopped.
+    /// Returns false when no request of that id is waiting, running or in flight.
+    fn set_paused(&mut self, request_id: u64, paused: bool) -> bool {
+        self.core.set_paused(request_id, paused)
     }
 
     fn has_work(&self) -> bool {

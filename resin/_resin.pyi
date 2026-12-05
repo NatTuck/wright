@@ -735,6 +735,13 @@ class Engine:
     @property
     def context_length(self, /) -> int: ...
     def has_work(self, /) -> bool: ...
+    def set_paused(self, /, request_id: int, paused: bool) -> bool:
+        """
+        Pause or resume a stream by engine request id: the frontend's backpressure, and the
+        engine's own answer to a client that stopped reading. A paused stream is not scheduled,
+        holds no running slot and keeps its KV, so resuming continues it where it stopped.
+        Returns false when no request of that id is waiting, running or in flight.
+        """
     @property
     def max_running_requests(self, /) -> int: ...
     @property

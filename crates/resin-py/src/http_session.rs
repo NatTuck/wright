@@ -538,6 +538,11 @@ impl Session {
     pub fn submitted_count(&self) -> usize {
         self.active.len()
     }
+    /// Rendered admissions the caller has not handed to an engine yet: work the loop must
+    /// take, or it would wait for a request that is already here.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
     /// Admitted jobs that the render thread has not given back yet.
     pub fn rendering(&self) -> usize {
         self.renderer.as_ref().map_or(0, |r| r.pending)

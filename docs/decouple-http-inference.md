@@ -162,9 +162,17 @@ later step and the two are easy to confuse.
 | closed | — | — | released | — (client gone) |
 
 **Pause is free to resume.** `resident_tokens` never moves, so clearing the flag continues the stream
-where it stopped — no cache lookup, no re-prefill, no token lost or repeated. Measured: with the
-high-water mark forced to zero, a 64-token request went through **34 pause/resume cycles** and still
-delivered all 64 tokens with no error.
+where it stopped — no cache lookup, no re-prefill, no token lost or repeated. That is the design; it
+was *not* what the code did until this branch's second round. An earlier version of this note quoted
+"34 pause/resume cycles, 64 tokens, no error" as evidence that the path worked. It was vacuous: the
+run had `--overlap` on, so every pause landed on a stream whose step was in flight, `set_paused`
+searched only the scheduler, found nothing, returned false and was ignored — the stream simply ran
+normally, never paused once, and the "cycles" were counted by the test harness rather than observed
+by the engine. `set_paused` now reaches the in-flight cohort, `requeue_survivors` returns a paused
+survivor without its running slot, and `Inference` asserts a refused pause again after the next step.
+The evidence for the path is now `pausing_one_decode_stream_leaves_another_undisturbed`
+(`crates/resin-core/tests/engine.rs`, two streams, paused mid-step) and
+`test_ds41_pause_device.py` (four cards, no HTTP).
 
 **Pause does not free memory.** A paused stream keeps its KV. With `-np 8` the pool holds exactly
 **8 sequences at 512,000 tokens**, so one paused stream pins one sequence. Several paused streams can
@@ -217,39 +225,67 @@ one. Pausing should be strictly better — it frees a slot — but it is not mea
 
 ## What remains
 
-1. **The inference loop moves to its own module** with no `resin_http` dependency. `http_distributed.rs`
-   becomes the HTTP thread.
-2. **`Session` splits.** The engine side keeps `client_id ↔ engine_request_id`, `submit`, `cancel`,
-   `set_paused`, `step`. The HTTP side keeps rendering, the parser, stops, scores, channels, metrics.
-3. **The payload becomes inference types** (`Admit`/`Cancel`/`Pause`/`Resume`, `TokenEvent`), and
-   `HttpIngress`/`HttpEvents` go away.
-4. **The seven votes are deleted**, because `DistributedEngine.step` already gates on phase,
-   participation and failure. Ingress and events move to point-to-point delivery.
+1. ~~**The inference loop moves to its own module** with no `resin_http` dependency.~~ Landed:
+   `crates/resin-py/src/inference.rs`, and `http_distributed.rs` is the HTTP thread.
+2. ~~**`Session` splits.**~~ Landed: `inference` keeps the engine side, `http_session` the frontend's.
+3. ~~**The payload becomes inference types.**~~ Landed: `Admit`/`Cancel`/`Pause`/`Resume`/`Shutdown`
+   in, `Report` out, over `inference_link`'s sockets. `HttpIngress`/`HttpEvents` are gone.
+4. ~~**The seven votes are deleted.**~~ Landed: a round is `_Inference.round()`, which is the
+   engine's own step gate. The stop agreement rides that gate's phase vote, and a frontend failure
+   reaches the ranks as a `CLOSING` frame.
 5. **Paused streams become the priority eviction victim.** `release_where` currently picks the newest
    `turn_ordinal`, so a paused stream loses its KV only by accident; the victim key should prefer paused
    requests, and the event should be logged with where the KV went.
 6. **The replica-router path** (`http_replicas.rs`) still kills on a full queue. It has the same defect
    and only gained diagnostic logging here.
+7. **The local actor path** (`crates/resin-py/src/http.rs`) has the same queue policy as item 6: its
+   clients are written to directly, and a client whose channel is full has its request cancelled rather
+   than buffered. Only the distributed path buffers and pauses. Giving the actor the same dispatcher
+   thread the distributed frontend uses is the fix, and it is what makes pause reachable for a local
+   (non-distributed) deployment at all.
+8. **No per-step pause re-assertion against a step that never completes.** `Inference` asserts a refused
+   pause again after every step; a request whose step is stuck in the engine therefore keeps the intent
+   unapplied until the engine returns. Bounded by the engine's own step timeout, which does not exist.
 
 ## Risks
 
-- **Failure propagation.** The votes exist so a rank that dies is visible before anyone blocks on it.
-  Deleting them leans on `DistributedEngine`'s first-error gate; that gate must be shown to cover the
-  cases the votes covered, including a rank that dies between the ingress handoff and the step.
-- **Ordering.** Events from a rank must reach rank 0 in order per request. A socket preserves order;
-  the gather's "rank 0 keeps its native packet" fast path does not survive for ranks 1..N.
-- **Bounded ingress queues.** Point-to-point delivery needs per-rank queues, and a policy for a rank
-  whose queue fills — the same backpressure question, one level down.
-- **A protocol change across all four ranks** must land together.
+- **Failure propagation, and the one case it does not cover.** A rank that *fails a step* is visible
+  to every rank: `DistributedEngine.step` votes the phase, propagates the first error through
+  `_finish`, and the commit vote carries it. A rank that *dies* between the frontend's command handoff
+  and the step is **not** covered: the survivors block in the next collective until the driver group's
+  Gloo timeout expires, which is 25 s in the tests and 60 minutes at boot. The votes this branch
+  deleted would have surfaced it at the next round boundary instead. Closing this needs a liveness
+  check on the link (a follower that has sent nothing for N seconds) rather than a per-step vote; it
+  is unaddressed here.
+- **Ordering.** Events from a rank reach rank 0 in order per request: one socket per follower and one
+  report frame per round preserves it. A follower's report may arrive one round late, never out of
+  order.
+- **Bounded ingress queues.** A follower's command queue is the socket's send buffer plus the driver's
+  outbox; a follower that reads nothing for 120 s fails the link. The driver never blocks on one
+  follower, so one slow rank cannot stop the others' reports being read.
+- **A protocol change across all four ranks** must land together: the command and report payloads are a
+  private same-build archive with a version byte, and the frame kinds are the link's own.
 
 ## How it is verified
 
 1. `grep -r resin_http` over the inference module returns nothing, and no `ConversationRequest` or
-   `GenerationEvent` appears in its types. This is the requirement, checked mechanically.
+   `GenerationEvent` appears in its types. This is the requirement, checked mechanically, and it is a
+   test (`tests/test_inference_boundary.py`) so it cannot regress silently.
 2. Unit tests: pause/resume produces no tokens while paused and continues exactly on resume; a paused
-   request does not hold a running slot; a stalled reader pauses instead of dying.
+   request does not hold a running slot; a stalled reader pauses instead of dying. Two of these need
+   *two* streams to be meaningful — with one request neither blocker above is visible — so the engine
+   test pauses one of two decoding streams while its step is in flight and asserts the other's token
+   sequence is byte-identical to a run where nothing was paused.
 3. Local four-card boot, then the stall harness: a 100 s and a 240 s stall must complete with no error,
-   where they previously died at 5,669 tokens.
+   where they previously died at 5,669 tokens. Measured after the split: `DONE=True ERR=None`, 7,654
+   chunks.
 4. Cross-request: the same 512-token request alone, beside N normally-reading clients, and beside N
-   stalled clients — the stalled case must stay within noise of the normal one.
+   stalled clients — the stalled case must stay within noise of the normal one. Measured after the
+   split: 6.82 s alone, 19.02 s beside four normal readers, 18.89 s beside four stalled readers.
 5. Step time with 1 client versus 8 clients, to confirm HTTP volume no longer costs step time.
+   **Not measured.** With `attn_dp=1` in the serving config the driver group is one rank, so the
+   collectives this branch removes were single-rank ones: the win is structural, and this check exists
+   to confirm there is no regression.
+6. Pause against real KV, with no HTTP anywhere: `models/gaudi/tests/test_ds41_pause_device.py` drives
+   `submit`/`step`/`set_paused` on four cards and asserts a paused stream produces nothing, frees its
+   slot, and resumes to the same token sequence as an unpaused reference run.

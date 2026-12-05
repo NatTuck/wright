@@ -757,6 +757,8 @@ struct Driven {
     inference: Inference,
     /// The frontend's name for this model's next request.
     next_client_id: u64,
+    /// The frontend's queue for this model. It stays the source of truth: a full queue is what
+    /// turns a request away with 429, so no thread may buffer in front of it.
     jobs: mpsc::Receiver<GenerationJob>,
     metrics: Option<MetricsEndpoint>,
     disconnected: bool,
@@ -883,6 +885,7 @@ fn engines_actor(
             // (a model whose requests still render waits: the loop sleeps and polls again)
             ready.push(
                 model.session.submitted_count() > 0
+                    || model.session.has_pending()
                     || engine_has_work(&model.engine)?
                     || Python::attach(|py| model.inference.has_work(py)),
             );
@@ -894,6 +897,10 @@ fn engines_actor(
             .map(|(&ready, model)| ready && !(others && model.deferred))
             .collect::<Vec<_>>();
         let Some(index) = share.next(&pick) else {
+            // Nothing to step and nothing to admit. The HTTP queues cannot be blocked on from
+            // one thread for several models, and a thread in front of them would hide a full
+            // queue from `request_queue_capacity`, so this waits a millisecond: an idle actor
+            // polls at 1 kHz rather than spinning.
             thread::sleep(Duration::from_millis(1));
             continue;
         };
@@ -912,7 +919,9 @@ fn engines_actor(
             .any(|report| matches!(report, Report::Tokens(_)));
         driven[index].deferred = !produced;
         if !produced && !others {
-            thread::sleep(Duration::from_micros(50));
+            // A step that produced nothing (a cache wait) is retried shortly: this paces a step,
+            // it does not wait for work.
+            thread::sleep(Duration::from_micros(200));
         }
         let mut cancel = driven[index].session.process(reports);
         cancel.extend(driven[index].session.flush());

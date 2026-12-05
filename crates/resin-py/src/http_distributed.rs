@@ -443,15 +443,24 @@ fn serve(
     let mut names = HashMap::<u64, String>::new();
     let mut placed = HashMap::<u64, u16>::new();
     let mut next_client_id = 0u64;
-    // Clients the frontend dropped: cancelled on their rank in the next round.
-    let mut cancel_next = Vec::new();
+    // Clients the frontend dropped, and the rank that must be told: a client's rank is gone
+    // from `placed` by the time the cancel is queued, so it travels with it.
+    let mut cancel_next: Vec<(u64, u16)> = Vec::new();
     loop {
         // Wait for something to do: a job, a pause decision, or a step. An engine whose requests
         // are all paused has no work, and a round without work is still a phase-vote collective
         // and one frame each way to every follower -- so it must wait, not spin.
         let runnable = || {
             Python::attach(|py| {
-                inference.bind(py).borrow().core().has_work(py) || session.rendering() > 0
+                inference.bind(py).borrow().core().has_work(py)
+                    || session.rendering() > 0
+                    || session.has_pending()
+                    // A request on another rank is work this rank's engine cannot see, and the
+                    // round is the only thing that steps it.
+                    || placed.values().any(|rank| *rank != 0)
+                    // The metrics snapshot is due: it is a round's work too, or an idle engine
+                    // would never publish and a scrape would see nothing.
+                    || (metrics.is_some() && Instant::now() >= next_metrics)
             })
         };
         while !inbox.wait(runnable) {
@@ -481,12 +490,12 @@ fn serve(
         for (client_id, cancel) in removed {
             open = open.saturating_sub(1);
             names.remove(&client_id);
+            let rank = placed.remove(&client_id).unwrap_or(0);
             if cancel {
-                cancel_next.push(client_id);
+                cancel_next.push((client_id, rank));
             }
         }
-        for client_id in cancel_next.drain(..) {
-            let rank = placed.remove(&client_id).unwrap_or(0);
+        for (client_id, rank) in cancel_next.drain(..) {
             commands.push(Routed {
                 rank,
                 command: Command::Cancel(vec![client_id]),
@@ -587,7 +596,10 @@ fn serve(
             }
         }
         let cancel = session.process(reports);
-        cancel_next.extend(cancel);
+        for client_id in cancel {
+            let rank = placed.remove(&client_id).unwrap_or(0);
+            cancel_next.push((client_id, rank));
+        }
         let events = session.take_events();
         if !events.is_empty() {
             let _ = dispatch_tx.send(Dispatch::Events(events));

@@ -1305,7 +1305,8 @@ fn pausing_one_decode_stream_leaves_another_undisturbed() {
     let first = reference.submit(input(vec![1], 6)).unwrap();
     let _second = reference.submit(input(vec![2], 6)).unwrap();
     let mut expected: Vec<(u64, u32)> = Vec::new();
-    for _ in 0..4 {
+    // As many steps as the paused arm runs, so the two sequences are comparable step for step.
+    for _ in 0..8 {
         expected.extend(step(&mut reference, &mut model, None));
     }
     let expected_first: Vec<u32> = expected
@@ -1328,16 +1329,25 @@ fn pausing_one_decode_stream_leaves_another_undisturbed() {
         seen.iter().any(|(id, _)| *id == second.id()),
         "the stream to be paused decodes first"
     );
-    let seen_before_pause = seen.len();
     // Paused while in flight: it produces nothing more, and the other stream is unaffected.
-    for _ in 0..2 {
+    let mut paused_tokens = 0;
+    for round in 0..3 {
         let produced = step(&mut engine, &mut model, Some((second.id(), true)));
+        let from_second = produced.iter().filter(|(id, _)| *id == second.id()).count();
+        if round > 0 {
+            assert_eq!(
+                from_second, 0,
+                "a paused stream produces nothing: {produced:?}"
+            );
+        }
+        paused_tokens += from_second;
         seen.extend(produced);
     }
     assert!(
-        !seen.iter().skip(seen_before_pause).any(|(id, _)| *id == second.id()),
-        "the paused stream produced nothing while it was paused"
+        paused_tokens <= 1,
+        "only the token already in flight when the pause landed may arrive: {paused_tokens}"
     );
+
     let paused_seen: Vec<(u64, u32)> = seen[..].to_vec();
     let first_while_paused: Vec<u32> = paused_seen
         .iter()
