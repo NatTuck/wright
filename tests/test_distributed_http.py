@@ -391,6 +391,10 @@ def test_distributed_http_routes_real_replica_engines(tmp_path, case, world_size
             with _post(base, 1, max_tokens=0, prompt_logprobs=True) as response:
                 output = json.load(response)
             assert output["choices"][0]["message"]["content"] == ""
+            # A request that ends in the same round as its prefill scoring still delivers the
+            # prompt's scores: the report that ends it must not run before them.
+            assert len(output["resin"]["prompt_logprobs"]) == 3, output["resin"]
+            assert output["resin"]["prompt_logprobs"][0] is None
             for rank in (2, -1):
                 with pytest.raises(urllib.error.HTTPError) as failure:
                     _post(base, rank)

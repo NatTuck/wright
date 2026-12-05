@@ -17,7 +17,9 @@ use pyo3::{
     types::PyDict,
 };
 use resin_core::Phase;
-use resin_core::engine::{StepReport, TokenEvent as EngineTokenEvent};
+use resin_core::engine::{
+    StepReport, TokenEvent as EngineTokenEvent, TokenLogprobs as EngineLogprobs,
+};
 use resin_http::{
     EVENT_QUEUE_CAPACITY, FinishReason, GeneratedTokenLogprob, GenerationEvent, GenerationJob,
     PromptProgress,
@@ -698,8 +700,15 @@ impl Session {
     pub fn process(&mut self, reports: Vec<Report>) -> Vec<u64> {
         let mut steps = Vec::new();
         let mut rest = Vec::with_capacity(reports.len());
-        // An admission comes first: its `Started` and its first progress event precede the
-        // step that the same round ran for it.
+        // Two reports must precede the round's tokens, and they are taken here rather than
+        // relying on their order in the batch:
+        //
+        // - an admission, whose `Started` and first progress event come before the step the same
+        //   round ran for it;
+        // - the prompt's logprobs, which belong *before* the finish and must survive a request
+        //   that ends in the same round as its prefill scoring (`max_output_tokens: 0`). A
+        //   terminal report removes the request from `active`, so a `PromptLogprobs` handled
+        //   after one would be dropped for the client that asked for it.
         for report in reports {
             match report {
                 Report::Steps(rows) => steps.extend(rows),
@@ -708,6 +717,9 @@ impl Session {
                     input_tokens,
                     cached_tokens,
                 } => self.admitted_client(client_id, input_tokens, cached_tokens),
+                Report::PromptLogprobs { client_id, scores } => {
+                    self.prompt_logprobs(client_id, scores)
+                }
                 other => rest.push(other),
             }
         }
@@ -767,26 +779,29 @@ impl Session {
                     self.outbox
                         .push((client_id, GenerationEvent::Error { message }));
                 }
-                Report::PromptLogprobs { client_id, scores } => {
-                    let Some(request) = self.active.get_mut(&client_id) else {
-                        continue;
-                    };
-                    if !request.prompt_logprobs {
-                        continue;
-                    }
-                    let scores = scores
-                        .into_iter()
-                        .zip(&request.prompt_ids)
-                        .map(|(score, &id)| {
-                            score.map(|score| self.vocabulary.token(id, score.logprob))
-                        })
-                        .collect();
-                    self.outbox
-                        .push((client_id, GenerationEvent::PromptLogprobs(scores)));
-                }
+                Report::PromptLogprobs { .. } => {}
             }
         }
         cancel
+    }
+
+    /// The prompt's scores, for a client that asked for them: the first entry is `None` (the
+    /// first token has no predecessor), then one per prompt token.
+    fn prompt_logprobs(&mut self, client_id: u64, scores: Vec<Option<EngineLogprobs>>) {
+        let vocabulary = &self.vocabulary;
+        let Some(request) = self.active.get_mut(&client_id) else {
+            return;
+        };
+        if !request.prompt_logprobs {
+            return;
+        }
+        let scores = scores
+            .into_iter()
+            .zip(&request.prompt_ids)
+            .map(|(score, &id)| score.map(|score| vocabulary.token(id, score.logprob)))
+            .collect();
+        self.outbox
+            .push((client_id, GenerationEvent::PromptLogprobs(scores)));
     }
 
     /// The engine took a request: tell its client, and report the prompt cache.
