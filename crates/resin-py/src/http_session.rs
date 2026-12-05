@@ -466,7 +466,7 @@ pub(crate) struct Session {
 /// Engine's loop: the loop submits what it has rendered
 /// ([`Session::poll_rendered`]).
 struct Renderer {
-    jobs: std::sync::mpsc::Sender<(u64, GenerationJob)>,
+    jobs: std::sync::mpsc::Sender<(u64, bool, GenerationJob)>,
     // (a Mutex: a replica's session lives in a pyclass, which must be Sync)
     done: Mutex<std::sync::mpsc::Receiver<Rendered>>,
     pending: usize,
@@ -474,20 +474,20 @@ struct Renderer {
 
 impl Renderer {
     fn new(py: Python<'_>, recipe: &Py<PyAny>, stop_token_ids: &[u32]) -> PyResult<Self> {
-        let (jobs, inbox) = std::sync::mpsc::channel::<(u64, GenerationJob)>();
+        let (jobs, inbox) = std::sync::mpsc::channel::<(u64, bool, GenerationJob)>();
         let (outbox, done) = std::sync::mpsc::channel::<Rendered>();
         let recipe = recipe.clone_ref(py);
         let stops = stop_token_ids.to_vec();
         std::thread::Builder::new()
             .name("wright-render".into())
             .spawn(move || {
-                for (client_id, job) in inbox {
-                    let rendered = if job.events.is_closed() {
-                        Ok(None)
+                for (client_id, owned, job) in inbox {
+                    let rendered = if owned && job.events.is_closed() {
+                        Ok((None, None))
                     } else {
                         Python::attach(|py| render(py, &recipe, &stops, &job))
                     };
-                    if outbox.send((client_id, job, rendered)).is_err() {
+                    if outbox.send((client_id, owned, job, rendered)).is_err() {
                         break; // the session is gone
                     }
                 }
@@ -577,43 +577,76 @@ impl Session {
     }
     /// Admit a job under the frontend's `client_id`: render it, then queue its admission.
     pub fn admit(&mut self, py: Python<'_>, client_id: u64, job: GenerationJob) {
+        self.admit_owned(py, client_id, job, true);
+    }
+
+    /// Admit a job whose client's channel belongs to another process -- the replica router's.
+    ///
+    /// This session keeps no sink for it, so nothing is delivered here: the events leave
+    /// through [`Session::take_events`] and the router's dispatcher decides how they reach the
+    /// client. That is the whole difference between a frontend that owns its clients and a
+    /// replica that only owns their requests.
+    pub fn admit_detached(&mut self, py: Python<'_>, client_id: u64, job: GenerationJob) {
+        self.admit_owned(py, client_id, job, false);
+    }
+
+    fn admit_owned(
+        &mut self,
+        py: Python<'_>,
+        client_id: u64,
+        job: GenerationJob,
+        owned: bool,
+    ) {
         if let Some(metrics) = &self.metrics {
             metrics.observe_queue_time(job.enqueued_at.elapsed().as_secs_f64());
         }
         if let Some(renderer) = self.renderer.as_mut() {
-            if job.events.is_closed() {
+            if owned && job.events.is_closed() {
                 return;
             }
-            match renderer.jobs.send((client_id, job)) {
+            match renderer.jobs.send((client_id, owned, job)) {
                 Ok(()) => {
                     renderer.pending += 1;
                     return;
                 }
                 // the render thread stopped (it does not, but render here then)
-                Err(std::sync::mpsc::SendError((client_id, job))) => {
+                Err(std::sync::mpsc::SendError((client_id, owned, job))) => {
                     self.renderer = None;
-                    return self.admit(py, client_id, job);
+                    return self.admit_owned(py, client_id, job, owned);
                 }
             }
         }
         let rendered = Python::attach(|py| {
             render(py, &self.recipe, &self.stop_token_ids, &job)
         });
-        self.admitted(py, (client_id, job, rendered));
+        self.admitted(py, (client_id, owned, job, rendered));
     }
     /// The admissions this frontend has rendered and not yet handed to an engine.
     pub fn take_admits(&mut self) -> Vec<Admit> {
         std::mem::take(&mut self.pending)
     }
     /// Register a rendered job's request, or tell its client why it was refused.
-    fn admitted(&mut self, py: Python<'_>, (client_id, job, rendered): Rendered) {
-        let prepared = match rendered {
-            Ok(Some(prepared)) => prepared,
-            Ok(None) => return,
+    fn admitted(&mut self, py: Python<'_>, (client_id, owned, job, rendered): Rendered) {
+        let (prepared, tokenized) = match rendered {
+            Ok(rendered) => rendered,
             Err(error) => {
                 refused(py, &job, error);
                 return;
             }
+        };
+        if let Some(token_ids) = tokenized {
+            let event = GenerationEvent::Tokenized { token_ids };
+            if owned {
+                let _ = job.events.try_send(event);
+            } else {
+                // This session does not own the client's channel: the answer leaves with the
+                // round's events, like every other one.
+                self.outbox.push((client_id, event));
+            }
+            return;
+        }
+        let Some(prepared) = prepared else {
+            return;
         };
         let Prepared {
             prompt,
@@ -627,7 +660,9 @@ impl Session {
         } = prepared;
         let input_tokens = prompt.len();
         let prompt_ids = prompt.clone();
-        self.sinks.insert(client_id, job.events);
+        if owned {
+            self.sinks.insert(client_id, job.events);
+        }
         self.pending.push(Admit {
             client_id,
             prompt,
@@ -956,30 +991,6 @@ impl Session {
     pub fn take_events(&mut self) -> Vec<(u64, GenerationEvent)> {
         std::mem::take(&mut self.outbox)
     }
-    /// Deliver this round's events to the clients' own channels, as a frontend that writes to
-    /// them directly does. Returns the clients whose channel refused an event: their requests
-    /// are cancelled, and never anybody else's.
-    pub fn flush(&mut self) -> Vec<u64> {
-        let mut refused = Vec::new();
-        for (client_id, event) in std::mem::take(&mut self.outbox) {
-            let Some(sink) = self.sinks.get(&client_id) else {
-                continue;
-            };
-            if sink.try_send(event).is_err() && !refused.contains(&client_id) {
-                refused.push(client_id);
-            }
-        }
-        for client_id in &refused {
-            self.sinks.remove(client_id);
-            if let Some(request) = self.active.remove(client_id) {
-                request.log_cancelled("the client is not reading its output");
-            }
-        }
-        // A client whose request has ended keeps its channel only while events are pending.
-        let active = &self.active;
-        self.sinks.retain(|client_id, _| active.contains_key(client_id));
-        refused
-    }
     /// Forget these clients; the caller cancels their requests on the engine.
     pub fn cancel(&mut self, client_ids: &[u64]) {
         for client_id in client_ids {
@@ -1023,7 +1034,12 @@ struct Prepared {
 
 /// A rendered job: None when nothing is to be submitted (a tokenize-only request, answered here, or a
 /// client gone before its render).
-type Rendered = (u64, GenerationJob, PyResult<Option<Prepared>>);
+type Rendered = (
+    u64,
+    bool,
+    GenerationJob,
+    PyResult<(Option<Prepared>, Option<Vec<u32>>)>,
+);
 
 /// Tell a client why its request was not admitted. Invalid request content (rendering) is the
 /// client's error; anything else is the server's.
@@ -1050,7 +1066,7 @@ fn render(
     recipe: &Py<PyAny>,
     stop_token_ids: &[u32],
     job: &GenerationJob,
-) -> PyResult<Option<Prepared>> {
+) -> PyResult<(Option<Prepared>, Option<Vec<u32>>)> {
     // JSON is an HTTP concern; both native and custom recipes receive the
     // same typed conversation. Native recipes stay inside Rust here.
     let messages = job
@@ -1113,10 +1129,9 @@ fn render(
             job.request.log_id(),
             token_ids.len()
         );
-        let _ = job
-            .events
-            .try_send(GenerationEvent::Tokenized { token_ids });
-        return Ok(None);
+        // The answer is not a stream: the caller delivers it, because only it knows whether
+        // this process owns the client's channel.
+        return Ok((None, Some(token_ids)));
     }
     let parser = Parser::new(py, parser)?;
     let scores = job.request.logprobs.then(OutputScores::default);
@@ -1148,7 +1163,7 @@ fn render(
         prompt_top_logprobs: 0,
         extra: Some(extra),
     };
-    Ok(Some(Prepared {
+    Ok((Some(Prepared {
         prompt: token_ids,
         media,
         parser,
@@ -1157,7 +1172,7 @@ fn render(
         sampling,
         return_progress: job.request.return_progress,
         prompt_logprobs: job.request.prompt_logprobs,
-    }))
+    }), None))
 }
 
 fn format_python_error(context: &str, error: PyErr) -> String {
