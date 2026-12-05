@@ -30,6 +30,7 @@ mod gaudi_qwen;
 #[cfg(all(feature = "gaudi", target_os = "linux"))]
 mod gaudi_ranks;
 mod http;
+mod http_dispatch;
 mod http_distributed;
 mod http_logprobs;
 mod http_output;
