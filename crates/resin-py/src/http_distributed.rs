@@ -95,7 +95,7 @@ impl Inbox {
         let job = self.jobs.pop_front()?;
         // Saturating: the counter is a scrape's view, not an invariant, and a job that arrived
         // by another route must not make it wrap.
-        let _ = self.depth.fetch_update(
+        let _ = self.depth.try_update(
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
             |depth| Some(depth.saturating_sub(1)),

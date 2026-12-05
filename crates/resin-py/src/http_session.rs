@@ -534,10 +534,6 @@ impl Session {
     pub fn active_count(&self) -> usize {
         self.active.len() + self.rendering()
     }
-    /// Requests whose prompt has been rendered and handed on.
-    pub fn submitted_count(&self) -> usize {
-        self.active.len()
-    }
     /// Rendered admissions the caller has not handed to an engine yet: work the loop must
     /// take, or it would wait for a request that is already here.
     pub fn has_pending(&self) -> bool {

@@ -970,10 +970,13 @@ fn engines_loop(
             })
             .map_err(|error| format!("request admission failed: {error}"))?;
             // (a model whose requests still render waits: the loop sleeps and polls again)
+            //
+            // A request the engine has no work for is not a reason to step. Counting admitted
+            // requests instead would spin: a stream paused for its client keeps its request but
+            // gives up its work, and a step that produces nothing sleeps 200 us -- a 5 kHz loop
+            // for as long as the client is away.
             ready.push(
-                model.session.submitted_count() > 0
-                    || model.session.has_pending()
-                    || engine_has_work(&model.engine)?
+                model.session.has_pending()
                     || Python::attach(|py| model.inference.has_work(py)),
             );
         }
@@ -1019,10 +1022,6 @@ fn engines_loop(
             format!("cancelling a request of {} failed: {error}", driven[index].model)
         })?;
     }
-}
-
-fn engine_has_work(engine: &Py<Engine>) -> Result<bool, String> {
-    Ok(Python::attach(|py| engine.bind(py).borrow().has_work()))
 }
 
 fn format_python_error(context: &str, error: PyErr) -> String {
