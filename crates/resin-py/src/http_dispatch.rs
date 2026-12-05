@@ -19,18 +19,20 @@ use std::{
 use resin_http::GenerationEvent;
 use tokio::sync::mpsc;
 
-/// Bytes one client's output may hold before its stream is paused. 256 kB is roughly a
-/// thousand tokens -- about ten to fourteen seconds of generation -- so a client has to stop
-/// reading for a long time before its stream stops being scheduled.
-const CLIENT_BUFFER_BYTES: usize = 256 * 1024;
-
-/// Pause once the buffer is this full. The gap to `CLIENT_BUFFER_BYTES` covers the events
-/// still produced between deciding to pause and the pause reaching the engine.
-const CLIENT_BUFFER_HIGH_WATER: usize = CLIENT_BUFFER_BYTES - 8 * 1024;
+/// Pause once this much of a client's output is waiting for it. 256 kB is roughly a thousand
+/// tokens -- about ten to fourteen seconds of generation -- so a client has to stop reading for
+/// a long time before its stream stops being scheduled.
+const CLIENT_BUFFER_HIGH_WATER: usize = 256 * 1024;
 
 /// Resume once the buffer has drained this far, so a client reading slowly does not make the
 /// stream flap between paused and running every round.
 const CLIENT_BUFFER_LOW_WATER: usize = 64 * 1024;
+
+/// Close a client whose buffer reaches this, four times the pause point. That is the room the
+/// events still in flight need between the pause being decided and the pause landing (a step
+/// emits a handful), and it is a real bound on what one client can hold: past it the client is
+/// not slow, it is gone. Nothing here lets `pending` grow without limit.
+const CLIENT_BUFFER_BYTES: usize = 4 * CLIENT_BUFFER_HIGH_WATER;
 
 /// A client that takes nothing for this long is gone; its stream is closed. Longer than the
 /// clients' own timeouts, so a client that gives up disconnects first and this never fires.
@@ -137,9 +139,16 @@ impl Client {
     }
 
     /// Move as much of `pending` into the channel as the writer takes now.
+    ///
+    /// One slot is always left free: a stream that has to end must be able to say why, and a
+    /// full channel is exactly the state a client that stopped reading is in.
     fn flush(&mut self) {
         let mut progress = false;
         while let Some(event) = self.pending.pop_front() {
+            if self.events.capacity() <= 1 {
+                self.pending.push_front(event);
+                break;
+            }
             let bytes = event_bytes(&event);
             match self.events.try_send(event) {
                 Ok(()) => {
@@ -163,26 +172,46 @@ impl Client {
         }
     }
 
-    /// The client has taken nothing for [`CLIENT_STALL_TIMEOUT`]: end the stream and say why.
+    /// End the stream because the client is not taking its output, and tell it so.
     ///
-    /// A closed stream with no terminal event is exactly the failure this policy exists to
-    /// avoid, so the client is told. The write is best effort: a client that has stopped
-    /// reading has a full channel too, and nothing can be delivered to it.
-    fn stall(&mut self, client_id: u64) {
-        eprintln!(
-            "[resin-http] client {client_id}: the client took nothing for {} s with {} bytes \
-             pending; closing the stream",
-            CLIENT_STALL_TIMEOUT.as_secs(),
-            self.pending_bytes
-        );
+    /// This is not a server failure, so the client is sent [`GenerationEvent::ClientTooSlow`]
+    /// rather than an error: a client that retries should know it was the one that stalled.
+    /// Delivery is guaranteed by [`Client::flush`] keeping one channel slot free for exactly
+    /// this event -- clearing `pending` frees memory, not a slot.
+    fn too_slow(&mut self, client_id: u64, reason: String) {
+        eprintln!("[resin-http] client {client_id}: {reason}; closing the stream");
         self.pending.clear();
         self.pending_bytes = 0;
-        let _ = self.events.try_send(GenerationEvent::Error {
-            message: format!(
-                "the client took nothing for {} s; the stream was closed",
-                CLIENT_STALL_TIMEOUT.as_secs()
-            ),
-        });
+        if self
+            .events
+            .try_send(GenerationEvent::ClientTooSlow {
+                message: reason.clone(),
+            })
+            .is_err()
+        {
+            // The writer took the reserved slot in the meantime. Nothing more can be done, but
+            // the log says the client was not told, so a "stream ended silently" report is not
+            // a mystery.
+            eprintln!("[resin-http] client {client_id}: it could not be told: {reason}");
+        }
+    }
+
+    /// The client has taken nothing for [`CLIENT_STALL_TIMEOUT`].
+    fn stall(&mut self, client_id: u64) {
+        let reason = format!(
+            "the client took nothing for {} s",
+            CLIENT_STALL_TIMEOUT.as_secs()
+        );
+        self.too_slow(client_id, reason);
+    }
+
+    /// The client is further behind than [`CLIENT_BUFFER_BYTES`].
+    fn overflow(&mut self, client_id: u64) {
+        let reason = format!(
+            "the client fell more than {} bytes behind",
+            CLIENT_BUFFER_BYTES
+        );
+        self.too_slow(client_id, reason);
     }
 }
 
@@ -244,6 +273,13 @@ pub(crate) fn dispatch(
             } else if client.paused && client.pending_bytes <= CLIENT_BUFFER_LOW_WATER {
                 client.paused = false;
                 resumed.push(*client_id);
+            }
+            if client.pending_bytes >= CLIENT_BUFFER_BYTES {
+                // Past the bound the comment on `CLIENT_BUFFER_BYTES` promises: this client is
+                // not slow, it is gone.
+                client.overflow(*client_id);
+                removed.push((*client_id, true));
+                continue;
             }
             if client.events.is_closed() {
                 removed.push((*client_id, true));
@@ -413,6 +449,57 @@ mod tests {
             drained += 1;
         }
         assert!(drained > 0, "the stalled client's channel still holds its events");
+    }
+
+    /// A client further behind than the buffer bound is closed, and told why: the bound is real,
+    /// not a comment, and the event that says so is not a server error.
+    #[test]
+    fn a_client_past_the_buffer_bound_is_closed_with_the_reason() {
+        let (dispatch, control, mut clients, _wake) = dispatcher(1);
+        let mut client = clients.pop().unwrap();
+        // 400 x 4 kB is well past the bound, and the channel (64 slots) is full by then.
+        dispatch
+            .send(Dispatch::Events(
+                (0..400).map(|_| (0u64, text(4096))).collect(),
+            ))
+            .unwrap();
+        assert!(wait_until(|| {
+            control
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .removed
+                .iter()
+                .any(|(client_id, cancel)| *client_id == 0 && *cancel)
+        }));
+        // The client kept one slot free for the reason, so it learns what happened instead of
+        // seeing a stream that stopped without a word.
+        let mut last = None;
+        while let Ok(event) = client.try_recv() {
+            last = Some(event);
+        }
+        match last {
+            Some(GenerationEvent::ClientTooSlow { message }) => {
+                assert!(message.contains("bytes behind"), "{message}")
+            }
+            other => panic!("wanted the reason, got {other:?}"),
+        }
+    }
+
+    /// The stall timeout's event: the same path, reached by no progress rather than by volume.
+    #[test]
+    fn the_stall_timeout_closes_the_stream_with_the_reason() {
+        let (events, mut receiver) = mpsc::channel(2);
+        let mut client = Client::new(events);
+        client.receive(text(4096));
+        client.stall(7);
+        assert!(client.pending.is_empty(), "the pending output is dropped");
+        assert_eq!(client.pending_bytes, 0);
+        match receiver.try_recv().unwrap() {
+            GenerationEvent::ClientTooSlow { message } => {
+                assert!(message.contains("took nothing for"), "{message}")
+            }
+            other => panic!("wanted the reason, got {other:?}"),
+        }
     }
 
     /// A terminal event must survive a full channel: it is the only thing that ends a stream,
