@@ -832,18 +832,37 @@ impl<P: Clone> EngineCore<P> {
     /// it up from `resident_tokens`, which never moved. Returns false when the request is no
     /// longer in the scheduler.
     pub fn set_paused(&mut self, request_id: u64, paused: bool) -> bool {
-        let Some(index) = self
+        if let Some(index) = self
             .scheduler
             .position(|request| request.id == request_id)
+        {
+            let mut request = self.scheduler.remove(index);
+            request.set_paused(paused);
+            if paused {
+                request.set_running(false);
+            }
+            self.scheduler.restore(index, request);
+            return true;
+        }
+        // A dispatched cohort is not in the scheduler until its step completes, so a pause that
+        // only searched the scheduler would be dropped for most of a decoding stream's life: an
+        // overlapped step leaves the batch in flight across the round boundary. The row owns its
+        // request, so reaching it there is a plain mutation; `requeue_survivors` returns it to
+        // the scheduler paused and not running, and `has_work` sees it as no work.
+        let Some(batch) = self.in_flight.as_mut() else {
+            return false;
+        };
+        let Some(row) = batch
+            .rows
+            .iter_mut()
+            .find(|row| row.request.id == request_id)
         else {
             return false;
         };
-        let mut request = self.scheduler.remove(index);
-        request.set_paused(paused);
+        row.request.set_paused(paused);
         if paused {
-            request.set_running(false);
+            row.request.set_running(false);
         }
-        self.scheduler.restore(index, request);
         true
     }
     pub fn active_request_count(&self) -> usize {

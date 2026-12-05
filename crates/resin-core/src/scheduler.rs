@@ -208,7 +208,9 @@ impl<T: Schedulable> Scheduler<T> {
             return;
         }
         for survivor in &mut survivors {
-            survivor.set_running(true);
+            // A request paused while its step was in flight gives up the slot it just had, or
+            // the pause would be undone by the step it raced.
+            survivor.set_running(!survivor.is_paused());
         }
         self.merge_by_turn(survivors);
         self.bump_epoch();
@@ -291,39 +293,35 @@ impl<T: Schedulable> Scheduler<T> {
         }
 
         if running_count < limit {
+            let cohort = self
+                .ready
+                .iter()
+                .find(|item| item.is_running())
+                .map_or(Phase::Prefill, Schedulable::phase);
             let running_key = self
                 .ready
                 .iter()
                 .find(|item| item.is_running())
                 .and_then(Schedulable::batch_key);
-            let waiting = self.ready.iter().filter(|item| {
-                !item.is_running()
-                    && !item.is_paused()
-                    && item.phase() == Phase::Prefill
-                    && (running_count == 0 || item.batch_key() == running_key)
-            });
-            if let Some(max_priority) = waiting.clone().map(Schedulable::priority).max() {
-                let anchor = waiting
-                    .clone()
-                    .find(|item| item.priority() == max_priority)
-                    .expect("maximum waiting priority has an anchor");
-                return self
-                    .ready
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, item)| {
-                        !item.is_running()
-                            && !item.is_paused()
-                            && item.priority() == max_priority
-                            && item.batch_key() == anchor.batch_key()
-                            && item.phase() == Phase::Prefill
-                    })
-                    .take(limit - running_count)
-                    .map(|(index, item)| SelectedIdentity {
-                        index,
-                        turn: item.turn_ordinal(),
-                    })
-                    .collect();
+            // A waiting prefill keeps its priority over a running decode cohort, as it always
+            // had: a mixed domain must not starve prefill.
+            if let Some(selected) =
+                self.admit_waiting(Phase::Prefill, running_key, running_count, limit)
+            {
+                return selected;
+            }
+            // Then the cohort's own phase, so that a resumed decode stream joins the decode
+            // cohort it belongs to instead of waiting for that cohort to drain. With nothing
+            // running there is no cohort, and a prefill was admitted above.
+            if cohort == Phase::Decode
+                && let Some(admitted) =
+                    self.admit_waiting(cohort, running_key, running_count, limit)
+            {
+                // The running cohort keeps its place; the resumed stream takes a free slot
+                // beside it, which is the step a resumed stream needs to run again at all.
+                let mut selected = running;
+                selected.extend(admitted);
+                return selected;
             }
         }
         if !running.is_empty() {
@@ -374,7 +372,10 @@ impl<T: Schedulable> Scheduler<T> {
             .iter()
             .enumerate()
             .filter(|(_, item)| {
-                item.is_running() && item.batch_key() == anchor_key && item.phase() == anchor_phase
+                item.is_running()
+                    && !item.is_paused()
+                    && item.batch_key() == anchor_key
+                    && item.phase() == anchor_phase
             })
             .take(limit)
             .map(|(index, item)| SelectedIdentity {
@@ -397,7 +398,10 @@ impl<T: Schedulable> Scheduler<T> {
             .iter()
             .enumerate()
             .filter(|(_, item)| {
-                item.is_running() && item.batch_key() == anchor_key && item.phase() == phase
+                item.is_running()
+                    && !item.is_paused()
+                    && item.batch_key() == anchor_key
+                    && item.phase() == phase
             })
             .take(self.max_running_requests.get())
             .map(|(index, item)| SelectedIdentity {
@@ -405,6 +409,46 @@ impl<T: Schedulable> Scheduler<T> {
                 turn: item.turn_ordinal(),
             })
             .collect()
+    }
+
+    /// The waiting cohort of `phase` that would join the running one, or None when nothing of
+    /// that phase is waiting.
+    fn admit_waiting(
+        &self,
+        phase: Phase,
+        running_key: Option<u64>,
+        running_count: usize,
+        limit: usize,
+    ) -> Option<Vec<SelectedIdentity>> {
+        let waiting = self.ready.iter().filter(|item| {
+            !item.is_running()
+                && !item.is_paused()
+                && item.phase() == phase
+                && (running_count == 0 || item.batch_key() == running_key)
+        });
+        let max_priority = waiting.clone().map(Schedulable::priority).max()?;
+        let anchor = waiting
+            .clone()
+            .find(|item| item.priority() == max_priority)
+            .expect("maximum waiting priority has an anchor");
+        Some(
+            self.ready
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    !item.is_running()
+                        && !item.is_paused()
+                        && item.priority() == max_priority
+                        && item.batch_key() == anchor.batch_key()
+                        && item.phase() == phase
+                })
+                .take(limit - running_count)
+                .map(|(index, item)| SelectedIdentity {
+                    index,
+                    turn: item.turn_ordinal(),
+                })
+                .collect(),
+        )
     }
 
     fn take_fresh_turn(&mut self) -> u128 {
@@ -602,6 +646,74 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![0, 2]
         );
+    }
+
+    /// A pause is the frontend's backpressure, so no path may dispatch a paused item: not the
+    /// running cohort, not a waiting filter, and not the catch-all that runs when nothing is
+    /// running. A step that raced the pause leaves the item saying it is running, which is the
+    /// case the running-cohort filters exist for.
+    #[test]
+    fn a_paused_item_is_never_selected_whatever_its_running_flag_says() {
+        let mut healthy = item(0, 0, None, Phase::Decode);
+        healthy.running = true;
+        let mut raced = item(1, 0, None, Phase::Decode);
+        raced.running = true;
+        raced.paused = true;
+        let mut waiting_prefill = item(2, 0, None, Phase::Prefill);
+        waiting_prefill.paused = true;
+        let mut waiting_decode = item(3, 0, None, Phase::Decode);
+        waiting_decode.paused = true;
+        let mixed = scheduler(4, vec![healthy, raced, waiting_prefill, waiting_decode]);
+        assert_eq!(selected_ids(&mixed), vec![0]);
+        assert_eq!(
+            mixed
+                .selected_running()
+                .0
+                .into_iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        // Nothing running at all: the catch-all leaves every paused item out too.
+        let mut paused_prefill = item(0, 0, None, Phase::Prefill);
+        paused_prefill.paused = true;
+        let mut paused_decode = item(1, 0, None, Phase::Decode);
+        paused_decode.paused = true;
+        let paused_only = scheduler(4, vec![paused_prefill, paused_decode]);
+        assert!(selected_ids(&paused_only).is_empty());
+    }
+
+    /// A resumed stream is a waiting request of its own phase. A running decode cohort must take
+    /// it into a free slot, or the stream cannot run again until that cohort drains -- which,
+    /// under continuous admission, is never.
+    #[test]
+    fn a_waiting_decode_joins_a_running_decode_cohort() {
+        let mut running = item(0, 0, None, Phase::Decode);
+        running.running = true;
+        let resumed = item(1, 0, None, Phase::Decode);
+        let pair = scheduler(2, vec![running, resumed]);
+        assert_eq!(selected_ids(&pair), vec![0, 1]);
+
+        // Full cohort: the resumed stream waits for a slot, and the running ones keep theirs.
+        let mut running = item(0, 0, None, Phase::Decode);
+        running.running = true;
+        let mut other = item(1, 0, None, Phase::Decode);
+        other.running = true;
+        let resumed = item(2, 0, None, Phase::Decode);
+        let full = scheduler(2, vec![running, other, resumed]);
+        assert_eq!(selected_ids(&full), vec![0, 1]);
+    }
+
+    /// A waiting prefill keeps its priority over a running decode cohort: admitting a resumed
+    /// decode stream must not starve prefill in a mixed domain.
+    #[test]
+    fn a_waiting_prefill_still_wins_a_free_slot_over_a_running_decode_cohort() {
+        let mut running = item(0, 0, None, Phase::Decode);
+        running.running = true;
+        let prefill = item(1, 0, None, Phase::Prefill);
+        let resumed = item(2, 0, None, Phase::Decode);
+        let contended = scheduler(2, vec![running, prefill, resumed]);
+        assert_eq!(selected_ids(&contended), vec![1]);
     }
 
     #[test]

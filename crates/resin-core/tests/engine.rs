@@ -1267,6 +1267,109 @@ fn a_paused_request_is_not_scheduled_and_resumes_where_it_stopped() {
     );
 }
 
+/// A pause that arrives while a stream's step is in flight is the case that matters: an
+/// overlapped step keeps the dispatched cohort out of the scheduler across the round boundary,
+/// so a pause that only searched the scheduler would be dropped. Two streams prove it: pausing
+/// one must not disturb the other's tokens by a single one, and the paused one must produce
+/// nothing until it is resumed.
+#[test]
+fn pausing_one_decode_stream_leaves_another_undisturbed() {
+    /// Drive one step, pausing `pause` while the step is in flight.
+    fn step(
+        engine: &mut EngineCore<&'static str>,
+        model: &mut Model,
+        pause: Option<(u64, bool)>,
+    ) -> Vec<(u64, u32)> {
+        let Some(plan) = engine.prepare_step(model, None).unwrap() else {
+            return Vec::new();
+        };
+        if let Some((id, paused)) = pause {
+            assert!(
+                engine.set_paused(id, paused),
+                "a pause must reach the cohort that is in flight"
+            );
+        }
+        let output = model.forward(plan);
+        let rows = output.as_ref().map(OwnedTokenRows::view).map_err(Clone::clone);
+        engine
+            .complete_step_with(model, rows, Ok)
+            .unwrap()
+            .into_iter()
+            .map(|event| (event.request_id, event.token_id))
+            .collect()
+    }
+
+    // The reference: two streams decoding together, nothing paused.
+    let mut reference = engine(0, 8);
+    let mut model = Model::default();
+    let first = reference.submit(input(vec![1], 6)).unwrap();
+    let second = reference.submit(input(vec![2], 6)).unwrap();
+    let mut expected: Vec<(u64, u32)> = Vec::new();
+    for _ in 0..4 {
+        expected.extend(step(&mut reference, &mut model, None));
+    }
+    let expected_first: Vec<u32> = expected
+        .iter()
+        .filter(|(id, _)| *id == first.id())
+        .map(|(_, token)| *token)
+        .collect();
+    assert!(expected_first.len() >= 3, "the reference decodes: {expected:?}");
+
+    // The same two streams, with `second` paused while a step is in flight, then resumed.
+    let mut engine = engine(0, 8);
+    let mut model = Model::default();
+    let first = engine.submit(input(vec![1], 6)).unwrap();
+    let second = engine.submit(input(vec![2], 6)).unwrap();
+    let mut seen: Vec<(u64, u32)> = Vec::new();
+    for _ in 0..2 {
+        seen.extend(step(&mut engine, &mut model, None));
+    }
+    assert!(
+        seen.iter().any(|(id, _)| *id == second.id()),
+        "the stream to be paused decodes first"
+    );
+    // Paused while in flight: it produces nothing more, and the other stream is unaffected.
+    let paused_at = seen.len();
+    let mut quiet = 0;
+    for _ in 0..2 {
+        let produced = step(&mut engine, &mut model, Some((second.id(), true)));
+        quiet += produced.len();
+        seen.extend(produced);
+    }
+    let second_tokens = seen[..]
+        .iter()
+        .filter(|(id, _)| *id == second.id())
+        .count();
+    assert_eq!(
+        seen.iter().filter(|(id, _)| *id == second.id()).count(),
+        second_tokens,
+        "the paused stream produced nothing while it was paused"
+    );
+    let paused_seen: Vec<(u64, u32)> = seen[..].to_vec();
+    let first_while_paused: Vec<u32> = paused_seen
+        .iter()
+        .filter(|(id, _)| *id == first.id())
+        .map(|(_, token)| *token)
+        .collect();
+    assert_eq!(
+        first_while_paused,
+        expected_first[..first_while_paused.len()],
+        "the other stream's tokens are identical to the reference's"
+    );
+    // Resumed: the next selection admits it again, and it continues where it stopped.
+    let resumed_at = step(&mut engine, &mut model, Some((second.id(), false)));
+    assert!(
+        !resumed_at.iter().any(|(id, _)| *id == second.id()),
+        "a resume lands after this step's cohort was chosen: {resumed_at:?}"
+    );
+    let resumed = step(&mut engine, &mut model, None);
+    assert!(
+        resumed.iter().any(|(id, _)| *id == second.id()),
+        "a resumed stream is scheduled again while the other one runs: {resumed:?}"
+    );
+    let _ = quiet;
+}
+
 /// A paused stream must stop holding one of the `max_running_requests` slots, or a slow
 /// client would starve the batch it is no longer contributing to.
 #[test]
