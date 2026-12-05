@@ -105,8 +105,6 @@ def _control_worker(rank, rendezvous, output):
         (True, None),
         (False, None),
     ]
-    # The phase record carries the stop request too: a serving loop shuts the ranks down
-    # through the step gate rather than through a vote of its own.
     # The phase record carries each rank's own stop request, so that a serving loop shuts the
     # ranks down through the step gate rather than through a vote of its own; the engine takes
     # `any` of them.

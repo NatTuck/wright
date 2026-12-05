@@ -1,9 +1,11 @@
 # Decoupling HTTP from inference
 
-Status: **the destructive half is fixed and measured; the structural half is designed and not yet
-built.** A slow client can no longer destroy a request or stall a step. What remains is that the
-inference thread still *contains* HTTP — it imports `resin_http`, carries `ConversationRequest` and
-`GenerationEvent`, and takes part in six HTTP collectives per step.
+Status: **built.** A slow client can no longer destroy a request or stall a step, and the inference
+loop no longer contains HTTP at all: `crates/resin-py/src/inference.rs` imports nothing from
+`resin_http`, carries no `ConversationRequest` and no `GenerationEvent`, and takes part in no HTTP
+collective. A serving round is the engine's own step gate. What is still open is listed under "What
+remains" — an eviction victim key that prefers paused streams, a pause that a stuck step cannot
+re-assert, and a rank that dies mid-round.
 
 This note is the design record for removing that. It says what is wrong, what the boundary is, what
 has landed, what remains, and how each step is verified.
@@ -46,7 +48,7 @@ streaming response.
 
 | commit | what it establishes |
 |---|---|
-| `dd7e69b` | **A request can be paused.** `paused` on `Request<P>`, `is_paused`/`set_paused` on `Schedulable`, `EngineCore::set_paused`. Pause sets `running = false` as well, so every `is_running()`-based accounting site excludes it: a paused stream stops holding one of the `max_running_requests` slots. KV and `resident_tokens` are untouched, so resume continues exactly where it stopped. |
+| `dd7e69b` | **A request can be paused.** `paused` on `Request<P>`, `is_paused`/`set_paused` on `Schedulable`, `EngineCore::set_paused`. Pause clears the running flag, so every `is_running()`-based accounting site excludes it: a paused stream stops holding one of the `max_running_requests` slots. KV and `resident_tokens` are untouched, so resume continues exactly where it stopped. (`211bd70` later narrowed this for the in-flight case: a pause on a dispatched row sets the flag and nothing else, because that row's step still owns it; `requeue_survivors` then returns it without a slot.) |
 | `2bd050a` | **A slow client is buffered, not destroyed.** Per-client 256 kB buffer, delivered by a `try_send` pass that takes what the writer takes. Over the high-water mark the stream is paused; under the low-water mark it resumes. The terminal event is delivered through the same buffer, so it can no longer be dropped. `TCP_NODELAY` per accepted connection. |
 | `bec1a87` | **The buffers live on their own thread.** A dispatch thread owns the per-client buffers, the delivery pass, the pause decisions and the stall timeout. The step loop hands over a round's events and reads back pause/resume once per round. |
 
