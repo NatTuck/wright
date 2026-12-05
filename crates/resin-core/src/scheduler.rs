@@ -195,9 +195,18 @@ impl<T: Schedulable> Scheduler<T> {
             .collect()
     }
 
-    pub fn restore_rejected(&mut self, selected: Vec<T>) {
+    pub fn restore_rejected(&mut self, mut selected: Vec<T>) {
         if selected.is_empty() {
             return;
+        }
+        for item in &mut selected {
+            // A pause that raced the rejection must survive it: `requeue_survivors`' rule, and
+            // the one place this sibling could hand a paused request back still holding the slot
+            // it no longer has. Everything else keeps its flag: this is also the preparation
+            // path's return, where the cohort it returns is still the running one.
+            if item.is_paused() {
+                item.set_running(false);
+            }
         }
         self.merge_by_turn(selected);
         self.bump_epoch();
@@ -681,6 +690,25 @@ mod tests {
         paused_decode.paused = true;
         let paused_only = scheduler(4, vec![paused_prefill, paused_decode]);
         assert!(selected_ids(&paused_only).is_empty());
+    }
+
+    /// A rejected step returns its requests to the queue, and a pause that raced it must survive
+    /// that too: it is the one sibling of `requeue_survivors` that could hand a paused row back
+    /// with its slot, holding it until the client resumed.
+    #[test]
+    fn a_rejected_step_returns_a_paused_request_without_its_slot() {
+        // A request that ran a step keeps `running` while it is re-selected, so a pause that
+        // races a rejected step could hand it back holding the slot it no longer has -- and it
+        // would keep that slot until the client resumed, starving the batch it is not in.
+        let mut paused = item(0, 0, None, Phase::Prefill);
+        paused.running = true;
+        paused.paused = true;
+        let mut scheduler = scheduler(2, vec![paused]);
+        let cohort = vec![scheduler.remove(0)];
+        scheduler.restore_rejected(cohort);
+        let back = scheduler.iter().next().expect("the request is back");
+        assert!(back.paused && !back.running, "a paused request holds no slot");
+        assert!(selected_ids(&scheduler).is_empty(), "and it is not scheduled");
     }
 
     /// A resumed stream is a waiting request of its own phase. A running decode cohort must take
