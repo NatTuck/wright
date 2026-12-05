@@ -14,8 +14,9 @@ silently -- and then resumed. What must hold:
 - the resumed stream's tokens are identical to a run where nothing was paused: none lost, none
   repeated.
 
-The cards come from ``VT_HPU_CARDS`` (the grant of the card lock script): the test never takes
-cards by itself. ``DS41_CKPT`` gives the checkpoint. Both runs are full TP4 on four cards.
+The cards are discovered: every accelerator this process can open, unless ``VT_HPU_CARDS`` names
+a grant (only needed where which cards you get is ambiguous). ``DS41_CKPT`` gives the checkpoint.
+Both runs are full TP4 on four cards.
 """
 
 from __future__ import annotations
@@ -29,7 +30,30 @@ from pathlib import Path
 
 import pytest
 
-CARDS = [c for c in re.split(r"[ ,]+", os.environ.get("VT_HPU_CARDS", "").strip()) if c]
+
+def _granted_cards() -> list[str]:
+    """The accelerator devices this process may use, as ``/sys/class/accel`` indices.
+
+    ``VT_HPU_CARDS`` is an override for a host where which cards you get is ambiguous -- a
+    queue script's grant on a shared machine. It is not required: with it unset, the answer is
+    whatever this process can actually open.
+
+    That has to come from the device nodes, not ``/sys/class/accel``. The sysfs class lists every
+    card on the host, and a container is passed through only some of them -- here sysfs shows eight
+    and four are usable, so discovering from sysfs picks devices that exist but cannot be opened
+    (``rg_init`` reports them as "busy", which is misleading). The nodes live under ``/dev/accel``,
+    which is a directory: the device is ``/dev/accel/accel1``, not ``/dev/accel1``.
+    """
+    granted = [c for c in re.split(r"[ ,]+", os.environ.get("VT_HPU_CARDS", "").strip()) if c]
+    if granted:
+        return granted
+    return sorted(
+        entry.name.removeprefix("accel")
+        for entry in Path("/dev/accel").glob("accel[0-9]*")
+    )
+
+
+CARDS = _granted_cards()
 CHECKPOINT = Path(os.environ.get("DS41_CKPT", ""))
 RANKS = 4
 # Two streams of a known length, and a third that proves a paused stream frees its slot.
@@ -42,7 +66,7 @@ pytestmark = pytest.mark.skipif(
     or shutil.which("tpc-clang") is None
     or not os.environ.get("DS41_CKPT")
     or not (CHECKPOINT / "config.json").exists(),
-    reason="requires four cards granted in VT_HPU_CARDS, the Synapse SDK, tpc-clang and the DS41 checkpoint",
+    reason="requires four openable cards, the Synapse SDK, tpc-clang and the DS41 checkpoint",
 )
 
 
@@ -156,16 +180,6 @@ def _drive(Engine, SamplingParams, runner, out: str) -> dict:
     return result
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "the driver dies without a Python traceback once a stream is paused while its step is "
-        "in flight, and the followers then report the closed step channel; the engine-level "
-        "blockers are fixed and covered by crates/resin-core/tests/engine.rs, but the native "
-        "executor's own invariants for a row that loses its running slot mid-step are not "
-        "established. Strict, so fixing it turns this red."
-    ),
-)
 def test_a_paused_stream_resumes_without_losing_or_repeating_a_token(tmp_path):
     from resin.process import spawn
 

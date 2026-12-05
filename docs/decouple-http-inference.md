@@ -180,8 +180,8 @@ effect at a step boundary and never inside one.
 
 The evidence for the path is `pausing_one_decode_stream_leaves_another_undisturbed`
 (`crates/resin-core/tests/engine.rs`, two streams, paused mid-step) and `test_ds41_pause_device.py`
-(four cards, no HTTP). The latter is `xfail(strict=True)`: it is the only test that exercises pause
-against real KV, and it is not yet green.
+(four cards, no HTTP), which passes: 190 s, TP4, two streams with one paused mid-step and resumed,
+against real KV. It discovers its own cards, so it needs no environment beyond `DS41_CKPT`.
 
 **Pause does not free memory.** A paused stream keeps its KV. With `-np 8` the pool holds exactly
 **8 sequences at 512,000 tokens**, so one paused stream pins one sequence. Several paused streams can
