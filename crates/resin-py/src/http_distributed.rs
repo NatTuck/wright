@@ -259,6 +259,18 @@ fn serve(
                     || session.has_pending()
                     // A request on another rank is work this rank's engine cannot see, and the
                     // round is the only thing that steps it.
+                    //
+                    // This is "any remote client", not "any *runnable* remote client", and the
+                    // difference is a round per iteration for the whole life of a remote
+                    // request: a paused remote stream is the worst case, since the round can
+                    // only vote the phase and move two frames. Narrowing it needs the frontend
+                    // to know the pause landed, and it does not: the replica re-asserts a
+                    // refused pause after its *next* step, so a frontend that stopped rounding
+                    // could leave a request paused on paper and running in fact, or stuck
+                    // between the two, with nothing to wake it. That is a stall, and it is worse
+                    // than the cost. Not reachable at `attn_dp = 1` (a one-rank driver group has
+                    // no remote client), which is our boot; leave it until there is an
+                    // `attn_dp > 1` measurement and an acknowledgement to narrow it on.
                     || placed.values().any(|rank| *rank != 0)
                     // The metrics snapshot is due: it is a round's work too, or an idle engine
                     // would never publish and a scrape would see nothing.
