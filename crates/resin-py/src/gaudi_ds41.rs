@@ -23,6 +23,7 @@ use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use resin_gaudi::draft_choice::{DraftChoice, Kind, Mode, StepCosts};
 use resin_gaudi::sampling::{self, PARAMS, TOP_MAX as TOP};
 use resin_gaudi::{ds41, speculative, step};
 
@@ -433,11 +434,41 @@ pub(crate) struct Ds41Executor {
     zero_accept: std::collections::BTreeMap<usize, u64>,
     /// the host counters at the last verify step's read (`host_delta`).
     last_timings: Timings,
+    /// whether a decode step verifies drafts (`resin_gaudi::draft_choice`, unchanged): from each
+    /// row's recent acceptance and this rank's measured step times. Decided once a step on the
+    /// deciding rank and shipped to the followers (`Drafting::decided`), never by a follower.
+    choice: DraftChoice,
+    /// this call's decision: the policy's on the deciding rank, the driver's on a follower
+    decided_here: Option<bool>,
+    /// the last decode step's kind and rows, and when its choice was made (`time_step`)
+    timed: Option<(Kind, usize, Instant)>,
     /// a tensor-parallel model's rank group (`attach_ranks`)
     ranks: Option<Ranked>,
     scoring: Option<ScoreSide>,
     /// a layout's card gate, which a replica on this rank's card shares (`attach_gate`)
     card_gate: Option<Py<CardGate>>,
+}
+
+/// The draft policy's step-cost prior (ms) for DSv4.1 on four cards at 512k: a plain step is
+/// `plain_0 + plain_row * rows`, and a verify step costs what a plain step of `rows * (k + 1)` columns
+/// costs -- the module's own verify form with `launch_row` scaled by the width, and one launch a step
+/// (`group` covers every row a speculative step takes).
+///
+/// The two anchors are the measured decode steps on this box (TODO.md, four cards, 512k: width 1 =
+/// 16.5 ms, width 8 = 63.8 ms), so `plain_row = (63.8 - 16.5) / 7` and `plain_0 = 16.5 - plain_row`.
+/// `DraftChoice::measured` replaces both with this rank's own steps within a few steps of a bucket, so
+/// the prior decides only a bucket's first step -- and it is the one number here that a measurement run
+/// should confirm.
+fn draft_step_costs(k: usize, group: usize) -> StepCosts {
+    let plain_row = (63.8 - 16.5) / 7.0;
+    StepCosts {
+        plain_0: 16.5 - plain_row,
+        plain_row,
+        launch_0: 16.5 - plain_row,
+        launch_row: plain_row * (k + 1) as f64,
+        scale: 1.0,
+        group: group.max(1),
+    }
 }
 
 /// What a decode or prefill pass of a shape runs after its upload.
@@ -1375,11 +1406,58 @@ impl Ds41Executor {
         self.drafting.lookahead(rows)
     }
 
-    /// `_speculating`: a decode step of up to DSPARK_ROWS rows that verifies drafts, while drafting is on.
+    /// `_speculating`: whether this decode step verifies drafts. The decision was made once for this
+    /// call (`decide`): the policy's on the deciding rank, or the driver's replayed by a follower.
     fn speculating(&self, plan: &BatchPlan) -> bool {
         plan.phase == BatchPhase::Decode
             && !plan.needs_prompt_logprobs()
-            && self.drafting.drafts(plan.sequence_ids.len())
+            && self.decided_here == Some(true)
+    }
+
+    /// The draft decision for this call: the policy's `speculate`, once a decode step, on the rank that
+    /// decides. A follower takes the driver's decision with the call (`Replay::set_speculating`), so the
+    /// ranks cannot draft different rows, and a step that scores prompt logprobs never drafts.
+    fn decide(&mut self, plan: &BatchPlan) {
+        self.decided_here = None;
+        if plan.phase != BatchPhase::Decode {
+            // a prefill between two decode steps is not a decode step's time
+            self.timed = None;
+            return;
+        }
+        let rows = plan.sequence_ids.len();
+        let mut decision = None;
+        if !plan.needs_prompt_logprobs() {
+            decision = self.drafting.deciding(rows);
+            if decision.is_none() {
+                decision = Some(self.choice.speculate(&plan.sequence_ids));
+            }
+        }
+        self.decided_here = decision;
+        if self.drafting.decided.is_none() {
+            let kind = if decision == Some(true) {
+                Kind::Verify
+            } else {
+                Kind::Plain
+            };
+            self.time_step(kind, rows);
+        }
+    }
+
+    /// The policy's `measured`: the time from the last step's choice to this one is the last step's time
+    /// when this step continues it with a step of the same kind and bucket (a different kind's time is
+    /// not this kind's time). The synchronous path includes the engine's work between two steps, which
+    /// inflates both kinds alike -- the policy compares their ratio -- so the device-side split stays the
+    /// measurement run's to confirm.
+    fn time_step(&mut self, kind: Kind, rows: usize) {
+        let now = Instant::now();
+        if let Some((last_kind, last_rows, at)) = self.timed
+            && last_kind == kind
+            && self.choice.bucket(last_rows) == self.choice.bucket(rows)
+        {
+            self.choice
+                .measured(kind, last_rows, now.duration_since(at).as_secs_f64() * 1e3);
+        }
+        self.timed = Some((kind, rows, now));
     }
 
     #[allow(clippy::needless_range_loop)] // rows index several parallel tables
@@ -2243,6 +2321,26 @@ impl Ds41Executor {
         let (slab_rows, window_block_rows, history_block_rows, window_per_slab) = geometry;
         let (draft_tokens, dspark_rows) =
             (item(&model, "draft_tokens")?, item(&model, "dspark_rows")?);
+        let max_batch_size: usize = item(&model, "max_batch_size")?;
+        let decode_buckets: Vec<usize> = item(&model, "decode_buckets")?;
+        // the policy buckets rows by the compiled decode shapes; a model that names none still needs one
+        let decode_buckets = if decode_buckets.is_empty() {
+            vec![max_batch_size.max(1)]
+        } else {
+            decode_buckets
+        };
+        // The draft policy: the module the qwen and glm paths use, unchanged. Its decision is made
+        // once a decode step on the deciding rank and shipped to the followers with the call
+        // (`Drafting::decided`), so the ranks cannot diverge and no step times are shared.
+        let choice = DraftChoice::new(
+            draft_tokens.max(0) as usize,
+            draft_step_costs(draft_tokens.max(0) as usize, max_batch_size),
+            dspark_rows,
+            0.4 * draft_tokens.max(0) as f64,
+            &decode_buckets,
+            false,
+            Mode::Auto,
+        );
         let engram_host_mode = item::<bool>(&model, "engram_host").unwrap_or(false);
         if engram_host_mode != !engram_host.is_empty() {
             return Err(PyValueError::new_err(
@@ -2294,12 +2392,12 @@ impl Ds41Executor {
             cut: item(&model, "cut")?,
             replay: item(&model, "replay")?,
             prefill_buckets: item(&model, "prefill_buckets")?,
-            decode_buckets: item(&model, "decode_buckets")?,
+            decode_buckets,
             tmax: item(&model, "tmax")?,
             arena: item(&model, "arena")?,
             arena_rows: item(&model, "arena_rows")?,
             one_column: item(&model, "one_column")?,
-            max_batch_size: item(&model, "max_batch_size")?,
+            max_batch_size,
             max_seq_len: item(&model, "max_seq_len")?,
             draft_tokens,
             dspark_rows,
@@ -2322,6 +2420,9 @@ impl Ds41Executor {
             draft_rejections: 0,
             zero_accept: std::collections::BTreeMap::new(),
             last_timings: Timings::default(),
+            choice,
+            decided_here: None,
+            timed: None,
             ranks: None,
             scoring,
             card_gate: None,
@@ -2526,6 +2627,8 @@ impl Ds41Executor {
         py: Python<'_>,
         plan: Bound<'_, BatchPlan>,
     ) -> PyResult<Py<PyAny>> {
+        // the draft decision, once a step, before the driver announces it to the followers
+        slf.borrow_mut().decide(plan.get());
         slf.borrow_mut().lead(py, OP_FORWARD, plan.get(), None)?;
         let out = Self::forward_step(&slf, py, plan);
         if let Some(ranks) = slf.borrow_mut().ranks.as_mut() {
@@ -2543,6 +2646,8 @@ impl Ds41Executor {
         plan: Bound<'_, BatchPlan>,
         feedback: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        // the draft decision, once a step, before the driver announces it to the followers
+        slf.borrow_mut().decide(plan.get());
         slf.borrow_mut()
             .lead(py, OP_ENQUEUE, plan.get(), feedback.as_ref())?;
         let out = Self::enqueue_step(&slf, py, plan, feedback);
@@ -2783,6 +2888,12 @@ impl Ds41Verification {
                 .stats;
             let (accepted, rows) = stats.accept(&flat, &samples, b, width);
             let counts: Vec<usize> = accepted.iter().map(|&a| a as usize + 1).collect();
+            // The policy's acceptance: each row's accepted drafts, on the rank that decides (a follower
+            // takes the driver's decision, so its own policy state is never read).
+            if executor.drafting.decided.is_none() {
+                let drafts: Vec<i64> = accepted.iter().map(|&a| a as i64).collect();
+                executor.choice.verified(&v.sequences, &drafts, None);
+            }
             // What the step cost on the host, and what the drafter produced: the two facts a step that
             // is too slow, or that drafts nothing, has to be read together with. Debug only -- the info
             // line carries the step's elapsed, and this is the part of it the elapsed hides.
