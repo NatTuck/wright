@@ -150,6 +150,137 @@ fn a_clean_stream_reports_no_anomalies() {
     assert!(warnings.is_empty(), "a clean stream warned: {warnings:?}");
 }
 
+/// The stable part of the #12 warning; the rest of the message carries the position and an excerpt.
+const CLOSING_MARKUP: &str = "DSML tool markup as content";
+
+#[test]
+fn closing_tags_with_no_opener_are_reported_not_silent() {
+    // #12: the model emitted only the closing half of the protocol. Every byte of it was delivered
+    // as `content` with `finish_reason: "stop"` and no tool call, and nothing was reported, so the
+    // client persisted a degenerate turn whose cause was invisible in the log. Log-only: the bytes
+    // are the model's own and no call is invented for them.
+    let sequence = "兄弟</parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    let mut parser = parser(false);
+    let mut events = parser.semantic_feed(&ids(sequence)).unwrap();
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (_, content, tools) = semantic(&events);
+    assert_eq!(content, sequence, "the content bytes changed");
+    assert!(tools.is_empty(), "a call was invented: {tools:?}");
+    let warnings = parser.warnings();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "the closing markup should be reported exactly once: {warnings:?}"
+    );
+    assert!(
+        warnings[0].contains(CLOSING_MARKUP),
+        "the report does not name the defect: {warnings:?}"
+    );
+    // The position is the byte offset of the sentinel in the content, and the excerpt names it.
+    let position = "兄弟</parameter>\n</".len();
+    assert!(
+        warnings[0].contains(&format!("byte {position}")),
+        "the report does not carry the position: {warnings:?}"
+    );
+    // The sentinel arrives as its own token, so the excerpt leans on the content in front of it:
+    // a closing `</parameter>` with nothing that opened it is the signature of this defect.
+    assert!(
+        warnings[0].contains("</parameter>") && warnings[0].contains("｜DSML｜"),
+        "the report does not carry the excerpt: {warnings:?}"
+    );
+}
+
+#[test]
+fn closing_markup_with_no_opener_is_chunk_invariant() {
+    // The same sequence one byte per call: the report cannot depend on where a chunk boundary fell,
+    // and the content must be the same bytes however it was split.
+    let sequence = "兄弟</parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    let response = ids(sequence);
+    let position = "兄弟</parameter>\n</".len();
+    for size in [1, 2, 3, 7, response.len()] {
+        let mut parser = parser(false);
+        let mut events = Vec::new();
+        for chunk in response.chunks(size) {
+            events.extend(parser.semantic_feed(chunk).unwrap());
+        }
+        events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+        assert_eq!(semantic(&events).1, sequence, "chunk size {size}");
+        let warnings = parser.warnings();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "chunk size {size}: one report per response, got {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains(CLOSING_MARKUP)
+                && warnings[0].contains(&format!("byte {position}")),
+            "chunk size {size}: {warnings:?}"
+        );
+    }
+    // The sentinel can also be spelled as literal text rather than emitted as the control token, so
+    // it has to be recognised byte by byte too: a sentinel split across two pushes ("｜DS" | "ML｜")
+    // must not be delivered in halves and then missed.
+    let mut parser = parser(false);
+    let mut events = Vec::new();
+    for byte in sequence.bytes() {
+        events.extend(parser.semantic_feed(&[u32::from(byte)]).unwrap());
+    }
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    assert_eq!(semantic(&events).1, sequence);
+    let warnings = parser.warnings();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "the literal spelling should be reported once: {warnings:?}"
+    );
+    assert!(
+        warnings[0].contains(&format!("byte {position}")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn a_closing_fragment_before_a_real_call_does_not_cost_the_call() {
+    // The report is log-only: a stray closing half in the content must not stop the grammar from
+    // parsing the call that follows it, and must not put the call's markup into content.
+    let mut parser = parser(false);
+    let mut events = parser
+        .semantic_feed(&ids(
+            "兄弟</parameter>\n</｜DSML｜ invoke>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">v</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        ))
+        .unwrap();
+    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (_, content, tools) = semantic(&events);
+    assert_eq!(content, "兄弟</parameter>\n</｜DSML｜ invoke>");
+    assert_eq!(tools, vec![("f".to_owned(), json!({"q": "v"}))]);
+    let warnings = parser.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains(CLOSING_MARKUP), "{warnings:?}");
+}
+
+#[test]
+fn a_dsml_spelling_inside_a_tool_argument_is_not_content_markup() {
+    // Negative control: the sentinel is ordinary text inside a string value. Nothing here is
+    // content markup, so nothing is flagged.
+    let mut parser = parser(false);
+    let events = parser
+        .semantic_feed(&ids(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">a｜DSML｜b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        ))
+        .unwrap();
+    let (_, content, tools) = semantic(&events);
+    assert!(
+        content.is_empty(),
+        "markup leaked into content: {content:?}"
+    );
+    assert_eq!(tools, vec![("f".to_owned(), json!({"q": "a｜DSML｜b"}))]);
+    let warnings = parser.warnings();
+    assert!(
+        warnings.is_empty(),
+        "a well-formed call was flagged: {warnings:?}"
+    );
+}
+
 #[test]
 fn literal_control_spellings_remain_content() {
     let text = "literal </think> and \n\n<｜DSML｜ calls>";
