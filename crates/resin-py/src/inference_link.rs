@@ -414,6 +414,22 @@ mod tests {
         );
     }
 
+    /// A follower that stops on its own account tells the driver why: the driver reports the
+    /// reason instead of a closed connection, which names nothing.
+    #[test]
+    fn a_follower_tells_the_driver_why_it_stopped() {
+        let (mut driver, mut follower) = pair();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        driver.send(1, COMMAND, b"step").unwrap();
+        driver.flush().unwrap();
+        follower.closing(Some("the replica's engine failed")).unwrap();
+        Python::attach(|py| {
+            let (reports, closing) = driver.exchange(py, deadline, "reports").unwrap();
+            assert!(reports.iter().all(Vec::is_empty));
+            assert_eq!(closing.as_deref(), Some("the replica's engine failed"));
+        });
+    }
+
     #[test]
     fn closing_reaches_a_follower_that_is_one_round_behind() {
         let (mut driver, mut follower) = pair();

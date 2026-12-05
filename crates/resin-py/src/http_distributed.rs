@@ -93,8 +93,13 @@ impl Inbox {
     /// request destroyed without a word.
     fn pop_job(&mut self) -> Option<GenerationJob> {
         let job = self.jobs.pop_front()?;
-        self.depth
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        // Saturating: the counter is a scrape's view, not an invariant, and a job that arrived
+        // by another route must not make it wrap.
+        let _ = self.depth.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |depth| Some(depth.saturating_sub(1)),
+        );
         Some(job)
     }
 
@@ -486,7 +491,8 @@ mod tests {
         }))
         .unwrap();
         assert!(inbox.wait(|| false), "an admission wakes the loop");
-        assert_eq!(inbox.take_jobs().len(), 1);
+        assert!(inbox.pop_job().is_some(), "the job is queued for admission");
+        assert_eq!(inbox.jobs_len(), 0);
         assert!(!inbox.wait(|| false), "one job is one round");
 
         // A pause decision, a resume decision and a departure are all the dispatcher's control.
