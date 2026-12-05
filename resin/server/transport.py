@@ -16,7 +16,7 @@ import contextlib
 import os
 import secrets
 import shutil
-from collections.abc import Iterator
+from collections.abc import Generator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -38,17 +38,6 @@ class InferenceLink:
     followers: tuple[int, ...] = ()
     rank: int = 0
 
-    def arguments(self) -> dict[str, object]:
-        """The link's arguments for `_Inference`, or nothing when this rank serves alone."""
-        if self.path is None:
-            return {}
-        return {
-            "path": self.path,
-            "token": self.token,
-            "followers": list(self.followers),
-            "rank": self.rank,
-        }
-
 
 def _message(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
@@ -57,7 +46,7 @@ def _message(error: BaseException) -> str:
 @contextlib.contextmanager
 def open_inference_link(
     worker: DistributedWorker, group: RankGroup, *, timeout: float
-) -> Iterator[InferenceLink]:
+) -> Generator[InferenceLink]:
     """This rank's end of its replica's link; a collective over the replica's drivers.
 
     A driver group of one rank serves alone: no socket, no token, no collective. The socket's

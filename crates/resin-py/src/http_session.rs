@@ -146,7 +146,7 @@ impl StreamOutput {
     /// Move what is ready into the round's events, in order.
     fn flush(&mut self, out: &mut Vec<GenerationEvent>) {
         let has_output = self.has_output();
-        out.extend(self.events.drain(..));
+        out.append(&mut self.events);
         if !self.scores.is_empty() {
             out.push(GenerationEvent::Logprobs(std::mem::take(&mut self.scores)));
         }

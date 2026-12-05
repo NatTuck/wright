@@ -332,6 +332,25 @@ impl Follower {
             .map_err(|error| io_error("sending reports to the driver".into(), error).to_string())
     }
 
+    /// Tell the driver why this rank is stopping, before the socket goes: without it the
+    /// driver reports a closed connection instead of the failure that closed it.
+    pub(crate) fn closing(&mut self, error: Option<&str>) -> Result<(), String> {
+        self.seq += 1;
+        let header = Header {
+            kind: CLOSING,
+            rank: self.peer.rank,
+            status: 0,
+            seq: self.seq,
+        };
+        self.peer
+            .send(
+                header,
+                &[error.unwrap_or_default().as_bytes()],
+                Instant::now() + WRITE_TIMEOUT,
+            )
+            .map_err(|error| io_error("sending the close to the driver".into(), error).to_string())
+    }
+
     pub(crate) fn close(&mut self) {
         let _ = self.peer.stream.shutdown(std::net::Shutdown::Both);
     }
@@ -398,7 +417,6 @@ mod tests {
     #[test]
     fn closing_reaches_a_follower_that_is_one_round_behind() {
         let (mut driver, mut follower) = pair();
-        let deadline = Instant::now() + Duration::from_secs(5);
         driver.send(1, COMMAND, b"stale").unwrap();
         driver.flush().unwrap();
         driver.closing(Some("the frontend failed")).unwrap();
@@ -409,7 +427,6 @@ mod tests {
             assert_eq!(frames, vec![b"stale".to_vec()]);
             assert_eq!(closing.as_deref(), Some("the frontend failed"));
         });
-        drop(deadline);
     }
 
     #[test]

@@ -214,6 +214,12 @@ struct Active {
     lease: Py<RequestLease>,
     /// The client asked for its prompt's logprobs.
     prompt_logprobs: bool,
+    /// The pause state the frontend asked for and the engine has not taken yet.
+    ///
+    /// A dispatched cohort owns its requests until its step completes, so a pause can arrive at
+    /// a moment the scheduler cannot see. The engine says so; this holds the intent until the
+    /// next round can assert it again, so a pause is never silently dropped.
+    pause_pending: Option<bool>,
 }
 
 const WIRE_MAGIC: &[u8; 8] = b"RSNINFR\0";
@@ -325,8 +331,10 @@ impl Inference {
         self.clients.len()
     }
 
+    /// Whether this rank's engine has a step to take. A request whose client is paused is not
+    /// work: the loop must be able to wait on an engine that is only holding paused streams.
     pub(crate) fn has_work(&self, py: Python<'_>) -> bool {
-        !self.clients.is_empty() || self.engine.bind(py).borrow().has_work()
+        self.engine.bind(py).borrow().has_work()
     }
 
     /// One round: take this round's commands, step, and answer with this round's reports.
@@ -501,11 +509,11 @@ impl Inference {
                 Ok(())
             }
             Command::Pause(ids) => {
-                self.pause(py, &ids, true)?;
+                self.set_paused(py, &ids, true)?;
                 Ok(())
             }
             Command::Resume(ids) => {
-                self.pause(py, &ids, false)?;
+                self.set_paused(py, &ids, false)?;
                 Ok(())
             }
             Command::Metrics => {
@@ -522,15 +530,6 @@ impl Inference {
         }
     }
 
-    fn pause(&mut self, py: Python<'_>, ids: &[u64], paused: bool) -> Result<(), String> {
-        let mut engine = self.engine.bind(py).borrow_mut();
-        for client_id in ids {
-            if let Some(active) = self.clients.get(client_id) {
-                engine.set_paused_request(active.engine_id, paused);
-            }
-        }
-        Ok(())
-    }
 
     fn admit(
         &mut self,
@@ -574,6 +573,7 @@ impl Inference {
                         engine_id,
                         lease,
                         prompt_logprobs,
+                        pause_pending: None,
                     },
                 );
                 reports.push(Report::Admitted {
@@ -631,6 +631,9 @@ impl Inference {
                 (events, self.stopping)
             }
         };
+        // A pause that arrived while the step was in flight could not reach its request; the
+        // step has completed, so assert it again now rather than trusting an edge.
+        self.reassert_pauses(py);
         // The steps come out of the engine before any client is forgotten, so that the round
         // that finishes a request still reports the step that finished it.
         let steps = self.engine.bind(py).borrow_mut().take_step_reports();
@@ -740,19 +743,45 @@ impl Inference {
         reports.push(Report::PromptLogprobs { client_id, scores });
     }
 
+    /// Pause or resume these clients' streams. Returns whether the engine took every one now;
+    /// the ones it could not are asserted again after the next step.
     pub(crate) fn set_paused(
         &mut self,
         py: Python<'_>,
         client_ids: &[u64],
         paused: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let mut engine = self.engine.bind(py).borrow_mut();
+        let mut applied = true;
         for client_id in client_ids {
-            if let Some(active) = self.clients.get(client_id) {
-                engine.set_paused_request(active.engine_id, paused);
+            let Some(active) = self.clients.get_mut(client_id) else {
+                continue;
+            };
+            if engine.set_paused_request(active.engine_id, paused) {
+                active.pause_pending = None;
+            } else {
+                active.pause_pending = Some(paused);
+                applied = false;
             }
         }
-        Ok(())
+        Ok(applied)
+    }
+
+    /// Assert again every pause the engine refused. Called once a step has completed, when the
+    /// requests it held are back where `set_paused` can reach them.
+    fn reassert_pauses(&mut self, py: Python<'_>) {
+        if !self.clients.values().any(|active| active.pause_pending.is_some()) {
+            return;
+        }
+        let mut engine = self.engine.bind(py).borrow_mut();
+        for active in self.clients.values_mut() {
+            let Some(paused) = active.pause_pending else {
+                continue;
+            };
+            if engine.set_paused_request(active.engine_id, paused) {
+                active.pause_pending = None;
+            }
+        }
     }
 
     /// Cancel every request this rank runs. The frontend is going away; the engine is closed by
@@ -760,8 +789,14 @@ impl Inference {
     pub(crate) fn close(&mut self, error: Option<&str>) -> Result<(), String> {
         // A follower cannot see the frontend fail: tell it, so that both ranks stop for the
         // same reason instead of one of them reading a closed socket.
-        if let Link::Driver(driver) = &mut self.link {
-            let _ = driver.closing(error);
+        match &mut self.link {
+            Link::Driver(driver) => {
+                let _ = driver.closing(error);
+            }
+            Link::Follower(follower) => {
+                let _ = follower.closing(error);
+            }
+            Link::Alone => {}
         }
         let clients = std::mem::take(&mut self.clients);
         self.by_engine.clear();

@@ -1303,7 +1303,7 @@ fn pausing_one_decode_stream_leaves_another_undisturbed() {
     let mut reference = engine(0, 8);
     let mut model = Model::default();
     let first = reference.submit(input(vec![1], 6)).unwrap();
-    let second = reference.submit(input(vec![2], 6)).unwrap();
+    let _second = reference.submit(input(vec![2], 6)).unwrap();
     let mut expected: Vec<(u64, u32)> = Vec::new();
     for _ in 0..4 {
         expected.extend(step(&mut reference, &mut model, None));
@@ -1328,21 +1328,14 @@ fn pausing_one_decode_stream_leaves_another_undisturbed() {
         seen.iter().any(|(id, _)| *id == second.id()),
         "the stream to be paused decodes first"
     );
+    let seen_before_pause = seen.len();
     // Paused while in flight: it produces nothing more, and the other stream is unaffected.
-    let paused_at = seen.len();
-    let mut quiet = 0;
     for _ in 0..2 {
         let produced = step(&mut engine, &mut model, Some((second.id(), true)));
-        quiet += produced.len();
         seen.extend(produced);
     }
-    let second_tokens = seen[..]
-        .iter()
-        .filter(|(id, _)| *id == second.id())
-        .count();
-    assert_eq!(
-        seen.iter().filter(|(id, _)| *id == second.id()).count(),
-        second_tokens,
+    assert!(
+        !seen.iter().skip(seen_before_pause).any(|(id, _)| *id == second.id()),
         "the paused stream produced nothing while it was paused"
     );
     let paused_seen: Vec<(u64, u32)> = seen[..].to_vec();
@@ -1367,7 +1360,6 @@ fn pausing_one_decode_stream_leaves_another_undisturbed() {
         resumed.iter().any(|(id, _)| *id == second.id()),
         "a resumed stream is scheduled again while the other one runs: {resumed:?}"
     );
-    let _ = quiet;
 }
 
 /// A paused stream must stop holding one of the `max_running_requests` slots, or a slow

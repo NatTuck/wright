@@ -40,6 +40,101 @@ const CLIENT_STALL_TIMEOUT: Duration = Duration::from_secs(360);
 /// stall timeout and a stalled client's retry happen without the step loop's help.
 const DISPATCH_TICK: Duration = Duration::from_millis(10);
 
+/// How long the loop waits when there is nothing to do. A wakeup that is missed degrades to a
+/// slow poll instead of a hang.
+const IDLE_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// One thing that makes the loop run another round.
+// A job carries a whole request, and this enum is built once per job and per decision: the size
+// difference is the payload, not slack.
+#[allow(clippy::large_enum_variant)]
+enum Wake {
+    /// A request arrived from the HTTP server's queue.
+    Job(GenerationJob),
+    /// The dispatcher changed a client's state: a pause, a resume, a departure.
+    Control,
+    /// The HTTP server's queue is closed: no more requests will ever arrive.
+    Closed,
+}
+
+/// The loop's wakeups. The HTTP queue is async and the dispatcher is another thread, so both
+/// push into one channel and the loop waits on one thing.
+///
+/// Waiting matters: a paused-only engine has no work, and a round without work is a phase-vote
+/// collective plus one frame each way to every follower. Spinning on that is a network round trip
+/// per idle iteration.
+struct Inbox {
+    rx: std::sync::mpsc::Receiver<Wake>,
+    jobs: VecDeque<GenerationJob>,
+    control: bool,
+    closed: bool,
+}
+
+impl Inbox {
+    fn with(rx: std::sync::mpsc::Receiver<Wake>) -> Self {
+        Self {
+            rx,
+            jobs: VecDeque::new(),
+            control: false,
+            closed: false,
+        }
+    }
+
+    /// Take everything that has arrived without blocking.
+    fn drain(&mut self) {
+        loop {
+            match self.rx.try_recv() {
+                Ok(Wake::Job(job)) => self.jobs.push_back(job),
+                Ok(Wake::Control) => self.control = true,
+                Ok(Wake::Closed) => self.closed = true,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.closed = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn take_jobs(&mut self) -> Vec<GenerationJob> {
+        self.jobs.drain(..).collect()
+    }
+
+    fn jobs_len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    fn take_control(&mut self) -> bool {
+        std::mem::take(&mut self.control)
+    }
+
+    fn closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Wait for a reason to run a round: a job, a pause decision, or the engine having work.
+    /// `false` means the timeout expired with nothing to do, and the caller must wait again.
+    fn wait(&mut self, runnable: impl Fn() -> bool) -> bool {
+        self.drain();
+        if !self.jobs.is_empty() || self.control || self.closed {
+            return true;
+        }
+        if runnable() {
+            return true;
+        }
+        match self.rx.recv_timeout(IDLE_TIMEOUT) {
+            Ok(Wake::Job(job)) => self.jobs.push_back(job),
+            Ok(Wake::Control) => self.control = true,
+            Ok(Wake::Closed) => self.closed = true,
+            // The backstop: a missed wakeup costs one timeout, not a deadlock.
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => self.closed = true,
+        }
+        self.drain();
+        !self.jobs.is_empty() || self.control || self.closed || runnable()
+    }
+}
+
 /// What the step loop hands the dispatcher. Sending never blocks: the channel is unbounded
 /// and the dispatcher is the only consumer.
 enum Dispatch {
@@ -162,14 +257,21 @@ impl Client {
 /// Nothing here is on the step loop's thread, so nothing a client does -- reading slowly,
 /// stopping entirely, disconnecting -- can lengthen a step. The step loop hands over a round's
 /// events and reads back the pause/resume decisions once per round.
-fn dispatch(rx: std::sync::mpsc::Receiver<Dispatch>, control: Arc<Mutex<Control>>) {
+fn dispatch(
+    rx: std::sync::mpsc::Receiver<Dispatch>,
+    control: Arc<Mutex<Control>>,
+    wake: std::sync::mpsc::Sender<Wake>,
+) {
     let mut clients = HashMap::<u64, Client>::new();
     loop {
         let mut inbox = Vec::new();
+        let mut last = false;
         match rx.recv_timeout(DISPATCH_TICK) {
             Ok(message) => inbox.push(message),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            // The loop is gone. Deliver what it left -- the terminal events of a round that
+            // failed -- and then stop.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => last = true,
         }
         while let Ok(message) = rx.try_recv() {
             inbox.push(message);
@@ -232,6 +334,11 @@ fn dispatch(rx: std::sync::mpsc::Receiver<Dispatch>, control: Arc<Mutex<Control>
             control.paused.append(&mut paused);
             control.resumed.append(&mut resumed);
             control.removed.append(&mut removed);
+            // A pause or a resume is a reason for another round; the loop is asleep otherwise.
+            let _ = wake.send(Wake::Control);
+        }
+        if last {
+            return;
         }
     }
 }
@@ -263,11 +370,30 @@ pub(crate) fn run(
 
     let (dispatch_tx, dispatch_rx) = std::sync::mpsc::channel();
     let control = Arc::new(Mutex::new(Control::default()));
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    // The HTTP queue is async; the loop waits on one channel, so a job and a pause decision
+    // wake it the same way.
+    thread::Builder::new()
+        .name("wright-http-intake".into())
+        .spawn({
+            let wake = wake_tx.clone();
+            move || {
+                while let Some(job) = jobs.blocking_recv() {
+                    if wake.send(Wake::Job(job)).is_err() {
+                        return;
+                    }
+                }
+                let _ = wake.send(Wake::Closed);
+            }
+        })
+        .map_err(|error| format!("starting the HTTP intake thread: {error}"))?;
+    let mut inbox = Inbox::with(wake_rx);
     let dispatcher = thread::Builder::new()
         .name("wright-http-dispatch".into())
         .spawn({
             let control = Arc::clone(&control);
-            move || dispatch(dispatch_rx, control)
+            let wake = wake_tx.clone();
+            move || dispatch(dispatch_rx, control, wake)
         })
         .map_err(|error| format!("starting the HTTP dispatch thread: {error}"))?;
 
@@ -275,7 +401,7 @@ pub(crate) fn run(
         &coordinator,
         &inference,
         &mut session,
-        &mut jobs,
+        &mut inbox,
         shutdown,
         replicas,
         metrics.as_ref(),
@@ -299,14 +425,13 @@ fn serve(
     coordinator: &Py<PyAny>,
     inference: &Py<NativeInference>,
     session: &mut Session,
-    jobs: &mut mpsc::Receiver<GenerationJob>,
+    inbox: &mut Inbox,
     shutdown: watch::Receiver<bool>,
     replicas: usize,
     metrics: Option<&MetricsEndpoint>,
     dispatch_tx: &std::sync::mpsc::Sender<Dispatch>,
     control: &Arc<Mutex<Control>>,
 ) -> Result<(), String> {
-    let mut disconnected = false;
     let mut open = 0usize;
     let mut next_rank = 0usize;
     let mut next_metrics = Instant::now();
@@ -321,15 +446,30 @@ fn serve(
     // Clients the frontend dropped: cancelled on their rank in the next round.
     let mut cancel_next = Vec::new();
     loop {
+        // Wait for something to do: a job, a pause decision, or a step. An engine whose requests
+        // are all paused has no work, and a round without work is still a phase-vote collective
+        // and one frame each way to every follower -- so it must wait, not spin.
+        let runnable = || {
+            Python::attach(|py| {
+                inference.bind(py).borrow().core().has_work(py) || session.rendering() > 0
+            })
+        };
+        while !inbox.wait(runnable) {
+            if inbox.closed() || *shutdown.borrow() {
+                break;
+            }
+        }
         if let Some(endpoint) = metrics {
-            endpoint.set_queue_size(jobs.len());
+            endpoint.set_queue_size(inbox.jobs_len());
         }
         let collect_metrics = metrics.is_some() && Instant::now() >= next_metrics;
         if collect_metrics {
             next_metrics = Instant::now() + Duration::from_secs(1);
         }
         let mut commands = Vec::new();
-        // Take the dispatcher's decisions for this round.
+        // Take the dispatcher's decisions for this round, and clear the wake that brought us
+        // here: an uncleared decision would keep the loop from ever waiting again.
+        inbox.take_control();
         let (paused, resumed, removed) = {
             let mut control = control.lock().unwrap_or_else(|error| error.into_inner());
             (
@@ -367,19 +507,13 @@ fn serve(
             });
         }
         // Take this round's jobs, render them, and place them.
+        let mut waiting = inbox.take_jobs().into_iter();
         for _ in 0..super::http::ADMISSIONS_PER_STEP.saturating_mul(replicas) {
             if *shutdown.borrow() || open >= super::http::MAX_ACTIVE_REQUESTS.saturating_mul(replicas)
             {
                 break;
             }
-            let job = match jobs.try_recv() {
-                Ok(job) => job,
-                Err(mpsc::error::TryRecvError::Empty) => break,
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
-            };
+            let Some(job) = waiting.next() else { break };
             if job.events.is_closed() {
                 continue;
             }
@@ -413,7 +547,7 @@ fn serve(
                 command: Command::Metrics,
             });
         }
-        let stopping = disconnected || *shutdown.borrow();
+        let stopping = inbox.closed() || *shutdown.borrow();
         if stopping {
             commands.push(Routed {
                 rank: 0,
@@ -437,6 +571,10 @@ fn serve(
                 // Nothing is left to serve: tell every client why, then stop.
                 let message = format!("distributed HTTP execution failed: {error}");
                 session.fail_all(&message);
+                let events = session.take_events();
+                if !events.is_empty() {
+                    let _ = dispatch_tx.send(Dispatch::Events(events));
+                }
                 return Err(message);
             }
         };
@@ -463,6 +601,10 @@ fn serve(
                     Err(error) => {
                         // A rank that cannot report its own figures is a rank that has failed.
                         session.fail_all(&error);
+                        let events = session.take_events();
+                        if !events.is_empty() {
+                            let _ = dispatch_tx.send(Dispatch::Events(events));
+                        }
                         return Err(error);
                     }
                 }
@@ -477,9 +619,6 @@ fn serve(
         }
         if round.stopping || stopping {
             return Ok(());
-        }
-        if open == 0 {
-            thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -496,3 +635,325 @@ fn metrics_snapshots(coordinator: &Py<PyAny>) -> Result<Vec<Vec<u8>>, String> {
     })
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Poll until `condition` holds, so a test never depends on a tick landing on time.
+    fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if condition() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        condition()
+    }
+
+    fn text(bytes: usize) -> GenerationEvent {
+        GenerationEvent::TextDelta {
+            delta: "x".repeat(bytes),
+            logprobs: Vec::new(),
+        }
+    }
+
+    /// A dispatcher with `count` clients: its sender, its control, each client's receiver, and
+    /// the wake channel it reports through.
+    type Dispatcher = (
+        std::sync::mpsc::Sender<Dispatch>,
+        Arc<Mutex<Control>>,
+        Vec<mpsc::Receiver<GenerationEvent>>,
+        std::sync::mpsc::Receiver<Wake>,
+    );
+
+    fn dispatcher(count: usize) -> Dispatcher {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let control = Arc::new(Mutex::new(Control::default()));
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let mut clients = Vec::new();
+        for client_id in 0..count as u64 {
+            let (events, receiver) = mpsc::channel(64);
+            tx.send(Dispatch::Open {
+                client_id,
+                events,
+            })
+            .unwrap();
+            clients.push(receiver);
+        }
+        thread::Builder::new()
+            .spawn({
+                let control = Arc::clone(&control);
+                move || dispatch(rx, control, wake_tx)
+            })
+            .unwrap();
+        (tx, control, clients, wake_rx)
+    }
+
+    /// The property the branch exists for: one client that stops reading must not cost another
+    /// client a single event. The stalled one is paused; the healthy one gets everything, in
+    /// order, and its stream completes.
+    #[test]
+    fn a_stalled_client_pauses_and_leaves_another_client_untouched() {
+        let (dispatch, control, mut clients, _wake) = dispatcher(2);
+        let mut healthy = clients.pop().unwrap();
+        let mut stalled = clients.pop().unwrap();
+        // Client 0 is the stalled one; it never reads until the end.
+        let mut batch = Vec::new();
+        for round in 0..40u32 {
+            for client_id in [0u64, 1] {
+                batch.push((
+                    client_id,
+                    GenerationEvent::TextDelta {
+                        delta: format!("{client_id}-{round};"),
+                        logprobs: Vec::new(),
+                    },
+                ));
+            }
+        }
+        batch.push((1, GenerationEvent::Finished {
+            reason: resin_http::FinishReason::Length,
+            input_tokens: 1,
+            cached_tokens: 0,
+            output_tokens: 40,
+            elapsed_ms: 1.0,
+            generation_elapsed_ms: 1.0,
+            time_to_first_token_ms: 1.0,
+        }));
+        // Enough bytes behind the stalled client to cross the high-water mark: the client's own
+        // channel takes 64 events before anything is held back.
+        for _ in 0..200 {
+            batch.push((0, text(4096)));
+        }
+        dispatch.send(Dispatch::Events(batch)).unwrap();
+
+        // The healthy client reads everything, in order, and sees its terminal event.
+        let mut seen = Vec::new();
+        assert!(wait_until(|| {
+            while let Ok(event) = healthy.try_recv() {
+                seen.push(event);
+            }
+            seen.iter().any(|event| matches!(event, GenerationEvent::Finished { .. }))
+        }));
+        let deltas: Vec<String> = seen
+            .iter()
+            .filter_map(|event| match event {
+                GenerationEvent::TextDelta { delta, .. } if !delta.starts_with('x') => {
+                    Some(delta.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            deltas,
+            (0..40u32).map(|round| format!("1-{round};")).collect::<Vec<_>>(),
+            "the healthy client's events arrive in order and complete"
+        );
+        assert!(matches!(seen.last(), Some(GenerationEvent::Finished { .. })));
+
+        // The stalled client is paused, not dropped.
+        assert!(wait_until(|| !control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .paused
+            .is_empty()));
+        assert!(
+            !control
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .removed
+                .iter()
+                .any(|(client_id, _)| *client_id == 0),
+            "a stalled client is paused, not removed"
+        );
+        // And it kept the events it could not deliver.
+        let mut drained = 0;
+        while stalled.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert!(drained > 0, "the stalled client's channel still holds its events");
+    }
+
+    /// A terminal event must survive a full channel: it is the only thing that ends a stream,
+    /// and dropping it turns a finished request into a client-visible failure.
+    #[test]
+    fn a_terminal_event_survives_a_full_channel() {
+        let (dispatch, _control, mut clients, _wake) = dispatcher(1);
+        let mut client = clients.pop().unwrap();
+        let mut batch: Vec<(u64, GenerationEvent)> =
+            (0..200).map(|_| (0, text(4096))).collect();
+        batch.push((
+            0,
+            GenerationEvent::Finished {
+                reason: resin_http::FinishReason::Length,
+                input_tokens: 1,
+                cached_tokens: 0,
+                output_tokens: 200,
+                elapsed_ms: 1.0,
+                generation_elapsed_ms: 1.0,
+                time_to_first_token_ms: 1.0,
+            },
+        ));
+        dispatch.send(Dispatch::Events(batch)).unwrap();
+
+        // The reader takes everything, slowly, and the terminal event arrives last.
+        let mut terminal = false;
+        assert!(wait_until(|| {
+            while let Ok(event) = client.try_recv() {
+                terminal |= matches!(event, GenerationEvent::Finished { .. });
+            }
+            terminal
+        }));
+    }
+
+    /// The water marks have hysteresis: crossing them once pauses once, and a client that drains
+    /// a little does not make the stream flap between paused and running.
+    #[test]
+    fn the_water_marks_do_not_flap() {
+        let (dispatch, control, mut clients, _wake) = dispatcher(1);
+        let mut client = clients.pop().unwrap();
+        // Cross the high-water mark without the client reading.
+        dispatch
+            .send(Dispatch::Events(
+                (0..200).map(|_| (0u64, text(4096))).collect(),
+            ))
+            .unwrap();
+        assert!(wait_until(|| !control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .paused
+            .is_empty()));
+        assert_eq!(
+            control
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .paused
+                .len(),
+            1
+        );
+
+        // Drain a little: still above the low-water mark, so no resume.
+        let mut drained = 0;
+        while drained < 8 {
+            if client.try_recv().is_ok() {
+                drained += 1;
+            } else {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            control
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .resumed
+                .is_empty(),
+            "a trickling client must not flap the stream"
+        );
+
+        // Drain everything the dispatcher is still holding: exactly one resume.
+        assert!(wait_until(|| {
+            while client.try_recv().is_ok() {}
+            !control
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .resumed
+                .is_empty()
+        }));
+        assert_eq!(
+            control
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .resumed
+                .len(),
+            1
+        );
+    }
+
+    fn an_inbox() -> (Inbox, std::sync::mpsc::Sender<Wake>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Inbox::with(rx), tx)
+    }
+
+    /// An engine whose requests are all paused has no work, and a round without work still costs
+    /// a phase vote and one frame each way per follower. Over 200 ms that is a network round trip
+    /// per idle iteration; it must be zero rounds instead.
+    #[test]
+    fn an_idle_loop_takes_no_rounds() {
+        let (mut inbox, _wake) = an_inbox();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut rounds = 0;
+        while Instant::now() < deadline {
+            if inbox.wait(|| false) {
+                rounds += 1;
+            }
+        }
+        assert_eq!(rounds, 0, "an idle loop must wait, not spin");
+    }
+
+    /// Each wakeup source must wake the loop exactly once, or a missed one is a hang.
+    #[test]
+    fn every_wakeup_source_wakes_the_loop_once() {
+        // A job from the HTTP queue.
+        let (mut inbox, wake) = an_inbox();
+        let (events, _receiver) = mpsc::channel(1);
+        wake.send(Wake::Job(GenerationJob {
+            request: serde_json::from_value(serde_json::json!({
+                "id": "one", "model": "test", "messages": [], "tools": [],
+                "max_output_tokens": null, "temperature": 1.0, "top_p": 1.0, "top_k": null,
+                "seed": null, "logprobs": false, "top_logprobs": 0, "prompt_logprobs": false,
+                "routed_dp_rank": null, "stop": [], "reasoning_effort": null, "extra": {}
+            }))
+            .unwrap(),
+            events,
+            enqueued_at: Instant::now(),
+        }))
+        .unwrap();
+        assert!(inbox.wait(|| false), "an admission wakes the loop");
+        assert_eq!(inbox.take_jobs().len(), 1);
+        assert!(!inbox.wait(|| false), "one job is one round");
+
+        // A pause decision, a resume decision and a departure are all the dispatcher's control.
+        let (mut inbox, wake) = an_inbox();
+        wake.send(Wake::Control).unwrap();
+        assert!(inbox.wait(|| false), "a pause decision wakes the loop");
+        assert!(inbox.take_control());
+        assert!(!inbox.wait(|| false), "one decision is one round");
+
+        // The queue closing is a reason to stop, and it wakes the loop too.
+        let (mut inbox, wake) = an_inbox();
+        wake.send(Wake::Closed).unwrap();
+        assert!(inbox.wait(|| false));
+        assert!(inbox.closed());
+    }
+
+    /// The backstop: with nothing ever sent, the loop must wake once per timeout window rather
+    /// than hang, and a wakeup that arrives while it is blocked must interrupt it at once.
+    #[test]
+    fn the_timeout_is_a_liveness_backstop() {
+        let (mut inbox, wake) = an_inbox();
+        for _ in 0..3 {
+            let started = Instant::now();
+            assert!(!inbox.wait(|| false), "nothing to do after the timeout");
+            let waited = started.elapsed();
+            assert!(
+                waited >= IDLE_TIMEOUT.mul_f32(0.9) && waited < IDLE_TIMEOUT.mul_f32(4.0),
+                "the wait is one timeout window, not a spin: {waited:?}"
+            );
+        }
+        // A wakeup that lands while the loop is blocked interrupts it immediately.
+        let blocked = thread::spawn(move || {
+            let started = Instant::now();
+            assert!(inbox.wait(|| false));
+            started.elapsed()
+        });
+        thread::sleep(Duration::from_millis(10));
+        wake.send(Wake::Control).unwrap();
+        let waited = blocked.join().unwrap();
+        assert!(
+            waited < IDLE_TIMEOUT.mul_f32(0.9),
+            "a wakeup interrupts the block: {waited:?}"
+        );
+    }
+}

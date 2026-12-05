@@ -13,7 +13,6 @@ the first failure), so a serving round is one call, not nine collectives.
 
 from __future__ import annotations
 
-import time
 from typing import TYPE_CHECKING
 
 from resin._resin import (
@@ -119,8 +118,11 @@ class DistributedHttpCoordinator:
             return _Inference(
                 engine.local,
                 stepper=engine,
+                path=link.path,
+                token=link.token,
+                followers=list(link.followers),
+                rank=link.rank,
                 timeout=LINK_TIMEOUT,
-                **link.arguments(),
             )
 
     def serve(self):

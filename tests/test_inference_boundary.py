@@ -10,8 +10,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import pytest
-
 import resin._resin as native
 
 INFERENCE = Path(__file__).resolve().parents[1] / "crates/resin-py/src/inference.rs"
@@ -39,9 +37,9 @@ def test_the_native_boundary_is_the_inference_loop_alone():
         assert not hasattr(native, gone), gone
 
 
-def test_a_round_trip_of_the_wire_types_survives_the_socket():
-    # `_Inference` is the only way to the payloads from Python; the Rust tests cover the bytes.
-    inference = native._Inference
-    assert inference.__doc__ is None or "_Inference" not in (inference.__doc__ or "")
-    with pytest.raises(TypeError):
-        inference()
+def test_the_inference_loop_is_the_serving_loop_and_nothing_else():
+    # Its surface is a round, a stop request and a close: no HTTP payload crosses it.
+    for name in ("round", "request_stop", "close", "has_work"):
+        assert callable(getattr(native._Inference, name)), name
+    assert not hasattr(native._Inference, "admit")
+    assert not hasattr(native._Inference, "process")
