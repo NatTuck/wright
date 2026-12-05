@@ -801,7 +801,7 @@ fn engines_actor(
                 py,
                 served.engine.clone_ref(py),
                 None,
-                crate::inference_link::Link::Alone,
+                crate::inference::Link::Alone,
                 0,
             )?;
             Ok::<_, PyErr>((session, inference))

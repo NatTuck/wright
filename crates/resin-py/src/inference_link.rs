@@ -32,16 +32,6 @@ pub(crate) const CLOSING: u8 = 4;
 /// A peer that reads none of its frames for this long has failed.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The end of the link this rank holds.
-pub(crate) enum Link {
-    /// One rank: nothing crosses a socket.
-    Alone,
-    /// The replica's first rank, which owns every follower's socket.
-    Driver(Driver),
-    /// A rank that receives its commands from the driver.
-    Follower(Follower),
-}
-
 /// One frame queued for one follower: `outbox[written..]` is what the socket has not taken.
 pub(crate) struct Outbox {
     bytes: Vec<u8>,

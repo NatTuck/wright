@@ -222,7 +222,7 @@ impl ReplicaServer {
             py,
             engine.clone_ref(py),
             None,
-            crate::inference_link::Link::Alone,
+            crate::inference::Link::Alone,
             0,
         )?;
         let rank = index

@@ -22,7 +22,24 @@ use resin_core::engine::{
     TokenLogprobs as EngineLogprobs,
 };
 
-use crate::inference_link::{COMMAND, Driver, Follower, Link};
+#[cfg(target_os = "linux")]
+use crate::inference_link::{COMMAND, Driver, Follower};
+
+/// The end of the link this rank holds.
+///
+/// Only Linux has a real one: the step channel's peer-credential check is Linux-only, so every
+/// other platform serves alone and is refused a link rather than given a silent one. The type
+/// lives here, and not in `inference_link`, so that `Inference` has the same shape everywhere.
+pub(crate) enum Link {
+    /// One rank: nothing crosses a socket.
+    Alone,
+    /// The replica's first rank, which owns every follower's socket.
+    #[cfg(target_os = "linux")]
+    Driver(Driver),
+    /// A rank that receives its commands from the driver.
+    #[cfg(target_os = "linux")]
+    Follower(Follower),
+}
 use crate::{CompletionReason, Engine, RequestLease, SamplingParams, TokenEvent};
 
 /// The sampling parameters an admitted request carries: the inference-domain form of the
@@ -354,6 +371,7 @@ impl Inference {
         let mut local = Vec::new();
         let mut shutdown = None;
         match &mut self.link {
+            #[cfg(target_os = "linux")]
             Link::Follower(follower) => {
                 let (frames, closing) = follower.drain(py)?;
                 for payload in frames {
@@ -373,6 +391,7 @@ impl Inference {
                 // One frame per follower per round, even an empty one: a follower reads one
                 // frame a round, so a round with nothing to say still has to say it.
                 let mut outgoing = Vec::new();
+                #[cfg(target_os = "linux")]
                 if let Link::Driver(driver) = &self.link {
                     outgoing = driver
                         .followers()
@@ -401,6 +420,7 @@ impl Inference {
                         list.push(command);
                     }
                 }
+                #[cfg(target_os = "linux")]
                 if let Link::Driver(driver) = &mut self.link {
                     // A follower that has already stopped cannot take its commands; what it
                     // says about why arrives with its next report.
@@ -427,6 +447,7 @@ impl Inference {
             self.stopping = true;
         }
         match &mut self.link {
+            #[cfg(target_os = "linux")]
             Link::Driver(driver) => {
                 // The step gate synchronises the ranks, so a follower's report follows its step
                 // by microseconds; the deadline only covers a follower that has failed.
@@ -443,6 +464,7 @@ impl Inference {
                     });
                 }
             }
+            #[cfg(target_os = "linux")]
             Link::Follower(follower) => {
                 let payload = encode_reports(&reports)?;
                 follower.send(&payload)?;
@@ -790,9 +812,11 @@ impl Inference {
         // A follower cannot see the frontend fail: tell it, so that both ranks stop for the
         // same reason instead of one of them reading a closed socket.
         match &mut self.link {
+            #[cfg(target_os = "linux")]
             Link::Driver(driver) => {
                 let _ = driver.closing(error);
             }
+            #[cfg(target_os = "linux")]
             Link::Follower(follower) => {
                 let _ = follower.closing(error);
             }
@@ -811,7 +835,9 @@ impl Inference {
             .map_err(|error| format!("cancelling a request failed: {error}"))?;
         }
         match &mut self.link {
+            #[cfg(target_os = "linux")]
             Link::Driver(driver) => driver.close(),
+            #[cfg(target_os = "linux")]
             Link::Follower(follower) => follower.close(),
             Link::Alone => {}
         }
@@ -880,6 +906,7 @@ impl NativeInference {
     ) -> PyResult<Self> {
         let link = match (path, token) {
             (None, None) => Link::Alone,
+            #[cfg(target_os = "linux")]
             (Some(path), Some(token)) => {
                 if rank == 0 {
                     if followers.is_empty() {
@@ -900,6 +927,14 @@ impl NativeInference {
                         crate::step_channel::connect(py, &path, &token, rank, &[], timeout)?;
                     Link::Follower(Follower::new(peer))
                 }
+            }
+            // Refused, not silently dropped: a rank that is told to join a link and does not
+            // would serve alone while its peers wait for it.
+            #[cfg(not(target_os = "linux"))]
+            (Some(_), Some(_)) => {
+                return Err(PyRuntimeError::new_err(
+                    "the inference link needs Linux: the step channel's peer check is Linux-only",
+                ));
             }
             _ => {
                 return Err(PyValueError::new_err(

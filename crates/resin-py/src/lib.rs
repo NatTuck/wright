@@ -39,6 +39,7 @@ mod http_replicas;
 mod http_session;
 mod http_stop;
 mod inference;
+#[cfg(target_os = "linux")]
 mod inference_link;
 mod logging;
 mod media_payload;
