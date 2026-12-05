@@ -46,6 +46,14 @@ def _system_exit(rank: int, code: int | None) -> None:
     raise SystemExit(code)
 
 
+def _fail_slowly(rank: int) -> None:
+    """One worker fails at once; the other takes its time about it before failing too."""
+    if rank == 0:
+        raise ValueError("worker 0 failed at once")
+    time.sleep(2.0)
+    raise ValueError("worker 1 failed late")
+
+
 def _both_fail(rank: int) -> None:
     """Both workers fail on their own, and neither failure may hide the other."""
     raise ValueError(f"worker {rank} failed on its own")
@@ -129,6 +137,20 @@ def test_every_failing_worker_is_reported() -> None:
     assert [rank for rank, _, _, _ in error.failures] == [0, 1], error.failures
     assert "worker 0 failed on its own" in error.failures[0][3]
     assert "worker 1 failed on its own" in error.failures[1][3]
+
+
+def test_a_peer_that_fails_slowly_is_reported_too() -> None:
+    """A peer's teardown can take seconds; terminating it first loses the real cause.
+
+    The failure path waits a settle window before stopping the survivors, so a worker that is
+    raising on its own -- with an accelerator context to unwind, say -- still gets its traceback
+    into the report instead of being reported as a shutdown.
+    """
+    with pytest.raises(resin.process.ProcessError) as raised:
+        resin.process.spawn(_fail_slowly, devices=["cpu", "cpu"], numa="off")
+    error = raised.value
+    assert "worker 0 failed at once" in str(error), str(error)
+    assert "worker 1 failed late" in str(error), str(error)
 
 
 def test_large_traceback_does_not_block_worker_exit() -> None:

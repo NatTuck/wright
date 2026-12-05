@@ -18,6 +18,12 @@ from typing import Any, Literal
 
 import resin
 
+#: How long a peer that is failing on its own is given to finish before it is terminated. A
+#: worker writes its traceback and exits within microseconds of raising, but its teardown can be
+#: slow (an accelerator context, a native library): terminating it first would lose the cause
+#: and report the shutdown instead.
+FAILURE_SETTLE_SECONDS = 5.0
+
 
 class _Stopping(Exception):
     """A stop signal arrived during ``join_stopping_on_signals``' wait."""
@@ -137,8 +143,10 @@ class ProcessContext:
                 break
         if self._failed():
             # Stop the peers, then read every report: a peer that failed on its own has written
-            # its traceback by now, and the directory outlives it.
-            self._reap()
+            # its traceback by now, and the directory outlives it. The settle window is generous
+            # because a peer that is failing too may take a while to tear down, and its own
+            # traceback says more than the shutdown that follows it.
+            self._reap(FAILURE_SETTLE_SECONDS)
             self._error = self._failure(self._failed())
             self.close()
             raise self._error
@@ -190,7 +198,9 @@ class ProcessContext:
         """Stop and reap every live worker, keeping the error reports.
 
         A peer that is failing on its own is given ``grace`` seconds to finish first: its own
-        traceback says more than the shutdown that follows it.
+        traceback says more than the shutdown that follows it. A peer that outlasts even that is
+        terminated, and its report is lost -- which is why the failure path asks for a longer
+        window than a shutdown does.
         """
         started = [process for process in self.processes if process.pid is not None]
         deadline = time.monotonic() + grace
