@@ -1413,11 +1413,13 @@ impl Ds41Executor {
     }
 
     /// `_speculating`: whether this decode step verifies drafts. The decision was made once for this
-    /// call (`decide`): the policy's on the deciding rank, or the driver's replayed by a follower.
+    /// call (`decide`): the policy's on the deciding rank, or the driver's replayed by a follower --
+    /// a follower runs the step from the frame and never calls `decide`, so its decision arrives
+    /// through `Drafting::decided`.
     fn speculating(&self, plan: &BatchPlan) -> bool {
         plan.phase == BatchPhase::Decode
             && !plan.needs_prompt_logprobs()
-            && self.decided_here == Some(true)
+            && self.decided_here.or(self.drafting.decided).unwrap_or(false)
     }
 
     /// The draft decision for this call: the policy's `speculate`, once a decode step, on the rank that
@@ -3191,11 +3193,18 @@ impl Ds41Executor {
             let verification = this.speculate(py, &slf.clone().unbind(), p, starts, anchors)?;
             return Ok(verification.into_any());
         }
-        if verified.is_some() {
-            return Err(PyValueError::new_err(
-                "a verification continues only into a speculative step",
-            ));
-        }
+        // A verify step the engine has not read continues into this one, and the draft policy chose a
+        // plain step: that is how drafting turns off mid-run, and it is the only way it can (a verify
+        // leaves its verification as the next call's feedback). The verification is settled for the
+        // rows' next positions and the tokens they committed; the plan's own token for those positions
+        // is the one the verify has not committed yet.
+        let settled = match &verified {
+            Some(previous) => {
+                let mut this = slf.borrow_mut();
+                Some(Ds41Verification::settle(previous.bind(py), py, &mut this)?)
+            }
+            None => None,
+        };
         let n = p.sequence_ids.len();
         let sync = {
             let this = slf.borrow();
@@ -3232,8 +3241,10 @@ impl Ds41Executor {
                 usize::from(native_feedback.is_some())
             },
         )?;
-        let (positions, tokens) = match &native_feedback {
-            Some(positions) if host_continuation => {
+        let (positions, tokens) = match (&native_feedback, &settled) {
+            // the settled verification's rows: their next positions and the tokens they committed
+            (_, Some(done)) => (done.positions.clone(), Some(done.anchors.clone())),
+            (Some(positions), None) if host_continuation => {
                 let (stage, rows) = feeding.ok_or_else(|| {
                     PyValueError::new_err("a host-Engram continuation needs a feeding step's sample")
                 })?;
@@ -3247,8 +3258,8 @@ impl Ds41Executor {
                     .collect();
                 (positions.clone(), Some(sampled))
             }
-            Some(positions) => (positions.clone(), None),
-            None => (
+            (Some(positions), None) => (positions.clone(), None),
+            (None, None) => (
                 p.context_lengths
                     .iter()
                     .map(|&c| i64::from(c))
