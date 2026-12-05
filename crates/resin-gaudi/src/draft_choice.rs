@@ -499,6 +499,50 @@ mod tests {
     }
 
     #[test]
+    fn a_bucket_that_accepts_nothing_stops_drafting_and_probes_after_probe_after() {
+        // a 2-row bucket of a 4-card model, 3 drafts a row (the DSv4.1 production shape)
+        let buckets = [1, 2, 4, 8];
+        let mut choice = DraftChoice::new(3, costs(), 8, 1.2, &buckets, false, Mode::Auto);
+        let rows = [7u64, 8];
+        // Every verify step accepts nothing and costs three plain steps: the bucket's verify rate falls
+        // below a plain step's, so the policy stops drafting there.
+        let mut steps = 0;
+        while choice.speculate(&rows) {
+            choice.verified(&rows, &[0, 0], None);
+            choice.measured(Kind::Verify, 2, 30.0);
+            choice.measured(Kind::Plain, 2, 10.0);
+            steps += 1;
+            assert!(steps < 32, "drafting never stopped: {steps} steps");
+        }
+        assert_eq!(
+            steps, 1,
+            "one verify step on the fit, then the measurement turns the bucket plain"
+        );
+        // then it stays plain for exactly `probe_after` steps, and the probe is PROBE_STEPS verify steps
+        let after = choice.probe_after(&rows);
+        assert!(
+            after.is_finite() && after > 0.0,
+            "a 3x verify step still probes: {after}"
+        );
+        // the step that turned the bucket plain is the run's first plain step, so the probe lands on the
+        // `probe_after`-th plain step
+        let plain: u64 = (1u64..).find(|_| choice.speculate(&rows)).expect("a probe");
+        assert_eq!(
+            plain as f64 + 1.0,
+            after,
+            "the probe came on plain step {}, not {after}",
+            plain + 1
+        );
+        for _ in 1..DraftChoice::PROBE_STEPS {
+            assert!(
+                choice.speculate(&rows),
+                "a probe is {} verify steps",
+                DraftChoice::PROBE_STEPS
+            );
+        }
+    }
+
+    #[test]
     fn a_policy_that_decides_alone_uses_its_own_times() {
         // a native rank group's driver: built to share the first rank's times, then deciding for every rank
         let buckets = [1, 2, 4, 8, 16, 32, 64];

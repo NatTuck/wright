@@ -1372,6 +1372,16 @@ impl Drafting {
     pub fn lookahead(&self, rows: usize) -> i64 {
         if self.drafts(rows) { self.tokens } else { 0 }
     }
+
+    /// Who decides this step: `Some` when this rank must not ask a policy -- a follower replays the
+    /// driver's decision, and a rank that cannot draft at all has nothing to decide. `None` means the
+    /// deciding rank asks the policy, once a decode step.
+    pub fn deciding(&self, rows: usize) -> Option<bool> {
+        if let Some(decision) = self.decided {
+            return Some(decision);
+        }
+        (!self.on || self.tokens <= 0 || rows > self.rows).then_some(false)
+    }
 }
 
 /// `_fill_draft`: a draft step's tables. Row b's block is in columns b block .. b block + block - 1 at positions
@@ -1891,6 +1901,34 @@ mod tests {
             };
             assert_eq!(follower.drafts(1), decided);
             assert_eq!(follower.lookahead(1), if decided { 3 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn only_the_deciding_rank_asks_the_policy() {
+        let on = Drafting {
+            tokens: 3,
+            rows: 2,
+            on: true,
+            decided: None,
+        };
+        // the deciding rank: `None` means ask the policy, once a decode step
+        assert_eq!(on.deciding(1), None);
+        assert_eq!(on.deciding(2), None);
+        // a step that cannot draft needs no decision, and must not advance the policy
+        assert_eq!(on.deciding(3), Some(false));
+        assert_eq!(Drafting { on: false, ..on }.deciding(1), Some(false));
+        assert_eq!(Drafting { tokens: 0, ..on }.deciding(1), Some(false));
+        // a follower replays the driver's decision and never asks, whatever its own switch says --
+        // including a decision the follower's own row cap would have refused
+        for decided in [false, true] {
+            let follower = Drafting {
+                on: !decided,
+                decided: Some(decided),
+                ..on
+            };
+            assert_eq!(follower.deciding(1), Some(decided));
+            assert_eq!(follower.deciding(3), Some(decided));
         }
     }
 
