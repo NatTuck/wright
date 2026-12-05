@@ -390,7 +390,9 @@ impl Inference {
             _ => {
                 // One frame per follower per round, even an empty one: a follower reads one
                 // frame a round, so a round with nothing to say still has to say it.
-                let mut outgoing = Vec::new();
+                // Annotated, not inferred: the only thing that fills this is the Linux-gated
+                // driver arm below, so off Linux nothing would constrain the element type.
+                let mut outgoing: Vec<(u16, Vec<Command>)> = Vec::new();
                 #[cfg(target_os = "linux")]
                 if let Link::Driver(driver) = &self.link {
                     outgoing = driver
