@@ -20,6 +20,17 @@ tokens! { DeepSeekV41Tokens {
 /// so the client learns the turn is dead before it has waited a second.
 const MAX_IGNORED_CONTROL_RUN: usize = 16;
 
+/// What an opener puts before the sentinel. The sentinel alone is the closing half of the protocol
+/// (#12); this is the only thing that tells the two apart.
+const OPENER_BEFORE: &str = "\n\n<";
+
+/// How much delivered content is kept for a report's excerpt. Enough to show the markup that led up
+/// to a stray sentinel, far short of keeping the turn.
+const CONTENT_TAIL: usize = 80;
+
+/// How much of the response a report quotes at most.
+const EXCERPT: usize = 200;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Stage {
     Reasoning,
@@ -42,6 +53,17 @@ enum Stage {
 struct Marker {
     text: String,
     special: Vec<bool>,
+    /// Whether the bytes' provenance is irrelevant. The bare DSML sentinel is the one spelling the
+    /// model emits both ways -- `control()` pushes the token as text, and it can also be written out
+    /// literally -- so it is the one marker whose provenance cannot be required. Every other marker
+    /// needs it: that is what keeps a literal `</think>` or `\n\n<｜DSML｜ calls>` in ordinary text
+    /// from being read as protocol.
+    any_special: bool,
+    /// Text that must not immediately precede the match. The opener's own DSML sits at the same
+    /// offset a stray sentinel would, and the only thing telling them apart is the `\n\n<` before
+    /// it: without this, the first half of a split opener reads as the closing half of a call the
+    /// model never opened.
+    not_after: &'static str,
 }
 
 impl Marker {
@@ -49,6 +71,8 @@ impl Marker {
         Self {
             text: text.to_owned(),
             special: vec![false; text.len()],
+            any_special: false,
+            not_after: "",
         }
     }
 
@@ -56,7 +80,23 @@ impl Marker {
         let text = format!("{before}{DSML}{after}");
         let mut special = vec![false; text.len()];
         special[before.len()..before.len() + DSML.len()].fill(true);
-        Self { text, special }
+        Self {
+            text,
+            special,
+            any_special: false,
+            not_after: "",
+        }
+    }
+
+    /// The sentinel alone, whatever its provenance, but never the opener's own: a sentinel with
+    /// `OPENER_BEFORE` in front of it is an opener that has not finished arriving.
+    fn sentinel() -> Self {
+        Self {
+            text: DSML.to_owned(),
+            special: vec![false; DSML.len()],
+            any_special: true,
+            not_after: OPENER_BEFORE,
+        }
     }
 }
 
@@ -87,29 +127,69 @@ impl Buffer {
 
     fn matches(&self, at: usize, marker: &Marker, length: usize) -> bool {
         self.text.as_bytes().get(at..at + length) == Some(&marker.text.as_bytes()[..length])
-            && self.special.get(at..at + length) == Some(&marker.special[..length])
+            && (marker.any_special
+                || self.special.get(at..at + length) == Some(&marker.special[..length]))
+            && (marker.not_after.is_empty() || !self.follows(at, marker.not_after))
     }
 
-    /// Return stable text before a marker, consuming a complete marker if found.
-    fn until(&mut self, marker: &Marker) -> (AttributedText, bool) {
-        let mut offset = 0;
-        while let Some(at) = self.text[offset..].find(&marker.text) {
-            let at = offset + at;
-            if self.matches(at, marker, marker.text.len()) {
-                let text = self.take(at);
-                self.take(marker.text.len());
-                return (text, true);
+    /// Whether `text` ends exactly where `at` begins.
+    fn follows(&self, at: usize, text: &str) -> bool {
+        at >= text.len() && self.text.as_bytes().get(at - text.len()..at) == Some(text.as_bytes())
+    }
+
+    /// The first complete marker in the buffer: its byte offset and its index in `markers`.
+    /// Consumes nothing.
+    fn find(&self, markers: &[Marker]) -> Option<(usize, usize)> {
+        let mut found: Option<(usize, usize)> = None;
+        for (index, marker) in markers.iter().enumerate() {
+            let mut offset = 0;
+            while let Some(at) = self.text[offset..].find(&marker.text) {
+                let at = offset + at;
+                if self.matches(at, marker, marker.text.len()) {
+                    if found.is_none_or(|(best, _)| at < best) {
+                        found = Some((at, index));
+                    }
+                    break;
+                }
+                offset = at + self.text[at..].chars().next().unwrap().len_utf8();
             }
-            offset = at + self.text[at..].chars().next().unwrap().len_utf8();
         }
-        let held = (1..=self.text.len().min(marker.text.len() - 1))
+        found
+    }
+
+    /// How many trailing bytes could still turn into one of the markers, and so cannot be delivered
+    /// yet. A marker split across two pushes is recognised when its second half arrives; the halves
+    /// are never delivered as text.
+    fn held(&self, markers: &[Marker]) -> usize {
+        let longest = markers
+            .iter()
+            .map(|marker| marker.text.len())
+            .max()
+            .unwrap_or(0);
+        (1..=self.text.len().min(longest.saturating_sub(1)))
             .rev()
             .find(|&length| {
                 let start = self.text.len() - length;
-                self.text.is_char_boundary(start) && self.matches(start, marker, length)
+                self.text.is_char_boundary(start)
+                    && markers.iter().any(|marker| {
+                        length < marker.text.len() && self.matches(start, marker, length)
+                    })
             })
-            .unwrap_or(0);
-        (self.take(self.text.len() - held), false)
+            .unwrap_or(0)
+    }
+
+    /// Return stable text before the first marker, consuming it if one matched. The index says which
+    /// one matched, and the marker's own text comes back with it because on some paths it is
+    /// content: the closing half of the protocol is delivered as text, not consumed.
+    fn until(&mut self, markers: &[Marker]) -> (AttributedText, Option<(usize, AttributedText)>) {
+        match self.find(markers) {
+            Some((at, index)) => {
+                let text = self.take(at);
+                let marker = self.take(markers[index].text.len());
+                (text, Some((index, marker)))
+            }
+            None => (self.take(self.text.len() - self.held(markers)), None),
+        }
     }
 
     fn skip_whitespace(&mut self) {
@@ -158,6 +238,13 @@ pub struct DeepSeekV41Grammar {
     skip_parameter: bool,
     /// Consecutive response control tokens that were ignored (`MAX_IGNORED_CONTROL_RUN` ends the turn).
     ignored_run: usize,
+    /// Content bytes delivered so far, so a report can say where the markup it is about sat.
+    content_bytes: usize,
+    /// The last `CONTENT_TAIL` bytes of content delivered, for a report's excerpt.
+    content_tail: String,
+    /// DSML markup has already been delivered as content and reported. One report per response: the
+    /// first one names the defect and a second says nothing new.
+    stray_markup: bool,
     ended: bool,
 }
 
@@ -199,6 +286,9 @@ impl DeepSeekV41Parser {
                 first_parameter: true,
                 skip_parameter: false,
                 ignored_run: 0,
+                content_bytes: 0,
+                content_tail: String::new(),
+                stray_markup: false,
                 ended: false,
             },
             decoder,
@@ -207,6 +297,61 @@ impl DeepSeekV41Parser {
 }
 
 impl DeepSeekV41Grammar {
+    /// Deliver text as content. Every path that delivers content goes through here, because a
+    /// response whose content carries DSML markup is a turn the model spent writing protocol the
+    /// engine did not use: #12 was exactly that, delivered as a clean `stop` with nothing said about
+    /// it. The bytes are delivered unchanged either way -- this reports, it never fails, because a
+    /// marker is not worth killing a turn over (#2). `lookahead` is what follows in the buffer, so
+    /// the excerpt can name the markup the model actually wrote.
+    fn content(&mut self, text: AttributedText, lookahead: &str, events: &mut EventSink) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(at) = text.text.find(DSML) {
+            self.report_stray_markup(at, &text.text[at..], lookahead, events);
+        }
+        self.content_bytes += text.len();
+        self.content_tail.push_str(&text.text);
+        let excess = self.content_tail.len().saturating_sub(CONTENT_TAIL);
+        if excess > 0 {
+            let mut cut = excess;
+            while !self.content_tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.content_tail.drain(..cut);
+        }
+        events.text(text, false);
+    }
+
+    /// Say once per response that DSML markup is being delivered as content. The excerpt is bounded:
+    /// a warning is a log line, not a second copy of the turn.
+    fn report_stray_markup(
+        &mut self,
+        at: usize,
+        near: &str,
+        lookahead: &str,
+        events: &mut EventSink,
+    ) {
+        if self.stray_markup {
+            return;
+        }
+        self.stray_markup = true;
+        // The sentinel usually arrives on its own -- `control()` pushes it as a separate token --
+        // so the excerpt leans on the content already delivered in front of it.
+        let excerpt: String = self
+            .content_tail
+            .chars()
+            .chain(near.chars())
+            .chain(lookahead.chars())
+            .take(EXCERPT)
+            .collect();
+        events.warn(format!(
+            "DeepSeek delivered DSML tool markup as content instead of as a tool call \
+             (at content byte {}): {excerpt:?}",
+            self.content_bytes + at
+        ));
+    }
+
     fn argument(&self, text: String, events: &mut EventSink) {
         if !text.is_empty() {
             events.push(Event::ToolCallArgumentsDelta {
@@ -269,9 +414,7 @@ impl DeepSeekV41Grammar {
                     self.argument(tail, events);
                 }
                 let text = self.buffer.take(self.buffer.text.len());
-                if !text.is_empty() {
-                    events.text(text, false);
-                }
+                self.content(text, "", events);
                 self.stage = Stage::Broken;
                 None
             }
@@ -302,16 +445,26 @@ impl DeepSeekV41Grammar {
                     break;
                 }
                 Stage::Content => {
-                    let (text, found) = self
-                        .buffer
-                        .until(&Marker::dsml("\n\n<", &format!("{calls}>")));
-                    if !text.is_empty() {
-                        events.text(text, false);
+                    // The opener is the protocol. The bare sentinel is the closing half of it, which
+                    // the model sometimes emits with nothing before it (#12): an opener-only search
+                    // delivers that as content and never notices, so the client persists a
+                    // degenerate turn and the log says nothing about why.
+                    let (text, found) = self.buffer.until(&[
+                        Marker::dsml(OPENER_BEFORE, &format!("{calls}>")),
+                        Marker::sentinel(),
+                    ]);
+                    self.content(text, "", events);
+                    match found {
+                        None => break,
+                        Some((0, _)) => self.stage = Stage::Calls,
+                        Some((_, markup)) => {
+                            // Delivered as content, exactly as it was before this check existed.
+                            // The excerpt wants what is still buffered behind the marker, which is
+                            // the rest of the protocol the model wrote.
+                            let lookahead = self.buffer.text.text.clone();
+                            self.content(markup, &lookahead, events);
+                        }
                     }
-                    if !found {
-                        break;
-                    }
-                    self.stage = Stage::Calls;
                 }
                 Stage::Calls => {
                     self.buffer.skip_whitespace();
@@ -330,9 +483,9 @@ impl DeepSeekV41Grammar {
                     }
                 }
                 Stage::Name => {
-                    let (text, found) = self.buffer.until(&Marker::plain("\">"));
+                    let (text, found) = self.buffer.until(&[Marker::plain("\">")]);
                     self.name.push_str(&text);
-                    if !found {
+                    if found.is_none() {
                         break;
                     }
                     events.push(Event::ToolCallStart {
@@ -366,9 +519,9 @@ impl DeepSeekV41Grammar {
                     }
                 }
                 Stage::ParameterName => {
-                    let (text, found) = self.buffer.until(&Marker::plain("\" string=\""));
+                    let (text, found) = self.buffer.until(&[Marker::plain("\" string=\"")]);
                     self.parameter_name.push_str(&text);
-                    if !found {
+                    if found.is_none() {
                         break;
                     }
                     // A repeated parameter is a model quirk, not a reason to fail: the first one
@@ -412,7 +565,7 @@ impl DeepSeekV41Grammar {
                 Stage::ParameterValue { string } => {
                     let (text, found) = self
                         .buffer
-                        .until(&Marker::dsml("</", &format!("{parameter}>")));
+                        .until(&[Marker::dsml("</", &format!("{parameter}>"))]);
                     if !self.skip_parameter {
                         let text = if string {
                             let quoted = serde_json::to_string(&text.text).unwrap();
@@ -422,7 +575,7 @@ impl DeepSeekV41Grammar {
                         };
                         self.argument(text, events);
                     }
-                    if !found {
+                    if found.is_none() {
                         break;
                     }
                     if string && !self.skip_parameter {
@@ -435,15 +588,13 @@ impl DeepSeekV41Grammar {
                     let text = self.buffer.take(self.buffer.text.len());
                     if !text.is_empty() {
                         events.warn("content after the tool calls delivered as text");
-                        events.text(text, false);
                     }
+                    self.content(text, "", events);
                     break;
                 }
                 Stage::Broken => {
                     let text = self.buffer.take(self.buffer.text.len());
-                    if !text.is_empty() {
-                        events.text(text, false);
-                    }
+                    self.content(text, "", events);
                     break;
                 }
             }
@@ -479,9 +630,7 @@ impl Grammar for DeepSeekV41Grammar {
             match self.stage {
                 Stage::Content | Stage::Broken => {
                     let delta = self.buffer.take(self.buffer.text.len());
-                    if !delta.is_empty() {
-                        events.text(delta, false);
-                    }
+                    self.content(delta, "", events);
                 }
                 Stage::Done => {}
                 Stage::Reasoning => {
@@ -500,10 +649,10 @@ impl Grammar for DeepSeekV41Grammar {
                     if self.announced {
                         let tail = self.close_arguments(delta);
                         self.argument(tail, events);
-                    } else if !delta.is_empty() {
+                    } else {
                         // `Calls` and `Name` have not announced a call yet, so there is nothing
                         // for arguments to belong to: the half-written markup is content.
-                        events.text(delta, false);
+                        self.content(delta, "", events);
                     }
                 }
             }
@@ -556,7 +705,9 @@ impl Grammar for DeepSeekV41Grammar {
             let delta = self.buffer.take(self.buffer.text.len());
             match self.stage {
                 Stage::Reasoning if !delta.is_empty() => events.text(delta, true),
-                Stage::Content | Stage::Broken if !delta.is_empty() => events.text(delta, false),
+                Stage::Content | Stage::Broken if !delta.is_empty() => {
+                    self.content(delta, "", events)
+                }
                 // A length stop inside a call. The call was announced, so its arguments have to
                 // be closed or the client cannot execute it.
                 _ if self.announced => {
