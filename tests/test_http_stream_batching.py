@@ -8,19 +8,88 @@ policy end to end.
 
 from __future__ import annotations
 
-import io
 import json
+import urllib.request
 from functools import partial
 
 import numpy as np
 import pytest
 import test_http_lifecycle as lifecycle
-from test_http_logprobs import collect_scores, events, request
 from test_recipe import _byte_tokenizer
 
 import resin
 from resin import ForwardOutput
 from resin.server import HttpServer
+
+
+def request(base, path, body):
+    return urllib.request.urlopen(
+        urllib.request.Request(
+            base + path,
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        ),
+        timeout=5,
+    )
+
+
+def events(payload):
+    return [
+        json.loads(line[6:])
+        for line in payload.decode().splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+
+
+def delivered(payload, *, api, stream):
+    """What one response carried: its visible text and its raw per-token scores.
+
+    Inlined rather than imported from `test_http_logprobs`, because CI runs that module with
+    `--ignore` and this is the only end-to-end guard on the batching policy: a test that cannot
+    be collected guards nothing.
+    """
+    if not stream:
+        body = json.loads(payload)
+        if api == "messages":
+            return {"text": "".join(part["text"] for part in body["content"])}
+        text = (
+            body["choices"][0]["message"]["content"]
+            if api == "chat/completions"
+            else "".join(
+                item["content"][0]["text"]
+                for item in body["output"]
+                if item["type"] == "message"
+            )
+        )
+        return {"text": text, "scores": body["resin"]["generation_logprobs"]}
+    chunks = events(payload)
+    assert not [chunk for chunk in chunks if "error" in chunk], chunks
+    if api == "chat/completions":
+        return {
+            "text": "".join(
+                choice["delta"].get("content") or ""
+                for chunk in chunks
+                for choice in chunk["choices"]
+            ),
+            "scores": [
+                token
+                for chunk in chunks
+                for token in chunk.get("resin", {}).get("generation_logprobs", [])
+            ],
+        }
+    return {
+        "text": "".join(
+            chunk["delta"]
+            for chunk in chunks
+            if chunk["type"] == "response.output_text.delta"
+        ),
+        "scores": [
+            token
+            for chunk in chunks
+            if chunk["type"] == "resin.generation_logprobs.delta"
+            for token in chunk["logprobs"]
+        ],
+    }
 
 
 class Recipe:
@@ -130,7 +199,7 @@ def test_actual_sse_delivery_batches_text_and_preserves_full_response(api, monke
                 ) as response:
                     payload = response.read()
                 if stream:
-                    chunks = events(io.BytesIO(payload))
+                    chunks = events(payload)
                     if api == "chat/completions":
                         deltas = [
                             choice["delta"].get("content")
@@ -155,13 +224,11 @@ def test_actual_sse_delivery_batches_text_and_preserves_full_response(api, monke
                         list("abcdef") if interval == 1 else ["a", "bcd", "ef"]
                     )
                 if api != "messages":
-                    result = collect_scores(
-                        io.BytesIO(payload),
-                        api=api,
-                        stream=stream,
-                        partial_tokens=False,
-                    )
+                    result = delivered(payload, api=api, stream=stream)
                     assert result["text"] == "abcdef"
+                    # Six tokens scored, whichever way they were batched -- and the same six
+                    # in every arm, which is what the comparison below checks.
+                    assert len(result["scores"]) == 6, result["scores"]
                     results.append(result)
                 elif not stream:
                     assert (
