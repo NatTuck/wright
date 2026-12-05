@@ -1,8 +1,9 @@
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -23,7 +24,9 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
 
 use crate::Engine;
+use crate::http_dispatch::{self, Control, Dispatch};
 use crate::http_session::Session;
+use crate::inference::{Inference, Report};
 
 pub(crate) const MAX_ACTIVE_REQUESTS: usize = 128;
 pub(crate) const ADMISSIONS_PER_STEP: usize = 4;
@@ -581,6 +584,15 @@ fn run_server(
         &shutdown,
         &actor_finished,
     )?;
+    // A distributed server's HTTP thread renders its own prompts, so it needs the recipe.
+    let distributed_recipe = distributed.as_ref().map(|_| {
+        Python::attach(|py| {
+            let served = models
+                .first()
+                .expect("a distributed server serves one model");
+            (served.recipe.clone_ref(py), served.stream_interval)
+        })
+    });
     let actor = thread::Builder::new()
         .name("resin-http-engine".to_owned())
         .spawn(move || {
@@ -589,8 +601,12 @@ fn run_server(
                     .into_iter()
                     .next()
                     .expect("a distributed server serves one model");
+                let (recipe, stream_interval) =
+                    distributed_recipe.expect("a distributed server renders its prompts");
                 crate::http_distributed::run(
                     coordinator,
+                    recipe,
+                    stream_interval,
                     receiver,
                     actor_shutdown,
                     routes.routed_dp_size,
@@ -739,10 +755,15 @@ struct Driven {
     engine: Py<Engine>,
     model: String,
     session: Session,
+    /// The engine side of the same model: the same thread, so a local step needs no transport.
+    inference: Inference,
+    /// The frontend's queue for this model, read here and nowhere else: this thread is the only
+    /// consumer, so a full queue is what turns a request away with 429. (The distributed path is
+    /// different: its intake thread buffers in front of the HTTP queue and reports the depth.)
     jobs: mpsc::Receiver<GenerationJob>,
     metrics: Option<MetricsEndpoint>,
     disconnected: bool,
-    /// The last step gave no events (a step that waits for cache, or the first step of an
+    /// The last step gave no tokens (a step that waits for cache, or the first step of an
     /// overlapped pair): another model steps before this one does again.
     deferred: bool,
 }
@@ -757,18 +778,33 @@ fn engines_actor(
 ) -> Result<(), String> {
     let shares = models.iter().map(|served| served.share).collect::<Vec<_>>();
     let mut share = ModelShare::new(&shares).map_err(|error| error.to_string())?;
+    // One dispatcher for every model's clients, the same one the distributed frontend uses: a
+    // slow client is paused here too, and this thread owns the engines, so a pause applies
+    // directly instead of travelling as a command.
+    let (dispatch_tx, dispatch_rx) = std::sync::mpsc::channel();
+    let control = Arc::new(Mutex::new(Control::default()));
+    let dispatcher = thread::Builder::new()
+        .name("wright-http-dispatch".into())
+        .spawn({
+            let control = Arc::clone(&control);
+            // This loop reads the decisions every millisecond, so it needs no wakeup.
+            move || http_dispatch::dispatch(dispatch_rx, control, || {})
+        })
+        .map_err(|error| format!("starting the HTTP dispatch thread: {error}"))?;
     let mut driven = Vec::with_capacity(models.len());
     for ((served, jobs), metrics) in models.into_iter().zip(receivers).zip(endpoints) {
-        let mut session = Python::attach(|py| {
-            let mut session = Session::new(
-                py,
-                served.engine.clone_ref(py),
-                served.recipe,
-                served.stream_interval,
-            )?;
+        let (mut session, inference) = Python::attach(|py| {
+            let mut session = Session::new(py, served.recipe, served.stream_interval)?;
             // a prompt renders beside the loop, not between two steps
             session.render_aside(py)?;
-            Ok::<_, PyErr>(session)
+            let inference = Inference::new(
+                py,
+                served.engine.clone_ref(py),
+                None,
+                crate::inference_link::Link::Alone,
+                0,
+            )?;
+            Ok::<_, PyErr>((session, inference))
         })
         .map_err(|error| format_python_error("HTTP session preparation failed", error))?;
         session.metrics = metrics.clone();
@@ -776,23 +812,49 @@ fn engines_actor(
             engine: served.engine,
             model: served.model,
             session,
+            inference,
             jobs,
             metrics,
             disconnected: false,
             deferred: false,
         });
     }
+    let result = engines_loop(
+        &mut driven,
+        &mut share,
+        shutdown,
+        &control,
+        &dispatch_tx,
+    );
+    drop(dispatch_tx);
+    let _ = dispatcher.join();
+    result
+}
+
+/// The actor's loop: admit, step and deliver, with the dispatcher's decisions applied to the
+/// engine that owns each client.
+fn engines_loop(
+    driven: &mut [Driven],
+    share: &mut ModelShare,
+    shutdown: watch::Receiver<bool>,
+    control: &Arc<Mutex<Control>>,
+    dispatch_tx: &std::sync::mpsc::Sender<Dispatch>,
+) -> Result<(), String> {
+    // Which model owns each client, so a pause or a cancellation reaches the right engine.
+    let mut owners = HashMap::<u64, usize>::new();
+    // One counter for every model: the dispatcher keys on it, and the sessions never collide.
+    let mut next_client_id = 0u64;
     let mut next_metrics = Instant::now();
     loop {
         if driven.iter().any(|model| model.metrics.is_some()) {
-            for model in &driven {
+            for model in driven.iter() {
                 if let Some(endpoint) = &model.metrics {
                     endpoint.set_queue_size(model.jobs.len());
                 }
             }
             if Instant::now() >= next_metrics {
                 let mut snapshots = Vec::with_capacity(driven.len());
-                for model in &driven {
+                for model in driven.iter() {
                     let snapshot = Python::attach(|py| {
                         let engine = model.engine.bind(py).borrow();
                         match engine.collect_metrics(py, true)? {
@@ -811,8 +873,44 @@ fn engines_actor(
                 next_metrics = Instant::now() + Duration::from_secs(1);
             }
         }
+        // Apply the dispatcher's decisions. A pause is the engine's own: this thread holds it,
+        // so there is no command and no ingress field to keep in step.
+        let (paused, resumed, removed) = {
+            let mut control = control.lock().unwrap_or_else(|error| error.into_inner());
+            control.take()
+        };
+        for (client_id, paused) in paused
+            .into_iter()
+            .map(|id| (id, true))
+            .chain(resumed.into_iter().map(|id| (id, false)))
+        {
+            if let Some(&index) = owners.get(&client_id) {
+                // The engine's own pause, on this thread: `Inference` holds the mapping from
+                // the frontend's client id to the engine's request id, and asserts a pause the
+                // engine refused again once its step has completed.
+                Python::attach(|py| {
+                    driven[index]
+                        .inference
+                        .set_paused(py, &[client_id], paused)
+                })
+                .map_err(|error| format!("pausing a request failed: {error}"))?;
+            }
+        }
+        for (client_id, cancel) in removed {
+            let Some(index) = owners.remove(&client_id) else {
+                continue;
+            };
+            driven[index].session.cancel(&[client_id]);
+            if cancel {
+                // A client that left, or one that took nothing for the stall timeout: the
+                // engine must release the request, not keep generating for nobody.
+                Python::attach(|py| driven[index].inference.cancel(py, &[client_id])).map_err(
+                    |error| format!("cancelling a request of {} failed: {error}", driven[index].model),
+                )?;
+            }
+        }
         let stopping = *shutdown.borrow();
-        for model in &mut driven {
+        for (index, model) in driven.iter_mut().enumerate() {
             for _ in 0..ADMISSIONS_PER_STEP {
                 // (at most ADMISSIONS_PER_STEP jobs render at a time; the others wait in the queue, which
                 // turns requests away when it is full)
@@ -824,7 +922,16 @@ fn engines_actor(
                     break;
                 }
                 match model.jobs.try_recv() {
-                    Ok(job) => model.session.admit(job),
+                    Ok(job) => {
+                        let client_id = next_client_id;
+                        next_client_id += 1;
+                        owners.insert(client_id, index);
+                        // The dispatcher owns the client from here: it buffers what the client
+                        // has not taken, and its decisions come back above.
+                        let events = job.events.clone();
+                        let _ = dispatch_tx.send(Dispatch::Open { client_id, events });
+                        Python::attach(|py| model.session.admit(py, client_id, job));
+                    }
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => {
                         model.disconnected = true;
@@ -834,12 +941,11 @@ fn engines_actor(
             }
         }
         if stopping || driven.iter().any(|model| model.disconnected) {
-            for model in &mut driven {
-                model.session.close().map_err(|error| {
-                    format_python_error("failed to cancel HTTP requests", error)
-                })?;
+            for model in driven.iter_mut() {
+                // The leases belong to the engine, which the close below ends.
+                model.session.close();
             }
-            for model in &driven {
+            for model in driven.iter() {
                 Python::attach(|py| model.engine.bind(py).borrow_mut().close(py)).map_err(
                     |error| format_python_error("failed to stop the inference engine", error),
                 )?;
@@ -847,57 +953,75 @@ fn engines_actor(
             return Ok(());
         }
         let mut ready = Vec::with_capacity(driven.len());
-        for model in &mut driven {
-            model.session.poll_rendered();
-            model.session.cancel_disconnected()?;
+        for model in driven.iter_mut() {
+            Python::attach(|py| {
+                model.session.poll_rendered(py);
+                for admit in model.session.take_admits() {
+                    let reports = model.inference.submit(py, admit)?;
+                    let cancel = model.session.process(reports);
+                    let events = model.session.take_events();
+                    if !events.is_empty() {
+                        let _ = dispatch_tx.send(Dispatch::Events(events));
+                    }
+                    model.inference.cancel(py, &cancel)?;
+                }
+                let gone = model.session.take_disconnected();
+                model.inference.cancel(py, &gone).map(drop)
+            })
+            .map_err(|error| format!("request admission failed: {error}"))?;
             // (a model whose requests still render waits: the loop sleeps and polls again)
-            ready.push(model.session.submitted_count() > 0 || engine_has_work(&model.engine)?);
+            //
+            // A request the engine has no work for is not a reason to step. Counting admitted
+            // requests instead would spin: a stream paused for its client keeps its request but
+            // gives up its work, and a step that produces nothing sleeps 200 us -- a 5 kHz loop
+            // for as long as the client is away.
+            ready.push(
+                model.session.has_pending()
+                    || Python::attach(|py| model.inference.has_work(py)),
+            );
         }
         let others = ready.iter().filter(|&&ready| ready).count() > 1;
         let pick = ready
             .iter()
-            .zip(&driven)
+            .zip(driven.iter())
             .map(|(&ready, model)| ready && !(others && model.deferred))
             .collect::<Vec<_>>();
         let Some(index) = share.next(&pick) else {
+            // Nothing to step and nothing to admit. The HTTP queues cannot be blocked on from
+            // one thread for several models, and a thread in front of them would hide a full
+            // queue from `request_queue_capacity`, so this waits a millisecond: an idle actor
+            // polls at 1 kHz rather than spinning.
             thread::sleep(Duration::from_millis(1));
             continue;
         };
         let started = Instant::now();
-        let token_events = Python::attach(|py| {
-            let mut engine = driven[index].engine.bind(py).borrow_mut();
-            engine.step(py, None, true).map(|events| {
-                events
-                    .into_iter()
-                    .map(|event| {
-                        let event = event.bind(py).borrow();
-                        event.clone()
-                    })
-                    .collect::<Vec<_>>()
-            })
-        })
-        .map_err(|error| {
-            format_python_error(
-                &format!("engine step of {} failed", driven[index].model),
-                error,
-            )
-        })?;
+        let reports = Python::attach(|py| driven[index].inference.run_step(py)).map_err(
+            |error| format!("engine step of {} failed: {error}", driven[index].model),
+        )?;
         share.charge(index, started.elapsed().as_secs_f64());
         for (other, model) in driven.iter_mut().enumerate() {
             if other != index {
                 model.deferred = false;
             }
         }
-        driven[index].deferred = token_events.is_empty();
-        if token_events.is_empty() && !others {
-            thread::sleep(Duration::from_micros(50));
+        let produced = reports
+            .iter()
+            .any(|report| matches!(report, Report::Tokens(_)));
+        driven[index].deferred = !produced;
+        if !produced && !others {
+            // A step that produced nothing (a cache wait) is retried shortly: this paces a step,
+            // it does not wait for work.
+            thread::sleep(Duration::from_micros(200));
         }
-        driven[index].session.process(token_events)?;
+        let cancel = driven[index].session.process(reports);
+        let events = driven[index].session.take_events();
+        if !events.is_empty() {
+            let _ = dispatch_tx.send(Dispatch::Events(events));
+        }
+        Python::attach(|py| driven[index].inference.cancel(py, &cancel)).map_err(|error| {
+            format!("cancelling a request of {} failed: {error}", driven[index].model)
+        })?;
     }
-}
-
-fn engine_has_work(engine: &Py<Engine>) -> Result<bool, String> {
-    Ok(Python::attach(|py| engine.bind(py).borrow().has_work()))
 }
 
 fn format_python_error(context: &str, error: PyErr) -> String {

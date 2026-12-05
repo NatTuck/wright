@@ -328,11 +328,16 @@ class DistributedWorker:
             records, errors = self._vote(
                 group,
                 operation,
-                (phases.index(value[0]), int(value[2]), int(value[3])),
+                (
+                    phases.index(value[0]),
+                    int(value[2]),
+                    int(value[3]),
+                    int(value[4]),
+                ),
                 error=value[1],
             )
             return [
-                (phases[row[0]], error, bool(row[1]), bool(row[2]))
+                (phases[row[0]], error, bool(row[1]), bool(row[2]), bool(row[3]))
                 for row, error in zip(records, errors)
             ]
         if operation == "prepare":
@@ -346,10 +351,9 @@ class DistributedWorker:
                 (row[0], row[1], error, bool(row[2]), bool(row[3]))
                 for row, error in zip(records, errors)
             ]
-        # Startup configuration can carry arbitrary objects; serving rounds
-        # use driver_vote and opaque byte packets instead.
-        # Their fixed header must still match hot step votes before any rank
-        # enters a different collective or model callback.
+        # Startup configuration can carry arbitrary objects; a serving round's agreement
+        # rides the step gate's own vote. Their fixed header must still match hot step votes
+        # before any rank enters a different collective or model callback.
         self._vote(group, operation)
         results = self._gather(group, (operation, value))
         if any(kind != operation for kind, _ in results):
@@ -640,6 +644,8 @@ class DistributedEngine:
         if not worker.groups.is_driver:
             raise ValueError("only replica drivers own a request engine")
         self.worker, self.closed = worker, False
+        # Any rank asked the serving loop to stop: every rank learned it at the step gate.
+        self.stopping = False
         self._step_id, self._last_phase = 0, None
         self._local: Engine | None = None
         error = None
@@ -712,7 +718,13 @@ class DistributedEngine:
             self._finish(failure)
         return any(work for work, _ in states)
 
-    def step(self, *, allow_overlap=True):
+    def step(self, *, allow_overlap=True, stopping=False):
+        """One coordinated step, or an empty one when no rank has work.
+
+        `stopping` asks every rank to stop after this step; `self.stopping` says whether any
+        rank did. The agreement rides this gate's own phase vote, so a serving loop needs no
+        collective of its own to shut the ranks down.
+        """
         if self.closed:
             raise RuntimeError("distributed engine is closed")
         proposal, error = None, self.worker.failure
@@ -732,8 +744,10 @@ class DistributedEngine:
                 error,
                 self.local.overlap_pending,
                 bool(allow_overlap and self.local.overlap and self.local.overlap_ready),
+                bool(stopping),
             ),
         )
+        self.stopping = any(item[4] for item in proposals)
         failure = _first_error(
             self.worker._driver_group, [item[1] for item in proposals]
         )

@@ -6,9 +6,14 @@
 //!
 //! Each replica connects to the router's socket (`step_channel::Listener`, the run token, the
 //! same user) and sends READY with its model's metadata. Then the router sends INGRESS frames
-//! (`HttpIngress` JSON: new requests, cancellations, shutdown), and the replica sends EVENTS
-//! frames (`HttpEvents` JSON) after each step that has events. A replica whose Engine fails
+//! (`RouterIngress` JSON: new requests, cancellations, shutdown), and the replica sends EVENTS
+//! frames (`RouterEvents` JSON) after each step that has events. A replica whose Engine fails
 //! sends FAILED and stops; the router ends its requests with the error and routes around it.
+//!
+//! A replica renders its own prompts: it is another process with its own tokenizer, so the
+//! conversation itself is what travels, and the replica's HTTP side (`Session`) and engine side
+//! (`Inference`) sit on one thread. The distributed drivers' split (`resin/server/distributed.py`)
+//! renders on the frontend instead, because every rank there shares one recipe.
 //!
 //! The router never blocks on one replica: each replica has its own queue of frames to send,
 //! which the router writes as that replica's socket takes them, and it reads every replica's
@@ -22,7 +27,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -43,11 +48,34 @@ pub(crate) trait StepGate: Send + Sync {
     fn release(&self) -> Result<(), String>;
 }
 use crate::http::{ADMISSIONS_PER_STEP, Capabilities, MAX_ACTIVE_REQUESTS, model_metadata};
-use crate::http_distributed::{HttpEvents, HttpIngress};
-use crate::http_session::SessionCore;
+use crate::http_dispatch::{self, Control, Dispatch};
+use crate::http_session::Session;
+use crate::inference::Inference;
 use crate::step_channel::frame::{Frame, Header};
 use crate::step_channel::socket::Peer;
 use crate::step_channel::{Listener, connect, io_error, wait_frame};
+
+/// What the router sends one replica: its clients' work, as HTTP sees it. A replica renders its
+/// own prompts, so a conversation -- not a rendered prompt -- is what crosses this socket.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct RouterIngress {
+    requests: Vec<ConversationRequest>,
+    canceled: Vec<String>,
+    /// Streams whose client fell behind: the replica stops scheduling them, keeping their KV.
+    paused: Vec<String>,
+    resumed: Vec<String>,
+    shutdown: bool,
+    collect_metrics: bool,
+}
+
+/// What a replica answers: its clients' protocol events, and its engine's metrics.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct RouterEvents {
+    events: Vec<(String, GenerationEvent)>,
+    metrics: Vec<Vec<u8>>,
+}
 
 const INGRESS: u8 = 2;
 const READY: u8 = 3;
@@ -90,7 +118,14 @@ pub(crate) struct ReplicaServer {
     index: u16,
     model: String,
     engine: Py<Engine>,
-    core: Option<SessionCore>,
+    /// The replica's HTTP side: its prompts, parsers, stops and clients' channels.
+    session: Option<Session>,
+    /// The replica's engine side, on the same thread.
+    inference: Option<Inference>,
+    /// This replica's name for each request. The client's channel belongs to the router, so
+    /// the events leave in the EVENTS frame and nothing is delivered here.
+    clients: HashMap<u64, String>,
+    next_client_id: u64,
     seq: u64,
     gate: Option<Gate>,
 }
@@ -179,15 +214,17 @@ impl ReplicaServer {
         };
         // With metrics, the session sends FirstToken, so that the router records the time to
         // the first token.
-        let mut core = SessionCore::new(
+        let mut session = Session::new(py, recipe, stream_interval)?;
+        session.emit_first_token = metrics_enabled;
+        // a prompt renders beside the replica's loop, not between two of its steps
+        session.render_aside(py)?;
+        let inference = Inference::new(
             py,
             engine.clone_ref(py),
-            recipe,
-            stream_interval,
-            metrics_enabled,
+            None,
+            crate::inference_link::Link::Alone,
+            0,
         )?;
-        // a prompt renders beside the replica's loop, not between two of its steps
-        core.render_aside(py)?;
         let rank = index
             .checked_add(1)
             .ok_or_else(|| PyValueError::new_err("replica index out of range"))?;
@@ -200,7 +237,10 @@ impl ReplicaServer {
             index,
             model,
             engine,
-            core: Some(core),
+            session: Some(session),
+            inference: Some(inference),
+            clients: HashMap::new(),
+            next_client_id: 0,
             seq: 0,
             gate: gate.map(|gate| Gate::of(gate, py)),
         })
@@ -215,8 +255,11 @@ impl ReplicaServer {
             let message = format!("replica {}: {error}", self.index);
             self.seq += 1;
             let _ = py.detach(|| send(&self.peer, FAILED, self.seq, message.as_bytes()));
-            if let Some(core) = &mut self.core {
-                let _ = core.close();
+            if let Some(inference) = &mut self.inference {
+                let _ = inference.close(None);
+            }
+            if let Some(session) = &mut self.session {
+                session.close();
             }
         }
         result
@@ -231,17 +274,36 @@ impl ReplicaServer {
 
 impl ReplicaServer {
     fn run(&mut self, py: Python<'_>) -> PyResult<()> {
-        let Some(core) = &mut self.core else {
+        let Some(session) = self.session.take() else {
             return Err(PyRuntimeError::new_err("the replica has stopped"));
         };
+        let Some(inference) = self.inference.take() else {
+            return Err(PyRuntimeError::new_err("the replica has stopped"));
+        };
+        let (mut session, mut inference) = (session, inference);
+        let result = self.serve_frames(py, &mut session, &mut inference);
+        self.session = Some(session);
+        self.inference = Some(inference);
+        result
+    }
+
+    /// The replica's loop, with its two halves borrowed out of `self` so that the socket work
+    /// and the requests' bookkeeping can be the same object's.
+    fn serve_frames(
+        &mut self,
+        py: Python<'_>,
+        session: &mut Session,
+        inference: &mut Inference,
+    ) -> PyResult<()> {
         loop {
             // Take every frame that has arrived. Wait for one only with nothing to step, nothing
             // just admitted (an admission can have events without a step) and nothing rendering.
             let mut admitted = false;
             let mut snapshot = false;
             loop {
-                let busy =
-                    admitted || core.rendering() > 0 || self.engine.bind(py).borrow().has_work();
+                let busy = admitted
+                    || session.rendering() > 0
+                    || self.engine.bind(py).borrow().has_work();
                 let frame = if busy || self.peer.buffered() {
                     self.peer
                         .try_frame()
@@ -256,10 +318,11 @@ impl ReplicaServer {
                         frame.header.kind
                     )));
                 }
-                let ingress: HttpIngress = serde_json::from_slice(&frame.payload)
+                let ingress: RouterIngress = serde_json::from_slice(&frame.payload)
                     .map_err(|error| PyValueError::new_err(error.to_string()))?;
                 if ingress.shutdown {
-                    core.close()?;
+                    session.close();
+                    inference.close(None).map_err(PyRuntimeError::new_err)?;
                     self.engine.bind(py).borrow_mut().close(py)?;
                     self.seq += 1;
                     let seq = self.seq;
@@ -268,11 +331,15 @@ impl ReplicaServer {
                         .map_err(|error| io_error("sending CLOSED".into(), error))?;
                     return Ok(());
                 }
-                core.admit(&ingress, 0)?;
+                self.admit(py, session, inference, &ingress)?;
                 admitted = true;
                 snapshot |= ingress.collect_metrics;
             }
-            core.poll_rendered();
+            session.poll_rendered(py);
+            let mut reports = Vec::new();
+            for admit in session.take_admits() {
+                reports.extend(inference.submit(py, admit).map_err(PyRuntimeError::new_err)?);
+            }
             let has_work = self.engine.bind(py).borrow().has_work();
             // A gated replica that gets no turn reads the router's frames, then asks again.
             let turn = has_work
@@ -280,19 +347,19 @@ impl ReplicaServer {
                     None => true,
                     Some(gate) => gate.acquire(py, GATE_WAIT)?,
                 };
-            let events = if turn {
-                let stepped = self.engine.bind(py).borrow_mut().step(py, None, true);
+            if turn {
+                let stepped = inference.run_step(py).map_err(PyRuntimeError::new_err);
                 if let Some(gate) = &self.gate {
                     gate.release(py)?;
                 }
-                stepped?
-                    .into_iter()
-                    .map(|event| event.bind(py).borrow().clone())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let mut packet = core.process(events).map_err(PyRuntimeError::new_err)?;
+                reports.extend(stepped?);
+            }
+            let cancel = session.process(reports);
+            inference
+                .cancel(py, &cancel)
+                .map_err(PyRuntimeError::new_err)?;
+            let mut packet = RouterEvents::default();
+            self.events(session, &mut packet.events);
             if snapshot {
                 let engine = self.engine.bind(py).borrow();
                 if let Some(metrics) = engine.collect_metrics(py, true)? {
@@ -313,10 +380,93 @@ impl ReplicaServer {
             } else if turn {
                 // A step without events (a cache wait, the first of an overlapped pair).
                 py.detach(|| std::thread::sleep(Duration::from_micros(50)));
-            } else if !has_work && core.rendering() > 0 {
+            } else if !has_work && session.rendering() > 0 {
                 // nothing to step until a render is done
                 py.detach(|| std::thread::sleep(Duration::from_micros(100)));
             }
+        }
+    }
+
+    /// Admit the ingress's requests, apply its streams' pause state, then cancel its canceled
+    /// ones -- all by this replica's own names for them.
+    fn admit(
+        &mut self,
+        py: Python<'_>,
+        session: &mut Session,
+        inference: &mut Inference,
+        ingress: &RouterIngress,
+    ) -> PyResult<()> {
+        for request in &ingress.requests {
+            let client_id = self.next_client_id;
+            self.next_client_id += 1;
+            if self.clients.contains_key(&client_id) {
+                return Err(PyValueError::new_err("duplicate HTTP request id"));
+            }
+            self.clients.insert(client_id, request.id.clone());
+            // The job still carries a channel, because that is the type; the session keeps no
+            // sink for a client it does not own, so nothing is ever sent into it.
+            let (events, _receiver) = mpsc::channel(1);
+            session.admit_detached(
+                py,
+                client_id,
+                GenerationJob {
+                    request: request.clone(),
+                    events,
+                    enqueued_at: Instant::now(),
+                },
+            );
+        }
+        let named = |ids: &[String], clients: &HashMap<u64, String>| -> Vec<u64> {
+            ids.iter()
+                .filter_map(|id| {
+                    clients
+                        .iter()
+                        .find_map(|(&client, name)| (name == id).then_some(client))
+                })
+                .collect()
+        };
+        let paused = named(&ingress.paused, &self.clients);
+        let resumed = named(&ingress.resumed, &self.clients);
+        inference
+            .set_paused(py, &paused, true)
+            .map_err(PyRuntimeError::new_err)?;
+        inference
+            .set_paused(py, &resumed, false)
+            .map_err(PyRuntimeError::new_err)?;
+        for client_id in named(&ingress.canceled, &self.clients) {
+            self.clients.remove(&client_id);
+            session.cancel(&[client_id]);
+            inference
+                .cancel(py, &[client_id])
+                .map_err(PyRuntimeError::new_err)?;
+        }
+        Ok(())
+    }
+
+    /// Take this round's events, named as the router knows them.
+    ///
+    /// The router owns the client channels and buffers what a client has not taken, so this is
+    /// a handover and not a delivery: nothing here can fail a request.
+    fn events(&mut self, session: &mut Session, output: &mut Vec<(String, GenerationEvent)>) {
+        let mut ended = Vec::new();
+        for (client_id, event) in session.take_events() {
+            let Some(name) = self.clients.get(&client_id).cloned() else {
+                continue;
+            };
+            if matches!(
+                event,
+                GenerationEvent::Finished { .. }
+                    | GenerationEvent::Error { .. }
+                    | GenerationEvent::Rejected { .. }
+            ) {
+                ended.push(client_id);
+            }
+            output.push((name, event));
+        }
+        // A stream that ended is over here too; the router removes its client when it sees the
+        // terminal event.
+        for client_id in ended {
+            self.clients.remove(&client_id);
         }
     }
 }
@@ -620,7 +770,8 @@ impl Affinity {
 
 struct Client {
     replica: usize,
-    events: mpsc::Sender<GenerationEvent>,
+    /// The router's name for the client, which is the only name the replica knows it by.
+    name: String,
     started: Instant,
 }
 
@@ -632,10 +783,51 @@ pub(crate) fn run(
     shutdown: watch::Receiver<bool>,
     metrics: Option<MetricsEndpoint>,
 ) -> Result<(), String> {
-    let mut clients = HashMap::<String, Client>::new();
+    // The client channels are the router's, so the dispatcher that buffers and pauses them is
+    // here: the replica owns the request and this owns the client, exactly as the distributed
+    // frontend and its ranks split. Nothing a client does reaches a replica except as a
+    // `canceled` or a `paused` name in the next ingress frame.
+    let (dispatch_tx, dispatch_rx) = std::sync::mpsc::channel();
+    let control = Arc::new(Mutex::new(Control::default()));
+    let dispatcher = std::thread::Builder::new()
+        .name("resin-http-replicas-dispatch".into())
+        .spawn({
+            let control = Arc::clone(&control);
+            // This loop polls its sockets every millisecond, so it needs no wakeup.
+            move || http_dispatch::dispatch(dispatch_rx, control, || {})
+        })
+        .map_err(|error| format!("starting the replica dispatch thread: {error}"))?;
+    let result = route(
+        &mut replicas,
+        slack,
+        &mut jobs,
+        shutdown,
+        metrics,
+        &control,
+        &dispatch_tx,
+    );
+    drop(dispatch_tx);
+    let _ = dispatcher.join();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route(
+    replicas: &mut [Replica],
+    slack: usize,
+    jobs: &mut mpsc::Receiver<GenerationJob>,
+    shutdown: watch::Receiver<bool>,
+    metrics: Option<MetricsEndpoint>,
+    control: &Arc<Mutex<Control>>,
+    dispatch_tx: &std::sync::mpsc::Sender<Dispatch>,
+) -> Result<(), String> {
+    // Every client the router owns, by its own id; the name is what the replica knows it by.
+    let mut clients = HashMap::<u64, Client>::new();
+    let mut by_name = HashMap::<String, u64>::new();
+    let mut next_client_id = 0u64;
     let mut affinity = Affinity::new(slack);
     let mut stopping = false;
-    // Requests whose client fell behind: cancelled on their replica in the next round.
+    // Requests the router must tell a replica about, in the next ingress frame.
     let mut cancel_next: Vec<(usize, String)> = Vec::new();
     // Each replica's last engine snapshot; the replicas send one when asked, once a second.
     let mut snapshots: Vec<Vec<Vec<u8>>> = replicas.iter().map(|_| Vec::new()).collect();
@@ -648,20 +840,43 @@ pub(crate) fn run(
         if collect_metrics {
             next_metrics = Instant::now() + Duration::from_secs(1);
         }
-        let mut ingress: Vec<HttpIngress> =
-            replicas.iter().map(|_| HttpIngress::default()).collect();
-        for (index, id) in cancel_next.drain(..) {
-            ingress[index].canceled.push(id);
+        let mut ingress: Vec<RouterIngress> =
+            replicas.iter().map(|_| RouterIngress::default()).collect();
+        // The dispatcher's decisions, applied to the replica that owns each request. A pause is
+        // sent once: the replica's own pause is idempotent and re-asserts itself if the engine
+        // refuses it, so nothing here repeats a decision every round.
+        let (paused, resumed, removed) = {
+            let mut control = control.lock().unwrap_or_else(|error| error.into_inner());
+            control.take()
+        };
+        for (client_id, paused) in paused
+            .into_iter()
+            .map(|id| (id, true))
+            .chain(resumed.into_iter().map(|id| (id, false)))
+        {
+            let Some(client) = clients.get(&client_id) else {
+                continue;
+            };
+            let message = &mut ingress[client.replica];
+            if paused {
+                message.paused.push(client.name.clone());
+            } else {
+                message.resumed.push(client.name.clone());
+            }
         }
-        let closed: Vec<String> = clients
-            .iter()
-            .filter_map(|(id, client)| client.events.is_closed().then_some(id.clone()))
-            .collect();
-        for id in closed {
-            let client = clients.remove(&id).expect("a client");
+        for (client_id, cancel) in removed {
+            let Some(client) = clients.remove(&client_id) else {
+                continue;
+            };
+            by_name.remove(&client.name);
             let replica = &mut replicas[client.replica];
             replica.outstanding = replica.outstanding.saturating_sub(1);
-            ingress[client.replica].canceled.push(id);
+            if cancel {
+                ingress[client.replica].canceled.push(client.name.clone());
+            }
+        }
+        for (index, id) in cancel_next.drain(..) {
+            ingress[index].canceled.push(id);
         }
         stopping |= *shutdown.borrow();
         let serving = replicas
@@ -684,7 +899,9 @@ pub(crate) fn run(
             if job.events.is_closed() {
                 continue;
             }
-            if clients.contains_key(&job.request.id) {
+            if by_name.contains_key(&job.request.id) {
+                // The dispatcher has not opened this one yet, so its channel is still empty and
+                // this reaches the client directly.
                 let _ = job.events.try_send(GenerationEvent::Error {
                     message: "HTTP request IDs must be unique strings".to_owned(),
                 });
@@ -707,14 +924,19 @@ pub(crate) fn run(
             }
             job.request.routed_dp_rank = None;
             replicas[index].outstanding += 1;
+            let client_id = next_client_id;
+            next_client_id += 1;
+            by_name.insert(job.request.id.clone(), client_id);
             clients.insert(
-                job.request.id.clone(),
+                client_id,
                 Client {
                     replica: index,
-                    events: job.events,
+                    name: job.request.id.clone(),
                     started: job.enqueued_at,
                 },
             );
+            let events = job.events.clone();
+            let _ = dispatch_tx.send(Dispatch::Open { client_id, events });
             ingress[index].requests.push(job.request);
         }
         for (index, replica) in replicas.iter_mut().enumerate() {
@@ -728,6 +950,8 @@ pub(crate) fn run(
             }
             if message.requests.is_empty()
                 && message.canceled.is_empty()
+                && message.paused.is_empty()
+                && message.resumed.is_empty()
                 && !message.shutdown
                 && !message.collect_metrics
             {
@@ -741,7 +965,7 @@ pub(crate) fn run(
                 }
             }
         }
-        for replica in &mut replicas {
+        for replica in replicas.iter_mut() {
             if replica.active()
                 && replica.pending()
                 && let Err(error) = replica.flush()
@@ -749,7 +973,7 @@ pub(crate) fn run(
                 replica.state = ReplicaState::Failed(error);
             }
         }
-        wait_readable(&replicas, clients.is_empty() && !stopping);
+        wait_readable(replicas, clients.is_empty() && !stopping);
         for (index, replica) in replicas.iter_mut().enumerate() {
             loop {
                 if !replica.active() {
@@ -769,8 +993,9 @@ pub(crate) fn run(
                 let update = receive(
                     replica,
                     frame,
-                    &mut clients,
-                    &mut cancel_next,
+                    &clients,
+                    &by_name,
+                    dispatch_tx,
                     metrics.as_ref(),
                 );
                 if let Some(update) = update {
@@ -791,16 +1016,27 @@ pub(crate) fn run(
                 // Its requests end with the error, its metrics leave /metrics, and the others
                 // keep serving. The error is logged here; the server still stops cleanly.
                 replica.reported = true;
-                let failed: Vec<String> = clients
+                let failed: Vec<(u64, String)> = clients
                     .iter()
                     .filter(|(_, client)| client.replica == index)
-                    .map(|(id, _)| id.clone())
+                    .map(|(&client_id, client)| (client_id, client.name.clone()))
                     .collect();
-                for id in failed {
-                    let client = clients.remove(&id).expect("a client");
-                    let _ = client.events.try_send(GenerationEvent::Error {
-                        message: message.clone(),
-                    });
+                // Through the dispatcher, so the client is told even when its channel is full:
+                // a stream that ends must end with a reason.
+                let batch = failed
+                    .iter()
+                    .map(|(client_id, _)| {
+                        (
+                            *client_id,
+                            GenerationEvent::Error {
+                                message: message.clone(),
+                            },
+                        )
+                    })
+                    .collect();
+                let _ = dispatch_tx.send(Dispatch::Events(batch));
+                for (_, name) in failed {
+                    by_name.remove(&name);
                 }
                 eprintln!("[resin-http] {message}");
                 replica.outstanding = 0;
@@ -824,14 +1060,15 @@ pub(crate) fn run(
 fn receive(
     replica: &mut Replica,
     frame: Frame,
-    clients: &mut HashMap<String, Client>,
-    cancel_next: &mut Vec<(usize, String)>,
+    clients: &HashMap<u64, Client>,
+    by_name: &HashMap<String, u64>,
+    dispatch_tx: &std::sync::mpsc::Sender<Dispatch>,
     metrics: Option<&MetricsEndpoint>,
 ) -> Option<Vec<Vec<u8>>> {
     let mut snapshot = None;
     match frame.header.kind {
         EVENTS => {
-            let packet: HttpEvents = match serde_json::from_slice(&frame.payload) {
+            let packet: RouterEvents = match serde_json::from_slice(&frame.payload) {
                 Ok(packet) => packet,
                 Err(error) => {
                     replica.state = ReplicaState::Failed(format!(
@@ -844,42 +1081,31 @@ fn receive(
             if !packet.metrics.is_empty() {
                 snapshot = Some(packet.metrics);
             }
-            for (id, event) in packet.events {
-                let terminal = matches!(
-                    event,
-                    GenerationEvent::Finished { .. } | GenerationEvent::Error { .. }
-                );
-                let mut behind = false;
-                if let Some(client) = clients.get(&id) {
-                    if let Some(endpoint) = metrics {
-                        match &event {
-                            GenerationEvent::FirstToken => {
-                                endpoint.observe_first_token(client.started.elapsed().as_secs_f64())
-                            }
-                            GenerationEvent::Finished { .. } => {
-                                endpoint.observe_completed(client.started.elapsed().as_secs_f64())
-                            }
-                            _ => {}
+            // The events are the replica's, named as the router knows them; the dispatcher owns
+            // the client from here. Nothing is dropped for being slow: that is its decision.
+            let mut batch = Vec::with_capacity(packet.events.len());
+            for (name, event) in packet.events {
+                let Some(&client_id) = by_name.get(&name) else {
+                    // The client left while the frame was in flight.
+                    continue;
+                };
+                if let Some(endpoint) = metrics
+                    && let Some(client) = clients.get(&client_id)
+                {
+                    match &event {
+                        GenerationEvent::FirstToken => {
+                            endpoint.observe_first_token(client.started.elapsed().as_secs_f64())
                         }
-                    }
-                    // Backpressure stays with one client: a client that falls behind is
-                    // dropped, and its request is cancelled on the replica next round.
-                    // A progress update is optional: a full queue drops only the update.
-                    behind = match event {
-                        GenerationEvent::FirstToken => false,
-                        GenerationEvent::PromptProgress(_) => {
-                            let _ = client.events.try_send(event);
-                            false
+                        GenerationEvent::Finished { .. } => {
+                            endpoint.observe_completed(client.started.elapsed().as_secs_f64())
                         }
-                        event => client.events.try_send(event).is_err(),
-                    };
-                }
-                if (terminal || behind) && clients.remove(&id).is_some() {
-                    replica.outstanding = replica.outstanding.saturating_sub(1);
-                    if !terminal {
-                        cancel_next.push((replica.index(), id));
+                        _ => {}
                     }
                 }
+                batch.push((client_id, event));
+            }
+            if !batch.is_empty() {
+                let _ = dispatch_tx.send(Dispatch::Events(batch));
             }
         }
         CLOSED => replica.state = ReplicaState::Closed,

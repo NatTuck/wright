@@ -233,6 +233,9 @@ pub async fn tokenize(
             GenerationEvent::Error { message } => {
                 break failure_response(RequestFailure::Server(message));
             }
+            GenerationEvent::ClientTooSlow { message } => {
+                break failure_response(RequestFailure::ClientTooSlow(message));
+            }
             _ => {}
         }
     };
@@ -408,6 +411,11 @@ fn chat_stream(
                 GenerationEvent::Error { message } | GenerationEvent::Rejected { message } => {
                     terminated = true;
                     yield Ok(Event::default().data(json_error(message, "server_error").to_string()));
+                    break;
+                }
+                GenerationEvent::ClientTooSlow { message } => {
+                    terminated = true;
+                    yield Ok(Event::default().data(json_error(message, "client_too_slow").to_string()));
                     break;
                 }
             };
@@ -726,6 +734,11 @@ fn responses_stream(
                     yield Ok(Event::default().data(event_json("error", sequence, json_error(message, "server_error")).to_string()));
                     break;
                 }
+                GenerationEvent::ClientTooSlow { message } => {
+                    terminated = true;
+                    yield Ok(Event::default().data(event_json("error", sequence, json_error(message, "client_too_slow")).to_string()));
+                    break;
+                }
             }
         }
         if !terminated {
@@ -794,6 +807,13 @@ fn failure_response(failure: RequestFailure) -> Response {
     match failure {
         RequestFailure::Rejected(message) => *invalid_request(message),
         RequestFailure::Server(message) => internal_error(message),
+        // Not the server's failure: 503 says "try again", which is what a client that stopped
+        // reading should do.
+        RequestFailure::ClientTooSlow(message) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json_error(message, "client_too_slow")),
+        )
+            .into_response(),
     }
 }
 

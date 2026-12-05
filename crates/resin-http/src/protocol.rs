@@ -142,6 +142,12 @@ pub enum GenerationEvent {
     Error {
         message: String,
     },
+    /// The stream was closed because its client stopped taking output: it is too far behind or
+    /// took nothing for too long. Not the server's failure, so a protocol adapter must not
+    /// report it as one -- a client that retries needs to know it was the one that stalled.
+    ClientTooSlow {
+        message: String,
+    },
 }
 
 /// Prompt processing of one request, in tokens. `processed` counts the prompt tokens in the
@@ -218,6 +224,9 @@ impl ResponseAccumulator {
         while let Some(event) = receiver.recv().await {
             match event {
                 GenerationEvent::Error { message } => return Err(RequestFailure::Server(message)),
+                GenerationEvent::ClientTooSlow { message } => {
+                    return Err(RequestFailure::ClientTooSlow(message));
+                }
                 GenerationEvent::Rejected { message } => {
                     return Err(RequestFailure::Rejected(message));
                 }
@@ -277,7 +286,8 @@ impl ResponseAccumulator {
             | GenerationEvent::PromptProgress(_)
             | GenerationEvent::Tokenized { .. }
             | GenerationEvent::Rejected { .. }
-            | GenerationEvent::Error { .. } => {}
+            | GenerationEvent::Error { .. }
+            | GenerationEvent::ClientTooSlow { .. } => {}
         }
     }
 }
@@ -289,6 +299,8 @@ pub(crate) enum RequestFailure {
     Rejected(String),
     /// The server failed (HTTP 500).
     Server(String),
+    /// The client stopped taking output and the stream was closed (HTTP 503): it can retry.
+    ClientTooSlow(String),
 }
 
 pub(crate) fn json_error(message: impl Into<String>, error_type: &str) -> Value {

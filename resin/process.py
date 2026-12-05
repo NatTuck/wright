@@ -18,25 +18,37 @@ from typing import Any, Literal
 
 import resin
 
+#: How long a peer that is failing on its own is given to finish before it is terminated. A
+#: worker writes its traceback and exits within microseconds of raising, but its teardown can be
+#: slow (an accelerator context, a native library): terminating it first would lose the cause
+#: and report the shutdown instead.
+FAILURE_SETTLE_SECONDS = 5.0
+
 
 class _Stopping(Exception):
     """A stop signal arrived during ``join_stopping_on_signals``' wait."""
 
 
 class ProcessError(RuntimeError):
-    """A worker raised an exception or exited unsuccessfully."""
+    """A worker raised an exception or exited unsuccessfully.
 
-    def __init__(
-        self, rank: int, pid: int | None, exitcode: int, worker_traceback: str = ""
-    ) -> None:
-        self.rank = rank
-        self.pid = pid
-        self.exitcode = exitcode
-        self.worker_traceback = worker_traceback
-        message = f"worker rank {rank} (pid {pid}) exited with code {exitcode}"
-        if worker_traceback:
-            message += f"\n{worker_traceback}"
-        super().__init__(message)
+    ``failures`` holds one ``(rank, pid, exitcode, traceback)`` record per worker that failed,
+    in rank order. A worker's death stops its peers, and a peer that had already failed is a
+    cause too: reporting only the first is how a real exception gets hidden behind the shutdown
+    that followed it. ``rank``, ``pid``, ``exitcode`` and ``worker_traceback`` describe the
+    first failure, which is what most callers want.
+    """
+
+    def __init__(self, failures: Sequence[tuple[int, int | None, int | None, str]]) -> None:
+        self.failures = tuple(failures)
+        self.rank, self.pid, self.exitcode, self.worker_traceback = self.failures[0]
+        super().__init__(
+            "\n".join(
+                f"worker rank {rank} (pid {pid}) exited with code {exitcode}"
+                + (f"\n{detail}" if detail else "")
+                for rank, pid, exitcode, detail in self.failures
+            )
+        )
 
 
 def _run_worker(rank: int, fn: Callable[..., Any], args: tuple, error_path: str):
@@ -68,20 +80,32 @@ class ProcessContext:
         self.placements: list[resin.numa.Binding | None] = []
         self._directory = directory
         self._remaining: set[int] = set()
+        # Ranks this context stopped itself: their exit code is a consequence, not a cause.
+        self._terminated: set[int] = set()
         self._closed = False
         self._error: ProcessError | None = None
 
     def _error_path(self, rank: int) -> Path:
         return Path(self._directory.name) / f"{rank}.txt"
 
-    def _failure(self, rank: int) -> ProcessError:
-        process = self.processes[rank]
-        try:
-            detail = self._error_path(rank).read_text(encoding="utf-8")
-        except OSError:
-            detail = ""
-        assert process.exitcode is not None
-        return ProcessError(rank, process.pid, process.exitcode, detail)
+    def _failure(self, ranks: Sequence[int]) -> ProcessError:
+        failures = []
+        for rank in ranks:
+            process = self.processes[rank]
+            try:
+                detail = self._error_path(rank).read_text(encoding="utf-8")
+            except OSError:
+                detail = ""
+            failures.append((rank, process.pid, process.exitcode, detail))
+        return ProcessError(failures)
+
+    def _failed(self) -> list[int]:
+        """Every worker that failed on its own, in rank order."""
+        return [
+            rank
+            for rank, process in enumerate(self.processes)
+            if process.exitcode not in (None, 0) and rank not in self._terminated
+        ]
 
     def join(self, timeout: float | None = None) -> bool:
         """Return true when all workers exit successfully; raise on failure.
@@ -94,10 +118,9 @@ class ProcessContext:
         if self._error is not None:
             raise self._error
         if self._closed:
-            for rank, process in enumerate(self.processes):
-                if process.exitcode != 0:
-                    self._error = self._failure(rank)
-                    raise self._error
+            if self._failed():
+                self._error = self._failure(self._failed())
+                raise self._error
             return True
         deadline = None if timeout is None else time.monotonic() + timeout
         while self._remaining:
@@ -116,10 +139,17 @@ class ProcessContext:
                 process = self.processes[rank]
                 process.join()
                 self._remaining.remove(rank)
-                if process.exitcode != 0:
-                    self._error = self._failure(rank)
-                    self.close()
-                    raise self._error
+            if self._failed():
+                break
+        if self._failed():
+            # Stop the peers, then read every report: a peer that failed on its own has written
+            # its traceback by now, and the directory outlives it. The settle window is generous
+            # because a peer that is failing too may take a while to tear down, and its own
+            # traceback says more than the shutdown that follows it.
+            self._reap(FAILURE_SETTLE_SECONDS)
+            self._error = self._failure(self._failed())
+            self.close()
+            raise self._error
         self.close()
         return True
 
@@ -164,13 +194,22 @@ class ProcessContext:
                 signal.signal(number, handler)
             self.close()
 
-    def close(self, grace: float = 1.0) -> None:
-        """Terminate and reap live workers; release temporary error reports."""
-        if self._closed:
-            return
+    def _reap(self, grace: float = 1.0) -> None:
+        """Stop and reap every live worker, keeping the error reports.
+
+        A peer that is failing on its own is given ``grace`` seconds to finish first: its own
+        traceback says more than the shutdown that follows it. A peer that outlasts even that is
+        terminated, and its report is lost -- which is why the failure path asks for a longer
+        window than a shutdown does.
+        """
         started = [process for process in self.processes if process.pid is not None]
+        deadline = time.monotonic() + grace
         for process in started:
             if process.is_alive():
+                process.join(timeout=max(0.0, deadline - time.monotonic()))
+        for rank, process in enumerate(self.processes):
+            if process.pid is not None and process.is_alive():
+                self._terminated.add(rank)
                 process.terminate()
         deadline = time.monotonic() + grace
         for process in started:
@@ -181,6 +220,12 @@ class ProcessContext:
         for process in started:
             process.join()
         self._remaining.clear()
+
+    def close(self, grace: float = 1.0) -> None:
+        """Terminate and reap live workers; release temporary error reports."""
+        if self._closed:
+            return
+        self._reap(grace)
         self._directory.cleanup()
         self._closed = True
 

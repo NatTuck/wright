@@ -30,6 +30,7 @@ mod gaudi_qwen;
 #[cfg(all(feature = "gaudi", target_os = "linux"))]
 mod gaudi_ranks;
 mod http;
+mod http_dispatch;
 mod http_distributed;
 mod http_logprobs;
 mod http_output;
@@ -37,6 +38,8 @@ mod http_output;
 mod http_replicas;
 mod http_session;
 mod http_stop;
+mod inference;
+mod inference_link;
 mod logging;
 mod media_payload;
 mod media_preprocess;
@@ -1327,6 +1330,14 @@ impl Engine {
         self.core.set_step_reports(true);
     }
 
+    /// Pause or resume a stream by engine request id. The frontend holds a stream back when
+    /// its client stops reading, and resumes it once the client drains; the request keeps its
+    /// KV and its position either way. Returns false when the request has already finished.
+    pub(crate) fn set_paused_request(&mut self, request_id: u64, paused: bool) -> bool {
+        self.core.set_paused(request_id, paused)
+    }
+
+
     pub(crate) fn take_step_reports(&mut self) -> Vec<core::StepReport> {
         self.core.take_step_reports()
     }
@@ -1981,6 +1992,14 @@ impl Engine {
         Ok(false)
     }
 
+    /// Pause or resume a stream by engine request id: the frontend's backpressure, and the
+    /// engine's own answer to a client that stopped reading. A paused stream is not scheduled,
+    /// holds no running slot and keeps its KV, so resuming continues it where it stopped.
+    /// Returns false when no request of that id is waiting, running or in flight.
+    fn set_paused(&mut self, request_id: u64, paused: bool) -> bool {
+        self.core.set_paused(request_id, paused)
+    }
+
     fn has_work(&self) -> bool {
         self.core.has_work() || !self.deferred_events.is_empty()
     }
@@ -2265,10 +2284,9 @@ mod _resin {
     use crate::http_replicas::{ReplicaRouter, ReplicaServer};
 
     #[pymodule_export]
-    use crate::http_distributed::{HttpEvents, HttpIngress};
+    use crate::inference::NativeInference;
 
-    #[pymodule_export]
-    use crate::http_session::NativeHttpSession;
+
 
     #[pymodule_export]
     use crate::logging::{set_log_level, set_log_sink};

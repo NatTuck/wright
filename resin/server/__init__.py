@@ -354,14 +354,20 @@ class HttpServer:
         raises here. A non-root distributed driver has no listener and does not call it.
         """
 
+        error = None
         try:
             if self._native is not None:
                 self._native.serve(host=host, port=port, on_listening=on_listening)
             elif self._coordinator is not None:
                 self._coordinator.serve()
+        except BaseException as exc:
+            error = str(exc)
+            raise
         finally:
             if self._coordinator is not None:
-                self._coordinator.close()
+                # A rank that cannot see why the frontend stopped is told, so that every rank
+                # stops for the same reason rather than reading a closed socket.
+                self._coordinator.close(error)
 
     def shutdown(self) -> None:
         """Request shutdown after the current inference step finishes.

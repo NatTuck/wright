@@ -43,6 +43,27 @@ class DigitRecipe:
         return Parser()
 
 
+class FloodRecipe:
+    """Renders a prompt as three tokens; shows each generated token as 64 kB of text.
+
+    A token that big crosses the client water marks within a handful of steps, which is what
+    makes a stall reproducible without generating megabytes of tokens.
+    """
+
+    tokenizer = None
+    stop_token_ids = []
+
+    def render(self, messages, *, tools=(), options=None):
+        return resin.recipe.RenderedPrompt([1, 2, 3])
+
+    def create_parser(self, prompt):
+        class Parser:
+            def feed(self, ids):
+                return [resin.recipe.TextDelta("x" * 65_536 * len(ids))]
+
+        return Parser()
+
+
 @dataclass
 class TokenRunner:
     """Generates the token `10 + digit` for every sequence; `explode` in a prompt raises."""
@@ -93,15 +114,22 @@ class SlowGate:
         self.path.write_text(json.dumps(self.counts | {"timeouts": sorted(self.timeouts)}))
 
 
-def _replica(index, path, token, directory, fail_on, refusals=None):
+def _replica(index, path, token, directory, fail_on, refusals=None, recipe=None, slots=8):
     from resin._resin import _ReplicaServer
 
-    engine = Engine(TokenRunner(index, fail_on), max_running_requests=8)
+    engine = Engine(TokenRunner(index, fail_on), max_running_requests=slots)
     gate = None if refusals is None else SlowGate(refusals, directory, index)
     record = {"index": index}
     try:
         server = _ReplicaServer(
-            path, token, index, engine, DigitRecipe(), model="rep", timeout=30, gate=gate
+            path,
+            token,
+            index,
+            engine,
+            (recipe or DigitRecipe)(),
+            model="rep",
+            timeout=30,
+            gate=gate,
         )
         server.serve()
         record["result"] = "closed"
@@ -155,15 +183,15 @@ def _progress(base, model):
     return [chunk["prompt_progress"] for chunk in chunks if "prompt_progress" in chunk]
 
 
-def _serve(tmp_path, fail_on=None, refusals=None):
+def _serve(tmp_path, fail_on=None, refusals=None, *, recipe=None, replicas=2, slots=8):
     from resin._resin import _ReplicaRouter
 
     path, token = str(tmp_path / "replicas"), secrets.token_bytes(16)
-    router = _ReplicaRouter(path, token, 2)
+    router = _ReplicaRouter(path, token, replicas)
     context = mp.start_processes(
         _replica,
-        args=(path, token, str(tmp_path), fail_on, refusals),
-        nprocs=2,
+        args=(path, token, str(tmp_path), fail_on, refusals, recipe, slots),
+        nprocs=replicas,
         join=False,
         start_method="spawn",
     )
@@ -225,7 +253,7 @@ def _stop(server, thread, context, tmp_path):
         assert child.exitcode == 0
     return [
         json.loads((tmp_path / f"replica-{index}.json").read_text())["result"]
-        for index in range(2)
+        for index in range(len(context.processes))
     ]
 
 
@@ -433,6 +461,151 @@ def _layout_process(index, directory, path, token, port):
     threading.Thread(target=watch, daemon=True).start()
     server.serve(port=port)
     Path(directory, "driver.json").write_text(json.dumps({"result": "closed"}))
+
+
+def test_a_stalled_reader_on_a_replica_pauses_then_resumes(tmp_path, capfd):
+    """A slow client of a replica-routed model pauses its stream; it is not destroyed.
+
+    The router owns the client, the replica owns the request, so this is the split the
+    distributed path already has -- and the replica has one running slot, so the healthy
+    request below can only run because the paused stream gave that slot up. The stalled stream
+    is not cancelled: it resumes when its client reads, and carries every token.
+    """
+    tokens = 400  # 65_536 bytes a token: past the buffers a client can absorb
+    server, thread, context, base, _ = _serve(
+        tmp_path, recipe=FloodRecipe, replicas=1, slots=1
+    )
+    port = int(base.rsplit(":", 1)[1])
+    try:
+        with socket.socket() as slow:
+            slow.settimeout(30)
+            slow.connect(("127.0.0.1", port))
+            body = json.dumps(
+                {
+                    "model": "rep",
+                    "messages": [{"role": "user", "content": "stall"}],
+                    "stream": True,
+                    "max_tokens": tokens,
+                }
+            ).encode()
+            slow.sendall(
+                f"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                f"Connection: close\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n\r\n".encode()
+                + body
+            )
+            # The router's dispatcher says so on stderr: the stream is paused, not cancelled.
+            logged = []
+            assert _wait_for(
+                lambda: logged.append(capfd.readouterr().err) or "pausing the stream" in "".join(logged),
+                seconds=20,
+            ), "".join(logged)
+            # The slot the paused stream gave up lets a healthy request finish, on the same
+            # replica: there is one replica and it has one slot.
+            healthy = _post(base, "rep", "healthy")
+            assert healthy == "x" * (2 * 65_536), healthy[:40]
+            assert "cancelling the request" not in "".join(logged), "".join(logged)
+            # Now read: the stream resumes and completes, with every token.
+            payload = b""
+            while b"[DONE]" not in payload:
+                chunk = slow.recv(1 << 20)
+                if not chunk:
+                    break
+                payload += chunk
+        chunks = [
+            json.loads(line.removeprefix("data: "))
+            for line in payload.decode().splitlines()
+            if line.startswith("data: ") and line != "data: [DONE]"
+        ]
+        text = "".join(
+            choice["delta"]["content"]
+            for chunk in chunks
+            for choice in chunk["choices"]
+            if choice["delta"].get("content")
+        )
+        assert text == "x" * (tokens * 65_536), "every token arrived, in order, none repeated"
+        assert [
+            choice["finish_reason"]
+            for chunk in chunks
+            for choice in chunk["choices"]
+            if choice["finish_reason"]
+        ] == ["length"]
+    finally:
+        results = _stop(server, thread, context, tmp_path)
+    assert results == ["closed"], results
+
+
+def _burst_on_the_distributed_model(tmp_path, count):
+    """Serve one HTTP listener in front of a two-rank distributed model, then post `count`
+    concurrent non-streaming requests to it. Returns the answers, by request index."""
+    path, token = str(tmp_path / "replicas"), secrets.token_bytes(16)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    context = mp.start_processes(
+        _layout_process,
+        args=(str(tmp_path), path, token, port),
+        nprocs=3,
+        join=False,
+        start_method="spawn",
+    )
+    base = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"{base}/health", timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        answers = {}
+        threads = [
+            threading.Thread(
+                target=lambda k=k: answers.__setitem__(
+                    k, _post(base, "big", f"question {k}")
+                )
+            )
+            for k in range(count)
+        ]
+        [thread.start() for thread in threads]
+        [thread.join() for thread in threads]
+    finally:
+        (tmp_path / "stop").touch()
+        for child in context.processes:
+            child.join(timeout=30)
+    return answers
+
+
+def test_a_burst_on_the_distributed_path_serves_every_request(tmp_path):
+    """A burst is admitted a few a round; the rest wait their turn, they are not dropped.
+
+    A `GenerationJob` owns its client's channel, so a job that is dropped instead of queued
+    closes that channel with no event and the client is told "the inference engine ended the
+    request without a result" -- silently, with nothing in the log. This is a concurrency
+    regression, not a throughput one: every request must be served.
+    """
+    answers = _burst_on_the_distributed_model(tmp_path, 32)
+    not_served = {index: answer for index, answer in answers.items() if answer != "55"}
+    assert not not_served, f"{len(not_served)} of {len(answers)} not served: {not_served}"
+
+
+def test_a_rejected_request_on_the_replica_path_is_refused_not_hung(tmp_path):
+    """A malformed request is refused with the client's error, on every serving path.
+
+    The replica renders in another process, so its session does not own the client's channel:
+    a refusal written to that channel reaches nobody and the client waits forever.
+    """
+    server, thread, context, base, _ = _serve(tmp_path)
+    try:
+        # The same body through the local model and through a replica: one answer, not two.
+        local = _post(base, "local", 123)
+        replica = _post(base, "rep", 123)
+        assert local.startswith("HTTP 400"), local
+        assert replica.startswith("HTTP 400"), replica
+        assert "invalid_request_error" in replica, replica
+    finally:
+        results = _stop(server, thread, context, tmp_path)
+    assert set(results) == {"closed"}, results
 
 
 def test_replicas_serve_beside_a_distributed_model(tmp_path):

@@ -1179,6 +1179,49 @@ async fn failed_requests_never_return_partial_success() {
     }
 }
 
+/// A client that stopped reading is not a server failure: every wire shape must say so, or a
+/// client that retries is told the engine broke.
+#[tokio::test]
+async fn a_stalled_client_is_not_told_the_server_failed() {
+    for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+        for streaming in [false, true] {
+            let (jobs, mut receiver) = mpsc::channel(1);
+            let app = router("test-model", jobs, RouteConfig::default(), None);
+            let pending = tokio::spawn(app.oneshot(generation_request(path, streaming)));
+            let job = receiver.recv().await.unwrap();
+            job.events
+                .try_send(GenerationEvent::ClientTooSlow {
+                    message: "the client fell behind".to_owned(),
+                })
+                .unwrap();
+            drop(job);
+            let response = pending.await.unwrap().unwrap();
+            assert_eq!(
+                response.status(),
+                if streaming {
+                    StatusCode::OK
+                } else {
+                    // Not the server's failure: "try again" is the right answer.
+                    StatusCode::SERVICE_UNAVAILABLE
+                },
+                "{path}"
+            );
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(text.contains("the client fell behind"), "{path}: {text}");
+            // Anthropic has no "your client stalled" type; `overloaded_error` is its "retry".
+            let kind = if path == "/v1/messages" {
+                "overloaded_error"
+            } else {
+                "client_too_slow"
+            };
+            assert!(text.contains(kind), "{path}: {text}");
+            assert!(!text.contains("server_error"), "{path}: {text}");
+            assert!(!text.contains("api_error"), "{path}: {text}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn programmatic_shutdown_closes_the_listener() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

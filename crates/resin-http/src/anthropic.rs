@@ -263,6 +263,13 @@ async fn messages_response(
                     message,
                     "api_error",
                 ),
+                // See the streaming arm: `overloaded_error` is Anthropic's "could not be
+                // served right now, retry", which is what a stalled client should do.
+                RequestFailure::ClientTooSlow(message) => (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    message,
+                    "overloaded_error",
+                ),
             };
             return (status, Json(json_error(message, kind))).into_response();
         }
@@ -372,6 +379,15 @@ fn messages_stream(
                 GenerationEvent::Error { message } | GenerationEvent::Rejected { message } => {
                     terminated = true;
                     yield named_event("error", json!({"type": "error", "error": {"type": "api_error", "message": message}}));
+                    break;
+                }
+                // Anthropic has no "your client stalled" type. Of its four, `overloaded_error`
+                // is the one that means "this could not be served right now, retry" -- which is
+                // the action a client that fell behind should take. Falling through to
+                // `api_error` would say the server broke, which is the bug this fixes.
+                GenerationEvent::ClientTooSlow { message } => {
+                    terminated = true;
+                    yield named_event("error", json!({"type": "error", "error": {"type": "overloaded_error", "message": message}}));
                     break;
                 }
             }

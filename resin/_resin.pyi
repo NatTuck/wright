@@ -735,6 +735,13 @@ class Engine:
     @property
     def context_length(self, /) -> int: ...
     def has_work(self, /) -> bool: ...
+    def set_paused(self, /, request_id: int, paused: bool) -> bool:
+        """
+        Pause or resume a stream by engine request id: the frontend's backpressure, and the
+        engine's own answer to a client that stopped reading. A paused stream is not scheduled,
+        holds no running slot and keeps its KV, so resuming continues it where it stopped.
+        Returns false when no request of that id is waiting, running or in flight.
+        """
     @property
     def max_running_requests(self, /) -> int: ...
     @property
@@ -2130,33 +2137,6 @@ class _HistogramAccumulator:
     def snapshot(self, /) -> "dict[str, Any]": ...
 
 @final
-class _HttpEvents:
-    def __new__(cls, /) -> _HttpEvents: ...
-    @staticmethod
-    def combine(packets: Sequence[_HttpEvents]) -> _HttpEvents: ...
-    @staticmethod
-    def from_bytes(data: bytes) -> _HttpEvents: ...
-    def to_bytes(self, /) -> bytes: ...
-    def with_metrics(self, /, snapshots: Sequence[Sequence[int]]) -> _HttpEvents: ...
-
-@final
-class _HttpIngress:
-    """
-    Native ingress stays typed across the Python coordinator. Only transport
-    between ranks encodes it; JSON never becomes a Python object graph.
-    """
-    def __new__(cls, /, *, shutdown: bool = False) -> _HttpIngress: ...
-    @property
-    def collect_metrics(self, /) -> bool: ...
-    @property
-    def error(self, /) -> str |None: ...
-    @staticmethod
-    def from_bytes(data: bytes) -> _HttpIngress: ...
-    @property
-    def shutdown(self, /) -> bool: ...
-    def to_bytes(self, /) -> bytes: ...
-
-@final
 class _HttpServer:
     def __new__(cls, /, engine: Engine, recipe: "Recipe", *, model: str, stream_interval: int = 1, request_queue_capacity: int = 1024, drain_seconds: float = 30.0, enable_openai: bool = True, enable_anthropic: bool = True, enable_demo: bool = True, distributed: Any |None = None, capabilities: dict |None = None, share: float = 1.0) -> _HttpServer: ...
     def __repr__(self, /) -> str: ...
@@ -2195,17 +2175,39 @@ class _HttpServer:
         """
 
 @final
-class _HttpSession:
+class _Inference:
     """
-    The same native lifecycle used by the ordinary actor, attached to one DP driver.
+    The inference loop as a Python object: one round per call, driven by the serving loop.
     """
-    def __new__(cls, /, engine: Engine, recipe: "Recipe", *, stream_interval: int = 1, emit_first_token: bool = False) -> _HttpSession: ...
+    def __new__(cls, /, engine: Engine, *, stepper: Any |None = None, path: str |PathLike[str] |None = None, token: Sequence[int] |None = None, followers: Sequence[int] = ..., rank: int = 0, timeout: float = 600.0) -> _Inference:
+        """
+        Join this replica's other ranks over `path` (a follower) or listen for them (rank 0).
+        Without `path` the rank serves alone.
+        """
+    def __repr__(self, /) -> str: ...
     @property
-    def active_count(self, /) -> int: ...
-    def admit(self, /, ingress: _HttpIngress, *, rank: int = 0) -> None: ...
-    def cancel(self, /, ids: Sequence[str]) -> None: ...
-    def close(self, /) -> None: ...
-    def process(self, /, events: Sequence[TokenEvent]) -> _HttpEvents: ...
+    def active_count(self, /) -> int:
+        """
+        Requests this rank's engine is running.
+        """
+    def close(self, /, *, error: str |None = None) -> None:
+        """
+        Cancel every request and close the sockets. The engine's own close gate follows.
+        """
+    def has_work(self, /) -> bool:
+        """
+        Whether this rank has anything to step.
+        """
+    def request_stop(self, /) -> None:
+        """
+        Ask the ranks to stop at the next round boundary: a follower's request, which the
+        engine's own step gate carries to every rank.
+        """
+    def round(self, /, *, metrics: Sequence[Sequence[int]] |None = None) -> tuple[bool, str |None, bool]:
+        """
+        One round of the loop on a rank that the frontend does not drive. Returns whether the
+        ranks agreed to stop, after which every rank closes its engine.
+        """
 
 class _NativeResponseParser:
     """

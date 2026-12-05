@@ -128,6 +128,16 @@ def post(base, body):
     return urllib.request.urlopen(request, timeout=5)
 
 
+def _wait_until(condition, *, timeout=3.0):
+    """Poll `condition` until it holds, so a test never depends on a tick landing on time."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.01)
+    return condition()
+
+
 def get_json(base, path):
     with urllib.request.urlopen(f"{base}{path}", timeout=5) as response:
         return json.load(response)
@@ -573,26 +583,86 @@ def test_parser_finalization_failure_does_not_poison_other_requests(stream):
         assert errors == []
 
 
-def test_slow_client_is_cancelled_without_blocking_other_clients():
+def test_slow_client_pauses_then_resumes_without_losing_a_token():
+    """A client that stops reading pauses its stream; it is not destroyed.
+
+    The engine has one running slot, so this also proves the paused stream gave that slot up:
+    the healthy request below cannot run while a paused stream still holds it. The stalled
+    client is not cancelled -- its lease is still held, and it is still generating when it
+    starts reading again -- and the resumed stream carries every token, in order.
+    """
+    # 65_536 bytes a token. The socket's send buffer and the client's channel absorb about
+    # 5 MB before anything is held back, so the stream has to be longer than that for the stall
+    # to persist -- and the client's deliberately tiny receive buffer makes the tail slow to
+    # read, so it should not be much longer.
+    tokens = 96
     runner = Runner()
-    with running_server(runner) as (_server, _engine, _thread, errors, base, port):
+    with running_server(runner, engine_options={"max_running_requests": 1}) as (
+        _server,
+        _engine,
+        _thread,
+        errors,
+        base,
+        port,
+    ):
         with socket.socket() as slow:
             slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
-            slow.settimeout(2)
+            slow.settimeout(5)
             slow.connect(("127.0.0.1", port))
-            body = request_body("slow", stream=True, max_tokens=2000)
+            body = request_body("slow", stream=True, max_tokens=tokens)
             slow.sendall(
-                f"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                f"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                f"Connection: close\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n\r\n".encode()
                 + body
             )
             assert runner.started.wait(timeout=3)
-            # The slow socket is deliberately never read. Another client must
-            # finish while the actor cancels the blocked stream's generation.
+            # The slow socket is deliberately never read. The stream keeps advancing until the
+            # socket's send buffer and the client's channel are full; then the pause holds and
+            # the stream stops being scheduled.
+            assert _wait_until(lambda: runner.counts.get(runner.slow_id, 0) > 1)
+
+            def settled():
+                before = runner.counts[runner.slow_id]
+                time.sleep(0.15)
+                return runner.counts[runner.slow_id] == before
+
+            assert _wait_until(settled, timeout=5), "a stalled stream must stop being scheduled"
+            stalled = runner.counts[runner.slow_id]
+            # The slot the paused stream gave up lets a healthy request finish.
             with post(base, request_body()) as response:
                 assert json.load(response)["choices"][0]["message"]["content"] == "okok"
-            assert runner.slow_released.wait(timeout=3)
-            assert runner.counts[runner.slow_id] < 2000
-            assert errors == []
+            assert not runner.slow_released.is_set(), "a paused stream is not cancelled"
+            assert runner.counts[runner.slow_id] <= stalled + 1, (
+                "a paused stream stops being scheduled"
+            )
+            # Now read: the stream resumes and completes, with every token.
+            payload = b""
+            while b"[DONE]" not in payload:
+                chunk = slow.recv(65536)
+                if not chunk:
+                    break
+                payload += chunk
+            assert runner.slow_released.wait(timeout=5)
+        assert errors == []
+    chunks = [
+        json.loads(line[len("data: ") :])
+        for line in payload.decode().splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    text = "".join(
+        choice["delta"]["content"]
+        for chunk in chunks
+        for choice in chunk["choices"]
+        if choice["delta"].get("content")
+    )
+    assert text == "x" * (tokens * 65_536), "every token arrived, in order, and none repeated"
+    assert [
+        choice["finish_reason"]
+        for chunk in chunks
+        for choice in chunk["choices"]
+        if choice["finish_reason"]
+    ] == ["length"]
 
 
 def test_admission_burst_yields_to_inference_before_draining_queue():
@@ -766,7 +836,7 @@ def test_request_lifecycle_is_logged_under_the_client_request_id():
         "job-7: queued behind 0 requests: 1 messages, 0 tools, max_output_tokens 3"
         in text
     )
-    assert "job-7: admitted as engine request #" in text
+    assert "job-7: admitted as client #" in text
     assert "1 prompt tokens, 0 cached" in text
     assert "job-7: prefill done: 1 tokens computed (0 cached)" in text
     assert "first token" in text
