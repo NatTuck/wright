@@ -46,6 +46,11 @@ def _system_exit(rank: int, code: int | None) -> None:
     raise SystemExit(code)
 
 
+def _both_fail(rank: int) -> None:
+    """Both workers fail on their own, and neither failure may hide the other."""
+    raise ValueError(f"worker {rank} failed on its own")
+
+
 def _early_success(rank: int) -> None:
     if rank == 1:
         time.sleep(60)
@@ -104,6 +109,26 @@ def test_unsuccessful_system_exit_preserves_code() -> None:
         resin.process.spawn(_system_exit, (9,), devices=["cpu"], numa="off")
     assert raised.value.exitcode == 9
     assert "SystemExit: 9" in raised.value.worker_traceback
+
+
+def test_every_failing_worker_is_reported() -> None:
+    """A group where more than one worker fails reports every cause, not the first.
+
+    A worker's death stops its peers, and the peers' reports used to be lost twice over: the
+    context cleaned its temporary directory on the first failure, so a peer could not write, and
+    only one failure was ever read. Both tracebacks must reach the raised error -- a real cause
+    behind a shutdown artifact is an hour of chasing the wrong thing.
+    """
+    with pytest.raises(resin.process.ProcessError) as raised:
+        resin.process.spawn(_both_fail, devices=["cpu", "cpu"], numa="off")
+    error = raised.value
+    # The message carries both, so a log line is enough to see what happened.
+    assert "worker 0 failed on its own" in str(error), str(error)
+    assert "worker 1 failed on its own" in str(error), str(error)
+    # And each failure is a record, in rank order, with its own traceback.
+    assert [rank for rank, _, _, _ in error.failures] == [0, 1], error.failures
+    assert "worker 0 failed on its own" in error.failures[0][3]
+    assert "worker 1 failed on its own" in error.failures[1][3]
 
 
 def test_large_traceback_does_not_block_worker_exit() -> None:
