@@ -428,6 +428,11 @@ pub(crate) struct Ds41Executor {
     /// rejected. Logged when a run STARTS, not per step: one row accepting nothing is routine, and
     /// a per-step warning would drown the diagnostics that matter.
     draft_rejections: u64,
+    /// verify steps at which every row accepted no draft, by rows. A single row accepting nothing is
+    /// routine, so at b=1 the warning is suppressed; the count is where a dead drafter still shows.
+    zero_accept: std::collections::BTreeMap<usize, u64>,
+    /// the host counters at the last verify step's read (`host_delta`).
+    last_timings: Timings,
     /// a tensor-parallel model's rank group (`attach_ranks`)
     ranks: Option<Ranked>,
     scoring: Option<ScoreSide>,
@@ -2315,6 +2320,8 @@ impl Ds41Executor {
             verification: None,
             continuations: 0,
             draft_rejections: 0,
+            zero_accept: std::collections::BTreeMap::new(),
+            last_timings: Timings::default(),
             ranks: None,
             scoring,
             card_gate: None,
@@ -2410,6 +2417,29 @@ impl Ds41Executor {
         ]
         .into_iter()
         .collect()
+    }
+
+    /// Verify steps at which every row accepted no draft, by rows (`zero_accept`). A dead drafter at
+    /// b=1 raises no warning -- one row accepting nothing is routine -- so the count is where it shows.
+    #[getter]
+    fn zero_accept(&self) -> std::collections::BTreeMap<usize, u64> {
+        self.zero_accept.clone()
+    }
+
+    /// The host time since the last verify step read its samples, per counter (ns). Every verify step
+    /// reads its samples at one point (`Ds41Verification::settle`), so two consecutive reads bracket
+    /// exactly one step's fills, submits and waits -- the terms a step's elapsed does not separate.
+    fn host_delta(&mut self) -> [(&'static str, u64); 6] {
+        let now = self.timings;
+        let prev = std::mem::replace(&mut self.last_timings, now);
+        [
+            ("fill", now.fill.saturating_sub(prev.fill)),
+            ("submit", now.submit.saturating_sub(prev.submit)),
+            ("image_wait", now.image_wait.saturating_sub(prev.image_wait)),
+            ("output_wait", now.output_wait.saturating_sub(prev.output_wait)),
+            ("gate", now.gate.saturating_sub(prev.gate)),
+            ("announce", now.announce.saturating_sub(prev.announce)),
+        ]
     }
 
     /// The verify steps' acceptance counters: (blocks, drafts, accepted, emitted).
@@ -2713,6 +2743,10 @@ impl Ds41Verification {
         };
         executor.wait_stage(py, stage)?;
         let out = executor.staged(stage, b * width);
+        // What this step cost on the host, since the previous verify step read its samples: the fills,
+        // the submits and the two waits, in the executor's own counters. Logged at debug below -- the
+        // info line carries the step's elapsed, and this is the part of it that the elapsed hides.
+        let host = executor.host_delta();
         let samples: Vec<i64> = out.tokens.iter().map(|&t| i64::from(t)).collect();
         // the boundary: every sampled token of the verify is a token of the vocabulary. The row's
         // next anchor is one of them (the sample after its accepted drafts), and an accepted draft
@@ -2749,22 +2783,71 @@ impl Ds41Verification {
                 .stats;
             let (accepted, rows) = stats.accept(&flat, &samples, b, width);
             let counts: Vec<usize> = accepted.iter().map(|&a| a as usize + 1).collect();
+            // What the step cost on the host, and what the drafter produced: the two facts a step that
+            // is too slow, or that drafts nothing, has to be read together with. Debug only -- the info
+            // line carries the step's elapsed, and this is the part of it the elapsed hides.
+            if log::log_enabled!(log::Level::Debug) {
+                let host: Vec<String> = host
+                    .iter()
+                    .map(|(name, ns)| format!("{name}={:.2}ms", *ns as f64 / 1e6))
+                    .collect();
+                let drafts: Vec<String> = v.drafts.iter().map(|d| format!("{d:?}")).collect();
+                log::debug!(
+                    target: "resin::ds41",
+                    "verify step: {b} rows x {width} columns [{}] host {} | starts {:?} anchors {:?} \
+                     drafts {} accepted {:?}",
+                    v.sequences
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    host.join(" "),
+                    v.starts,
+                    v.anchors,
+                    drafts.join(" "),
+                    accepted,
+                );
+            }
             // A step where EVERY row accepted nothing is the signature of a drafter with nothing
             // to draft from: the all-NaN Markov column an out-of-bounds anchor gather or an
             // unwritten rank slice produces drafts token 0 (ds_argmax's clamp), which the target
             // never confirms. One row accepting nothing is routine (a hard token), so the signal is
             // the whole batch, and it is logged when such a RUN starts -- not per step, which would
-            // drown the diagnostics that matter.
-            if b > 1 && accepted.iter().all(|&a| a == 0) {
+            // drown the diagnostics that matter. The rows' anchors and the drafts the drafter produced
+            // are on the host already, so the warning shows the column it is about instead of asking
+            // the reader to believe the diagnosis.
+            let zero = accepted.iter().all(|&a| a == 0);
+            if zero {
+                *executor.zero_accept.entry(b).or_default() += 1;
+            }
+            // At b=1 one row accepting nothing is routine, so the run is counted (`zero_accept`) and
+            // warned about only once it outlasts any plausible run of hard tokens.
+            const ONE_ROW_RUN: u64 = 32;
+            if zero {
                 let run = executor.draft_rejections;
                 executor.draft_rejections = run.saturating_add(1);
-                if run == 0 {
+                let warn = if b > 1 { run == 0 } else { run + 1 == ONE_ROW_RUN };
+                if warn {
+                    let by_rows: Vec<(usize, u64)> = executor
+                        .zero_accept
+                        .iter()
+                        .map(|(&rows, &steps)| (rows, steps))
+                        .collect();
                     log::warn!(
                         target: "resin::ds41",
-                        "drafts: every row of a {b}-row verify accepted nothing; a drafter column \
-                         with no finite logit drafts token 0, which the target always rejects -- an \
-                         anchor the Markov embedding cannot gather, or a rank slice nobody wrote. \
-                         (Logged once per run.)"
+                        "drafts: {} accepted nothing; a drafter column with no finite logit drafts \
+                         token 0, which the target always rejects -- an anchor the Markov embedding \
+                         cannot gather, or a rank slice nobody wrote. rows={b} columns={width} \
+                         starts={:?} anchors={:?} drafts={:?} zero-accept steps by rows={by_rows:?} \
+                         (Logged once per run.)",
+                        if b > 1 {
+                            format!("every row of a {b}-row verify")
+                        } else {
+                            "the one row of a verify".to_owned()
+                        },
+                        v.starts,
+                        v.anchors,
+                        v.drafts,
                     );
                 }
             } else {

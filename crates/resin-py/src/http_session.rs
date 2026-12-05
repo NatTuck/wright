@@ -416,6 +416,24 @@ fn apply_steps(
                         describe_rate(rate(f64::from(tokens), seconds)),
                     );
                 }
+                // The engine's step number and the rows' request ids, so a debug line the runner emits
+                // for the same step (`resin::ds41`) pairs with this one: the runner's host breakdown is
+                // what a step that is too slow has to be attributed with, and the log ids do not name
+                // the same thing the plan does.
+                if log && log::log_enabled!(log::Level::Debug) {
+                    log::debug!(
+                        target: HTTP,
+                        "step {} decode: request ids [{}], elapsed {:.1} ms",
+                        report.step,
+                        report
+                            .rows
+                            .iter()
+                            .map(|row| row.request_id.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        seconds * 1e3,
+                    );
+                }
                 for row in &report.rows {
                     if row.sampled_tokens == 0 || seconds <= 0.0 {
                         continue;
