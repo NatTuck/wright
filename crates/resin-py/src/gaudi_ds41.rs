@@ -332,6 +332,9 @@ fn pf_debug() -> bool {
     *DEBUG.get_or_init(|| std::env::var("RESIN_DS41_PF_DEBUG").is_ok_and(|v| v == "1"))
 }
 
+/// A verify step's rows, their anchors and the drafts each row verified (`Ds41Executor::last_verify`).
+type LastVerify = (Vec<u64>, Vec<i64>, Vec<Vec<i64>>);
+
 #[pyclass(module = "resin._resin")]
 pub(crate) struct Ds41Executor {
     glue: Py<GaudiGlue>,
@@ -442,6 +445,9 @@ pub(crate) struct Ds41Executor {
     decided_here: Option<bool>,
     /// the last decode step's kind and rows, and when its choice was made (`time_step`)
     timed: Option<(Kind, usize, Instant)>,
+    /// the last verify step's rows, its anchors and the drafts each row verified: what the
+    /// measurement harness prints beside the step's time (issue #11)
+    last_verify: Option<LastVerify>,
     /// a tensor-parallel model's rank group (`attach_ranks`)
     ranks: Option<Ranked>,
     scoring: Option<ScoreSide>,
@@ -2319,8 +2325,8 @@ impl Ds41Executor {
             return Err(PyValueError::new_err("the sampler table is too small"));
         }
         let (slab_rows, window_block_rows, history_block_rows, window_per_slab) = geometry;
-        let (draft_tokens, dspark_rows) =
-            (item(&model, "draft_tokens")?, item(&model, "dspark_rows")?);
+        let draft_tokens: i64 = item(&model, "draft_tokens")?;
+        let dspark_rows: usize = item(&model, "dspark_rows")?;
         let max_batch_size: usize = item(&model, "max_batch_size")?;
         let decode_buckets: Vec<usize> = item(&model, "decode_buckets")?;
         // the policy buckets rows by the compiled decode shapes; a model that names none still needs one
@@ -2423,6 +2429,7 @@ impl Ds41Executor {
             choice,
             decided_here: None,
             timed: None,
+            last_verify: None,
             ranks: None,
             scoring,
             card_gate: None,
@@ -2518,6 +2525,14 @@ impl Ds41Executor {
         ]
         .into_iter()
         .collect()
+    }
+
+    /// The last verify step's rows, anchors and the drafts each row verified. The measurement
+    /// harness prints these beside the step's time: issue #11 is a step that is too slow *and* a
+    /// drafter that drafts token 0, and neither is visible from the outside without both.
+    #[getter]
+    fn last_verify(&self) -> Option<LastVerify> {
+        self.last_verify.clone()
     }
 
     /// Verify steps at which every row accepted no draft, by rows (`zero_accept`). A dead drafter at
@@ -2891,9 +2906,9 @@ impl Ds41Verification {
             // The policy's acceptance: each row's accepted drafts, on the rank that decides (a follower
             // takes the driver's decision, so its own policy state is never read).
             if executor.drafting.decided.is_none() {
-                let drafts: Vec<i64> = accepted.iter().map(|&a| a as i64).collect();
-                executor.choice.verified(&v.sequences, &drafts, None);
+                executor.choice.verified(&v.sequences, &accepted, None);
             }
+            executor.last_verify = Some((v.sequences.clone(), v.anchors.clone(), v.drafts.clone()));
             // What the step cost on the host, and what the drafter produced: the two facts a step that
             // is too slow, or that drafts nothing, has to be read together with. Debug only -- the info
             // line carries the step's elapsed, and this is the part of it the elapsed hides.
