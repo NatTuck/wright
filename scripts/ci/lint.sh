@@ -5,6 +5,9 @@
 # drift apart: there is one copy of the invocation, and it is this one.
 #
 # `uv run` wants a writable cache; `env-wright.sh` sets UV_CACHE_DIR for local development.
+#
+# Not bounded: `ruff` and `ty` take seconds, and this is the one script that also runs on macOS,
+# where there is no `timeout` unless coreutils is installed. The job's `timeout-minutes` covers it.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 

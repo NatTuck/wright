@@ -7,11 +7,16 @@
 # the job -- an import that only resolves under one of them fails CI and passes locally.
 #
 # `uv run` wants a writable cache; `env-wright.sh` sets UV_CACHE_DIR for local development.
+#
+# Bounded at twice the time it takes: 96 s on a green CI run, so four minutes here, and eight for
+# the job. It is worth having in the script as well as in the workflow, because a silent stall is
+# exactly what this suite did once: it sat at 26% for eighteen minutes with no output at all
+# until the job's own timeout killed it.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-echo "+ uv run --no-sync python -m pytest -q tests models/gaudi/tests/... (see below)"
-uv run --no-sync python -m pytest -q tests \
+echo "+ timeout 240 uv run --no-sync python -m pytest -q tests models/gaudi/tests/... (see below)"
+timeout 240 uv run --no-sync python -m pytest -q tests \
   models/gaudi/tests/test_gguf.py \
   models/gaudi/tests/test_ml4_cache.py \
   models/gaudi/tests/test_qwen_checkpoint.py \
