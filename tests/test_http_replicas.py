@@ -44,10 +44,13 @@ class DigitRecipe:
 
 
 class FloodRecipe:
-    """Renders a prompt as three tokens; shows each generated token as 64 kB of text.
+    """Renders a prompt as three tokens; shows each generated token as 1 kB of text.
 
-    A token that big crosses the client water marks within a handful of steps, which is what
-    makes a stall reproducible without generating megabytes of tokens.
+    One event per token, deliberately. The dispatcher's channel takes 64 events before it holds
+    any bytes back, so an event that carries a whole step's batch makes the pause point depend
+    on how many tokens a step happens to emit: at 32 tokens a step, one event per step, the
+    channel alone held 2 MiB and the client was closed for being too slow. One 1 kB event a
+    token makes the pause land at 320 tokens whatever the batching is.
     """
 
     tokenizer = None
@@ -59,7 +62,7 @@ class FloodRecipe:
     def create_parser(self, prompt):
         class Parser:
             def feed(self, ids):
-                return [resin.recipe.TextDelta("x" * 65_536 * len(ids))]
+                return [resin.recipe.TextDelta("x" * 1024) for _ in ids]
 
         return Parser()
 
@@ -463,6 +466,28 @@ def _layout_process(index, directory, path, token, port):
     Path(directory, "driver.json").write_text(json.dumps({"result": "closed"}))
 
 
+def _stream_chunks(payload: bytes) -> list[dict]:
+    """The SSE frames of a streamed response, refusing an error frame by name.
+
+    A stream that is closed early ends with an error frame -- no `choices`, just the reason --
+    so a parser that assumes content reports `KeyError: 'choices'` and hides what happened.
+    """
+    frames = [
+        json.loads(line.removeprefix("data: "))
+        for line in payload.decode().splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    for frame in frames:
+        error = frame.get("error")
+        if error is not None:
+            # ty misbinds pytest's decorated helper and drops its reason parameter.
+            pytest.fail(
+                f"the client was closed with {error.get('type')!r} instead of pausing: "  # ty: ignore[invalid-argument-type]
+                f"{error.get('message')!r}"
+            )
+    return frames
+
+
 def test_a_stalled_reader_on_a_replica_pauses_then_resumes(tmp_path, capfd):
     """A slow client of a replica-routed model pauses its stream; it is not destroyed.
 
@@ -470,8 +495,20 @@ def test_a_stalled_reader_on_a_replica_pauses_then_resumes(tmp_path, capfd):
     distributed path already has -- and the replica has one running slot, so the healthy
     request below can only run because the paused stream gave that slot up. The stalled stream
     is not cancelled: it resumes when its client reads, and carries every token.
+
+    The volume comes from a measurement, not from the bound. A client that stops reading is not
+    paused until the socket refuses its output, and the server's send buffer holds about 1.2 MB
+    before it refuses anything -- measured here at 1,198,080 bytes with the client's receive
+    buffer set to 8 kB -- and the kernel's ceiling for that buffer is 4 MB. So this stream is
+    8 MB: past any send buffer this kernel can grow, which is what makes the pause certain.
+
+    What keeps it from being the old flake is the event size, not the volume. The dispatcher
+    checks its water marks once per batch, so a step's delta has to be small for the pause to
+    land before the bound: at 64 kB a token one step carried half a megabyte, two of them
+    crossed 1 MiB, and the client was closed with `client_too_slow` instead of paused. At 1 kB
+    a token the pending bytes grow a step at a time and the pause wins every time.
     """
-    tokens = 400  # 65_536 bytes a token: past the buffers a client can absorb
+    tokens = 8192  # 1 kB a token: 8 MB, past the send buffer the kernel will grow
     server, thread, context, base, _ = _serve(
         tmp_path, recipe=FloodRecipe, replicas=1, slots=1
     )
@@ -479,6 +516,9 @@ def test_a_stalled_reader_on_a_replica_pauses_then_resumes(tmp_path, capfd):
     try:
         with socket.socket() as slow:
             slow.settimeout(30)
+            # A client that is not reading, with a receive buffer small enough that the writer
+            # blocks on it: the stream has to wait, and the wait is what gets paused.
+            slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
             slow.connect(("127.0.0.1", port))
             body = json.dumps(
                 {
@@ -497,14 +537,34 @@ def test_a_stalled_reader_on_a_replica_pauses_then_resumes(tmp_path, capfd):
             # The router's dispatcher says so on stderr: the stream is paused, not cancelled.
             logged = []
             assert _wait_for(
-                lambda: logged.append(capfd.readouterr().err) or "pausing the stream" in "".join(logged),
+                lambda: logged.append(capfd.readouterr().err)
+                or "pausing the stream" in "".join(logged),
                 seconds=20,
-            ), "".join(logged)
+            ), "the stream was never paused: " + "".join(logged)
+
+            # And it really stopped being scheduled: the replica's live output counter stops
+            # moving while the client is not reading, with thousands of tokens still to come.
+            def decode_tokens():
+                return sum(
+                    value
+                    for row, value in _metric_rows(base, "resin:realtime_tokens_total")
+                    if row.get("model_name") == "rep" and row.get("mode") == "decode"
+                )
+
+            def settled():
+                before = decode_tokens()
+                time.sleep(1.2)  # /metrics text is rebuilt once a second
+                return 0 < before == decode_tokens()
+
+            assert _wait_for(settled, seconds=15), (
+                "a paused stream must stop being scheduled, not run to completion"
+            )
+            assert 0 < decode_tokens() < tokens, "it paused with tokens still to come"
+
             # The slot the paused stream gave up lets a healthy request finish, on the same
             # replica: there is one replica and it has one slot.
             healthy = _post(base, "rep", "healthy")
-            assert healthy == "x" * (2 * 65_536), healthy[:40]
-            assert "cancelling the request" not in "".join(logged), "".join(logged)
+            assert healthy == "x" * (2 * 1024), healthy[:40]
             # Now read: the stream resumes and completes, with every token.
             payload = b""
             while b"[DONE]" not in payload:
@@ -512,18 +572,14 @@ def test_a_stalled_reader_on_a_replica_pauses_then_resumes(tmp_path, capfd):
                 if not chunk:
                     break
                 payload += chunk
-        chunks = [
-            json.loads(line.removeprefix("data: "))
-            for line in payload.decode().splitlines()
-            if line.startswith("data: ") and line != "data: [DONE]"
-        ]
+        chunks = _stream_chunks(payload)
         text = "".join(
             choice["delta"]["content"]
             for chunk in chunks
             for choice in chunk["choices"]
             if choice["delta"].get("content")
         )
-        assert text == "x" * (tokens * 65_536), "every token arrived, in order, none repeated"
+        assert text == "x" * (tokens * 1024), "every token arrived, in order, none repeated"
         assert [
             choice["finish_reason"]
             for chunk in chunks
