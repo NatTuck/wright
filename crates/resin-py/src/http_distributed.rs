@@ -48,6 +48,9 @@ struct Inbox {
     jobs: VecDeque<GenerationJob>,
     control: bool,
     closed: bool,
+    /// Jobs the intake thread has taken from the HTTP queue and the loop has not admitted:
+    /// the queue depth a scrape should see, including what is still in front of it.
+    depth: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Inbox {
@@ -57,7 +60,14 @@ impl Inbox {
             jobs: VecDeque::new(),
             control: false,
             closed: false,
+            depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    /// The counter the intake thread increments as it forwards a job. The loop decrements it as
+    /// it admits one, so the two halves add up to the whole queue.
+    fn depth_handle(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.depth)
     }
 
     /// Take everything that has arrived without blocking.
@@ -76,12 +86,20 @@ impl Inbox {
         }
     }
 
-    fn take_jobs(&mut self) -> Vec<GenerationJob> {
-        self.jobs.drain(..).collect()
+    /// The next job, or None when the queue is empty.
+    ///
+    /// One at a time, never a drain: a `GenerationJob` owns its client's channel, so a job that
+    /// is taken and not admitted is a client whose channel closes with no event -- which is a
+    /// request destroyed without a word.
+    fn pop_job(&mut self) -> Option<GenerationJob> {
+        let job = self.jobs.pop_front()?;
+        self.depth
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        Some(job)
     }
 
     fn jobs_len(&self) -> usize {
-        self.jobs.len()
+        self.depth.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn take_control(&mut self) -> bool {
@@ -143,14 +161,18 @@ pub(crate) fn run(
     let (dispatch_tx, dispatch_rx) = std::sync::mpsc::channel();
     let control = Arc::new(Mutex::new(Control::default()));
     let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let mut inbox = Inbox::with(wake_rx);
     // The HTTP queue is async; the loop waits on one channel, so a job and a pause decision
-    // wake it the same way.
+    // wake it the same way. This thread does buffer in front of the HTTP queue, which is why it
+    // counts what it takes: the loop reports the sum, not just its own share.
+    let depth = inbox.depth_handle();
     thread::Builder::new()
         .name("wright-http-intake".into())
         .spawn({
             let wake = wake_tx.clone();
             move || {
                 while let Some(job) = jobs.blocking_recv() {
+                    depth.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     if wake.send(Wake::Job(job)).is_err() {
                         return;
                     }
@@ -159,7 +181,6 @@ pub(crate) fn run(
             }
         })
         .map_err(|error| format!("starting the HTTP intake thread: {error}"))?;
-    let mut inbox = Inbox::with(wake_rx);
     let dispatcher = thread::Builder::new()
         .name("wright-http-dispatch".into())
         .spawn({
@@ -287,14 +308,15 @@ fn serve(
                 command: Command::Resume(vec![client_id]),
             });
         }
-        // Take this round's jobs, render them, and place them.
-        let mut waiting = inbox.take_jobs().into_iter();
+        // Take this round's jobs, render them, and place them. Only the budget is taken: a job
+        // left in the inbox waits for the next round, which is what a request arriving at the
+        // active-request cap does too -- it is queued, not dropped and not refused.
         for _ in 0..super::http::ADMISSIONS_PER_STEP.saturating_mul(replicas) {
             if *shutdown.borrow() || open >= super::http::MAX_ACTIVE_REQUESTS.saturating_mul(replicas)
             {
                 break;
             }
-            let Some(job) = waiting.next() else { break };
+            let Some(job) = inbox.pop_job() else { break };
             if job.events.is_closed() {
                 continue;
             }

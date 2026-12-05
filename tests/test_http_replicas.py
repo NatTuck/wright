@@ -535,6 +535,79 @@ def test_a_stalled_reader_on_a_replica_pauses_then_resumes(tmp_path, capfd):
     assert results == ["closed"], results
 
 
+def _burst_on_the_distributed_model(tmp_path, count):
+    """Serve one HTTP listener in front of a two-rank distributed model, then post `count`
+    concurrent non-streaming requests to it. Returns the answers, by request index."""
+    path, token = str(tmp_path / "replicas"), secrets.token_bytes(16)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    context = mp.start_processes(
+        _layout_process,
+        args=(str(tmp_path), path, token, port),
+        nprocs=3,
+        join=False,
+        start_method="spawn",
+    )
+    base = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"{base}/health", timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        answers = {}
+        threads = [
+            threading.Thread(
+                target=lambda k=k: answers.__setitem__(
+                    k, _post(base, "big", f"question {k}")
+                )
+            )
+            for k in range(count)
+        ]
+        [thread.start() for thread in threads]
+        [thread.join() for thread in threads]
+    finally:
+        (tmp_path / "stop").touch()
+        for child in context.processes:
+            child.join(timeout=30)
+    return answers
+
+
+def test_a_burst_on_the_distributed_path_serves_every_request(tmp_path):
+    """A burst is admitted a few a round; the rest wait their turn, they are not dropped.
+
+    A `GenerationJob` owns its client's channel, so a job that is dropped instead of queued
+    closes that channel with no event and the client is told "the inference engine ended the
+    request without a result" -- silently, with nothing in the log. This is a concurrency
+    regression, not a throughput one: every request must be served.
+    """
+    answers = _burst_on_the_distributed_model(tmp_path, 32)
+    not_served = {index: answer for index, answer in answers.items() if answer != "55"}
+    assert not not_served, f"{len(not_served)} of {len(answers)} not served: {not_served}"
+
+
+def test_a_rejected_request_on_the_replica_path_is_refused_not_hung(tmp_path):
+    """A malformed request is refused with the client's error, on every serving path.
+
+    The replica renders in another process, so its session does not own the client's channel:
+    a refusal written to that channel reaches nobody and the client waits forever.
+    """
+    server, thread, context, base, _ = _serve(tmp_path)
+    try:
+        # The same body through the local model and through a replica: one answer, not two.
+        local = _post(base, "local", 123)
+        replica = _post(base, "rep", 123)
+        assert local.startswith("HTTP 400"), local
+        assert replica.startswith("HTTP 400"), replica
+        assert "invalid_request_error" in replica, replica
+    finally:
+        results = _stop(server, thread, context, tmp_path)
+    assert set(results) == {"closed"}, results
+
+
 def test_replicas_serve_beside_a_distributed_model(tmp_path):
     path, token = str(tmp_path / "replicas"), secrets.token_bytes(16)
     with socket.socket() as probe:

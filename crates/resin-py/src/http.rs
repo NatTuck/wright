@@ -757,8 +757,9 @@ struct Driven {
     session: Session,
     /// The engine side of the same model: the same thread, so a local step needs no transport.
     inference: Inference,
-    /// The frontend's queue for this model. It stays the source of truth: a full queue is what
-    /// turns a request away with 429, so no thread may buffer in front of it.
+    /// The frontend's queue for this model, read here and nowhere else: this thread is the only
+    /// consumer, so a full queue is what turns a request away with 429. (The distributed path is
+    /// different: its intake thread buffers in front of the HTTP queue and reports the depth.)
     jobs: mpsc::Receiver<GenerationJob>,
     metrics: Option<MetricsEndpoint>,
     disconnected: bool,

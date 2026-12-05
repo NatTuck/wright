@@ -630,7 +630,7 @@ impl Session {
         let (prepared, tokenized) = match rendered {
             Ok(rendered) => rendered,
             Err(error) => {
-                refused(py, &job, error);
+                refused(py, client_id, owned, &job, error, &mut self.outbox);
                 return;
             }
         };
@@ -1043,7 +1043,18 @@ type Rendered = (
 
 /// Tell a client why its request was not admitted. Invalid request content (rendering) is the
 /// client's error; anything else is the server's.
-fn refused(py: Python<'_>, job: &GenerationJob, error: PyErr) {
+///
+/// A session that does not own the client's channel (a replica's) hands the event to its
+/// outbox instead: writing to a channel whose receiver is in another process loses the refusal,
+/// and the client then waits for an answer that cannot come.
+fn refused(
+    py: Python<'_>,
+    client_id: u64,
+    owned: bool,
+    job: &GenerationJob,
+    error: PyErr,
+    outbox: &mut Vec<(u64, GenerationEvent)>,
+) {
     let rejected = error.is_instance_of::<PyValueError>(py)
         || error.is_instance_of::<pyo3::exceptions::PyTypeError>(py);
     let message = format_python_error("request admission failed", error);
@@ -1052,11 +1063,16 @@ fn refused(py: Python<'_>, job: &GenerationJob, error: PyErr) {
     } else {
         log::error!(target: HTTP, "{}: {message}", job.request.log_id());
     }
-    let _ = job.events.try_send(if rejected {
+    let event = if rejected {
         GenerationEvent::Rejected { message }
     } else {
         GenerationEvent::Error { message }
-    });
+    };
+    if owned {
+        let _ = job.events.try_send(event);
+    } else {
+        outbox.push((client_id, event));
+    }
 }
 
 /// The recipe's prompt, parser and sampling parameters of `job` (any thread: a native recipe tokenizes
