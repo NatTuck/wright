@@ -208,12 +208,38 @@ visible rather than showing up as a mysteriously slow resume.
 
 | constant | value | why |
 |---|---|---|
-| `CLIENT_BUFFER_BYTES` | 256 kB | ~1,000 tokens, 10-14 s of generation at 76-100 tok/s |
-| `CLIENT_BUFFER_HIGH_WATER` | 248 kB | leaves room for the two steps still produced before the pause lands |
-| `CLIENT_BUFFER_LOW_WATER` | 64 kB | hysteresis, so a trickling client does not flap |
+| `CLIENT_BUFFER_HIGH_WATER` | 256 kB | pause here: ~1,000 tokens, 10-14 s of generation at 76-100 tok/s |
+| `CLIENT_BUFFER_LOW_WATER` | 64 kB | resume here: hysteresis, so a trickling client does not flap |
+| `CLIENT_BUFFER_BYTES` | 1 MiB | close here: four times the pause point, the room the events in flight need when a pause lands, and a real bound on what one client can hold |
 | `CLIENT_STALL_TIMEOUT` | 360 s | longer than the clients' own 300 s, so a client that gives up disconnects first |
 
-The timeout is a **no-progress** timer reset on any delivery, not a request timer.
+The timeout is a **no-progress** timer reset on any delivery, not a request timer. Both closes are
+the same event: `GenerationEvent::ClientTooSlow`, never `Error` — a client that stopped reading is
+not a server failure, and telling it one is what makes a retry pointless.
+
+Two details that were wrong until they were fixed. Clearing the pending buffer frees memory, not a
+channel slot, so the terminal event could not be delivered in exactly the state it was written
+for; the delivery pass now keeps one slot free, which is what makes the guarantee true. And
+`CLIENT_BUFFER_BYTES` used to be derived-from, not enforced: `pending` could grow without limit,
+and the comment described a bound nothing checked. It is a bound now.
+
+### The error a stalled client is told
+
+`GenerationEvent::ClientTooSlow { message }` is its own event, not an `Error` with a type field: the
+protocol adapters own their taxonomy and the event should not pre-empt it.
+
+| wire shape | type | status |
+|---|---|---|
+| OpenAI chat and responses, streamed | `client_too_slow` in the SSE error frame | 200 (the stream already began) |
+| OpenAI chat and responses, not streamed | `client_too_slow` | 503 |
+| Anthropic messages, streamed | `overloaded_error` in the SSE `error` frame | 200 |
+| Anthropic messages, not streamed | `overloaded_error` | 503 |
+
+Anthropic has no "your client stalled" type among `api_error`, `overloaded_error`, `rate_limit_error`
+and `invalid_request_error`. `overloaded_error` is the one that means "this could not be served right
+now, retry", which is the action a client that fell behind should take; `api_error` would say the
+server broke, which is the bug. Every other `Error` keeps `server_error` / `api_error`, and a test
+asserts `client_too_slow` never renders as either.
 
 ## Measured: does a stall reach inference?
 
@@ -232,7 +258,31 @@ Caveat: those four clients had not yet reached the 256 kB high-water mark (that 
 undelivered output, given the socket buffer), so this measured the buffering regime, not the paused
 one. Pausing should be strictly better — it frees a slot — but it is not measured.
 
+### The three serving paths
+
+| path | selected when | client output |
+|---|---|---|
+| distributed (`http_distributed.rs` + `inference`) | `HttpServer` over a `DistributedEngine`: one HTTP thread on the frontend rank, one inference loop per rank, joined by `inference_link` | buffers and pauses: the frontend's dispatcher; a pause travels as a command to the rank that owns the request |
+| actor (`http.rs` `engines_actor`) | `HttpServer` over a local `Engine`: one thread, every model's Engine on it | buffers and pauses: the same dispatcher; a pause applies directly through `Inference::set_paused`, no command |
+| replica-router (`http_replicas.rs`) | `HttpServer.register_replicas`: one one-card Engine per process, each holding its own card | buffers and pauses: the router's dispatcher; a pause travels as a name in the ingress frame |
+
+All three now share `crates/resin-py/src/http_dispatch.rs` — the per-client buffer, the water marks,
+the stall timeout and the delivery pass — so the policy cannot diverge again.
+
+**Which one our boot uses, and why the collectives were cheap:** `boot-wright.sh` runs four ranks with
+`attn_dp=1, attn_tp=4`, so the *driver* group is a single rank. The per-step votes and the two byte
+collectives this branch deleted were therefore single-rank collectives: no network, and no measurable
+step time to recover. The structural win is that a serving round is the engine's own gate; a
+deployment with `attn_dp > 1` is where the deleted round trips would have cost something, and it is
+the configuration `test_distributed_http.py` exercises.
+
 ## What remains
+
+Still open, and still real: **5** (a paused stream should be the priority eviction victim — today
+`release_where` picks the newest `turn_ordinal`, so a paused stream loses its KV by accident) and
+**8** (a pause that the engine refuses is re-asserted only after a step, so a step that never
+completes leaves the intent unapplied; there is no engine step timeout to bound it). Everything else
+below is landed.
 
 1. ~~**The inference loop moves to its own module** with no `resin_http` dependency.~~ Landed:
    `crates/resin-py/src/inference.rs`, and `http_distributed.rs` is the HTTP thread.
@@ -245,8 +295,10 @@ one. Pausing should be strictly better — it frees a slot — but it is not mea
 5. **Paused streams become the priority eviction victim.** `release_where` currently picks the newest
    `turn_ordinal`, so a paused stream loses its KV only by accident; the victim key should prefer paused
    requests, and the event should be logged with where the KV went.
-6. **The replica-router path** (`http_replicas.rs`) still kills on a full queue. It has the same defect
-   and only gained diagnostic logging here.
+6. ~~**The replica-router path** (`http_replicas.rs`) still kills on a full queue.~~ Landed: the
+   router owns the client channels, so it runs the shared dispatcher; the replica owns the request and
+   delivers nothing — `Session::flush()`, the destructive API, is **deleted**, so the old policy has no
+   route back.
 7. ~~**The local actor path** (`crates/resin-py/src/http.rs`).~~ Landed: the policy is now one module,
    `crates/resin-py/src/http_dispatch.rs` — `Client`, `Dispatch`, `Control`, the water marks, the stall
    timeout and the delivery pass — and both frontends use it. The actor applies a pause directly, on its

@@ -33,7 +33,7 @@ class ProcessError(RuntimeError):
     first failure, which is what most callers want.
     """
 
-    def __init__(self, failures: Sequence[tuple[int, int | None, int, str]]) -> None:
+    def __init__(self, failures: Sequence[tuple[int, int | None, int | None, str]]) -> None:
         self.failures = tuple(failures)
         self.rank, self.pid, self.exitcode, self.worker_traceback = self.failures[0]
         super().__init__(
