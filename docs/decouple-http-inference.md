@@ -7,8 +7,8 @@ collective. A serving round is the engine's own step gate. What is still open is
 remains" — an eviction victim key that prefers paused streams, a pause that a stuck step cannot
 re-assert, and a rank that dies mid-round.
 
-This note is the design record for removing that. It says what is wrong, what the boundary is, what
-has landed, what remains, and how each step is verified.
+This note is the design record of that work. It says what the bug was, what the boundary is, what has
+landed, what remains, and how each step is verified.
 
 ## The requirement
 
@@ -281,10 +281,10 @@ the configuration `test_distributed_http.py` exercises.
 ## What remains
 
 Still open, and still real: **5** (a paused stream should be the priority eviction victim — today
-`release_where` picks the newest `turn_ordinal`, so a paused stream loses its KV by accident) and
-**8** (a pause that the engine refuses is re-asserted only after a step, so a step that never
-completes leaves the intent unapplied; there is no engine step timeout to bound it). Everything else
-below is landed.
+`release_where` picks the newest `turn_ordinal`, so a paused stream loses its KV by accident), **8**
+(a pause that the engine refuses is re-asserted only after a step, so a step that never completes
+leaves the intent unapplied; there is no engine step timeout to bound it) and **9** (the idle wait
+only reaches `attn_dp = 1`). Everything else below is landed.
 
 1. ~~**The inference loop moves to its own module** with no `resin_http` dependency.~~ Landed:
    `crates/resin-py/src/inference.rs`, and `http_distributed.rs` is the HTTP thread.
@@ -311,6 +311,14 @@ below is landed.
 8. **No per-step pause re-assertion against a step that never completes.** `Inference` asserts a refused
    pause again after every step; a request whose step is stuck in the engine therefore keeps the intent
    unapplied until the engine returns. Bounded by the engine's own step timeout, which does not exist.
+9. **The distributed idle wait only reaches `attn_dp = 1`.** `runnable` counts a request on
+   another rank as work -- `placed.values().any(|rank| *rank != 0)` -- which is true for the whole
+   life of any remote client, paused or not. At `attn_dp > 1` the loop therefore never waits and
+   `IDLE_TIMEOUT` is dead code there, and a round costs a phase vote and a frame each way per
+   iteration. Narrowing it needs the frontend to know a pause landed, which it does not: the replica
+   re-asserts a refused pause after its next step, so a frontend that stopped rounding could leave a
+   request paused on paper and running in fact. Unchanged from before the `Inbox`, and not reachable
+   in our boot, where the driver group is one rank.
 
 ## Risks
 

@@ -779,7 +779,9 @@ impl Session {
                     self.outbox
                         .push((client_id, GenerationEvent::Error { message }));
                 }
-                Report::PromptLogprobs { .. } => {}
+                Report::PromptLogprobs { .. } => {
+                    unreachable!("the prompt's scores are taken in the pre-pass")
+                }
             }
         }
         cancel

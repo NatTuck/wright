@@ -64,7 +64,6 @@ jobs:
           --ignore=tests/test_glm_media.py
           --ignore=tests/test_glm_recipe.py
           --ignore=tests/test_http_logprobs.py
-          --ignore=tests/test_http_stream_interval.py
           --ignore=tests/test_recipe_http.py
           --ignore=tests/test_recipe_media.py
           --ignore=tests/test_recipe_media_cache.py
