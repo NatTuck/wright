@@ -847,8 +847,13 @@ impl<P: Clone> EngineCore<P> {
         // A dispatched cohort is not in the scheduler until its step completes, so a pause that
         // only searched the scheduler would be dropped for most of a decoding stream's life: an
         // overlapped step leaves the batch in flight across the round boundary. The row owns its
-        // request, so reaching it there is a plain mutation; `requeue_survivors` returns it to
-        // the scheduler paused and not running, and `has_work` sees it as no work.
+        // request, so reaching it there is a plain mutation.
+        //
+        // Only the flag is set here. The slot is *not* released: the executor still owns this
+        // row's device state until the step commits, and a row that drops its running slot
+        // mid-step breaks the executor's accounting (observed as a driver death with no Python
+        // traceback). `requeue_survivors` releases the slot at the commit boundary, where the
+        // pause takes effect like every other scheduling decision.
         let Some(batch) = self.in_flight.as_mut() else {
             return false;
         };
@@ -860,9 +865,6 @@ impl<P: Clone> EngineCore<P> {
             return false;
         };
         row.request.set_paused(paused);
-        if paused {
-            row.request.set_running(false);
-        }
         true
     }
     pub fn active_request_count(&self) -> usize {

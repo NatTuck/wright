@@ -170,9 +170,18 @@ searched only the scheduler, found nothing, returned false and was ignored — t
 normally, never paused once, and the "cycles" were counted by the test harness rather than observed
 by the engine. `set_paused` now reaches the in-flight cohort, `requeue_survivors` returns a paused
 survivor without its running slot, and `Inference` asserts a refused pause again after the next step.
-The evidence for the path is now `pausing_one_decode_stream_leaves_another_undisturbed`
-(`crates/resin-core/tests/engine.rs`, two streams, paused mid-step) and
-`test_ds41_pause_device.py` (four cards, no HTTP).
+
+The in-flight path sets the flag and **nothing else**. It must not clear `running`: the executor still
+owns that row's device state until the step commits, and a row that drops its running slot mid-step
+breaks the executor's accounting — observed as a driver death with no Python traceback, which is what
+`test_ds41_pause_device.py` first found. Releasing the slot belongs to `requeue_survivors`, at the
+commit boundary, like every other scheduling decision; that also keeps the rule that a pause takes
+effect at a step boundary and never inside one.
+
+The evidence for the path is `pausing_one_decode_stream_leaves_another_undisturbed`
+(`crates/resin-core/tests/engine.rs`, two streams, paused mid-step) and `test_ds41_pause_device.py`
+(four cards, no HTTP). The latter is `xfail(strict=True)`: it is the only test that exercises pause
+against real KV, and it is not yet green.
 
 **Pause does not free memory.** A paused stream keeps its KV. With `-np 8` the pool holds exactly
 **8 sequences at 512,000 tokens**, so one paused stream pins one sequence. Several paused streams can
