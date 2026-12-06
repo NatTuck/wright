@@ -446,14 +446,15 @@ impl<'a> CardStream<'a> {
         }
     }
 
-    /// `new`, and name what this thread's event waits are for: the step program `recipe` and the
-    /// engine step `step`. The runtime's event waits are bounded (`RESIN_EVENT_WAIT_S`), and on
-    /// expiry the error names these -- the two facts the caller knows and the slot does not.
+    /// `new`, and name what this thread's event waits are for: the step program `recipe` and
+    /// the host's program-run count `run` (not the engine's step id). The runtime's event waits
+    /// are bounded (`RESIN_EVENT_WAIT_S`), and on expiry the error names these -- the two facts
+    /// the caller knows and the slot does not.
     ///
     /// # Safety
     /// The contract of [`CardStream::new`].
-    pub unsafe fn with_context(glue: &'a Glue, recipe: &str, step: u64) -> Self {
-        glue.set_wait_context(recipe, step);
+    pub unsafe fn with_context(glue: &'a Glue, recipe: &str, run: u64) -> Self {
+        glue.set_wait_context(recipe, run);
         // SAFETY: the caller of `with_context` upholds `new`'s contract.
         unsafe { Self::new(glue) }
     }

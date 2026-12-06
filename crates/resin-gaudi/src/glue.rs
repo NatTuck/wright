@@ -245,16 +245,17 @@ impl Glue {
         unsafe { (self.ccl_count)() }
     }
 
-    /// Name the calling thread's event waits: the recipe (a step program's name) and the engine
-    /// step, both known to the host around a step, so a bounded wait that expires says what it was
-    /// waiting for rather than which slot. Thread-local in the runtime; a step's waits run on the
-    /// thread that submitted it, so the context of its submit names them.
-    pub fn set_wait_context(&self, recipe: &str, step: u64) {
+    /// Name the calling thread's event waits: the recipe (a step program's name) and the host's
+    /// program-run count (NOT the engine's step id), both known to the host around a step, so a
+    /// bounded wait that expires says what it was waiting for rather than which slot.
+    /// Thread-local in the runtime and never cleared: a wait not preceded by a submit on this
+    /// thread names the last program that ran there, at worst one program off.
+    pub fn set_wait_context(&self, recipe: &str, run: u64) {
         let Ok(recipe) = CString::new(recipe) else {
             return;
         };
         // SAFETY: the runtime copies the string during the call.
-        unsafe { (self.wait_context)(recipe.as_ptr(), step as i64) };
+        unsafe { (self.wait_context)(recipe.as_ptr(), run as i64) };
     }
 
     /// Consecutive event waits that hit the deadline without a completed wait between them.

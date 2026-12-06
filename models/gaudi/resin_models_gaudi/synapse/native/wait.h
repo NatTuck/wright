@@ -12,12 +12,13 @@ namespace wait {
 // Poll cadence between checks: ~50 us. Short enough that a completed wait is noticed promptly
 // beside a ~1 ms step; long enough to keep the host idle rather than spinning a core.
 constexpr int64_t SLEEP_NS = 50'000;
-// Consecutive waits that hit the deadline before the host stops admitting and exits, so the
-// container's restart policy fires promptly: one may be a slow device, a run is a wedged one.
-constexpr int64_t GIVEUP = 3;
 // Default deadline, in nanoseconds. 60 s is ~60x the worst step observed: a cold 232k prefill is
 // many ~1 s steps, not one long one, so no legitimate step waits a minute. RESIN_EVENT_WAIT_S
-// overrides it (read once, by the caller).
+// overrides it (read once, by the caller). The time of one prefill CHUNK at the longest context
+// is not measured: a deployment that sees healthy steps hit this should raise the variable.
+// Scope: this bounds the step path's event waits only. The H2D/ring upload waits and the stream
+// synchronisations elsewhere in runtime.cpp still block unbounded, so a wedge there keeps the
+// old blind window.
 constexpr int64_t DEFAULT_NS = int64_t(60) * 1'000'000'000;
 
 enum class Verdict { Pending, Done, Failed, Expired };
@@ -36,27 +37,35 @@ inline int64_t deadline_ns_from_env(const char* env) {
     if (!env || !*env) return DEFAULT_NS;
     char* end = nullptr;
     double seconds = strtod(env, &end);
-    // A finite, positive number of seconds, and not so large that the nanosecond count overflows
+    // The whole string must be the number, after optional trailing spaces: "1m" is not one
+    // second (which would fail every real step) but the default. "60s" is refused for the same
+    // reason. A finite, positive number, and not so large that the nanosecond count overflows
     // int64 (~292 years): "inf", "1e300", "0", "-5" and text are all the default.
+    while (end && *end == ' ') end++;
+    if (!end || *end != '\0') return DEFAULT_NS;
     if (end == env || !(seconds > 0.0) || !std::isfinite(seconds) || seconds > 1e9) return DEFAULT_NS;
     return int64_t(seconds * 1e9);
 }
 
-// The consecutive-timeout counter the host reads after an error. Reset by a completed wait.
+// The consecutive-deadline counter the host prints on the error line. There is NO give-up policy
+// behind it: the first deadline is fatal for the step by the host's post-accept contract (the
+// device state is unknown), so the process stops at one and the container's restart policy
+// fires. The count only makes a RUN visible should a wait path ever be made survivable.
+// Reset by a completed wait.
 struct Timeouts {
     int64_t count = 0;
     void done() { count = 0; }
     void expired() { count += 1; }
-    bool give_up() const { return count >= GIVEUP; }
 };
 
-// The error a deadline produces, naming the recipe and the step the caller was waiting for.
+// The error a deadline produces, naming the recipe and the program run the caller was waiting
+// for. `run` is the host's count of program runs, not the engine's step id.
 inline void expire_message(char* out, size_t size, int slot, int64_t deadline_ns,
-                           const char* recipe, int64_t step) {
+                           const char* recipe, int64_t run) {
     snprintf(out, size,
-             "event wait: slot %d still pending after %.0f s (recipe %s, step %lld); the device is wedged "
-             "or the step's collectives diverged across ranks",
-             slot, double(deadline_ns) / 1e9, (recipe && *recipe) ? recipe : "?", (long long)step);
+             "event wait: slot %d still pending after %.0f s (recipe %s, program run %lld); the device is "
+             "wedged or the step's collectives diverged across ranks",
+             slot, double(deadline_ns) / 1e9, (recipe && *recipe) ? recipe : "?", (long long)run);
 }
 
 }  // namespace wait

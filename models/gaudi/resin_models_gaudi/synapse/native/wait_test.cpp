@@ -76,29 +76,22 @@ static void the_expiry_message_names_the_recipe_and_the_step() {
     CHECK(message.find("slot 12") != std::string::npos);
     CHECK(message.find("60 s") != std::string::npos);
     CHECK(message.find("recipe deepseek_v41.layers") != std::string::npos);
-    CHECK(message.find("step 4242") != std::string::npos);
+    CHECK(message.find("program run 4242") != std::string::npos);
     // Without a context (a wait outside any step) the message says so rather than lying.
     wait::expire_message(out, sizeof(out), 0, wait::DEFAULT_NS, "", -1);
     message = out;
     CHECK(message.find("recipe ?") != std::string::npos);
-    CHECK(message.find("step -1") != std::string::npos);
+    CHECK(message.find("program run -1") != std::string::npos);
 }
 
-static void the_counter_gives_up_after_a_run_of_timeouts_and_resets_on_success() {
+static void the_counter_counts_consecutive_deadlines_and_resets_on_success() {
     wait::Timeouts timeouts;
-    CHECK(!timeouts.give_up());
-    timeouts.expired();
-    CHECK(!timeouts.give_up());
-    timeouts.expired();
-    CHECK(!timeouts.give_up());
-    timeouts.done();  // a completed wait between them: the device answered, so not wedged
     CHECK(timeouts.count == 0);
     timeouts.expired();
     timeouts.expired();
-    timeouts.expired();
-    CHECK(timeouts.give_up());  // RESIN_EVENT_WAIT_GIVEUP in a row
-    timeouts.done();
-    CHECK(!timeouts.give_up());
+    CHECK(timeouts.count == 2);  // a run: visible on the host's error line
+    timeouts.done();  // a completed wait between them resets the run
+    CHECK(timeouts.count == 0);
 }
 
 static void the_deadline_is_overridable_but_never_unbounded() {
@@ -106,11 +99,17 @@ static void the_deadline_is_overridable_but_never_unbounded() {
     CHECK(wait::deadline_ns_from_env("") == wait::DEFAULT_NS);
     CHECK(wait::deadline_ns_from_env("2.5") == 2'500'000'000);
     CHECK(wait::deadline_ns_from_env("120") == int64_t(120'000'000'000ll));
-    // Zero, negative, garbage: the default. No value means "wait forever".
+    CHECK(wait::deadline_ns_from_env(" 30 ") == int64_t(30'000'000'000ll));
+    // Zero, negative, garbage, trailing text: the default. No value means "wait forever", and
+    // "1m" is NOT one second -- that would fail every real step.
     CHECK(wait::deadline_ns_from_env("0") == wait::DEFAULT_NS);
     CHECK(wait::deadline_ns_from_env("-5") == wait::DEFAULT_NS);
     CHECK(wait::deadline_ns_from_env("forever") == wait::DEFAULT_NS);
-    CHECK(wait::deadline_ns_from_env("inf") == wait::DEFAULT_NS || wait::deadline_ns_from_env("inf") > 0);
+    CHECK(wait::deadline_ns_from_env("inf") == wait::DEFAULT_NS);
+    CHECK(wait::deadline_ns_from_env("1m") == wait::DEFAULT_NS);
+    CHECK(wait::deadline_ns_from_env("60s") == wait::DEFAULT_NS);
+    CHECK(wait::deadline_ns_from_env("1e300") == wait::DEFAULT_NS);
+    CHECK(wait::deadline_ns_from_env("1.5x") == wait::DEFAULT_NS);
 }
 
 int main() {
@@ -118,7 +117,7 @@ int main() {
     a_wedged_event_expires_at_the_deadline_not_before();
     a_failed_query_is_not_a_deadline();
     the_expiry_message_names_the_recipe_and_the_step();
-    the_counter_gives_up_after_a_run_of_timeouts_and_resets_on_success();
+    the_counter_counts_consecutive_deadlines_and_resets_on_success();
     the_deadline_is_overridable_but_never_unbounded();
     if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
     printf("wait_test: ok\n");

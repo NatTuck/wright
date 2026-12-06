@@ -1150,11 +1150,15 @@ impl Ds41Executor {
         let glue = self.glue.get();
         let registers = self.registers;
         let start = Instant::now();
-        // The engine step this program belongs to, as the host counts steps on every rank: the
-        // runs of the native programs so far, the same count on every rank that kept up with the
-        // driver. Named on a bounded event wait that expires (the runtime's thread-local wait
-        // context), so the error says what it was waiting for rather than which slot.
-        let step = self.native_steps;
+        // Which program run this is: the count of native program runs so far, the same on every
+        // rank that kept up with the driver. NOT the engine's step id (which the frontend logs as
+        // `step N`): a prefill step is many program runs. Named on a bounded event wait that
+        // expires (the runtime's thread-local wait context), so the error says what it was waiting
+        // for rather than which slot. The context is thread-local and nothing clears it, so a wait
+        // not preceded by a submit on this thread (an image upload taken early, the settle of the
+        // previous call's verification) names the last program that ran -- at worst one program
+        // off, and `?` before the first.
+        let run = self.native_steps;
         py.detach(|| {
             let steps: Vec<(&step::Program, usize)> = steps
                 .iter()
@@ -1162,7 +1166,7 @@ impl Ds41Executor {
                 .collect();
             // SAFETY: the Python builder bound device allocations, the pinned host images, staging buffers and
             // sampler table that this executor keeps, and recipes and event slots of the loaded runtime.
-            let mut stream = unsafe { step::CardStream::with_context(&glue.glue, name, step) };
+            let mut stream = unsafe { step::CardStream::with_context(&glue.glue, name, run) };
             step::run_sequence(&steps, &registers, &mut stream)
         })
         .map_err(|error| post_accept(py, format!("DeepSeek step {name}: {}", error.message)))?;
@@ -1172,16 +1176,23 @@ impl Ds41Executor {
     }
 
     /// One INFO line per step, on EVERY rank (followers replay through `forward_step` /
-    /// `enqueue_step` too): the step and the rank's running collective count.
+    /// `enqueue_step` too): the rank's running collective count, keyed by the executor's own
+    /// program-run count.
+    ///
+    /// `programs=` is this executor's count of native program runs, NOT the engine's step id the
+    /// frontend logs as `step N`: a prefill step is many program runs (one per chunk per row),
+    /// so the two numbers differ under one word. The run count is the same on every rank that
+    /// kept up with the driver, which is what the ranks must be compared by.
     ///
     /// Two device hangs today had a ten-minute blind window, and the fact that separates "rank
     /// divergence" from "device fault" is whether the peers' collective index at the stall matches
     /// rank 1's -- which nothing logged. Every rank of a tensor-parallel group issues the same
     /// collectives in the same order when they agree, so at the same step the numbers must be
     /// equal. At the next stall, grep `collectives=` across the ranks' logs and compare the last
-    /// line of each: equal -> the device wedged; different -> the ranks diverged. The step is the
-    /// count of native program runs, the same on every rank that kept up with the driver; the
-    /// count is the runtime's, read after the step's last submit.
+    /// line of each: equal -> the device wedged; different -> the ranks diverged. The count is
+    /// the runtime's, read after the step's last submit. (It advances only after a collective
+    /// was *issued* successfully: a rank whose HCCL call failed shows a lower count, and its
+    /// error is on its own line.)
     fn log_collectives(slf: &Bound<'_, Self>, kind: &str) {
         if !log::log_enabled!(log::Level::Info) {
             return;
@@ -1190,7 +1201,7 @@ impl Ds41Executor {
         let glue = this.glue.get();
         log::info!(
             target: "resin::ds41",
-            "step {} {kind}: collectives={}",
+            "programs={} {kind}: collectives={}",
             this.native_steps,
             glue.glue.ccl_count()
         );
@@ -1615,7 +1626,7 @@ impl Ds41Executor {
             let glue = self.glue.get();
             let (event, spin) = (draft.event, self.spin_ns);
             let start = Instant::now();
-            bounded_wait(py, &glue.glue, event, spin, "image upload")?;
+            bounded_wait(py, &glue.glue, event, spin, "draft block")?;
             self.timings.output_wait += since(start);
             // (block, rows): the rows' drafts interleaved
             let out: Vec<i32> = draft.host.words(0, block * b);
@@ -1763,7 +1774,7 @@ impl Ds41Executor {
             let glue = self.glue.get();
             let spin = self.spin_ns;
             let start_wait = Instant::now();
-            bounded_wait(py, &glue.glue, event, spin, "image upload")?;
+            bounded_wait(py, &glue.glue, event, spin, "score columns")?;
             self.timings.output_wait += since(start_wait);
             let side = self.scoring.as_ref().expect("checked above");
             for (i, (_, ks)) in columns[at..end].iter().enumerate() {
