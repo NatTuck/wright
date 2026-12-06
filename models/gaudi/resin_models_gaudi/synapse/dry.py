@@ -319,8 +319,9 @@ class DryLib:
     def rg_wait_timeouts(self) -> int:
         return 0
 
-    def rg_step_ring_push(self, programs: int, collectives: int, kind: int) -> int:
-        self.steps.append((programs, collectives, kind))
+    def rg_step_ring_push(self, programs: int, kind: int) -> int:
+        # As the runtime: the collective count is read from the fake's own counter.
+        self.steps.append((programs, self.rg_ccl_count(), kind))
         return 0
 
     def rg_step_ring_count(self) -> int:

@@ -2,6 +2,7 @@
 // exercise the no-lock scheme. No device, no Synapse: built and run by
 // tests/test_synapse_wait.py::test_step_ring.
 //   g++ -std=c++17 -Wall -I<native> step_ring_test.cpp -o step_ring_test && ./step_ring_test
+#define STEP_RING_TEST 1  // the deterministic torn-read case drives the reader's read window
 #include "step_ring.h"
 #include <string>
 #include <thread>
@@ -69,6 +70,71 @@ static void a_short_buffer_carries_what_fits_oldest_first() {
     CHECK(std::string(small).find("programs=4 ") != std::string::npos);  // the first of the 16
 }
 
+// The second `seq` load is what makes an accepted entry intact, and this is the case that proves
+// it: a reader reads entry k's fields, and generation k + SIZE then completes its overwrite of
+// that slot before the reader's second load. The entry must be skipped -- what the reader read is
+// already gone. Remove the second load and this fails (the entry is accepted, torn).
+static step_ring::Ring* g_hooked_ring = nullptr;
+
+static void an_entry_rewritten_under_the_reader_is_skipped() {
+    step_ring::Ring ring;
+    g_hooked_ring = &ring;
+    ring.push(5, 50, 0, 1'000);
+    char buf[1024];
+    CHECK(ring.tail(buf, sizeof(buf), step_ring::SIZE, "; ") == 1);  // intact: accepted
+    CHECK(std::string(buf).find("programs=5 collectives=50") != std::string::npos);
+    // The hook runs after the reader's field reads and before its second `seq` load: complete
+    // generation SIZE's overwrite of slot 0 inside that window, with a pair that would be
+    // visibly torn (the new generation's programs, the old collectives), then let it continue.
+    step_ring::test_after_fields_read = [] {
+        step_ring::test_after_fields_read = nullptr;  // once
+        step_ring::Entry& e = g_hooked_ring->entries[0];
+        e.seq.store(step_ring::writing_seq(step_ring::SIZE), std::memory_order_release);  // began
+        e.programs = 133;
+    };
+    CHECK(ring.tail(buf, sizeof(buf), step_ring::SIZE, "; ") == 0);
+    CHECK(buf[0] == 0);
+    // Slot 0 now holds generation SIZE's entry, which this ring's count does not cover: nothing
+    // is reported, and certainly not a mix of the two.
+    CHECK(ring.tail(buf, sizeof(buf), step_ring::SIZE, "; ") == 0);
+    g_hooked_ring = nullptr;
+}
+
+// The same window, in a real race: one writer rewriting every slot generation after generation
+// while a reader asks for the WHOLE ring. Each generation writes a self-consistent pair
+// (collectives == 10 * programs), so a torn read shows as a mismatched pair, and a rewrite that
+// completed under the reader must leave the entry out rather than mixing generations.
+static void a_full_tail_never_accepts_an_entry_being_rewritten() {
+    step_ring::Ring ring;
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {
+        for (int64_t i = 0; i < 300'000; i++) ring.push(i, i * 10, 0, i);
+        stop.store(true, std::memory_order_relaxed);
+    });
+    int accepted = 0;
+    int torn = 0;
+    while (!stop.load(std::memory_order_relaxed)) {
+        char buf[64 * 1024];
+        int n = ring.tail(buf, sizeof(buf), step_ring::SIZE, ";");
+        if (n <= 0) continue;
+        const std::string text(buf);
+        size_t at = 0;
+        while ((at = text.find("programs=", at)) != std::string::npos) {
+            const size_t eq = text.find(' ', at);
+            const std::string p = text.substr(at + 9, eq - at - 9);
+            const size_t c_at = text.find("collectives=", eq);
+            const size_t c_end = text.find(' ', c_at);
+            const std::string c = text.substr(c_at + 12, c_end - c_at - 12);
+            accepted++;
+            if (std::stoll(c) != 10 * std::stoll(p)) torn++;
+            at = c_end;
+        }
+    }
+    writer.join();
+    CHECK(accepted > 0);   // the reader really did read entries
+    CHECK(torn == 0);      // and never one that mixed two generations
+}
+
 // Two writers pushing concurrently never lose an entry to a torn read: every entry a reader
 // accepts is complete and well-formed, and the count is exact.
 static void two_writers_never_publish_a_torn_entry() {
@@ -111,6 +177,8 @@ int main() {
     steps_are_recorded_in_order_with_their_counts();
     the_ring_wraps_and_keeps_the_last_size_steps();
     a_short_buffer_carries_what_fits_oldest_first();
+    an_entry_rewritten_under_the_reader_is_skipped();
+    a_full_tail_never_accepts_an_entry_being_rewritten();
     two_writers_never_publish_a_torn_entry();
     if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
     printf("step_ring_test: ok\n");
