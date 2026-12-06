@@ -10,6 +10,9 @@ pub(crate) struct OutputScores {
     tokens: VecDeque<GeneratedTokenLogprob>,
     pending: AttributedText,
     retired_before: usize,
+    /// The turn produced something the client can see: text, reasoning or a tool call. A turn
+    /// that produced nothing is the one case `finish` reports scores for.
+    delivered: bool,
 }
 
 impl OutputScores {
@@ -36,6 +39,7 @@ impl OutputScores {
             if delta.is_empty() {
                 return Vec::new();
             }
+            self.delivered = true;
             if spans.is_empty() {
                 let mut output = self.finish_text();
                 output.push(GenerationEvent::TextDelta {
@@ -89,6 +93,7 @@ impl OutputScores {
             }
             return self.emit(boundary).into_iter().collect();
         }
+        self.delivered = true;
         let mut output = self.finish_text();
         if let Some(last) = spans.last() {
             self.retire(last.token as usize + 1);
@@ -106,26 +111,31 @@ impl OutputScores {
         output
     }
 
-    /// End the turn: emit the text still held, then the scores of the trailing tokens no text
-    /// claimed.
+    /// End the turn: emit the text still held. For a turn that delivered NOTHING -- no text, no
+    /// reasoning, no tool call -- also report the scores still queued.
     ///
-    /// The second half is the fix for a silent loss. A score joins a `TextDelta` only when the
-    /// delta's spans cover a whole source token, and a control token that ends the turn (EOS)
-    /// produces no delta at all -- the grammar consumes it. So a bare EOS as the first sampled
-    /// token left `logprobs.content` empty, and a client could not tell a confident stop from a
-    /// near-tie that flipped to EOS: exactly the reading needed when identical greedy runs
-    /// disagree on whether a turn is empty. Only the *trailing* unclaimed tokens are reported
-    /// (as a `TextDelta` with an empty delta, so every wire adapter carries them the way it
-    /// carries text scores): an opening control marker is never trailing once text follows, and
-    /// a token whose bytes were partly delivered is retired by that text and is not reported.
+    /// That second half is the fix for a silent loss, and it is scoped to exactly the empty turn.
+    /// A score joins a `TextDelta` only when the delta's spans cover a whole source token, and a
+    /// control token that ends the turn (EOS) produces no delta at all: the grammar consumes it.
+    /// So a bare EOS as the first sampled token left `logprobs.content` empty, and a client could
+    /// not tell a confident stop from a near-tie that flipped to EOS -- the reading needed when
+    /// identical greedy runs disagree on whether a turn is empty. In that turn the queued scores
+    /// are the only record of what the model did, so they are reported (as a `TextDelta` with an
+    /// empty delta, the way every adapter carries text scores), with each token's own channel.
+    ///
+    /// A turn that delivered anything is left exactly as before: its text retired every score up
+    /// to its last token, the EOS after it is NOT reported, and the rule that scores travel with
+    /// their visible text, never later in an empty delta, holds (tests/test_http_logprobs.py).
+    /// A header-only turn counts as empty: it is the same "the turn produced nothing" fact.
     pub fn finish(&mut self) -> Vec<GenerationEvent> {
         let mut output = self.finish_text();
+        if self.delivered {
+            self.tokens.clear();
+            return output;
+        }
         let mut rest: Vec<_> = std::mem::take(&mut self.tokens).into_iter().collect();
         rest.sort_by_key(|score| score.token_index);
         if !rest.is_empty() {
-            for score in &mut rest {
-                score.channel = Some("content".to_owned());
-            }
             output.push(GenerationEvent::TextDelta {
                 delta: String::new(),
                 logprobs: rest,
@@ -409,7 +419,9 @@ mod tests {
         assert_eq!(delta, "");
         assert_eq!(logprobs.len(), 1);
         assert_eq!(logprobs[0].token_index, 0);
-        assert_eq!(logprobs[0].channel.as_deref(), Some("content"));
+        // The token keeps its own channel: a client filtering on it is not told a control
+        // token is content.
+        assert_eq!(logprobs[0].channel.as_deref(), Some("control"));
         assert_eq!(logprobs[0].top_logprobs.len(), 1);
         assert_eq!(
             serde_json::to_value(&logprobs[0]).unwrap()["token"],
@@ -432,20 +444,70 @@ mod tests {
         assert!(output.finish().is_empty());
     }
 
-    /// Visible text keeps its own scores and only the unattached tail is reported.
+    /// A text turn ends with EOS: the EOS score is NOT reported. The turn delivered its text,
+    /// and the contract that scores travel with their visible text, never later in an empty
+    /// delta, holds -- a normal turn's logprobs are byte-identical to before this fix.
     #[test]
-    fn only_scores_no_text_claimed_are_returned_unattached() {
+    fn a_text_turn_does_not_report_its_eos() {
         let mut output = OutputScores::default();
         output.insert(token(0, b"hi"));
         output.insert(token(1, b"<|EOT|>"));
         let events = unpack(output.push(text("hi", vec![span(0, 0..2, 0..2)])));
+        assert_eq!(events[0].0, "hi");
         assert_eq!(events[0].1.len(), 1);
         assert_eq!(events[0].1[0].token_index, 0);
-        let events = unpack(output.finish());
+        assert!(
+            output.finish().is_empty(),
+            "a turn that delivered text does not report its EOS"
+        );
+    }
+
+    /// Reasoning or a tool call is a delivery too: a turn that reasoned then ended reports nothing.
+    #[test]
+    fn a_reasoning_or_tool_turn_does_not_report_its_eos() {
+        let mut output = OutputScores::default();
+        output.insert(token(0, b"think"));
+        output.insert(token(1, b"<|EOT|>"));
+        output.push(
+            Event::ReasoningDelta {
+                delta: "think".to_owned(),
+            }
+            .into(),
+        );
+        assert!(output.finish().is_empty());
+
+        let mut output = OutputScores::default();
+        output.insert(token(0, b"<|EOT|>"));
+        output.push(
+            Event::ToolCallStart {
+                index: 0,
+                id: "call_0".to_owned(),
+                name: "f".to_owned(),
+            }
+            .into(),
+        );
+        assert!(output.finish().is_empty());
+    }
+
+    /// A header-only turn (a control marker, then EOS, nothing else) is the same "delivered
+    /// nothing" fact: both scores are reported, in order, with their own channels.
+    #[test]
+    fn a_header_only_turn_reports_every_score() {
+        let mut output = OutputScores::default();
+        let mut header = token(0, b"<|header|>");
+        header.channel = Some("control".to_owned());
+        output.insert(header);
+        output.insert(token(1, b"<|EOT|>"));
+        let events = output.finish();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].0, "");
-        assert_eq!(events[0].1.len(), 1);
-        assert_eq!(events[0].1[0].token_index, 1);
+        let GenerationEvent::TextDelta { delta, logprobs } = &events[0] else {
+            panic!("wanted the scores on a text event, got {events:?}");
+        };
+        assert_eq!(delta, "");
+        assert_eq!(
+            logprobs.iter().map(|t| t.token_index).collect::<Vec<_>>(),
+            [0, 1]
+        );
     }
 
     #[test]

@@ -374,6 +374,7 @@ fn first_token_eos_router() -> axum::Router {
 
 #[tokio::test]
 async fn a_first_token_eos_turn_carries_its_logprob_on_every_protocol() {
+    // ---- chat, non-stream: content "", finish_reason "stop", one content logprob with its top-k
     let (_, chat) = json_response(
         first_token_eos_router(),
         scored_request("/v1/chat/completions", false),
@@ -389,19 +390,29 @@ async fn a_first_token_eos_turn_carries_its_logprob_on_every_protocol() {
     assert_eq!(content[0]["token_id"], 2);
     assert_eq!(content[0]["token_index"], 0);
     assert_eq!(content[0]["top_logprobs"].as_array().unwrap().len(), 2);
+    assert_eq!(content[0]["top_logprobs"][0]["token"], "<|EOT|>");
 
+    // ---- responses, non-stream: the empty message item the API emits for an empty turn
+    // carries the logprob; no text, status completed
     let (_, responses) = json_response(
         first_token_eos_router(),
         scored_request("/v1/responses", false),
     )
     .await;
-    let content = responses["output"][0]["content"][0]["logprobs"]
+    let output = responses["output"].as_array().unwrap();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0]["type"], "message");
+    assert_eq!(output[0]["content"][0]["text"], "");
+    assert_eq!(responses["status"], "completed");
+    let content = output[0]["content"][0]["logprobs"]
         .as_array()
         .expect("the responses API must carry the EOS logprob");
     assert_eq!(content.len(), 1);
     assert_eq!(content[0]["token"], "<|EOT|>");
     assert_eq!(content[0]["top_logprobs"].as_array().unwrap().len(), 2);
 
+    // ---- chat, stream: exactly ONE chunk carries logprobs; its delta.content is "" (the turn
+    // has no text), the finish chunk carries "stop" and no logprobs. No other chunk has any.
     let chunks = stream_events(
         first_token_eos_router(),
         scored_request("/v1/chat/completions", true),
@@ -412,9 +423,103 @@ async fn a_first_token_eos_turn_carries_its_logprob_on_every_protocol() {
         .filter(|chunk| chunk["choices"][0]["logprobs"].is_object())
         .collect();
     assert_eq!(scored.len(), 1, "{chunks:?}");
+    assert_eq!(scored[0]["choices"][0]["delta"]["content"], "");
+    assert!(
+        scored[0]["choices"][0]["finish_reason"].is_null(),
+        "the scored chunk is not the finish chunk"
+    );
+    let scored = &scored[0]["choices"][0]["logprobs"]["content"];
+    assert_eq!(scored.as_array().unwrap().len(), 1);
+    assert_eq!(scored[0]["token"], "<|EOT|>");
+    assert_eq!(scored[0]["token_index"], 0);
+    assert_eq!(scored[0]["top_logprobs"].as_array().unwrap().len(), 2);
+    let text: String = chunks
+        .iter()
+        .map(|chunk| {
+            chunk["choices"][0]["delta"]["content"]
+                .as_str()
+                .unwrap_or("")
+        })
+        .collect();
+    assert_eq!(text, "", "an empty turn streams no text");
+    let finishes: Vec<_> = chunks
+        .iter()
+        .filter(|chunk| chunk["choices"][0]["finish_reason"] == "stop")
+        .collect();
+    assert_eq!(finishes.len(), 1);
+    assert!(finishes[0]["choices"][0]["logprobs"].is_null());
+
+    // ---- responses, stream: the empty message item opens (the item the completed response
+    // contains anyway), then ONE output_text.delta with delta "" and the logprob, and the
+    // completed response's item carries it. The raw score is on its own resin event too.
+    let events = stream_events(
+        first_token_eos_router(),
+        scored_request("/v1/responses", true),
+    )
+    .await;
+    let types: Vec<&str> = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    for wanted in [
+        "response.output_item.added",
+        "response.content_part.added",
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.completed",
+    ] {
+        assert_eq!(
+            types.iter().filter(|&&t| t == wanted).count(),
+            1,
+            "{wanted}: {types:?}"
+        );
+    }
+    let item = &events[types
+        .iter()
+        .position(|&t| t == "response.output_item.added")
+        .unwrap()];
+    assert_eq!(item["item"]["type"], "message");
+    assert_eq!(item["item"]["content"], json!([]));
+    let delta = &events[types
+        .iter()
+        .position(|&t| t == "response.output_text.delta")
+        .unwrap()];
+    assert_eq!(delta["delta"], "");
+    assert_eq!(delta["logprobs"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["logprobs"][0]["token"], "<|EOT|>");
     assert_eq!(
-        scored[0]["choices"][0]["logprobs"]["content"][0]["token"],
+        delta["logprobs"][0]["top_logprobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let done = &events[types
+        .iter()
+        .position(|&t| t == "response.completed")
+        .unwrap()];
+    assert_eq!(done["response"]["status"], "completed");
+    assert_eq!(done["response"]["output"].as_array().unwrap().len(), 1);
+    assert_eq!(done["response"]["output"][0]["content"][0]["text"], "");
+    assert_eq!(
+        done["response"]["output"][0]["content"][0]["logprobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        done["response"]["output"][0]["content"][0]["logprobs"][0]["token"],
         "<|EOT|>"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "resin.generation_logprobs.delta")
+            .count(),
+        1
     );
 }
 
