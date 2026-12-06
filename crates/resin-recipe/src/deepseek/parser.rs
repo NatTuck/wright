@@ -651,7 +651,20 @@ impl Grammar for DeepSeekV41Grammar {
                     // Mid tool call: what arrived is all there is, so the call is delivered
                     // truncated -- the same shape a dropped connection leaves the client with,
                     // except that the arguments are closed and therefore still parse.
-                    events.warn("DeepSeek ended its turn inside a tool call");
+                    if self.stage == Stage::Name {
+                        // The opener and `invoke name="` were consumed and the name has no closing
+                        // quote. The name itself is held outside the buffer, so an empty buffer here
+                        // would end the turn with no content and no report at all. It is markup the
+                        // model wrote as protocol: the bytes come back, and the defect is named.
+                        events.warn(format!(
+                            "DeepSeek ended its turn inside a tool call name: {:?}",
+                            self.name
+                        ));
+                        let name = AttributedText::plain(std::mem::take(&mut self.name));
+                        self.content(name, "", events);
+                    } else {
+                        events.warn("DeepSeek ended its turn inside a tool call");
+                    }
                     let delta = self.buffer.take(self.buffer.text.len());
                     if self.announced {
                         let tail = self.close_arguments(delta);

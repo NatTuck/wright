@@ -415,10 +415,7 @@ fn eos_inside_a_tool_call_name_delivers_the_name_and_reports_it() {
     // sat in `self.name`, the buffer was empty, and the turn ended with no content AND no
     // report. Whatever the spelling, the bytes the model wrote come back and the defect is named.
     let text = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"wea";
-    for (label, response) in [
-        ("control", ids(text)),
-        ("literal", literal_ids(text)),
-    ] {
+    for (label, response) in [("control", ids(text)), ("literal", literal_ids(text))] {
         let mut parser = parser(false);
         let mut events = parser.semantic_feed(&response).unwrap();
         assert!(
@@ -430,7 +427,7 @@ fn eos_inside_a_tool_call_name_delivers_the_name_and_reports_it() {
         events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
         let (reasoning, content, tools) = semantic(&events);
         assert!(reasoning.is_empty() && tools.is_empty(), "{label}");
-        assert_eq!(content, "\"wea", "{label}: the name was not returned");
+        assert_eq!(content, "wea", "{label}: the name was not returned");
         let warnings = parser.warnings();
         assert_eq!(warnings.len(), 1, "{label}: {warnings:?}");
         assert!(
@@ -746,8 +743,9 @@ fn eos_before_a_call_is_announced_delivers_the_markup_as_content() {
     );
     let (_, content, tools) = semantic(&events);
     assert!(tools.is_empty(), "a phantom call was announced: {tools:?}");
-    // Only the quote, held back as a possible marker prefix, was still buffered.
-    assert_eq!(content, "\"");
+    // The partial name comes back, followed by the quote, held back as a possible marker
+    // prefix. (The name used to be dropped: only the quote was returned.)
+    assert_eq!(content, "wea\"");
     assert!(
         parser
             .warnings()
