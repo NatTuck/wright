@@ -60,14 +60,33 @@ static void the_ring_wraps_and_keeps_the_last_size_steps() {
     CHECK(ring.tail(big, sizeof(big), -1, ";") == step_ring::SIZE);
 }
 
-static void a_short_buffer_carries_what_fits_oldest_first() {
+// A short buffer must keep the NEWEST steps. At a stall the last steps are the ones that matter,
+// and a tail that fills the buffer from the oldest end drops exactly them -- which the error
+// message's shared 1024-byte buffer did, losing the six newest of sixteen. This is RED on that
+// code: it kept steps 4..7 and dropped 19.
+static void a_short_buffer_keeps_the_newest_steps() {
     step_ring::Ring ring;
-    for (int i = 0; i < 20; i++) ring.push(i, i, 0, i);
+    for (int i = 0; i < 20; i++) ring.push(i, i * 10, 0, i);
     char small[200];
     int n = ring.tail(small, sizeof(small), 16, "; ");
-    CHECK(n > 0 && n < 16);  // stopped when the buffer was full, never overran it
-    CHECK(strlen(small) < sizeof(small));
-    CHECK(std::string(small).find("programs=4 ") != std::string::npos);  // the first of the 16
+    CHECK(n > 0 && n < 16);                // truncated, and it said how many it wrote
+    CHECK(strlen(small) < sizeof(small));  // NUL-terminated, never overran
+    const std::string text(small);
+    CHECK(text.find("programs=19 ") != std::string::npos);  // the step at the stall survived
+    CHECK(text.find("programs=4 ") == std::string::npos);   // the oldest of the sixteen went
+    // What it kept still reads in step order (newest collected first, prepended).
+    const size_t first = text.find("programs=");
+    const size_t last = text.rfind("programs=");
+    CHECK(first != std::string::npos && first < last);
+    const long long p_first = std::stoll(text.substr(first + 9, text.find(' ', first) - first - 9));
+    const long long p_last = std::stoll(text.substr(last + 9, text.find(' ', last) - last - 9));
+    CHECK(p_first < p_last);
+    CHECK(p_last == 19);
+    // The whole sixteen still fit a buffer sized for them.
+    char big[4096];
+    CHECK(ring.tail(big, sizeof(big), 16, "; ") == 16);
+    CHECK(std::string(big).find("programs=4 ") != std::string::npos);
+    CHECK(std::string(big).find("programs=19 ") != std::string::npos);
 }
 
 // The second `seq` load is what makes an accepted entry intact, and this is the case that proves
@@ -176,7 +195,7 @@ int main() {
     an_empty_ring_has_nothing();
     steps_are_recorded_in_order_with_their_counts();
     the_ring_wraps_and_keeps_the_last_size_steps();
-    a_short_buffer_carries_what_fits_oldest_first();
+    a_short_buffer_keeps_the_newest_steps();
     an_entry_rewritten_under_the_reader_is_skipped();
     a_full_tail_never_accepts_an_entry_being_rewritten();
     two_writers_never_publish_a_torn_entry();
