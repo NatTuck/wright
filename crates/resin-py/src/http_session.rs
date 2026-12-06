@@ -2,6 +2,7 @@
 //! client's channel. The engine side is [`crate::inference`], and the two meet at
 //! [`crate::inference::Admit`] and [`crate::inference::Report`]: this module turns a job into an
 //! admission and a report into protocol events, and never names an engine request id.
+use crate::CompletionReason;
 use crate::http_logprobs::Vocabulary;
 use crate::http_output::OutputScores;
 use crate::http_stop::StopFilter;
@@ -10,7 +11,6 @@ use crate::logging::HTTP;
 use crate::recipe::{self, NativeRecipe, NativeResponseParser, RenderedPrompt, SharedParser};
 use crate::recipe_events;
 use crate::recipe_types::{Message, RenderOptions, Tool};
-use crate::CompletionReason;
 use pyo3::{
     exceptions::{PyAttributeError, PyRuntimeError, PyValueError},
     prelude::*,
@@ -588,13 +588,7 @@ impl Session {
         self.admit_owned(py, client_id, job, false);
     }
 
-    fn admit_owned(
-        &mut self,
-        py: Python<'_>,
-        client_id: u64,
-        job: GenerationJob,
-        owned: bool,
-    ) {
+    fn admit_owned(&mut self, py: Python<'_>, client_id: u64, job: GenerationJob, owned: bool) {
         if let Some(metrics) = &self.metrics {
             metrics.observe_queue_time(job.enqueued_at.elapsed().as_secs_f64());
         }
@@ -614,9 +608,7 @@ impl Session {
                 }
             }
         }
-        let rendered = Python::attach(|py| {
-            render(py, &self.recipe, &self.stop_token_ids, &job)
-        });
+        let rendered = Python::attach(|py| render(py, &self.recipe, &self.stop_token_ids, &job));
         self.admitted(py, (client_id, owned, job, rendered));
     }
     /// The admissions this frontend has rendered and not yet handed to an engine.
@@ -876,8 +868,13 @@ impl Session {
                 if let Some(logprobs) = &token.logprobs {
                     let score =
                         vocabulary.generated(token.token_id, token.index, channel, logprobs);
+                    // Every token with vocabulary bytes is queued, control tokens included:
+                    // the join only releases a score to text that covers it, and the turn's
+                    // finish reports the trailing ones nothing claimed -- an EOS that ends the
+                    // turn has no text to join, and its score must still reach the client.
+                    // Reasoning and tool channels are reported by their own raw events.
                     if score.token.bytes.is_some()
-                        && !matches!(channel, Some("control" | "reasoning" | "tool"))
+                        && !matches!(channel, Some("reasoning" | "tool"))
                         && let Some(output_scores) = &mut request.scores
                     {
                         output_scores.insert(score.clone());
@@ -949,7 +946,8 @@ impl Session {
         if !delivered {
             // The parser failed: this client's stream ends here, and only its own.
             request.log_cancelled("the response parser failed");
-            self.outbox.extend(queued.into_iter().map(|event| (client_id, event)));
+            self.outbox
+                .extend(queued.into_iter().map(|event| (client_id, event)));
             self.active.remove(&client_id);
             return Some(client_id);
         }
@@ -982,7 +980,8 @@ impl Session {
             });
             self.active.remove(&client_id);
         }
-        self.outbox.extend(queued.into_iter().map(|event| (client_id, event)));
+        self.outbox
+            .extend(queued.into_iter().map(|event| (client_id, event)));
         cancel.then_some(client_id)
     }
 
@@ -1192,16 +1191,19 @@ fn render(
         prompt_top_logprobs: 0,
         extra: Some(extra),
     };
-    Ok((Some(Prepared {
-        prompt: token_ids,
-        media,
-        parser,
-        scores,
-        stops,
-        sampling,
-        return_progress: job.request.return_progress,
-        prompt_logprobs: job.request.prompt_logprobs,
-    }), None))
+    Ok((
+        Some(Prepared {
+            prompt: token_ids,
+            media,
+            parser,
+            scores,
+            stops,
+            sampling,
+            return_progress: job.request.return_progress,
+            prompt_logprobs: job.request.prompt_logprobs,
+        }),
+        None,
+    ))
 }
 
 fn format_python_error(context: &str, error: PyErr) -> String {

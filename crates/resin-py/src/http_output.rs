@@ -106,9 +106,31 @@ impl OutputScores {
         output
     }
 
+    /// End the turn: emit the text still held, then the scores of the trailing tokens no text
+    /// claimed.
+    ///
+    /// The second half is the fix for a silent loss. A score joins a `TextDelta` only when the
+    /// delta's spans cover a whole source token, and a control token that ends the turn (EOS)
+    /// produces no delta at all -- the grammar consumes it. So a bare EOS as the first sampled
+    /// token left `logprobs.content` empty, and a client could not tell a confident stop from a
+    /// near-tie that flipped to EOS: exactly the reading needed when identical greedy runs
+    /// disagree on whether a turn is empty. Only the *trailing* unclaimed tokens are reported
+    /// (as a `TextDelta` with an empty delta, so every wire adapter carries them the way it
+    /// carries text scores): an opening control marker is never trailing once text follows, and
+    /// a token whose bytes were partly delivered is retired by that text and is not reported.
     pub fn finish(&mut self) -> Vec<GenerationEvent> {
-        let output = self.finish_text();
-        self.tokens.clear();
+        let mut output = self.finish_text();
+        let mut rest: Vec<_> = std::mem::take(&mut self.tokens).into_iter().collect();
+        rest.sort_by_key(|score| score.token_index);
+        if !rest.is_empty() {
+            for score in &mut rest {
+                score.channel = Some("content".to_owned());
+            }
+            output.push(GenerationEvent::TextDelta {
+                delta: String::new(),
+                logprobs: rest,
+            });
+        }
         output
     }
 
@@ -248,14 +270,21 @@ mod tests {
                 .push(text("hello", vec![span(0, 0..5, 0..5)]))
                 .is_empty()
         );
-        let events = unpack(output.finish());
-        assert_eq!(events[0].0, "hello");
-        assert!(events[0].1.is_empty());
+        let events = output.finish();
+        assert_eq!(
+            events.len(),
+            1,
+            "a withheld suffix is not an unattached token: {events:?}"
+        );
+        assert!(unpack(output.finish()).is_empty());
 
         output.insert(token(1, b" hello"));
         let events = unpack(output.push(text("hello", vec![span(1, 1..6, 0..5)])));
         assert_eq!(events[0].0, "hello");
         assert!(events[0].1.is_empty());
+        // A token whose bytes were partly delivered is not "unattached": reporting its
+        // score at the finish would attach it to no text and contradict the rule above.
+        assert!(output.finish().is_empty());
     }
 
     #[test]
@@ -359,6 +388,64 @@ mod tests {
         let events = unpack(output.push(text("unknown", vec![])));
         assert_eq!(events[0].0, "unknown");
         assert!(events[0].1.is_empty());
+    }
+
+    /// The turn ends at its first token and that token is EOS: the grammar consumes it as a
+    /// control, so no text ever carries its score. It must still reach the client as the one
+    /// content logprob of the turn, with the top-k the sampler reported.
+    #[test]
+    fn a_turn_ended_by_its_first_token_keeps_that_tokens_score() {
+        let mut output = OutputScores::default();
+        let mut eos = token(0, b"<|EOT|>");
+        eos.channel = Some("control".to_owned());
+        output.insert(eos.clone());
+        // No TextDelta ever names token 0; the grammar took it as a control, and the
+        // turn's finish is where the score used to be discarded.
+        let events = output.finish();
+        assert_eq!(events.len(), 1);
+        let GenerationEvent::TextDelta { delta, logprobs } = &events[0] else {
+            panic!("wanted the score on a text event, got {events:?}");
+        };
+        assert_eq!(delta, "");
+        assert_eq!(logprobs.len(), 1);
+        assert_eq!(logprobs[0].token_index, 0);
+        assert_eq!(logprobs[0].channel.as_deref(), Some("content"));
+        assert_eq!(logprobs[0].top_logprobs.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&logprobs[0]).unwrap()["token"],
+            serde_json::to_value(&eos).unwrap()["token"]
+        );
+        // The queue is drained: a second finish yields nothing.
+        assert!(output.finish().is_empty());
+    }
+
+    /// An opening control marker (a header) that text follows is not reported: it is not
+    /// trailing, and the text's emit retired it. Only the tokens after the last text are.
+    #[test]
+    fn an_opening_control_marker_followed_by_text_is_not_reported() {
+        let mut output = OutputScores::default();
+        output.insert(token(0, b"<|header|>"));
+        output.insert(token(1, b"hi"));
+        let events = unpack(output.push(text("hi", vec![span(1, 0..2, 0..2)])));
+        assert_eq!(events[0].0, "hi");
+        assert_eq!(events[0].1.len(), 1);
+        assert!(output.finish().is_empty());
+    }
+
+    /// Visible text keeps its own scores and only the unattached tail is reported.
+    #[test]
+    fn only_scores_no_text_claimed_are_returned_unattached() {
+        let mut output = OutputScores::default();
+        output.insert(token(0, b"hi"));
+        output.insert(token(1, b"<|EOT|>"));
+        let events = unpack(output.push(text("hi", vec![span(0, 0..2, 0..2)])));
+        assert_eq!(events[0].1.len(), 1);
+        assert_eq!(events[0].1[0].token_index, 0);
+        let events = unpack(output.finish());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "");
+        assert_eq!(events[0].1.len(), 1);
+        assert_eq!(events[0].1[0].token_index, 1);
     }
 
     #[test]

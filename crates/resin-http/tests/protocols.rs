@@ -314,6 +314,110 @@ async fn anthropic_preserves_text_and_ignores_attached_and_raw_scores() {
     assert_eq!(full["content"], json!([{"type": "text", "text": "α!β"}]));
 }
 
+/// The shape measured on the box: a turn whose first and only sampled token is EOS --
+/// `content: ""`, one output token, `finish_reason: "stop"` -- used to come back with
+/// `logprobs.content: []`, so no client could read whether the model confidently ended or a
+/// near-tie flipped to EOS. The engine now carries that token's score on an empty text delta;
+/// every adapter must surface it as the turn's one content logprob, with its top-k.
+fn first_token_eos_router() -> axum::Router {
+    let eos = GeneratedTokenLogprob {
+        token: TokenLogprob {
+            token_id: 2,
+            token: "<|EOT|>".to_owned(),
+            bytes: Some(b"<|EOT|>".to_vec()),
+            logprob: -0.01,
+        },
+        token_index: 0,
+        channel: Some("content".to_owned()),
+        top_logprobs: vec![
+            TokenLogprob {
+                token_id: 2,
+                token: "<|EOT|>".to_owned(),
+                bytes: Some(b"<|EOT|>".to_vec()),
+                logprob: -0.01,
+            },
+            TokenLogprob {
+                token_id: 99,
+                token: "Hello".to_owned(),
+                bytes: Some(b"Hello".to_vec()),
+                logprob: -4.6,
+            },
+        ],
+    };
+    let events = vec![
+        GenerationEvent::Started { input_tokens: 3 },
+        GenerationEvent::Logprobs(vec![eos.clone()]),
+        GenerationEvent::TextDelta {
+            delta: String::new(),
+            logprobs: vec![eos],
+        },
+        GenerationEvent::Finished {
+            reason: FinishReason::Stop,
+            input_tokens: 3,
+            cached_tokens: 0,
+            output_tokens: 1,
+            elapsed_ms: 20.0,
+            generation_elapsed_ms: 10.0,
+            time_to_first_token_ms: 10.0,
+        },
+    ];
+    let (jobs, mut receiver) = mpsc::channel::<GenerationJob>(32);
+    tokio::spawn(async move {
+        while let Some(job) = receiver.recv().await {
+            for event in &events {
+                let _ = job.events.send(event.clone()).await;
+            }
+        }
+    });
+    router("test-model", jobs, RouteConfig::default(), None)
+}
+
+#[tokio::test]
+async fn a_first_token_eos_turn_carries_its_logprob_on_every_protocol() {
+    let (_, chat) = json_response(
+        first_token_eos_router(),
+        scored_request("/v1/chat/completions", false),
+    )
+    .await;
+    assert_eq!(chat["choices"][0]["message"]["content"], "");
+    assert_eq!(chat["choices"][0]["finish_reason"], "stop");
+    let content = chat["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .expect("logprobs.content must be present for a first-token EOS turn");
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0]["token"], "<|EOT|>");
+    assert_eq!(content[0]["token_id"], 2);
+    assert_eq!(content[0]["token_index"], 0);
+    assert_eq!(content[0]["top_logprobs"].as_array().unwrap().len(), 2);
+
+    let (_, responses) = json_response(
+        first_token_eos_router(),
+        scored_request("/v1/responses", false),
+    )
+    .await;
+    let content = responses["output"][0]["content"][0]["logprobs"]
+        .as_array()
+        .expect("the responses API must carry the EOS logprob");
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0]["token"], "<|EOT|>");
+    assert_eq!(content[0]["top_logprobs"].as_array().unwrap().len(), 2);
+
+    let chunks = stream_events(
+        first_token_eos_router(),
+        scored_request("/v1/chat/completions", true),
+    )
+    .await;
+    let scored: Vec<_> = chunks
+        .iter()
+        .filter(|chunk| chunk["choices"][0]["logprobs"].is_object())
+        .collect();
+    assert_eq!(scored.len(), 1, "{chunks:?}");
+    assert_eq!(
+        scored[0]["choices"][0]["logprobs"]["content"][0]["token"],
+        "<|EOT|>"
+    );
+}
+
 #[test]
 fn coordinator_score_transport_preserves_valid_negative_infinity() {
     let event = GenerationEvent::Logprobs(vec![resin_http::GeneratedTokenLogprob {
