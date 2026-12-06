@@ -18,8 +18,8 @@ pub(crate) type EventFn = unsafe extern "C" fn(c_int) -> c_int;
 pub(crate) type EventSpin = unsafe extern "C" fn(c_int, i64) -> c_int;
 /// `rg_wait_context`: name the recipe and engine step the thread's event waits are for
 pub(crate) type WaitContext = unsafe extern "C" fn(*const c_char, i64) -> c_int;
-/// `rg_step_ring_push`: record a finished step (program runs, collectives, kind)
-pub(crate) type StepRingPush = unsafe extern "C" fn(i64, i64, c_int) -> c_int;
+/// `rg_step_ring_push`: record a finished step (program runs, kind); it reads the counter itself
+pub(crate) type StepRingPush = unsafe extern "C" fn(i64, c_int) -> c_int;
 /// `rg_step_ring_tail`: format the last `tail` steps into `buf` after `sep`; entries written
 pub(crate) type StepRingTail =
     unsafe extern "C" fn(*mut c_char, usize, c_int, *const c_char) -> c_int;
@@ -280,12 +280,13 @@ impl Glue {
         unsafe { (self.wait_timeouts)() }
     }
 
-    /// Record a finished step in the runtime's step ring: the host's program-run count, the
-    /// rank's collective count ([`Glue::ccl_count`]) and the kind (0 forward, 1 enqueue). A few
-    /// stores; no allocation, lock or log. One call per step, on the step thread.
+    /// Record a finished step in the runtime's step ring: the host's program-run count and the
+    /// kind (0 forward, 1 enqueue). The runtime reads its own collective counter, so this is one
+    /// FFI call and the two values cannot be read out of order here. A few stores; no
+    /// allocation, lock or log. One call per step, on the step thread.
     pub fn step_ring_push(&self, programs: u64, kind: i32) {
         // SAFETY: plain stores into the runtime's fixed ring.
-        unsafe { (self.step_ring_push)(programs as i64, self.ccl_count(), kind) };
+        unsafe { (self.step_ring_push)(programs as i64, kind) };
     }
 
     /// How many steps the runtime's step ring has recorded in all.

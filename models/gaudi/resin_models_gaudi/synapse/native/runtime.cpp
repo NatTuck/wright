@@ -818,9 +818,11 @@ RG_API int64_t rg_ccl_count() { return int64_t(g_ccl_count.load(std::memory_orde
 // message) and the diagnostic accessor below.
 static step_ring::Ring g_step_ring;
 
-// Record a finished step (the host's program-run count, the rank's collective count, the kind).
-RG_API int rg_step_ring_push(int64_t programs, int64_t collectives, int kind) {
-    g_step_ring.push(programs, collectives, kind, rg_now_ns());
+// Record a finished step: the host's program-run count and the kind. The collective count is
+// read here, in the same translation unit as the counter, so a step costs one FFI call and the
+// two can never be read out of order by a caller.
+RG_API int rg_step_ring_push(int64_t programs, int kind) {
+    g_step_ring.push(programs, int64_t(g_ccl_count.load(std::memory_order_relaxed)), kind, rg_now_ns());
     return 0;
 }
 RG_API int64_t rg_step_ring_count() { return g_step_ring.count(); }
