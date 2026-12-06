@@ -32,8 +32,8 @@ use crate::gaudi::{
     Ds41Context, Ds41Fill, GaudiGlue, GaudiProgram, engram_host_guards, engram_host_slices, item,
 };
 use crate::gaudi_exec::{
-    Images, Pinned, ScoreRequest, Scored, Timings, check_paged_plan, post_accept, prompt_columns,
-    score_columns, score_position, score_requests, since,
+    Images, Pinned, ScoreRequest, Scored, Timings, bounded_wait, check_paged_plan, post_accept,
+    prompt_columns, score_columns, score_position, score_requests, since,
 };
 use crate::gaudi_gate::CardGate;
 use crate::gaudi_ranks::{
@@ -888,8 +888,7 @@ impl Ds41Executor {
             let glue = self.glue.get();
             let (event, spin) = (self.image.events + k as i32, self.spin_ns);
             let start = Instant::now();
-            py.detach(|| glue.glue.wait(event, spin))
-                .map_err(|error| post_accept(py, error))?;
+            bounded_wait(py, &glue.glue, event, spin, "image upload")?;
             self.timings.image_wait += since(start);
         }
         Ok(k)
@@ -910,8 +909,7 @@ impl Ds41Executor {
             let glue = self.glue.get();
             let (event, spin) = (self.image.events + k as i32, self.spin_ns);
             let start = Instant::now();
-            py.detach(|| glue.glue.wait(event, spin))
-                .map_err(|error| post_accept(py, error))?;
+            bounded_wait(py, &glue.glue, event, spin, "image upload")?;
             self.timings.image_wait += since(start);
         }
         let positions: Vec<i64> = (0..spec.n as i64).map(|j| spec.pos0 + j).collect();
@@ -1152,6 +1150,11 @@ impl Ds41Executor {
         let glue = self.glue.get();
         let registers = self.registers;
         let start = Instant::now();
+        // The engine step this program belongs to, as the host counts steps on every rank: the
+        // runs of the native programs so far, the same count on every rank that kept up with the
+        // driver. Named on a bounded event wait that expires (the runtime's thread-local wait
+        // context), so the error says what it was waiting for rather than which slot.
+        let step = self.native_steps;
         py.detach(|| {
             let steps: Vec<(&step::Program, usize)> = steps
                 .iter()
@@ -1159,13 +1162,38 @@ impl Ds41Executor {
                 .collect();
             // SAFETY: the Python builder bound device allocations, the pinned host images, staging buffers and
             // sampler table that this executor keeps, and recipes and event slots of the loaded runtime.
-            let mut stream = unsafe { step::CardStream::new(&glue.glue) };
+            let mut stream = unsafe { step::CardStream::with_context(&glue.glue, name, step) };
             step::run_sequence(&steps, &registers, &mut stream)
         })
         .map_err(|error| post_accept(py, format!("DeepSeek step {name}: {}", error.message)))?;
         self.timings.submit += since(start);
         self.native_steps += 1;
         Ok(())
+    }
+
+    /// One INFO line per step, on EVERY rank (followers replay through `forward_step` /
+    /// `enqueue_step` too): the step and the rank's running collective count.
+    ///
+    /// Two device hangs today had a ten-minute blind window, and the fact that separates "rank
+    /// divergence" from "device fault" is whether the peers' collective index at the stall matches
+    /// rank 1's -- which nothing logged. Every rank of a tensor-parallel group issues the same
+    /// collectives in the same order when they agree, so at the same step the numbers must be
+    /// equal. At the next stall, grep `collectives=` across the ranks' logs and compare the last
+    /// line of each: equal -> the device wedged; different -> the ranks diverged. The step is the
+    /// count of native program runs, the same on every rank that kept up with the driver; the
+    /// count is the runtime's, read after the step's last submit.
+    fn log_collectives(slf: &Bound<'_, Self>, kind: &str) {
+        if !log::log_enabled!(log::Level::Info) {
+            return;
+        }
+        let this = slf.borrow();
+        let Some(glue) = this.glue.get() else { return };
+        log::info!(
+            target: "resin::ds41",
+            "step {} {kind}: collectives={}",
+            this.native_steps,
+            glue.glue.ccl_count()
+        );
     }
 
     fn io(&self, shape: (usize, bool), section: usize) -> PyResult<(Arc<step::Program>, usize)> {
@@ -1260,8 +1288,7 @@ impl Ds41Executor {
         let glue = self.glue.get();
         let (event, spin) = (self.stage_events + k as i32, self.spin_ns);
         let start = Instant::now();
-        py.detach(|| glue.glue.wait(event, spin))
-            .map_err(|error| post_accept(py, error))?;
+        bounded_wait(py, &glue.glue, event, spin, "step samples")?;
         self.timings.output_wait += since(start);
         Ok(())
     }
@@ -1588,8 +1615,7 @@ impl Ds41Executor {
             let glue = self.glue.get();
             let (event, spin) = (draft.event, self.spin_ns);
             let start = Instant::now();
-            py.detach(|| glue.glue.wait(event, spin))
-                .map_err(|error| post_accept(py, error))?;
+            bounded_wait(py, &glue.glue, event, spin, "image upload")?;
             self.timings.output_wait += since(start);
             // (block, rows): the rows' drafts interleaved
             let out: Vec<i32> = draft.host.words(0, block * b);
@@ -1737,8 +1763,7 @@ impl Ds41Executor {
             let glue = self.glue.get();
             let spin = self.spin_ns;
             let start_wait = Instant::now();
-            py.detach(|| glue.glue.wait(event, spin))
-                .map_err(|error| post_accept(py, error))?;
+            bounded_wait(py, &glue.glue, event, spin, "image upload")?;
             self.timings.output_wait += since(start_wait);
             let side = self.scoring.as_ref().expect("checked above");
             for (i, (_, ks)) in columns[at..end].iter().enumerate() {
@@ -3152,7 +3177,11 @@ impl Ds41Executor {
         py: Python<'_>,
         plan: Bound<'_, BatchPlan>,
     ) -> PyResult<Py<PyAny>> {
-        Self::on_card(slf, py, || Self::forward_call(slf, py, plan))
+        let out = Self::on_card(slf, py, || Self::forward_call(slf, py, plan));
+        if out.is_ok() {
+            Self::log_collectives(slf, "forward");
+        }
+        out
     }
 
     fn enqueue_step(
@@ -3161,7 +3190,11 @@ impl Ds41Executor {
         plan: Bound<'_, BatchPlan>,
         feedback: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        Self::on_card(slf, py, || Self::enqueue_call(slf, py, plan, feedback))
+        let out = Self::on_card(slf, py, || Self::enqueue_call(slf, py, plan, feedback));
+        if out.is_ok() {
+            Self::log_collectives(slf, "enqueue");
+        }
+        out
     }
 
     fn forward_call(
