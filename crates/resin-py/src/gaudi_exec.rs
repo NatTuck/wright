@@ -30,7 +30,7 @@ pub(crate) fn post_accept(py: Python<'_>, message: String) -> PyErr {
 /// a run of them (a wedged device, not one slow step) is visible as such in the log.
 pub(crate) fn bounded_wait(
     py: Python<'_>,
-    glue: &resin_gaudi::Glue,
+    glue: &resin_gaudi::glue::Glue,
     slot: i32,
     spin_ns: i64,
     what: &str,

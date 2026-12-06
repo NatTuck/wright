@@ -1143,7 +1143,7 @@ impl Ds41Executor {
             return;
         }
         let this = slf.borrow();
-        let Some(glue) = this.glue.get() else { return };
+        let glue = this.glue.get();
         log::info!(
             target: "resin::ds41",
             "step {} {kind}: collectives={}",
