@@ -123,18 +123,51 @@ def _worker(
     except BaseException as error:
         import traceback
 
-        Path(f"{out}.json").write_text(
-            json.dumps(
-                {
-                    "error": f"{type(error).__name__}: {error}",
-                    "traceback": traceback.format_exc(),
-                }
-            )
-        )
+        _write_result(out, {
+            "error": f"{type(error).__name__}: {error}",
+            "traceback": traceback.format_exc(),
+        })
         runner.close()
         raise
     runner.close()
-    Path(f"{out}.json").write_text(json.dumps(result))
+    # Print the headline before the transport: the numbers are the point, and a failed write must not
+    # be the only thing a three-minute run leaves behind.
+    if mode == "flip":
+        on, off = result["drafting_on"], result["drafting_off"]
+        compared = min(len(a) for a in off["tokens"])
+        first = [
+            _first_difference(a, b, compared)
+            for a, b in zip(on["tokens"], off["tokens"])
+        ]
+        print(
+            "worker flip: steps {} / {}, verify {} / {}, verify_to_plain={}, plain_to_verify={}; "
+            "{} tokens a stream, compared {}; first difference per stream {} -> {}".format(
+                on["steps"],
+                off["steps"],
+                on["verify_steps"],
+                off["verify_steps"],
+                on["verify_to_plain"],
+                on["plain_to_verify"],
+                result["tokens"],
+                compared,
+                first,
+                "MATCH" if all(index >= compared for index in first) else "DIVERGED",
+            ),
+            flush=True,
+        )
+    _write_result(out, result)
+
+
+def _write_result(out: str, result: dict) -> None:
+    """Write the worker's result where the parent reads it.
+
+    The parent creates the directory, but a three-minute run has outlived it more than once (a pytest
+    temp-dir reaper, a failed peer taking the parent's cleanup with it), and losing the measurement to
+    a missing directory after the work is done is a waste of a boot. So create it if it is gone.
+    """
+    target = Path(f"{out}.json")  # the parent reads `{out}.json`; `out` has no suffix
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(result))
 
 
 def _measure(Engine, SamplingParams, runner) -> dict:
@@ -326,10 +359,12 @@ def _spawn(out_name: str, mode: str) -> dict:
 
     entries = [Path(f"/sys/class/accel/accel{i}") for i in CARDS[:RANKS]]
     cards = [os.path.basename(os.path.realpath(e / "device")) for e in entries]
-    # Not pytest's tmp_path: two pytest processes on this box reap each other's base temp directory,
-    # and a worker's write into it then fails with ENOENT -- after the measurement has already run,
-    # so the whole run is lost to a path. The first run of this harness died exactly that way.
-    out_dir = tempfile.mkdtemp(prefix="ds41-measure-out-")
+    # Not pytest's tmp_path (two pytest processes on this box reap each other's base temp directory,
+    # and a worker's write into it then fails with ENOENT after the measurement has run), and not
+    # /tmp either: a worker spawned for the cards has been observed to write a result the parent
+    # cannot then read, which loses a three-minute boot to a path. The repo directory is the one
+    # place both processes demonstrably share; the directory is removed in the `finally` below.
+    out_dir = tempfile.mkdtemp(prefix=".ds41-measure-out-", dir=os.getcwd())
     out = os.path.join(out_dir, out_name)
     path = os.path.join(tempfile.mkdtemp(prefix="ds41-measure-"), "group")
     try:
