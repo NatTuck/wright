@@ -98,9 +98,16 @@ struct Ring {
 
     int64_t count() const { return int64_t(written.load(std::memory_order_relaxed)); }
 
-    // Append the last `tail_` recorded steps (oldest first, at most SIZE) to `buf` as
-    // `sep + "programs=P collectives=C kind=K at=NS"`. Entries being overwritten are skipped.
-    // Returns the number of entries written, or -1 on a bad argument.
+    // Append the last `tail_` recorded steps (at most SIZE) to `buf` as
+    // `sep + "programs=P collectives=C kind=K at=NS"`, in step order. Entries being overwritten
+    // are skipped. Returns the number of entries written, or -1 on a bad argument.
+    //
+    // The steps are COLLECTED newest first and each line is prepended, so a buffer too small for
+    // all of them drops the OLDEST and keeps the newest -- the ones at the stall, which are the
+    // only reason the ring exists -- while the text still reads in step order. Collecting oldest
+    // first is the natural loop and was the first version, and it is wrong: the error message
+    // shares a 1024-byte buffer with a ~130-170 byte head, so ~10 of 16 entries fitted and the
+    // six newest were the ones thrown away.
     int tail(char* buf, size_t n, int tail_, const char* sep) const {
         if (!buf || n == 0 || !sep) return -1;
         if (tail_ < 0 || tail_ > SIZE) tail_ = SIZE;
@@ -109,8 +116,7 @@ struct Ring {
         int out = 0;
         const int64_t total = count();
         const int64_t first = total > tail_ ? total - tail_ : 0;
-        // oldest first, so the message reads in step order and ends at the stall
-        for (int64_t k = first; k < total; k++) {
+        for (int64_t k = total - 1; k >= first; k--) {
             const Entry& e = entries[k % SIZE];
             const uint64_t want = complete_seq(k);
             if (e.seq.load(std::memory_order_acquire) != want) continue;  // not k, or mid-rewrite
@@ -129,9 +135,12 @@ struct Ring {
             int len = snprintf(line, sizeof(line), "%sprograms=%lld collectives=%lld kind=%s at=%lld", sep,
                                (long long)programs, (long long)collectives,
                                kind == 0 ? "forward" : "enqueue", (long long)at_ns);
-            if (len < 0) break;
-            if (used + size_t(len) + 1 > n) break;  // the buffer is full: the tail is what fits
-            memcpy(buf + used, line, size_t(len) + 1);
+            if (len < 0 || size_t(len) >= sizeof(line)) break;  // it did not fit its own buffer
+            // No room for this (older) line: stop, having kept every newer one.
+            if (used + size_t(len) + 1 > n) break;
+            // Shift the newer lines right, NUL included, and put this one in front of them.
+            memmove(buf + size_t(len), buf, used + 1);
+            memcpy(buf, line, size_t(len));
             used += size_t(len);
             out++;
         }

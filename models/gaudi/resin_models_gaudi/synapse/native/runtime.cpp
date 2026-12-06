@@ -24,7 +24,7 @@
 #include <x86intrin.h>
 #endif
 
-thread_local char g_err[1024];
+thread_local char g_err[RG_ERR_BYTES];
 
 struct Recipe {
     synRecipeHandle h = nullptr;
