@@ -288,10 +288,10 @@ fn literal_ids(text: &str) -> Vec<u32> {
     text.bytes().map(u32::from).collect()
 }
 
-fn feed_literal(p: &mut DeepSeekV41Parser, text: &str) -> Vec<Event> {
+fn feed_literal(parser: &mut DeepSeekV41Parser, text: &str) -> Vec<Event> {
     let mut events = Vec::new();
     for chunk in literal_ids(text).chunks(3) {
-        events.extend(p.semantic_feed(chunk).unwrap());
+        events.extend(parser.semantic_feed(chunk).unwrap());
     }
     events
 }
@@ -354,16 +354,51 @@ fn a_mixed_spelling_parses_in_both_directions() {
 
 #[test]
 fn an_unterminated_literal_opener_stays_content() {
-    // The opener arrived but no complete call did before EOS. There is no call to deliver, so the
-    // bytes stay content -- and are reported, because the model spent the turn writing protocol.
-    let text = "literal </think> and \n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"wea";
-    let mut p = parser(false);
-    let mut events = Vec::new();
-    for id in literal_ids(text) {
-        events.extend(p.semantic_feed(&[id]).unwrap());
+    // The opener arrived but no call did before EOS. No call is invented; the markup comes back
+    // as content, reported, exactly as the control-token path returns it
+    // (`eos_before_a_call_is_announced_delivers_the_markup_as_content` pins that path).
+    for text in [
+        "literal </think> and \n\n<｜DSML｜ calls>\n<｜DSML｜",
+        "literal \n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"wea",
+    ] {
+        let control = {
+            let mut p = parser(false);
+            let mut events = p.semantic_feed(&ids(text)).unwrap();
+            events.extend(p.semantic_feed(&[TOKENS.eos]).unwrap());
+            (semantic(&events).1.clone(), p.warnings().clone())
+        };
+        let mut p = parser(false);
+        let mut events = Vec::new();
+        for id in literal_ids(text) {
+            events.extend(p.semantic_feed(&[id]).unwrap());
+        }
+        events.extend(p.semantic_feed(&[TOKENS.eos]).unwrap());
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::ToolCallStart { .. })),
+            "a call was invented for {text:?}"
+        );
+        assert_eq!(
+            semantic(&events).1,
+            control.0,
+            "the spelling changed the turn: {text:?}"
+        );
+        assert_eq!(p.warnings(), control.1, "{text:?}");
     }
+    // And the report is there for the opener that never became a call: markup the model spent
+    // the turn on is never dropped or delivered without a word.
+    let mut p = parser(false);
+    let mut events = feed_literal(
+        &mut p,
+        "literal </think> and \n\n<｜DSML｜ calls>\n<｜DSML｜",
+    );
     events.extend(p.semantic_feed(&[TOKENS.eos]).unwrap());
-    assert_eq!(semantic(&events).1, text);
+    assert_eq!(
+        semantic(&events).1,
+        "literal </think> and <｜DSML｜",
+        "the opener was consumed rather than returned"
+    );
     assert!(
         p.warnings()
             .iter()
