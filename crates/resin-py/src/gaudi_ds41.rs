@@ -888,7 +888,14 @@ impl Ds41Executor {
             let glue = self.glue.get();
             let (event, spin) = (self.image.events + k as i32, self.spin_ns);
             let start = Instant::now();
-            bounded_wait(py, &glue.glue, event, spin, "image upload")?;
+            bounded_wait(
+                py,
+                &glue.glue,
+                event,
+                spin,
+                "image upload",
+                self.native_steps,
+            )?;
             self.timings.image_wait += since(start);
         }
         Ok(k)
@@ -909,7 +916,14 @@ impl Ds41Executor {
             let glue = self.glue.get();
             let (event, spin) = (self.image.events + k as i32, self.spin_ns);
             let start = Instant::now();
-            bounded_wait(py, &glue.glue, event, spin, "image upload")?;
+            bounded_wait(
+                py,
+                &glue.glue,
+                event,
+                spin,
+                "image upload",
+                self.native_steps,
+            )?;
             self.timings.image_wait += since(start);
         }
         let positions: Vec<i64> = (0..spec.n as i64).map(|j| spec.pos0 + j).collect();
@@ -1175,38 +1189,30 @@ impl Ds41Executor {
         Ok(())
     }
 
-    /// One INFO line per step, on EVERY rank (followers replay through `forward_step` /
-    /// `enqueue_step` too): the rank's running collective count, keyed by the executor's own
-    /// program-run count.
+    /// Record the finished step in the runtime's step ring, on EVERY rank (followers replay
+    /// through `forward_step` / `enqueue_step` too). No log, at any level: ~36 steps/s is
+    /// ~12 M lines a day per rank, and the log is not a database -- a per-step line was
+    /// rejected for that. The ring is a few stores on the step path (no allocation, no lock,
+    /// no formatting) and is read ON DEMAND only: the bounded wait's failure path puts its
+    /// tail in the Error message, and `step_ring()` on the glue lets a diagnostic ask any rank
+    /// for its last steps' collective counts without a restart.
     ///
-    /// `programs=` is this executor's count of native program runs, NOT the engine's step id the
-    /// frontend logs as `step N`: a prefill step is many program runs (one per chunk per row),
-    /// so the two numbers differ under one word. The run count is the same on every rank that
-    /// kept up with the driver, which is what the ranks must be compared by.
+    /// That read is the cross-rank hang discriminator. Two device hangs today had a ten-minute
+    /// blind window, and the fact that separates "rank divergence" from "device fault" is
+    /// whether the peers' collective index at the stall matches rank 1's. Every rank of a group
+    /// issues the same collectives in the same order when they agree, so the ranks' last entries
+    /// must carry equal counts: equal -> the device wedged; different -> the ranks diverged.
     ///
-    /// Two device hangs today had a ten-minute blind window, and the fact that separates "rank
-    /// divergence" from "device fault" is whether the peers' collective index at the stall matches
-    /// rank 1's -- which nothing logged. Every rank of a tensor-parallel group issues the same
-    /// collectives in the same order when they agree, so at the same step the numbers must be
-    /// equal. At the next stall, grep `collectives=` across the ranks' logs and compare the last
-    /// line of each: equal -> the device wedged; different -> the ranks diverged. The count is
-    /// the runtime's, read after the step's last submit. (It advances only after a collective
-    /// was *issued* successfully: a rank whose HCCL call failed shows a lower count, and its
-    /// error is on its own line.)
-    fn log_collectives(slf: &Bound<'_, Self>, kind: &str) {
-        if !log::log_enabled!(log::Level::Info) {
-            return;
-        }
+    /// `programs` is this executor's count of native program runs, NOT the engine's step id the
+    /// frontend logs as `step N`: a prefill step is many program runs (one per chunk per row).
+    /// The run count is the same on every rank that kept up with the driver. (The count
+    /// advances only after a collective was *issued* successfully: a rank whose HCCL call failed
+    /// shows a lower count, and its error is on its own line.)
+    fn record_step(slf: &Bound<'_, Self>, kind: i32) {
         let this = slf.borrow();
         let glue = this.glue.get();
-        log::info!(
-            target: "resin::ds41",
-            "programs={} {kind}: collectives={}",
-            this.native_steps,
-            glue.glue.ccl_count()
-        );
+        glue.glue.step_ring_push(this.native_steps, kind);
     }
-
     fn io(&self, shape: (usize, bool), section: usize) -> PyResult<(Arc<step::Program>, usize)> {
         let shaped = &self.shapes[&shape];
         let at = shaped.io_sections[section].ok_or_else(|| {
@@ -1299,7 +1305,14 @@ impl Ds41Executor {
         let glue = self.glue.get();
         let (event, spin) = (self.stage_events + k as i32, self.spin_ns);
         let start = Instant::now();
-        bounded_wait(py, &glue.glue, event, spin, "step samples")?;
+        bounded_wait(
+            py,
+            &glue.glue,
+            event,
+            spin,
+            "step samples",
+            self.native_steps,
+        )?;
         self.timings.output_wait += since(start);
         Ok(())
     }
@@ -1626,7 +1639,14 @@ impl Ds41Executor {
             let glue = self.glue.get();
             let (event, spin) = (draft.event, self.spin_ns);
             let start = Instant::now();
-            bounded_wait(py, &glue.glue, event, spin, "draft block")?;
+            bounded_wait(
+                py,
+                &glue.glue,
+                event,
+                spin,
+                "draft block",
+                self.native_steps,
+            )?;
             self.timings.output_wait += since(start);
             // (block, rows): the rows' drafts interleaved
             let out: Vec<i32> = draft.host.words(0, block * b);
@@ -1774,7 +1794,14 @@ impl Ds41Executor {
             let glue = self.glue.get();
             let spin = self.spin_ns;
             let start_wait = Instant::now();
-            bounded_wait(py, &glue.glue, event, spin, "score columns")?;
+            bounded_wait(
+                py,
+                &glue.glue,
+                event,
+                spin,
+                "score columns",
+                self.native_steps,
+            )?;
             self.timings.output_wait += since(start_wait);
             let side = self.scoring.as_ref().expect("checked above");
             for (i, (_, ks)) in columns[at..end].iter().enumerate() {
@@ -3190,7 +3217,7 @@ impl Ds41Executor {
     ) -> PyResult<Py<PyAny>> {
         let out = Self::on_card(slf, py, || Self::forward_call(slf, py, plan));
         if out.is_ok() {
-            Self::log_collectives(slf, "forward");
+            Self::record_step(slf, 0);
         }
         out
     }
@@ -3203,7 +3230,7 @@ impl Ds41Executor {
     ) -> PyResult<Py<PyAny>> {
         let out = Self::on_card(slf, py, || Self::enqueue_call(slf, py, plan, feedback));
         if out.is_ok() {
-            Self::log_collectives(slf, "enqueue");
+            Self::record_step(slf, 1);
         }
         out
     }

@@ -28,18 +28,29 @@ pub(crate) fn post_accept(py: Python<'_>, message: String) -> PyErr {
 /// the named error and the process stops -- which is the prompt exit the old ten-minute blind
 /// window lacked. The runtime also counts consecutive deadlines; that count is on the line, so
 /// a run of them (a wedged device, not one slow step) is visible as such in the log.
+/// `programs` is the step's program-run count, so the line names the run on the host's side
+/// too (the runtime's message names the one its wait context holds).
+///
+/// On a deadline the Error line is self-contained: what was waited for, the program run, the
+/// runtime's message (recipe, run, the collective count AT THE STALL, and the step ring's tail
+/// -- the last steps' collective counts, formatted only now), and the run of consecutive
+/// deadlines. That is the cross-rank hang discriminator: every rank of a group issues the same
+/// collectives in the same order when they agree, so the Error lines of the ranks that timed
+/// out must carry equal counts. Equal -> the device wedged; different -> the ranks diverged.
+/// Nothing on the step path logs; the ring is read here, and by `step_ring()` on demand.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bounded_wait(
     py: Python<'_>,
     glue: &resin_gaudi::glue::Glue,
     slot: i32,
     spin_ns: i64,
     what: &str,
+    programs: u64,
 ) -> PyResult<()> {
     py.detach(|| glue.wait(slot, spin_ns)).map_err(|error| {
-        let run = py.detach(|| glue.wait_timeouts());
+        let timeouts = py.detach(|| glue.wait_timeouts());
         let message = format!(
-            "{what}: {error} [deadline {run} consecutive time(s), {} collectives issued]",
-            py.detach(|| glue.ccl_count())
+            "{what} (program run {programs}): {error} [deadline {timeouts} consecutive time(s)]"
         );
         log::error!(target: "resin::ds41", "{message}");
         post_accept(py, message)

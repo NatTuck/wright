@@ -6,6 +6,7 @@
 // context (rg_context_use); a thread starts on context 0, which rg_init creates. A process that serves several
 // models gives each model its own context.
 #include "graph.h"
+#include "step_ring.h"
 #include "wait.h"
 #include <hccl.h>
 #include <synapse_common_types.hpp>
@@ -87,6 +88,9 @@ static long g_event_wait_ns() {
 }
 // Consecutive waits that hit the deadline without a success between them (wait::Timeouts).
 static wait::Timeouts g_wait_timeouts;
+// Defined with the collectives below; read on a deadline for the hang discriminator.
+static std::atomic<uint64_t> g_ccl_count{0};
+RG_API int rg_step_ring_tail(char* buf, size_t n, int tail, const char* sep);
 // What the calling thread is waiting for: set by the host around a step (rg_wait_context).
 static thread_local char t_wait_recipe[128] = {0};
 static thread_local int64_t t_wait_step = -1;
@@ -375,10 +379,16 @@ static int event_wait_bounded(int slot) {
         switch (wait::poll(int(s), rg_now_ns(), deadline)) {
             case wait::Verdict::Done: g_wait_timeouts.done(); return 0;
             case wait::Verdict::Failed: fail(s, "synEventQuery"); return -1;
-            case wait::Verdict::Expired:
+            case wait::Verdict::Expired: {
                 g_wait_timeouts.expired();
-                wait::expire_message(g_err, sizeof(g_err), slot, deadline_ns, t_wait_recipe, t_wait_step);
+                // The collective count at the stall is the cross-rank discriminator, and the
+                // ring's tail puts the last steps' counts on the line too (see `the step ring`).
+                wait::expire_message(g_err, sizeof(g_err), slot, deadline_ns, t_wait_recipe, t_wait_step,
+                                     int64_t(g_ccl_count.load(std::memory_order_relaxed)));
+                const size_t used = strnlen(g_err, sizeof(g_err));
+                rg_step_ring_tail(g_err + used, sizeof(g_err) - used, step_ring::TAIL, "\n  step ring: ");
                 return -1;
+            }
             case wait::Verdict::Pending: break;
         }
         struct timespec ts = {0, wait::SLEEP_NS};
@@ -800,8 +810,25 @@ RG_API int rg_ccl_init(const void* id_bytes, int nranks, int rank) {
 // they agree, so two ranks' counts at the same point compare directly: this is the hang
 // discriminator -- at a stall, the same number on every rank is a device fault, a different number
 // is rank divergence. One counter per process (one card per process), monotonic for the process.
-static std::atomic<uint64_t> g_ccl_count{0};
 RG_API int64_t rg_ccl_count() { return int64_t(g_ccl_count.load(std::memory_order_relaxed)); }
+
+// ---------------------------------------------------------------- the step ring
+// The last steps' collective counts, in memory instead of logged; the ordering and the reason
+// are in step_ring.h. Read on demand only: the bounded wait's deadline (the tail in its error
+// message) and the diagnostic accessor below.
+static step_ring::Ring g_step_ring;
+
+// Record a finished step (the host's program-run count, the rank's collective count, the kind).
+RG_API int rg_step_ring_push(int64_t programs, int64_t collectives, int kind) {
+    g_step_ring.push(programs, collectives, kind, rg_now_ns());
+    return 0;
+}
+RG_API int64_t rg_step_ring_count() { return g_step_ring.count(); }
+// Append the last `tail` steps to `buf`, each after `sep`. Returns the entries written, -1 on a
+// bad argument. (Declared above the event code, which calls it on a deadline.)
+RG_API int rg_step_ring_tail(char* buf, size_t n, int tail, const char* sep) {
+    return g_step_ring.tail(buf, n, tail, sep);
+}
 
 // dtype: 0 = f32, 1 = bf16. In place when send == recv.
 RG_API int rg_ccl_allreduce(uint64_t send, uint64_t recv, uint64_t count, int dtype) {
