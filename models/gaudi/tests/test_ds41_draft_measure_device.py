@@ -268,6 +268,13 @@ def _flip(Engine, SamplingParams, runner) -> dict:
     greedy = SamplingParams(max_output_tokens=target + 8, temperature=0.0)
 
     def run(drafting: bool, fixed: int | None) -> dict:
+        # One engine serves both runs, so the first must be drained completely before the second
+        # switches the drafts: `set_max_speculative_rows` refuses while the Engine retains a
+        # continuation ("Engine must drop its retained continuation first"), and a retained one would
+        # also mean a step of the first run is still in flight.
+        assert not engine.has_work(), (
+            "the previous run must drain before set_drafting: a retained continuation refuses it"
+        )
         set_drafting(engine, runner, drafting, rows if drafting else 0)
         # The fixed acceptance is what forces the flip: with no draft accepted, a verify step commits
         # one token for a step of rows * (k + 1) columns, so the policy goes plain within a step or
@@ -382,12 +389,19 @@ def test_an_overlap_run_that_flips_the_policy_keeps_its_tokens():
     on = result["drafting_on"]
     off = result["drafting_off"]
     if not (on["verify_to_plain"] and on["plain_to_verify"]):
-        pytest.skip(
+        message = (
             "the policy did not flip both ways in {} steps (verify_to_plain={}, "
             "plain_to_verify={}): raise DS41_OVERLAP_STEPS".format(
                 on["steps"], on["verify_to_plain"], on["plain_to_verify"]
             )
         )
+        # DS41_OVERLAP_STRICT makes this a negative control: the old bug (a plain continuation that
+        # announced verify and ran plain) could not produce `plain_to_verify` at all, so a run that
+        # never gets back to verify is a regression, not a slow probe. A skip is the honest answer only
+        # where the bound may simply be too short for this box's measured step times.
+        if os.environ.get("DS41_OVERLAP_STRICT") == "1":
+            pytest.fail(message)
+        pytest.skip(message)
     target = result["tokens"]
     print(
         "flip: {} steps, {} verify / {} plain, verify_to_plain={}, plain_to_verify={}; "

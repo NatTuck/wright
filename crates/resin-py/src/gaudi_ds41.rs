@@ -1450,8 +1450,14 @@ impl Ds41Executor {
     /// The draft policy's `measured` for one step: the span from its submission to the read of its
     /// samples, which is what waits for the device. With the engine reading each step at once (no
     /// overlap) that span is the step's own cost; with overlap the read lags a step, so the span
-    /// includes the engine's work between the two calls -- which inflates both kinds alike, and the
-    /// policy compares their ratio. Only the rank that decides records a measurement.
+    /// includes the engine's work between the two calls.
+    ///
+    /// The lag is NOT identical for the two kinds, and the condition matters: a verification is settled
+    /// by the next call's `harvest(0)`, while a plain completion is kept alive (`harvest(1)`) when the
+    /// host Engram gather needs its sample -- so with `engram="card"` a plain step's span covers two
+    /// calls and its rate reads about half, which biases the policy toward drafting. With
+    /// `engram="host"` (the deployment shape) a plain continuation harvests at 0 as well, and the two
+    /// kinds are alike. Only the rank that decides records a measurement.
     fn measured_step(&mut self, kind: Kind, rows: usize, started: Instant) {
         if self.drafting.decided.is_some() {
             return;
@@ -2808,6 +2814,15 @@ impl Ds41Completion {
     }
 }
 
+/// The step a call continues, when it continues one (`enqueue`'s feedback): a verification, a plain
+/// completion, or nothing (the plan's own rows). One value, so the kinds cannot disagree.
+enum Previous {
+    None,
+    /// a plain step's rows' next positions, and the completion whose samples are the next anchors
+    Plain(Vec<i64>, Py<Ds41Completion>),
+    Verify(Py<Ds41Verification>),
+}
+
 /// A plain decode step's continuation: each row's next position; its tokens stay on the device.
 #[pyclass(module = "resin._resin", frozen)]
 pub(crate) struct Ds41Feedback {
@@ -3168,30 +3183,30 @@ impl Ds41Executor {
         feedback: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let p = plan.get();
-        let native_feedback = feedback.as_ref().and_then(|f| {
-            f.cast::<Ds41Feedback>()
-                .ok()
-                .map(|f| f.get().positions.clone())
-        });
-        // the plain step this call continues, when it continues one: a speculative step takes its
-        // anchors from that step's samples
-        let plain_feedback = feedback.as_ref().and_then(|f| {
-            f.cast::<Ds41Feedback>().ok().map(|f| {
-                let feedback = f.get();
-                (feedback.positions.clone(), feedback.completion.clone_ref(py))
-            })
-        });
-        let verified = feedback.as_ref().and_then(|f| {
-            f.cast::<Ds41Verification>()
-                .ok()
-                .map(|v| v.clone().unbind())
-        });
-        let python_feedback = feedback.is_some() && native_feedback.is_none() && verified.is_none();
-        if python_feedback {
-            return Err(PyValueError::new_err(
-                "a continuation of a step this executor did not make",
-            ));
-        }
+        // The step this call continues, if any: one cast, so the two cannot disagree about what the
+        // feedback is (a plain step's positions/tokens, a verification, or nothing).
+        let previous = match feedback.as_ref() {
+            None => Previous::None,
+            Some(f) => match f.cast::<Ds41Feedback>() {
+                Ok(plain) => {
+                    let plain = plain.get();
+                    Previous::Plain(plain.positions.clone(), plain.completion.clone_ref(py))
+                }
+                Err(_) => match f.cast::<Ds41Verification>() {
+                    Ok(verified) => Previous::Verify(verified.clone().unbind()),
+                    Err(_) => {
+                        return Err(PyValueError::new_err(
+                            "a continuation of a step this executor did not make",
+                        ));
+                    }
+                },
+            },
+        };
+        // a plain continuation's positions: the rows' next positions, whose tokens are on the device
+        let native_feedback = match &previous {
+            Previous::Plain(positions, _) => Some(positions.clone()),
+            _ => None,
+        };
         let speculating = slf.borrow().speculating(p);
         if speculating {
             // A speculative step: from the plan's own rows, continuing the previous step's verification,
@@ -3202,25 +3217,38 @@ impl Ds41Executor {
             let checked = this.check_cache(p);
             this.gated(py, checked)?;
             this.harvest(py, 0)?;
-            let (starts, anchors) = if let Some(previous) = &verified {
-                let done = Ds41Verification::settle(previous.bind(py), py, &mut this)?;
-                this.continuations += 1;
-                (done.positions, done.anchors)
-            } else if let Some((positions, completion)) = &plain_feedback {
-                let (positions, completion) = (positions.clone(), completion.clone_ref(py));
-                // the borrow has to go: reading the completion takes the executor it belongs to
-                drop(this);
-                let output = Ds41Completion::result(completion.bind(py).clone(), py)?;
-                this = slf.borrow_mut();
-                let ids = output.bind(py).getattr("token_ids")?;
-                let ids = ids.cast::<numpy::PyArray1<u32>>()?.readonly();
-                let anchors: Vec<i64> = ids.as_slice()?.iter().map(|&t| i64::from(t)).collect();
-                (positions, anchors)
-            } else {
-                (
+            let rows = p.sequence_ids.len();
+            let (starts, anchors) = match &previous {
+                Previous::Verify(verification) => {
+                    let done = Ds41Verification::settle(verification.bind(py), py, &mut this)?;
+                    this.continuations += 1;
+                    (done.positions, done.anchors)
+                }
+                Previous::Plain(positions, completion) => {
+                    let (positions, completion) = (positions.clone(), completion.clone_ref(py));
+                    // the borrow has to go: reading the completion takes the executor it belongs to
+                    drop(this);
+                    let output = Ds41Completion::result(completion.bind(py).clone(), py)?;
+                    this = slf.borrow_mut();
+                    let ids = output.bind(py).getattr("token_ids")?;
+                    let ids = ids.cast::<numpy::PyArray1<u32>>()?.readonly();
+                    let anchors: Vec<i64> = ids.as_slice()?.iter().map(|&t| i64::from(t)).collect();
+                    // a feedback that is not this plan's rows cannot be drafted from: `speculate`
+                    // would index `starts[r]` past the end
+                    if positions.len() != rows || anchors.len() != rows {
+                        return Err(PyValueError::new_err(format!(
+                            "a continuation of {rows} rows has {} positions and {} tokens",
+                            positions.len(),
+                            anchors.len()
+                        )));
+                    }
+                    this.continuations += 1;
+                    (positions, anchors)
+                }
+                Previous::None => (
                     p.context_lengths.iter().map(|&c| i64::from(c)).collect(),
                     p.token_ids.iter().map(|&t| i64::from(t)).collect(),
-                )
+                ),
             };
             let verification = this.speculate(py, &slf.clone().unbind(), p, starts, anchors)?;
             return Ok(verification.into_any());
@@ -3230,12 +3258,12 @@ impl Ds41Executor {
         // leaves its verification as the next call's feedback). The verification is settled for the
         // rows' next positions and the tokens they committed; the plan's own token for those positions
         // is the one the verify has not committed yet.
-        let settled = match &verified {
-            Some(previous) => {
+        let settled = match &previous {
+            Previous::Verify(verification) => {
                 let mut this = slf.borrow_mut();
-                Some(Ds41Verification::settle(previous.bind(py), py, &mut this)?)
+                Some(Ds41Verification::settle(verification.bind(py), py, &mut this)?)
             }
-            None => None,
+            _ => None,
         };
         let n = p.sequence_ids.len();
         let sync = {
