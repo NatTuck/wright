@@ -71,17 +71,19 @@ static void a_failed_query_is_not_a_deadline() {
 
 static void the_expiry_message_names_the_recipe_and_the_step() {
     char out[1024];
-    wait::expire_message(out, sizeof(out), 12, wait::DEFAULT_NS, "deepseek_v41.layers", 4242);
+    wait::expire_message(out, sizeof(out), 12, wait::DEFAULT_NS, "deepseek_v41.layers", 4242, 715'536);
     std::string message(out);
     CHECK(message.find("slot 12") != std::string::npos);
-    CHECK(message.find("60 s") != std::string::npos);
+    CHECK(message.find("after 60 s") != std::string::npos);
     CHECK(message.find("recipe deepseek_v41.layers") != std::string::npos);
     CHECK(message.find("program run 4242") != std::string::npos);
+    CHECK(message.find("collectives 715536") != std::string::npos);
     // Without a context (a wait outside any step) the message says so rather than lying.
-    wait::expire_message(out, sizeof(out), 0, wait::DEFAULT_NS, "", -1);
+    wait::expire_message(out, sizeof(out), 0, wait::DEFAULT_NS, "", -1, 0);
     message = out;
     CHECK(message.find("recipe ?") != std::string::npos);
     CHECK(message.find("program run -1") != std::string::npos);
+    CHECK(message.find("collectives 0)") != std::string::npos);
 }
 
 static void the_counter_counts_consecutive_deadlines_and_resets_on_success() {

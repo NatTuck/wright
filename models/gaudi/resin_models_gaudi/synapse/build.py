@@ -154,7 +154,7 @@ RUNTIME_SOURCES = ("runtime.cpp", "graph.cpp")
 GRAPH_SOURCES = ("graph.h", "graph.cpp")
 # Everything the runtime library is built from, headers included: the runtime's identity keys the
 # artifact cache, and a header that is not listed here would be served stale after an edit.
-RUNTIME_IDENTITY = ("graph.h", "wait.h", *RUNTIME_SOURCES)
+RUNTIME_IDENTITY = ("graph.h", "wait.h", "step_ring.h", *RUNTIME_SOURCES)
 
 
 def _identity(digests: Mapping[str, str]) -> tuple[str, str, str]:

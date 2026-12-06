@@ -58,14 +58,19 @@ struct Timeouts {
     void expired() { count += 1; }
 };
 
-// The error a deadline produces, naming the recipe and the program run the caller was waiting
-// for. `run` is the host's count of program runs, not the engine's step id.
+// The head of the error a deadline produces; the runtime appends the step ring's tail after it
+// (rg_step_ring_tail), which is the cross-rank hang discriminator: every rank of a group issues
+// the same collectives in the same order when they agree, so the Error lines of the ranks that
+// timed out must carry equal collective counts -- equal, the device wedged; different, the ranks
+// diverged. `collectives` is the rank's running count at the stall; `run` is the host's count of
+// program runs, not the engine's step id. Kept short: the message shares a 1024-byte buffer
+// with the tail, and the tail is the point.
 inline void expire_message(char* out, size_t size, int slot, int64_t deadline_ns,
-                           const char* recipe, int64_t run) {
+                           const char* recipe, int64_t run, int64_t collectives) {
     snprintf(out, size,
-             "event wait: slot %d still pending after %.0f s (recipe %s, program run %lld); the device is "
-             "wedged or the step's collectives diverged across ranks",
-             slot, double(deadline_ns) / 1e9, (recipe && *recipe) ? recipe : "?", (long long)run);
+             "event wait: slot %d pending after %.0f s (recipe %s, program run %lld, collectives %lld); device wedged or ranks diverged",
+             slot, double(deadline_ns) / 1e9, (recipe && *recipe) ? recipe : "?", (long long)run,
+             (long long)collectives);
 }
 
 }  // namespace wait
