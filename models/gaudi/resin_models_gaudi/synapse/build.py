@@ -152,6 +152,9 @@ def kernel_digests() -> dict[str, str]:
 
 RUNTIME_SOURCES = ("runtime.cpp", "graph.cpp")
 GRAPH_SOURCES = ("graph.h", "graph.cpp")
+# Everything the runtime library is built from, headers included: the runtime's identity keys the
+# artifact cache, and a header that is not listed here would be served stale after an edit.
+RUNTIME_IDENTITY = ("graph.h", "wait.h", *RUNTIME_SOURCES)
 
 
 def _identity(digests: Mapping[str, str]) -> tuple[str, str, str]:
@@ -162,7 +165,7 @@ def _identity(digests: Mapping[str, str]) -> tuple[str, str, str]:
     runtime = _digest(
         cxx,
         " ".join(CXXFLAGS + RUNTIME_LIBS),
-        *(NATIVE / name for name in ("graph.h", *RUNTIME_SOURCES)),
+        *(NATIVE / name for name in RUNTIME_IDENTITY),
     )
     kernels = json.dumps(dict(sorted(digests.items())))
     return _digest(runtime, glue, kernels), glue, graph

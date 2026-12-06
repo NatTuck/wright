@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -49,6 +50,43 @@ def test_native_build_is_content_keyed(tmp_path):
     assert set(first.kernel_digests) >= {"swiglu", "argmax1", "argmax2"}
     # Variants that include another kernel's source depend on it.
     assert first.kernel_digests["swiglu"] != first.kernel_digests["swiglu_f8"]
+
+
+def test_bounded_event_wait(tmp_path):
+    """The bounded event wait's decision, on a fake clock: no device, no Synapse.
+
+    A host blocked in ``synEventSynchronize`` has no bound, so a wedged device cost the whole blind
+    window before the container's restart policy noticed. The wait now polls to a hard deadline and
+    names the recipe and the step on expiry; this pins the decision the runtime drives."""
+    import shutil
+    import subprocess
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"{cxx} is required to build the wait test")
+    # Not through `resin_models_gaudi.synapse.build`: that imports resin's Rust extension, and
+    # this test needs only the sources.
+    native = Path(__file__).resolve().parents[1] / "resin_models_gaudi" / "synapse" / "native"
+
+    binary = tmp_path / "wait_test"
+    subprocess.run(
+        [cxx, "-std=c++17", "-Wall", f"-I{native}", str(native / "wait_test.cpp"), "-o", str(binary)],
+        check=True,
+    )
+    result = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "wait_test: ok"
+
+
+def test_runtime_identity_covers_wait_h():
+    """A header the runtime includes must key the runtime's cache identity, or an edit to it is
+    served stale from the artifact cache."""
+    # Parsed from the source rather than imported: build.py pulls in resin's Rust extension.
+    build = (Path(__file__).resolve().parents[1] / "resin_models_gaudi" / "synapse" / "build.py").read_text()
+    identity = re.search(r"RUNTIME_IDENTITY = \((.*?)\)", build, re.S).group(1)
+    assert '"graph.h"' in identity and '"wait.h"' in identity
+    assert "*RUNTIME_SOURCES" in identity  # runtime.cpp and graph.cpp, by name in build.py
+    assert (Path(__file__).resolve().parents[1] / "resin_models_gaudi" / "synapse" / "native" / "wait.h").exists()
 
 
 def test_swiglu_matches_numpy(device, tmp_path):

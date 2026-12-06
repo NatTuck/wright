@@ -6,6 +6,7 @@
 // context (rg_context_use); a thread starts on context 0, which rg_init creates. A process that serves several
 // models gives each model its own context.
 #include "graph.h"
+#include "wait.h"
 #include <hccl.h>
 #include <synapse_common_types.hpp>
 #include <cstdint>
@@ -71,6 +72,24 @@ static std::mutex g_mu;
 // Device allocations: the address rg_malloc returned -> the raw address.
 static std::unordered_map<uint64_t, uint64_t> g_alloc;
 static std::mutex g_alloc_mu;
+
+RG_API int64_t rg_now_ns();
+
+// Bounded event waits. A host blocked in synEventSynchronize has no bound: a wedged device costs the
+// whole blind window before the container's restart policy notices (ten minutes, measured). The
+// wait polls to a hard deadline instead and names, on expiry, the recipe and the step the caller was
+// waiting for (rg_wait_context), so the line says what wedged rather than which slot. The decision
+// itself is wait.h, unit-tested with a fake clock (wait_test.cpp).
+//   RESIN_EVENT_WAIT_S: the deadline in seconds (default 60; see wait::DEFAULT_NS for why).
+static long g_event_wait_ns() {
+    static long ns = wait::deadline_ns_from_env(getenv("RESIN_EVENT_WAIT_S"));
+    return ns;
+}
+// Consecutive waits that hit the deadline without a success between them (wait::Timeouts).
+static wait::Timeouts g_wait_timeouts;
+// What the calling thread is waiting for: set by the host around a step (rg_wait_context).
+static thread_local char t_wait_recipe[128] = {0};
+static thread_local int64_t t_wait_step = -1;
 
 static Context* current() {
     Context* c = g_contexts[t_context].load(std::memory_order_relaxed);
@@ -345,26 +364,55 @@ RG_API int rg_event_record(int slot) {
     g_ev_context[slot] = t_context;
     return 0;
 }
-RG_API int rg_event_wait(int slot) {
-    if (slot < 0 || slot >= kEvents || !g_ev[slot]) { snprintf(g_err, sizeof(g_err), "event: slot %d not recorded", slot); return -1; }
-    CHK(synEventSynchronize(g_ev[slot]));
-    return 0;
-}
-RG_API int64_t rg_now_ns();
-
-// Wait for what slot `slot` recorded: poll it for up to `spin_ns`, then block. Returns 0, or -1 on an error.
-RG_API int rg_event_spin(int slot, int64_t spin_ns) {
-    if (slot < 0 || slot >= kEvents || !g_ev[slot]) { snprintf(g_err, sizeof(g_err), "event: slot %d not recorded", slot); return -1; }
-    const int64_t deadline = rg_now_ns() + spin_ns;
+// Poll the slot to the hard deadline. 0 done, -1 on an error (a failed query, or the deadline).
+// On the deadline the error names the recipe and the step, and the consecutive-timeout counter
+// advances; a completed wait resets it. Never an unbounded block.
+static int event_wait_bounded(int slot) {
+    const int64_t deadline_ns = g_event_wait_ns();
+    const int64_t deadline = rg_now_ns() + deadline_ns;
     for (;;) {
         synStatus s = synEventQuery(g_ev[slot]);
-        if (s == synSuccess) return 0;
-        if (s != synBusy) { fail(s, "synEventQuery"); return -1; }
-        if (rg_now_ns() >= deadline) break;
+        switch (wait::poll(int(s), rg_now_ns(), deadline)) {
+            case wait::Verdict::Done: g_wait_timeouts.done(); return 0;
+            case wait::Verdict::Failed: fail(s, "synEventQuery"); return -1;
+            case wait::Verdict::Expired:
+                g_wait_timeouts.expired();
+                wait::expire_message(g_err, sizeof(g_err), slot, deadline_ns, t_wait_recipe, t_wait_step);
+                return -1;
+            case wait::Verdict::Pending: break;
+        }
+        struct timespec ts = {0, wait::SLEEP_NS};
+        nanosleep(&ts, nullptr);
     }
-    CHK(synEventSynchronize(g_ev[slot]));
+}
+RG_API int rg_event_wait(int slot) {
+    if (slot < 0 || slot >= kEvents || !g_ev[slot]) { snprintf(g_err, sizeof(g_err), "event: slot %d not recorded", slot); return -1; }
+    return event_wait_bounded(slot);
+}
+
+// Wait for what slot `slot` recorded: poll it for up to `spin_ns`, then keep polling to the hard
+// deadline (never an unbounded block). Returns 0, or -1 on an error.
+RG_API int rg_event_spin(int slot, int64_t spin_ns) {
+    if (slot < 0 || slot >= kEvents || !g_ev[slot]) { snprintf(g_err, sizeof(g_err), "event: slot %d not recorded", slot); return -1; }
+    const int64_t spin_until = rg_now_ns() + spin_ns;
+    for (;;) {
+        synStatus s = synEventQuery(g_ev[slot]);
+        if (s == synSuccess) { g_wait_timeouts.done(); return 0; }
+        if (s != synBusy) { fail(s, "synEventQuery"); return -1; }
+        if (rg_now_ns() >= spin_until) break;
+    }
+    return event_wait_bounded(slot);
+}
+// Name what the calling thread's event waits are for: the recipe (a step program's name) and the
+// engine step id, both known to the host around a step. Only error messages read them.
+RG_API int rg_wait_context(const char* recipe, int64_t step) {
+    if (!recipe) t_wait_recipe[0] = 0;
+    else { strncpy(t_wait_recipe, recipe, sizeof(t_wait_recipe) - 1); t_wait_recipe[sizeof(t_wait_recipe) - 1] = 0; }
+    t_wait_step = step;
     return 0;
 }
+// The consecutive event waits that hit the deadline (0 after any completed wait).
+RG_API int64_t rg_wait_timeouts() { return g_wait_timeouts.count; }
 // 1 when complete, 0 when pending.
 RG_API int rg_event_query(int slot) {
     if (slot < 0 || slot >= kEvents || !g_ev[slot]) { snprintf(g_err, sizeof(g_err), "event: slot %d not recorded", slot); return -1; }
