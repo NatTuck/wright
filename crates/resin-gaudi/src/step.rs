@@ -261,6 +261,17 @@ impl Recorder {
         self.calls.push(call);
         Ok(())
     }
+
+    /// The collectives issued so far (all-reduce and all-gather alike), in issue order: the
+    /// quantity the runtime's `rg_ccl_count` counts, one per `all_gather` / `all_reduce` call
+    /// on the stream. Every rank of a group makes the same calls in the same order when they
+    /// agree, so two ranks' counts at the same point compare directly.
+    pub fn collectives(&self) -> usize {
+        self.calls
+            .iter()
+            .filter(|call| matches!(call, Call::AllGather { .. } | Call::AllReduce { .. }))
+            .count()
+    }
 }
 
 impl Stream for Recorder {
@@ -433,6 +444,18 @@ impl<'a> CardStream<'a> {
             debug: debug(),
             calls: 0,
         }
+    }
+
+    /// `new`, and name what this thread's event waits are for: the step program `recipe` and the
+    /// engine step `step`. The runtime's event waits are bounded (`RESIN_EVENT_WAIT_S`), and on
+    /// expiry the error names these -- the two facts the caller knows and the slot does not.
+    ///
+    /// # Safety
+    /// The contract of [`CardStream::new`].
+    pub unsafe fn with_context(glue: &'a Glue, recipe: &str, step: u64) -> Self {
+        glue.set_wait_context(recipe, step);
+        // SAFETY: the caller of `with_context` upholds `new`'s contract.
+        unsafe { Self::new(glue) }
     }
 
     fn check(&self, status: c_int, what: impl FnOnce() -> String) -> Result<(), String> {
@@ -1145,6 +1168,49 @@ mod tests {
                 .message
                 .contains("not below 2")
         );
+    }
+
+    /// The per-step collective index the host logs on every rank (`rg_ccl_count`): equal across
+    /// ranks that ran the same path, and the thing that differs when they did not. A rank that
+    /// takes another arm of a select makes another set of collectives, and the count is where it
+    /// shows -- the hang discriminator (equal at the stall: device fault; different: divergence).
+    #[test]
+    fn the_collective_count_is_the_same_on_agreeing_ranks_and_differs_on_a_diverged_one() {
+        let reduce = Op::AllReduce {
+            address: 1.into(),
+            count: 2.into(),
+            bf16: false,
+        };
+        let gather = Op::AllGather {
+            send: 1.into(),
+            recv: 2.into(),
+            count: 4.into(),
+            bf16: true,
+        };
+        // keys (r0 below 2): arm 0 gathers then reduces (2 collectives), arm 1 only reduces (1)
+        let program = one_section(1, |b| {
+            b.push(launch(1)).unwrap();
+            b.select(vec![(0, 2)], vec![0, 1]).unwrap();
+            b.arm().unwrap();
+            b.push(gather).unwrap();
+            b.push(reduce.clone()).unwrap();
+            b.arm().unwrap();
+            b.push(reduce).unwrap();
+            b.end().unwrap();
+            b.push(launch(2)).unwrap();
+        });
+        let count = |r0: u64| {
+            let mut recorder = Recorder::default();
+            program.run(&[0], &[r0], &mut recorder).unwrap();
+            recorder.collectives()
+        };
+        // Two ranks on the same path: the same number, as the host log line must show.
+        assert_eq!(count(0), count(0));
+        assert_eq!(count(1), count(1));
+        assert_eq!(count(0), 2, "arm 0 gathers and then reduces");
+        assert_eq!(count(1), 1, "arm 1 only reduces");
+        // A rank that read the key differently: the counts part, and the gap is the arm's gather.
+        assert_ne!(count(0), count(1));
     }
 
     #[test]

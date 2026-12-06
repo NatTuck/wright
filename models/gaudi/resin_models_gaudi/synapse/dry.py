@@ -309,6 +309,15 @@ class DryLib:
         self._call(("allgather", send, recv, count, bf16))
         return 0
 
+    def rg_ccl_count(self) -> int:
+        return sum(1 for e in self.calls if e[0] in ("allreduce", "allgather"))
+
+    def rg_wait_context(self, recipe, step: int) -> int:
+        return 0
+
+    def rg_wait_timeouts(self) -> int:
+        return 0
+
     def rg_ccl_destroy(self) -> int:
         return 0
 
