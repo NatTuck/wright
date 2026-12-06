@@ -49,15 +49,16 @@ enum Stage {
     Broken,
 }
 
-/// A marker whose DSML segment must originate in a real control token.
+/// A DSML marker. The sentinel inside it is accepted whatever its provenance: the model emits
+/// `｜DSML｜` both as the control token and spelled out as ordinary tokens, and the vendor parser
+/// (`encoding.py`) reads tool calls from text alone.
 struct Marker {
     text: String,
     special: Vec<bool>,
-    /// Whether the bytes' provenance is irrelevant. The bare DSML sentinel is the one spelling the
-    /// model emits both ways -- `control()` pushes the token as text, and it can also be written out
-    /// literally -- so it is the one marker whose provenance cannot be required. Every other marker
-    /// needs it: that is what keeps a literal `</think>` or `\n\n<｜DSML｜ calls>` in ordinary text
-    /// from being read as protocol.
+    /// Whether the bytes' provenance is irrelevant. The DSML sentinel is spelled both ways --
+    /// `control()` pushes the token as text, and the model also writes it out literally -- so no
+    /// DSML marker can require it. The thinking markers still do: that is what keeps a literal
+    /// `</think>` in ordinary text from ending the reasoning block.
     any_special: bool,
     /// Text that must not immediately precede the match. The opener's own DSML sits at the same
     /// offset a stray sentinel would, and the only thing telling them apart is the `\n\n<` before
@@ -83,12 +84,12 @@ impl Marker {
         Self {
             text,
             special,
-            any_special: false,
+            any_special: true,
             not_after: "",
         }
     }
 
-    /// The sentinel alone, whatever its provenance, but never the opener's own: a sentinel with
+    /// The sentinel alone, but never the opener's own: a sentinel with
     /// `OPENER_BEFORE` in front of it is an opener that has not finished arriving.
     fn sentinel() -> Self {
         Self {
@@ -219,7 +220,9 @@ impl Buffer {
     }
 }
 
-/// Incremental DSML parsing. Only actual control IDs introduce DSML markers.
+/// Incremental DSML parsing. A DSML marker is recognised by its text, whether the sentinel arrived
+/// as the control token or was spelled out as ordinary tokens; only the opener's `\n\n<` prefix and
+/// the thinking markers' control provenance tell protocol from prose.
 pub type DeepSeekV41Parser = Parser<DeepSeekV41Grammar>;
 pub struct DeepSeekV41Grammar {
     tokens: DeepSeekV41Tokens,
@@ -445,7 +448,11 @@ impl DeepSeekV41Grammar {
                     break;
                 }
                 Stage::Content => {
-                    // The opener is the protocol. The bare sentinel is the closing half of it, which
+                    // The opener is the protocol, whatever the provenance of its sentinel: a complete
+                    // call written out literally is a call the vendor parser accepts, and reading
+                    // it as content left a well-formed turn with no tool call (deepseek.rs renders
+                    // that content back into history verbatim, so the model then continues from a
+                    // malformed conversation). The bare sentinel is the closing half of it, which
                     // the model sometimes emits with nothing before it (#12): an opener-only search
                     // delivers that as content and never notices, so the client persists a
                     // degenerate turn and the log says nothing about why.
