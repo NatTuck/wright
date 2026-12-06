@@ -1368,9 +1368,22 @@ impl Drafting {
             .unwrap_or(self.on && self.tokens > 0 && rows <= self.rows)
     }
 
-    /// The positions the Engine leases past a decode row's token in a step of `rows` rows.
+    /// The positions the Engine leases past a decode row's token in a step of `rows` rows: the KV
+    /// reservation, NOT this step's decision.
+    ///
+    /// The Engine sizes every decode plan's lease from the runner's switch (`lookahead` ->
+    /// `cache_write_lookahead_tokens`, gated by `max_speculative_rows`), and its cache check requires a
+    /// plan's block table to be exactly the leased range. So this must not follow `decided`: a step the
+    /// draft policy runs plain still sits under the lease a later verify step writes into -- the lease is
+    /// what makes the probe possible -- and a lookahead that shrank with the decision would make the
+    /// plan's own table too long for its check (issue #11's flip test failed exactly there, on the
+    /// follower only, because `decided` is set on the follower and not on the driver).
     pub fn lookahead(&self, rows: usize) -> i64 {
-        if self.drafts(rows) { self.tokens } else { 0 }
+        if self.on && self.tokens > 0 && rows <= self.rows {
+            self.tokens
+        } else {
+            0
+        }
     }
 
     /// Who decides this step: `Some` when this rank must not ask a policy -- a follower replays the
@@ -1900,8 +1913,26 @@ mod tests {
                 ..on
             };
             assert_eq!(follower.drafts(1), decided);
-            assert_eq!(follower.lookahead(1), if decided { 3 } else { 0 });
         }
+        // but the LEASE does not follow the decision: the plan's block table is sized by the runner's
+        // switch, and a plain step still sits under the lease a verify step writes into
+        let plain = Drafting {
+            decided: Some(false),
+            ..on
+        };
+        assert!(!plain.drafts(1) && plain.lookahead(1) == 3);
+        let verify = Drafting {
+            decided: Some(true),
+            ..on
+        };
+        assert!(verify.drafts(1) && verify.lookahead(1) == 3);
+        // drafting off is a lease of none, which is what makes every step plain
+        let off = Drafting {
+            decided: Some(true),
+            on: false,
+            ..on
+        };
+        assert!(off.drafts(1) && off.lookahead(1) == 0, "a follower's decision is not a lease");
     }
 
     #[test]
