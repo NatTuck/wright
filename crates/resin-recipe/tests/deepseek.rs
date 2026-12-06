@@ -409,6 +409,38 @@ fn an_unterminated_literal_opener_stays_content() {
 }
 
 #[test]
+fn eos_inside_a_tool_call_name_delivers_the_name_and_reports_it() {
+    // The opener and `<｜DSML｜ invoke name="` were consumed and the name has no closing quote.
+    // `Calls` returns its markup as content; `Name` used to return nothing at all -- the name
+    // sat in `self.name`, the buffer was empty, and the turn ended with no content AND no
+    // report. Whatever the spelling, the bytes the model wrote come back and the defect is named.
+    let text = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"wea";
+    for (label, response) in [
+        ("control", ids(text)),
+        ("literal", literal_ids(text)),
+    ] {
+        let mut parser = parser(false);
+        let mut events = parser.semantic_feed(&response).unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::ToolCallStart { .. })),
+            "{label}: a call was invented"
+        );
+        events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+        let (reasoning, content, tools) = semantic(&events);
+        assert!(reasoning.is_empty() && tools.is_empty(), "{label}");
+        assert_eq!(content, "\"wea", "{label}: the name was not returned");
+        let warnings = parser.warnings();
+        assert_eq!(warnings.len(), 1, "{label}: {warnings:?}");
+        assert!(
+            warnings[0].contains("inside a tool call name") && warnings[0].contains("wea"),
+            "{label}: the report does not name the defect: {warnings:?}"
+        );
+    }
+}
+
+#[test]
 fn a_literal_block_followed_by_prose_parses_and_reports_the_prose() {
     // `Stage::Done` delivers whatever follows a closed block as content, with a report. The
     // vendor parser refuses that text instead ("Unexpected content after tool calls"); we keep
