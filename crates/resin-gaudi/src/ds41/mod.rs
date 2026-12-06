@@ -1459,23 +1459,17 @@ pub struct Drafting {
 }
 
 impl Drafting {
-    /// Whether a decode step of `rows` rows drafts.
-    pub fn drafts(&self, rows: usize) -> bool {
-        self.decided
-            .unwrap_or(self.on && self.tokens > 0 && rows <= self.rows)
-    }
-
-    /// The positions the Engine leases past a decode row's token in a step of `rows` rows: the KV
-    /// reservation, NOT this step's decision.
+    /// The KV lease: the positions the Engine leases past a decode row's token in a step of `rows` rows.
+    /// This is the runner's switch, NOT this step's decision.
     ///
-    /// The Engine sizes every decode plan's lease from the runner's switch (`lookahead` ->
-    /// `cache_write_lookahead_tokens`, gated by `max_speculative_rows`), and its cache check requires a
-    /// plan's block table to be exactly the leased range. So this must not follow `decided`: a step the
-    /// draft policy runs plain still sits under the lease a later verify step writes into -- the lease is
-    /// what makes the probe possible -- and a lookahead that shrank with the decision would make the
-    /// plan's own table too long for its check (issue #11's flip test failed exactly there, on the
-    /// follower only, because `decided` is set on the follower and not on the driver).
-    pub fn lookahead(&self, rows: usize) -> i64 {
+    /// The Engine sizes every decode plan's lease from the runner's switch (`cache_write_lookahead_tokens`,
+    /// gated by `max_speculative_rows`), and its cache check requires a plan's block table to be exactly the
+    /// leased range. So this must not follow `decided`: a step the draft policy runs plain still sits under
+    /// the lease a later verify step writes into -- that is what makes the probe possible -- and a lease that
+    /// shrank with the decision would make the plan's own table too long for its check. On a follower the
+    /// driver's lease arrives in the step frame and wins (`Ds41Executor::decode_lookahead`), because a
+    /// follower's own switch is not the driver's.
+    pub fn lease(&self, rows: usize) -> i64 {
         if self.on && self.tokens > 0 && rows <= self.rows {
             self.tokens
         } else {
@@ -2241,50 +2235,48 @@ mod tests {
     }
 
     #[test]
-    fn drafts_only_on_narrow_steps_while_drafting_is_on() {
+    fn the_lease_is_the_switch_and_the_decision_is_the_drivers() {
         let on = Drafting {
             tokens: 3,
             rows: 2,
             on: true,
             decided: None,
         };
+        // the lease: the runner's switch, by rows
         assert_eq!(
-            (1..=4).map(|rows| on.lookahead(rows)).collect::<Vec<_>>(),
+            (1..=4).map(|rows| on.lease(rows)).collect::<Vec<_>>(),
             [3, 3, 0, 0]
         );
         let off = Drafting { on: false, ..on };
-        assert!((1..=64).all(|rows| !off.drafts(rows) && off.lookahead(rows) == 0));
-        // a runner without DSpark never drafts
+        assert!((1..=64).all(|rows| off.lease(rows) == 0));
+        // a runner without DSpark leases nothing
         let none = Drafting { tokens: 0, ..on };
-        assert!(!none.drafts(1) && none.lookahead(1) == 0);
-        // a follower takes the driver's decision, whatever its own switch says
-        for decided in [false, true] {
-            let follower = Drafting {
-                on: !decided,
-                decided: Some(decided),
+        assert_eq!(none.lease(1), 0);
+        // the decision: a follower takes the driver's, whatever its own switch says
+        assert_eq!(
+            Drafting {
+                decided: Some(false),
                 ..on
-            };
-            assert_eq!(follower.drafts(1), decided);
-        }
-        // but the LEASE does not follow the decision: the plan's block table is sized by the runner's
-        // switch, and a plain step still sits under the lease a verify step writes into
+            }
+            .deciding(1),
+            Some(false)
+        );
+        assert_eq!(
+            Drafting {
+                decided: Some(true),
+                on: false,
+                ..on
+            }
+            .deciding(1),
+            Some(true)
+        );
+        // but the LEASE does not follow the decision: the plan's block table is sized by the switch, and
+        // a plain step still sits under the lease a verify step writes into
         let plain = Drafting {
             decided: Some(false),
             ..on
         };
-        assert!(!plain.drafts(1) && plain.lookahead(1) == 3);
-        let verify = Drafting {
-            decided: Some(true),
-            ..on
-        };
-        assert!(verify.drafts(1) && verify.lookahead(1) == 3);
-        // drafting off is a lease of none, which is what makes every step plain
-        let off = Drafting {
-            decided: Some(true),
-            on: false,
-            ..on
-        };
-        assert!(off.drafts(1) && off.lookahead(1) == 0, "a follower's decision is not a lease");
+        assert_eq!(plain.lease(1), 3);
     }
 
     #[test]
