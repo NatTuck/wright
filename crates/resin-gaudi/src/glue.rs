@@ -16,6 +16,8 @@ pub(crate) type DeviceCopies =
 pub(crate) type Memset32 = unsafe extern "C" fn(u64, u32, u64) -> c_int;
 pub(crate) type EventFn = unsafe extern "C" fn(c_int) -> c_int;
 pub(crate) type EventSpin = unsafe extern "C" fn(c_int, i64) -> c_int;
+/// `rg_wait_context`: name the recipe and engine step the thread's event waits are for
+pub(crate) type WaitContext = unsafe extern "C" fn(*const c_char, i64) -> c_int;
 pub(crate) type Status = unsafe extern "C" fn() -> c_int;
 pub(crate) type SlotFn = unsafe extern "C" fn(c_int, *const c_char) -> c_int;
 pub(crate) type CclId = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -62,6 +64,12 @@ pub struct Glue {
     /// `rg_ccl_init`: a communicator for the current context
     pub(crate) ccl_init: CclInit,
     pub(crate) now_ns: NowNs,
+    /// `rg_ccl_count`: the process's running count of collectives issued (hang discriminator)
+    pub(crate) ccl_count: NowNs,
+    /// `rg_wait_context`: what the calling thread's event waits are for, named on a timeout
+    pub(crate) wait_context: WaitContext,
+    /// `rg_wait_timeouts`: consecutive event waits that hit the deadline
+    pub(crate) wait_timeouts: NowNs,
     /// `rg_event_elapsed`: device nanoseconds between two timed slots' records, -2 while either is pending
     pub(crate) event_elapsed: EventElapsed,
     pub(crate) last_error: LastError,
@@ -112,6 +120,9 @@ impl Glue {
                 ccl_unique_id: transmute::<*mut c_void, CclId>(symbol(c"rg_ccl_unique_id")?),
                 ccl_init: transmute::<*mut c_void, CclInit>(symbol(c"rg_ccl_init")?),
                 now_ns: transmute::<*mut c_void, NowNs>(symbol(c"rg_now_ns")?),
+                ccl_count: transmute::<*mut c_void, NowNs>(symbol(c"rg_ccl_count")?),
+                wait_context: transmute::<*mut c_void, WaitContext>(symbol(c"rg_wait_context")?),
+                wait_timeouts: transmute::<*mut c_void, NowNs>(symbol(c"rg_wait_timeouts")?),
                 event_elapsed: transmute::<*mut c_void, EventElapsed>(symbol(c"rg_event_elapsed")?),
                 last_error: transmute::<*mut c_void, LastError>(symbol(c"rg_last_error")?),
             })
@@ -223,6 +234,33 @@ impl Glue {
             self.checked((self.ccl_init)(id.as_ptr().cast(), ranks, rank), "ccl init")
                 .map(drop)
         }
+    }
+
+    /// The process's running count of collectives issued (all-reduce and all-gather), in issue
+    /// order. Every rank of a group issues the same collectives in the same order when they agree,
+    /// so two ranks' counts at the same point compare directly: equal at a stall is a device fault,
+    /// different is rank divergence.
+    pub fn ccl_count(&self) -> i64 {
+        // SAFETY: reads an atomic.
+        unsafe { (self.ccl_count)() }
+    }
+
+    /// Name the calling thread's event waits: the recipe (a step program's name) and the engine
+    /// step, both known to the host around a step, so a bounded wait that expires says what it was
+    /// waiting for rather than which slot. Thread-local in the runtime; a step's waits run on the
+    /// thread that submitted it, so the context of its submit names them.
+    pub fn set_wait_context(&self, recipe: &str, step: u64) {
+        let Ok(recipe) = CString::new(recipe) else {
+            return;
+        };
+        // SAFETY: the runtime copies the string during the call.
+        unsafe { (self.wait_context)(recipe.as_ptr(), step as i64) };
+    }
+
+    /// Consecutive event waits that hit the deadline without a completed wait between them.
+    pub fn wait_timeouts(&self) -> i64 {
+        // SAFETY: reads an atomic.
+        unsafe { (self.wait_timeouts)() }
     }
 
     /// The runtime's monotonic clock, in nanoseconds.

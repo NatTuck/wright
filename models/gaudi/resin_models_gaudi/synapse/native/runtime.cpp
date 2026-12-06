@@ -795,6 +795,14 @@ RG_API int rg_ccl_init(const void* id_bytes, int nranks, int rank) {
     return 0;
 }
 
+// The process's running count of collectives issued (all-reduce and all-gather alike), in issue
+// order. Every rank of a tensor-parallel group issues the same collectives in the same order when
+// they agree, so two ranks' counts at the same point compare directly: this is the hang
+// discriminator -- at a stall, the same number on every rank is a device fault, a different number
+// is rank divergence. One counter per process (one card per process), monotonic for the process.
+static std::atomic<uint64_t> g_ccl_count{0};
+RG_API int64_t rg_ccl_count() { return int64_t(g_ccl_count.load(std::memory_order_relaxed)); }
+
 // dtype: 0 = f32, 1 = bf16. In place when send == recv.
 RG_API int rg_ccl_allreduce(uint64_t send, uint64_t recv, uint64_t count, int dtype) {
     CTX(c);
@@ -803,6 +811,7 @@ RG_API int rg_ccl_allreduce(uint64_t send, uint64_t recv, uint64_t count, int dt
     hcclResult_t r = hcclAllReduce((const void*)send, (void*)recv, count, dtype ? hcclBfloat16 : hcclFloat32,
                                    hcclSum, comm, c->stream);
     if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclAllReduce failed: %d", int(r)); return -1; }
+    g_ccl_count.fetch_add(1, std::memory_order_relaxed);
     return 0;
 }
 
@@ -813,6 +822,7 @@ RG_API int rg_ccl_allgather(uint64_t send, uint64_t recv, uint64_t count, int dt
     hcclResult_t r = hcclAllGather((const void*)send, (void*)recv, count, dtype ? hcclBfloat16 : hcclFloat32,
                                    comm, c->stream);
     if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclAllGather failed: %d", int(r)); return -1; }
+    g_ccl_count.fetch_add(1, std::memory_order_relaxed);
     return 0;
 }
 
