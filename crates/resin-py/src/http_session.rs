@@ -185,6 +185,13 @@ struct ActiveRequest {
     progress_sent: usize,
     /// The prompt tokens in the KV cache after this pass's newest prefill step, not yet sent.
     progress_pending: Option<usize>,
+    /// The engine's step id as of the last report that gave this request tokens; named on the
+    /// first-token-EOS warning so a set of such turns can be lined up with the step log.
+    step_id: Option<u64>,
+    /// The engine sampled EOS as this request's first generated token and ended the turn on
+    /// it. Set from the token event itself, not inferred from the finish: a one-token budget
+    /// ending at `length` is a client setting, not the model ending the turn.
+    first_token_was_eos: bool,
 }
 
 impl ActiveRequest {
@@ -252,6 +259,23 @@ impl ActiveRequest {
             self.first_token_at.map_or(0.0, |first| {
                 first.duration_since(self.admitted_at).as_secs_f64() * 1e3
             }),
+        );
+    }
+
+    /// The turn ended at its very first token. Log only: the response is produced as the
+    /// model made it, and nothing on the wire changes. But an empty answer from a model that
+    /// should have spoken is the symptom we are hunting (identical greedy runs of one prompt
+    /// disagree on whether the turn is empty), and the prompt/cache figures belong on the line
+    /// because the condition correlates with cache state. One line per response, at WARN so it
+    /// is grep-distinct from the `finished` INFO line beside it.
+    fn log_first_token_eos(&self) {
+        log::warn!(
+            target: HTTP,
+            "{}: ended the turn at its first token (empty response): prompt {} tokens, {} cached, step {}",
+            self.log_id,
+            self.input_tokens,
+            self.cached_tokens,
+            self.step_id.map_or_else(|| "?".to_owned(), |step| step.to_string())
         );
     }
 
@@ -379,6 +403,7 @@ fn apply_steps(
                     request.prefill_tokens += row.scheduled_tokens;
                     request.prefill_seconds +=
                         seconds * f64::from(row.scheduled_tokens) / f64::from(tokens);
+                    request.step_id = Some(report.step);
                     if request.return_progress {
                         request.progress_pending =
                             Some((row.token_start + row.scheduled_tokens) as usize);
@@ -442,6 +467,7 @@ fn apply_steps(
                         request
                             .step_rates
                             .push(f64::from(row.sampled_tokens) / seconds);
+                        request.step_id = Some(report.step);
                     }
                 }
             }
@@ -701,6 +727,8 @@ impl Session {
                 return_progress,
                 progress_sent: 0,
                 progress_pending: None,
+                step_id: None,
+                first_token_was_eos: false,
             },
         );
     }
@@ -878,6 +906,10 @@ impl Session {
             for token in tokens {
                 request.output_tokens += 1;
                 request.stream.tokens = request.stream.tokens.saturating_add(1);
+                if token.finish_reason == Some(CompletionReason::Stop) && request.output_tokens == 1
+                {
+                    request.first_token_was_eos = true;
+                }
                 let channel = if token.logprobs.is_none() {
                     None
                 } else {
@@ -982,6 +1014,9 @@ impl Session {
             }
             if log::log_enabled!(target: HTTP, log::Level::Info) {
                 request.log_finished(reason, request.stops.matched());
+            }
+            if request.first_token_was_eos {
+                request.log_first_token_eos();
             }
             queued.push(GenerationEvent::Finished {
                 reason,
