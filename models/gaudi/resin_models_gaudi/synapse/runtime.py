@@ -119,6 +119,12 @@ _SIGNATURES: dict[str, tuple[object, list[object]]] = {
     "rg_ccl_allreduce": (C.c_int, [C.c_uint64, C.c_uint64, C.c_uint64, C.c_int]),
     "rg_ccl_allgather": (C.c_int, [C.c_uint64, C.c_uint64, C.c_uint64, C.c_int]),
     "rg_ccl_destroy": (C.c_int, []),
+    "rg_ccl_count": (C.c_int64, []),
+    "rg_wait_context": (C.c_int, [C.c_char_p, C.c_int64]),
+    "rg_wait_timeouts": (C.c_int64, []),
+    "rg_step_ring_push": (C.c_int, [C.c_int64, C.c_int]),
+    "rg_step_ring_count": (C.c_int64, []),
+    "rg_step_ring_tail": (C.c_int, [C.c_void_p, C.c_size_t, C.c_int, C.c_char_p]),
 }
 
 

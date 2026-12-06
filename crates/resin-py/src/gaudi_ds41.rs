@@ -32,8 +32,8 @@ use crate::gaudi::{
     Ds41Context, Ds41Fill, GaudiGlue, GaudiProgram, engram_host_guards, engram_host_slices, item,
 };
 use crate::gaudi_exec::{
-    Images, Pinned, ScoreRequest, Scored, Timings, check_paged_plan, post_accept, prompt_columns,
-    score_columns, score_position, score_requests, since,
+    Images, Pinned, ScoreRequest, Scored, Timings, bounded_wait, check_paged_plan, post_accept,
+    prompt_columns, score_columns, score_position, score_requests, since,
 };
 use crate::gaudi_gate::CardGate;
 use crate::gaudi_ranks::{
@@ -888,8 +888,16 @@ impl Ds41Executor {
             let glue = self.glue.get();
             let (event, spin) = (self.image.events + k as i32, self.spin_ns);
             let start = Instant::now();
-            py.detach(|| glue.glue.wait(event, spin))
-                .map_err(|error| post_accept(py, error))?;
+            // "the table image", not "an image": this is the host staging copy of the position
+            // and rope tables, and a serving log that says "image upload" reads as vision input.
+            bounded_wait(
+                py,
+                &glue.glue,
+                event,
+                spin,
+                "table image upload",
+                self.native_steps,
+            )?;
             self.timings.image_wait += since(start);
         }
         Ok(k)
@@ -910,8 +918,14 @@ impl Ds41Executor {
             let glue = self.glue.get();
             let (event, spin) = (self.image.events + k as i32, self.spin_ns);
             let start = Instant::now();
-            py.detach(|| glue.glue.wait(event, spin))
-                .map_err(|error| post_accept(py, error))?;
+            bounded_wait(
+                py,
+                &glue.glue,
+                event,
+                spin,
+                "prefill table upload",
+                self.native_steps,
+            )?;
             self.timings.image_wait += since(start);
         }
         let positions: Vec<i64> = (0..spec.n as i64).map(|j| spec.pos0 + j).collect();
@@ -1152,6 +1166,15 @@ impl Ds41Executor {
         let glue = self.glue.get();
         let registers = self.registers;
         let start = Instant::now();
+        // Which program run this is: the count of native program runs so far, the same on every
+        // rank that kept up with the driver. NOT the engine's step id (which the frontend logs as
+        // `step N`): a prefill step is many program runs. Named on a bounded event wait that
+        // expires (the runtime's thread-local wait context), so the error says what it was waiting
+        // for rather than which slot. The context is thread-local and nothing clears it, so a wait
+        // not preceded by a submit on this thread (an image upload taken early, the settle of the
+        // previous call's verification) names the last program that ran -- at worst one program
+        // off, and `?` before the first.
+        let run = self.native_steps;
         py.detach(|| {
             let steps: Vec<(&step::Program, usize)> = steps
                 .iter()
@@ -1159,7 +1182,7 @@ impl Ds41Executor {
                 .collect();
             // SAFETY: the Python builder bound device allocations, the pinned host images, staging buffers and
             // sampler table that this executor keeps, and recipes and event slots of the loaded runtime.
-            let mut stream = unsafe { step::CardStream::new(&glue.glue) };
+            let mut stream = unsafe { step::CardStream::with_context(&glue.glue, name, run) };
             step::run_sequence(&steps, &registers, &mut stream)
         })
         .map_err(|error| post_accept(py, format!("DeepSeek step {name}: {}", error.message)))?;
@@ -1168,6 +1191,30 @@ impl Ds41Executor {
         Ok(())
     }
 
+    /// Record the finished step in the runtime's step ring, on EVERY rank (followers replay
+    /// through `forward_step` / `enqueue_step` too). No log, at any level: ~36 steps/s is
+    /// ~12 M lines a day per rank, and the log is not a database -- a per-step line was
+    /// rejected for that. The ring is a few stores on the step path (no allocation, no lock,
+    /// no formatting) and is read ON DEMAND only: the bounded wait's failure path puts its
+    /// tail in the Error message, and `step_ring()` on the glue lets a diagnostic ask any rank
+    /// for its last steps' collective counts without a restart.
+    ///
+    /// That read is the cross-rank hang discriminator. Two device hangs today had a ten-minute
+    /// blind window, and the fact that separates "rank divergence" from "device fault" is
+    /// whether the peers' collective index at the stall matches rank 1's. Every rank of a group
+    /// issues the same collectives in the same order when they agree, so the ranks' last entries
+    /// must carry equal counts: equal -> the device wedged; different -> the ranks diverged.
+    ///
+    /// `programs` is this executor's count of native program runs, NOT the engine's step id the
+    /// frontend logs as `step N`: a prefill step is many program runs (one per chunk per row).
+    /// The run count is the same on every rank that kept up with the driver. (The count
+    /// advances only after a collective was *issued* successfully: a rank whose HCCL call failed
+    /// shows a lower count, and its error is on its own line.)
+    fn record_step(slf: &Bound<'_, Self>, kind: i32) {
+        let this = slf.borrow();
+        let glue = this.glue.get();
+        glue.glue.step_ring_push(this.native_steps, kind);
+    }
     fn io(&self, shape: (usize, bool), section: usize) -> PyResult<(Arc<step::Program>, usize)> {
         let shaped = &self.shapes[&shape];
         let at = shaped.io_sections[section].ok_or_else(|| {
@@ -1260,8 +1307,14 @@ impl Ds41Executor {
         let glue = self.glue.get();
         let (event, spin) = (self.stage_events + k as i32, self.spin_ns);
         let start = Instant::now();
-        py.detach(|| glue.glue.wait(event, spin))
-            .map_err(|error| post_accept(py, error))?;
+        bounded_wait(
+            py,
+            &glue.glue,
+            event,
+            spin,
+            "step samples",
+            self.native_steps,
+        )?;
         self.timings.output_wait += since(start);
         Ok(())
     }
@@ -1588,8 +1641,14 @@ impl Ds41Executor {
             let glue = self.glue.get();
             let (event, spin) = (draft.event, self.spin_ns);
             let start = Instant::now();
-            py.detach(|| glue.glue.wait(event, spin))
-                .map_err(|error| post_accept(py, error))?;
+            bounded_wait(
+                py,
+                &glue.glue,
+                event,
+                spin,
+                "draft block",
+                self.native_steps,
+            )?;
             self.timings.output_wait += since(start);
             // (block, rows): the rows' drafts interleaved
             let out: Vec<i32> = draft.host.words(0, block * b);
@@ -1737,8 +1796,14 @@ impl Ds41Executor {
             let glue = self.glue.get();
             let spin = self.spin_ns;
             let start_wait = Instant::now();
-            py.detach(|| glue.glue.wait(event, spin))
-                .map_err(|error| post_accept(py, error))?;
+            bounded_wait(
+                py,
+                &glue.glue,
+                event,
+                spin,
+                "score columns",
+                self.native_steps,
+            )?;
             self.timings.output_wait += since(start_wait);
             let side = self.scoring.as_ref().expect("checked above");
             for (i, (_, ks)) in columns[at..end].iter().enumerate() {
@@ -3152,7 +3217,11 @@ impl Ds41Executor {
         py: Python<'_>,
         plan: Bound<'_, BatchPlan>,
     ) -> PyResult<Py<PyAny>> {
-        Self::on_card(slf, py, || Self::forward_call(slf, py, plan))
+        let out = Self::on_card(slf, py, || Self::forward_call(slf, py, plan));
+        if out.is_ok() {
+            Self::record_step(slf, 0);
+        }
+        out
     }
 
     fn enqueue_step(
@@ -3161,7 +3230,11 @@ impl Ds41Executor {
         plan: Bound<'_, BatchPlan>,
         feedback: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        Self::on_card(slf, py, || Self::enqueue_call(slf, py, plan, feedback))
+        let out = Self::on_card(slf, py, || Self::enqueue_call(slf, py, plan, feedback));
+        if out.is_ok() {
+            Self::record_step(slf, 1);
+        }
+        out
     }
 
     fn forward_call(

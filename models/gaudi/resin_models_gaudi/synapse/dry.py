@@ -53,6 +53,7 @@ class DryLib:
         self.total = total_bytes
         self.keep_data = keep_data
         self.calls: list[tuple] = []
+        self.steps: list[tuple] = []
         self.issued_on: list[int] = []
         self.compiled_on: list[int] = []  # the context of each compile, in order
         self.recorded_at: dict[int, int] = {}  # event slot -> host ns of its last record
@@ -308,6 +309,38 @@ class DryLib:
     def rg_ccl_allgather(self, send: int, recv: int, count: int, bf16: int) -> int:
         self._call(("allgather", send, recv, count, bf16))
         return 0
+
+    def rg_ccl_count(self) -> int:
+        return sum(1 for e in self.calls if e[0] in ("allreduce", "allgather"))
+
+    def rg_wait_context(self, recipe, step: int) -> int:
+        return 0
+
+    def rg_wait_timeouts(self) -> int:
+        return 0
+
+    def rg_step_ring_push(self, programs: int, kind: int) -> int:
+        # As the runtime: the collective count is read from the fake's own counter.
+        self.steps.append((programs, self.rg_ccl_count(), kind))
+        return 0
+
+    def rg_step_ring_count(self) -> int:
+        return len(self.steps)
+
+    def rg_step_ring_tail(self, buf, n: int, tail: int, sep) -> int:
+        # As the runtime: the last `tail` steps, oldest first, each after `sep`; what fits in `n`.
+        sep_b = sep.encode() if isinstance(sep, str) else (sep or b"")
+        tail = self.steps[-tail:] if tail > 0 else self.steps
+        out = b""
+        written = 0
+        for i, (p, c, k) in enumerate(tail):
+            line = sep_b + f"programs={p} collectives={c} kind={'forward' if k == 0 else 'enqueue'} at={i}".encode()
+            if len(out) + len(line) + 1 > n:
+                break
+            out += line
+            written += 1
+        buf[: len(out) + 1] = out + b"\0"
+        return written
 
     def rg_ccl_destroy(self) -> int:
         return 0

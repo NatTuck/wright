@@ -2,6 +2,7 @@
 //! client's channel. The engine side is [`crate::inference`], and the two meet at
 //! [`crate::inference::Admit`] and [`crate::inference::Report`]: this module turns a job into an
 //! admission and a report into protocol events, and never names an engine request id.
+use crate::CompletionReason;
 use crate::http_logprobs::Vocabulary;
 use crate::http_output::OutputScores;
 use crate::http_stop::StopFilter;
@@ -10,7 +11,6 @@ use crate::logging::HTTP;
 use crate::recipe::{self, NativeRecipe, NativeResponseParser, RenderedPrompt, SharedParser};
 use crate::recipe_events;
 use crate::recipe_types::{Message, RenderOptions, Tool};
-use crate::CompletionReason;
 use pyo3::{
     exceptions::{PyAttributeError, PyRuntimeError, PyValueError},
     prelude::*,
@@ -185,6 +185,13 @@ struct ActiveRequest {
     progress_sent: usize,
     /// The prompt tokens in the KV cache after this pass's newest prefill step, not yet sent.
     progress_pending: Option<usize>,
+    /// The engine's step id as of the last report that gave this request tokens; named on the
+    /// first-token-EOS warning so a set of such turns can be lined up with the step log.
+    step_id: Option<u64>,
+    /// The engine sampled EOS as this request's first generated token and ended the turn on
+    /// it. Set from the token event itself, not inferred from the finish: a one-token budget
+    /// ending at `length` is a client setting, not the model ending the turn.
+    first_token_was_eos: bool,
 }
 
 impl ActiveRequest {
@@ -252,6 +259,23 @@ impl ActiveRequest {
             self.first_token_at.map_or(0.0, |first| {
                 first.duration_since(self.admitted_at).as_secs_f64() * 1e3
             }),
+        );
+    }
+
+    /// The turn ended at its very first token. Log only: the response is produced as the
+    /// model made it, and nothing on the wire changes. But an empty answer from a model that
+    /// should have spoken is the symptom we are hunting (identical greedy runs of one prompt
+    /// disagree on whether the turn is empty), and the prompt/cache figures belong on the line
+    /// because the condition correlates with cache state. One line per response, at WARN so it
+    /// is grep-distinct from the `finished` INFO line beside it.
+    fn log_first_token_eos(&self) {
+        log::warn!(
+            target: HTTP,
+            "{}: ended the turn at its first token (empty response): prompt {} tokens, {} cached, step {}",
+            self.log_id,
+            self.input_tokens,
+            self.cached_tokens,
+            self.step_id.map_or_else(|| "?".to_owned(), |step| step.to_string())
         );
     }
 
@@ -379,6 +403,7 @@ fn apply_steps(
                     request.prefill_tokens += row.scheduled_tokens;
                     request.prefill_seconds +=
                         seconds * f64::from(row.scheduled_tokens) / f64::from(tokens);
+                    request.step_id = Some(report.step);
                     if request.return_progress {
                         request.progress_pending =
                             Some((row.token_start + row.scheduled_tokens) as usize);
@@ -442,6 +467,7 @@ fn apply_steps(
                         request
                             .step_rates
                             .push(f64::from(row.sampled_tokens) / seconds);
+                        request.step_id = Some(report.step);
                     }
                 }
             }
@@ -606,13 +632,7 @@ impl Session {
         self.admit_owned(py, client_id, job, false);
     }
 
-    fn admit_owned(
-        &mut self,
-        py: Python<'_>,
-        client_id: u64,
-        job: GenerationJob,
-        owned: bool,
-    ) {
+    fn admit_owned(&mut self, py: Python<'_>, client_id: u64, job: GenerationJob, owned: bool) {
         if let Some(metrics) = &self.metrics {
             metrics.observe_queue_time(job.enqueued_at.elapsed().as_secs_f64());
         }
@@ -632,9 +652,7 @@ impl Session {
                 }
             }
         }
-        let rendered = Python::attach(|py| {
-            render(py, &self.recipe, &self.stop_token_ids, &job)
-        });
+        let rendered = Python::attach(|py| render(py, &self.recipe, &self.stop_token_ids, &job));
         self.admitted(py, (client_id, owned, job, rendered));
     }
     /// The admissions this frontend has rendered and not yet handed to an engine.
@@ -709,6 +727,8 @@ impl Session {
                 return_progress,
                 progress_sent: 0,
                 progress_pending: None,
+                step_id: None,
+                first_token_was_eos: false,
             },
         );
     }
@@ -886,6 +906,10 @@ impl Session {
             for token in tokens {
                 request.output_tokens += 1;
                 request.stream.tokens = request.stream.tokens.saturating_add(1);
+                if token.finish_reason == Some(CompletionReason::Stop) && request.output_tokens == 1
+                {
+                    request.first_token_was_eos = true;
+                }
                 let channel = if token.logprobs.is_none() {
                     None
                 } else {
@@ -894,8 +918,13 @@ impl Session {
                 if let Some(logprobs) = &token.logprobs {
                     let score =
                         vocabulary.generated(token.token_id, token.index, channel, logprobs);
+                    // Every token with vocabulary bytes is queued, control tokens included:
+                    // the join only releases a score to text that covers it, and the turn's
+                    // finish reports the trailing ones nothing claimed -- an EOS that ends the
+                    // turn has no text to join, and its score must still reach the client.
+                    // Reasoning and tool channels are reported by their own raw events.
                     if score.token.bytes.is_some()
-                        && !matches!(channel, Some("control" | "reasoning" | "tool"))
+                        && !matches!(channel, Some("reasoning" | "tool"))
                         && let Some(output_scores) = &mut request.scores
                     {
                         output_scores.insert(score.clone());
@@ -967,7 +996,8 @@ impl Session {
         if !delivered {
             // The parser failed: this client's stream ends here, and only its own.
             request.log_cancelled("the response parser failed");
-            self.outbox.extend(queued.into_iter().map(|event| (client_id, event)));
+            self.outbox
+                .extend(queued.into_iter().map(|event| (client_id, event)));
             self.active.remove(&client_id);
             return Some(client_id);
         }
@@ -985,6 +1015,9 @@ impl Session {
             if log::log_enabled!(target: HTTP, log::Level::Info) {
                 request.log_finished(reason, request.stops.matched());
             }
+            if request.first_token_was_eos {
+                request.log_first_token_eos();
+            }
             queued.push(GenerationEvent::Finished {
                 reason,
                 input_tokens: request.input_tokens,
@@ -1000,7 +1033,8 @@ impl Session {
             });
             self.active.remove(&client_id);
         }
-        self.outbox.extend(queued.into_iter().map(|event| (client_id, event)));
+        self.outbox
+            .extend(queued.into_iter().map(|event| (client_id, event)));
         cancel.then_some(client_id)
     }
 
@@ -1210,16 +1244,19 @@ fn render(
         prompt_top_logprobs: 0,
         extra: Some(extra),
     };
-    Ok((Some(Prepared {
-        prompt: token_ids,
-        media,
-        parser,
-        scores,
-        stops,
-        sampling,
-        return_progress: job.request.return_progress,
-        prompt_logprobs: job.request.prompt_logprobs,
-    }), None))
+    Ok((
+        Some(Prepared {
+            prompt: token_ids,
+            media,
+            parser,
+            scores,
+            stops,
+            sampling,
+            return_progress: job.request.return_progress,
+            prompt_logprobs: job.request.prompt_logprobs,
+        }),
+        None,
+    ))
 }
 
 fn format_python_error(context: &str, error: PyErr) -> String {

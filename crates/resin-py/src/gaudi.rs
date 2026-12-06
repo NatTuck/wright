@@ -1486,6 +1486,28 @@ impl GaudiGlue {
             glue: glue::Glue::open(path).map_err(PyValueError::new_err)?,
         })
     }
+
+    /// The rank's running count of collectives issued (all-reduce and all-gather), in issue
+    /// order. Every rank of a group issues the same collectives in the same order when they
+    /// agree, so two ranks' counts at the same point compare directly.
+    fn ccl_count(&self) -> i64 {
+        self.glue.ccl_count()
+    }
+
+    /// How many steps the runtime's step ring has recorded in all.
+    fn step_ring_count(&self) -> i64 {
+        self.glue.step_ring_count()
+    }
+
+    /// The last ``tail`` steps this rank ran, oldest first, as text lines
+    /// ``programs=P collectives=C kind=K at=NS``. This is the hang discriminator on demand: ask
+    /// every rank and compare the collective counts of the last entries -- equal, the device is
+    /// wedged; different, the ranks diverged. Recorded on the step path with no log (a per-step
+    /// line would be ~12 M lines a day per rank); formatted only when asked.
+    #[pyo3(signature = (tail=16))]
+    fn step_ring(&self, tail: usize) -> String {
+        self.glue.step_ring(tail, "\n").0
+    }
 }
 
 /// An operand from Python: an int, or (base, register, scale) for `base + registers[register] * scale`.

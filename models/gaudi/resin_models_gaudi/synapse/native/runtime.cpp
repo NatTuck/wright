@@ -6,6 +6,8 @@
 // context (rg_context_use); a thread starts on context 0, which rg_init creates. A process that serves several
 // models gives each model its own context.
 #include "graph.h"
+#include "step_ring.h"
+#include "wait.h"
 #include <hccl.h>
 #include <synapse_common_types.hpp>
 #include <cstdint>
@@ -22,7 +24,7 @@
 #include <x86intrin.h>
 #endif
 
-thread_local char g_err[1024];
+thread_local char g_err[RG_ERR_BYTES];
 
 struct Recipe {
     synRecipeHandle h = nullptr;
@@ -71,6 +73,27 @@ static std::mutex g_mu;
 // Device allocations: the address rg_malloc returned -> the raw address.
 static std::unordered_map<uint64_t, uint64_t> g_alloc;
 static std::mutex g_alloc_mu;
+
+RG_API int64_t rg_now_ns();
+
+// Bounded event waits. A host blocked in synEventSynchronize has no bound: a wedged device costs the
+// whole blind window before the container's restart policy notices (ten minutes, measured). The
+// wait polls to a hard deadline instead and names, on expiry, the recipe and the step the caller was
+// waiting for (rg_wait_context), so the line says what wedged rather than which slot. The decision
+// itself is wait.h, unit-tested with a fake clock (wait_test.cpp).
+//   RESIN_EVENT_WAIT_S: the deadline in seconds (default 60; see wait::DEFAULT_NS for why).
+static long g_event_wait_ns() {
+    static long ns = wait::deadline_ns_from_env(getenv("RESIN_EVENT_WAIT_S"));
+    return ns;
+}
+// Consecutive waits that hit the deadline without a success between them (wait::Timeouts).
+static wait::Timeouts g_wait_timeouts;
+// Defined with the collectives below; read on a deadline for the hang discriminator.
+static std::atomic<uint64_t> g_ccl_count{0};
+RG_API int rg_step_ring_tail(char* buf, size_t n, int tail, const char* sep);
+// What the calling thread is waiting for: set by the host around a step (rg_wait_context).
+static thread_local char t_wait_recipe[128] = {0};
+static thread_local int64_t t_wait_step = -1;
 
 static Context* current() {
     Context* c = g_contexts[t_context].load(std::memory_order_relaxed);
@@ -345,26 +368,61 @@ RG_API int rg_event_record(int slot) {
     g_ev_context[slot] = t_context;
     return 0;
 }
-RG_API int rg_event_wait(int slot) {
-    if (slot < 0 || slot >= kEvents || !g_ev[slot]) { snprintf(g_err, sizeof(g_err), "event: slot %d not recorded", slot); return -1; }
-    CHK(synEventSynchronize(g_ev[slot]));
-    return 0;
-}
-RG_API int64_t rg_now_ns();
-
-// Wait for what slot `slot` recorded: poll it for up to `spin_ns`, then block. Returns 0, or -1 on an error.
-RG_API int rg_event_spin(int slot, int64_t spin_ns) {
-    if (slot < 0 || slot >= kEvents || !g_ev[slot]) { snprintf(g_err, sizeof(g_err), "event: slot %d not recorded", slot); return -1; }
-    const int64_t deadline = rg_now_ns() + spin_ns;
+// Poll the slot to the hard deadline. 0 done, -1 on an error (a failed query, or the deadline).
+// On the deadline the error names the recipe and the step, and the consecutive-timeout counter
+// advances; a completed wait resets it. Never an unbounded block.
+static int event_wait_bounded(int slot) {
+    const int64_t deadline_ns = g_event_wait_ns();
+    const int64_t deadline = rg_now_ns() + deadline_ns;
     for (;;) {
         synStatus s = synEventQuery(g_ev[slot]);
-        if (s == synSuccess) return 0;
-        if (s != synBusy) { fail(s, "synEventQuery"); return -1; }
-        if (rg_now_ns() >= deadline) break;
+        switch (wait::poll(int(s), int(synBusy), rg_now_ns(), deadline)) {
+            case wait::Verdict::Done: g_wait_timeouts.done(); return 0;
+            case wait::Verdict::Failed: fail(s, "synEventQuery"); return -1;
+            case wait::Verdict::Expired: {
+                g_wait_timeouts.expired();
+                // The collective count at the stall is the cross-rank discriminator, and the
+                // ring's tail puts the last steps' counts on the line too (see `the step ring`).
+                wait::expire_message(g_err, sizeof(g_err), slot, deadline_ns, t_wait_recipe, t_wait_step,
+                                     int64_t(g_ccl_count.load(std::memory_order_relaxed)));
+                const size_t used = strnlen(g_err, sizeof(g_err));
+                rg_step_ring_tail(g_err + used, sizeof(g_err) - used, step_ring::TAIL, "\n  step ring: ");
+                return -1;
+            }
+            case wait::Verdict::Pending: break;
+        }
+        struct timespec ts = {0, wait::SLEEP_NS};
+        nanosleep(&ts, nullptr);
     }
-    CHK(synEventSynchronize(g_ev[slot]));
+}
+RG_API int rg_event_wait(int slot) {
+    if (slot < 0 || slot >= kEvents || !g_ev[slot]) { snprintf(g_err, sizeof(g_err), "event: slot %d not recorded", slot); return -1; }
+    return event_wait_bounded(slot);
+}
+
+// Wait for what slot `slot` recorded: poll it for up to `spin_ns`, then keep polling to the hard
+// deadline (never an unbounded block). Returns 0, or -1 on an error.
+RG_API int rg_event_spin(int slot, int64_t spin_ns) {
+    if (slot < 0 || slot >= kEvents || !g_ev[slot]) { snprintf(g_err, sizeof(g_err), "event: slot %d not recorded", slot); return -1; }
+    const int64_t spin_until = rg_now_ns() + spin_ns;
+    for (;;) {
+        synStatus s = synEventQuery(g_ev[slot]);
+        if (s == synSuccess) { g_wait_timeouts.done(); return 0; }
+        if (s != synBusy) { fail(s, "synEventQuery"); return -1; }
+        if (rg_now_ns() >= spin_until) break;
+    }
+    return event_wait_bounded(slot);
+}
+// Name what the calling thread's event waits are for: the recipe (a step program's name) and the
+// engine step id, both known to the host around a step. Only error messages read them.
+RG_API int rg_wait_context(const char* recipe, int64_t step) {
+    if (!recipe) t_wait_recipe[0] = 0;
+    else { strncpy(t_wait_recipe, recipe, sizeof(t_wait_recipe) - 1); t_wait_recipe[sizeof(t_wait_recipe) - 1] = 0; }
+    t_wait_step = step;
     return 0;
 }
+// The consecutive event waits that hit the deadline (0 after any completed wait).
+RG_API int64_t rg_wait_timeouts() { return g_wait_timeouts.count; }
 // 1 when complete, 0 when pending.
 RG_API int rg_event_query(int slot) {
     if (slot < 0 || slot >= kEvents || !g_ev[slot]) { snprintf(g_err, sizeof(g_err), "event: slot %d not recorded", slot); return -1; }
@@ -747,6 +805,33 @@ RG_API int rg_ccl_init(const void* id_bytes, int nranks, int rank) {
     return 0;
 }
 
+// The process's running count of collectives issued (all-reduce and all-gather alike), in issue
+// order. Every rank of a tensor-parallel group issues the same collectives in the same order when
+// they agree, so two ranks' counts at the same point compare directly: this is the hang
+// discriminator -- at a stall, the same number on every rank is a device fault, a different number
+// is rank divergence. One counter per process (one card per process), monotonic for the process.
+RG_API int64_t rg_ccl_count() { return int64_t(g_ccl_count.load(std::memory_order_relaxed)); }
+
+// ---------------------------------------------------------------- the step ring
+// The last steps' collective counts, in memory instead of logged; the ordering and the reason
+// are in step_ring.h. Read on demand only: the bounded wait's deadline (the tail in its error
+// message) and the diagnostic accessor below.
+static step_ring::Ring g_step_ring;
+
+// Record a finished step: the host's program-run count and the kind. The collective count is
+// read here, in the same translation unit as the counter, so a step costs one FFI call and the
+// two can never be read out of order by a caller.
+RG_API int rg_step_ring_push(int64_t programs, int kind) {
+    g_step_ring.push(programs, int64_t(g_ccl_count.load(std::memory_order_relaxed)), kind, rg_now_ns());
+    return 0;
+}
+RG_API int64_t rg_step_ring_count() { return g_step_ring.count(); }
+// Append the last `tail` steps to `buf`, each after `sep`. Returns the entries written, -1 on a
+// bad argument. (Declared above the event code, which calls it on a deadline.)
+RG_API int rg_step_ring_tail(char* buf, size_t n, int tail, const char* sep) {
+    return g_step_ring.tail(buf, n, tail, sep);
+}
+
 // dtype: 0 = f32, 1 = bf16. In place when send == recv.
 RG_API int rg_ccl_allreduce(uint64_t send, uint64_t recv, uint64_t count, int dtype) {
     CTX(c);
@@ -755,6 +840,7 @@ RG_API int rg_ccl_allreduce(uint64_t send, uint64_t recv, uint64_t count, int dt
     hcclResult_t r = hcclAllReduce((const void*)send, (void*)recv, count, dtype ? hcclBfloat16 : hcclFloat32,
                                    hcclSum, comm, c->stream);
     if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclAllReduce failed: %d", int(r)); return -1; }
+    g_ccl_count.fetch_add(1, std::memory_order_relaxed);
     return 0;
 }
 
@@ -765,6 +851,7 @@ RG_API int rg_ccl_allgather(uint64_t send, uint64_t recv, uint64_t count, int dt
     hcclResult_t r = hcclAllGather((const void*)send, (void*)recv, count, dtype ? hcclBfloat16 : hcclFloat32,
                                    comm, c->stream);
     if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclAllGather failed: %d", int(r)); return -1; }
+    g_ccl_count.fetch_add(1, std::memory_order_relaxed);
     return 0;
 }
 

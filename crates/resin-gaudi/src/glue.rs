@@ -16,6 +16,13 @@ pub(crate) type DeviceCopies =
 pub(crate) type Memset32 = unsafe extern "C" fn(u64, u32, u64) -> c_int;
 pub(crate) type EventFn = unsafe extern "C" fn(c_int) -> c_int;
 pub(crate) type EventSpin = unsafe extern "C" fn(c_int, i64) -> c_int;
+/// `rg_wait_context`: name the recipe and engine step the thread's event waits are for
+pub(crate) type WaitContext = unsafe extern "C" fn(*const c_char, i64) -> c_int;
+/// `rg_step_ring_push`: record a finished step (program runs, kind); it reads the counter itself
+pub(crate) type StepRingPush = unsafe extern "C" fn(i64, c_int) -> c_int;
+/// `rg_step_ring_tail`: format the last `tail` steps into `buf` after `sep`; entries written
+pub(crate) type StepRingTail =
+    unsafe extern "C" fn(*mut c_char, usize, c_int, *const c_char) -> c_int;
 pub(crate) type Status = unsafe extern "C" fn() -> c_int;
 pub(crate) type SlotFn = unsafe extern "C" fn(c_int, *const c_char) -> c_int;
 pub(crate) type CclId = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -62,6 +69,16 @@ pub struct Glue {
     /// `rg_ccl_init`: a communicator for the current context
     pub(crate) ccl_init: CclInit,
     pub(crate) now_ns: NowNs,
+    /// `rg_ccl_count`: the process's running count of collectives issued (hang discriminator)
+    pub(crate) ccl_count: NowNs,
+    /// `rg_wait_context`: what the calling thread's event waits are for, named on a timeout
+    pub(crate) wait_context: WaitContext,
+    /// `rg_wait_timeouts`: consecutive event waits that hit the deadline
+    pub(crate) wait_timeouts: NowNs,
+    /// `rg_step_ring_push` / `rg_step_ring_count` / `rg_step_ring_tail`: the step ring
+    pub(crate) step_ring_push: StepRingPush,
+    pub(crate) step_ring_count: NowNs,
+    pub(crate) step_ring_tail: StepRingTail,
     /// `rg_event_elapsed`: device nanoseconds between two timed slots' records, -2 while either is pending
     pub(crate) event_elapsed: EventElapsed,
     pub(crate) last_error: LastError,
@@ -112,6 +129,16 @@ impl Glue {
                 ccl_unique_id: transmute::<*mut c_void, CclId>(symbol(c"rg_ccl_unique_id")?),
                 ccl_init: transmute::<*mut c_void, CclInit>(symbol(c"rg_ccl_init")?),
                 now_ns: transmute::<*mut c_void, NowNs>(symbol(c"rg_now_ns")?),
+                ccl_count: transmute::<*mut c_void, NowNs>(symbol(c"rg_ccl_count")?),
+                wait_context: transmute::<*mut c_void, WaitContext>(symbol(c"rg_wait_context")?),
+                wait_timeouts: transmute::<*mut c_void, NowNs>(symbol(c"rg_wait_timeouts")?),
+                step_ring_push: transmute::<*mut c_void, StepRingPush>(symbol(
+                    c"rg_step_ring_push",
+                )?),
+                step_ring_count: transmute::<*mut c_void, NowNs>(symbol(c"rg_step_ring_count")?),
+                step_ring_tail: transmute::<*mut c_void, StepRingTail>(symbol(
+                    c"rg_step_ring_tail",
+                )?),
                 event_elapsed: transmute::<*mut c_void, EventElapsed>(symbol(c"rg_event_elapsed")?),
                 last_error: transmute::<*mut c_void, LastError>(symbol(c"rg_last_error")?),
             })
@@ -223,6 +250,69 @@ impl Glue {
             self.checked((self.ccl_init)(id.as_ptr().cast(), ranks, rank), "ccl init")
                 .map(drop)
         }
+    }
+
+    /// The process's running count of collectives issued (all-reduce and all-gather), in issue
+    /// order. Every rank of a group issues the same collectives in the same order when they agree,
+    /// so two ranks' counts at the same point compare directly: equal at a stall is a device fault,
+    /// different is rank divergence.
+    pub fn ccl_count(&self) -> i64 {
+        // SAFETY: reads an atomic.
+        unsafe { (self.ccl_count)() }
+    }
+
+    /// Name the calling thread's event waits: the recipe (a step program's name) and the host's
+    /// program-run count (NOT the engine's step id), both known to the host around a step, so a
+    /// bounded wait that expires says what it was waiting for rather than which slot.
+    /// Thread-local in the runtime and never cleared: a wait not preceded by a submit on this
+    /// thread names the last program that ran there, at worst one program off.
+    pub fn set_wait_context(&self, recipe: &str, run: u64) {
+        let Ok(recipe) = CString::new(recipe) else {
+            return;
+        };
+        // SAFETY: the runtime copies the string during the call.
+        unsafe { (self.wait_context)(recipe.as_ptr(), run as i64) };
+    }
+
+    /// Consecutive event waits that hit the deadline without a completed wait between them.
+    pub fn wait_timeouts(&self) -> i64 {
+        // SAFETY: reads an atomic.
+        unsafe { (self.wait_timeouts)() }
+    }
+
+    /// Record a finished step in the runtime's step ring: the host's program-run count and the
+    /// kind (0 forward, 1 enqueue). The runtime reads its own collective counter, so this is one
+    /// FFI call and the two values cannot be read out of order here. A few stores; no
+    /// allocation, lock or log. One call per step, on the step thread.
+    pub fn step_ring_push(&self, programs: u64, kind: i32) {
+        // SAFETY: plain stores into the runtime's fixed ring.
+        unsafe { (self.step_ring_push)(programs as i64, kind) };
+    }
+
+    /// How many steps the runtime's step ring has recorded in all.
+    pub fn step_ring_count(&self) -> i64 {
+        // SAFETY: reads an atomic.
+        unsafe { (self.step_ring_count)() }
+    }
+
+    /// The last `tail` steps the ring recorded, oldest first, as lines
+    /// `{sep}programs=P collectives=C kind=K at=NS` -- the hang discriminator on demand: ask
+    /// each rank and compare the collective counts of the last entries (equal: the device
+    /// wedged; different: the ranks diverged). Returns the lines and the entry count.
+    pub fn step_ring(&self, tail: usize, sep: &str) -> (String, usize) {
+        let sep = CString::new(sep).unwrap_or_default();
+        // 160 bytes a line, as the runtime formats them; a tail beyond the ring is the ring.
+        let capacity = tail.clamp(1, 128) * 192 + 1;
+        let mut buf = vec![0 as c_char; capacity];
+        // SAFETY: the buffer is `capacity` bytes and the runtime never writes past it.
+        let written = unsafe {
+            (self.step_ring_tail)(buf.as_mut_ptr(), buf.len(), tail as c_int, sep.as_ptr())
+        };
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let text =
+            String::from_utf8_lossy(&buf[..end].iter().map(|&c| c as u8).collect::<Vec<u8>>())
+                .into_owned();
+        (text, written.max(0) as usize)
     }
 
     /// The runtime's monotonic clock, in nanoseconds.
