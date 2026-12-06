@@ -21,6 +21,31 @@ pub(crate) fn post_accept(py: Python<'_>, message: String) -> PyErr {
     error
 }
 
+/// Wait for event `slot` (poll `spin_ns`, then to the runtime's hard deadline -- never an
+/// unbounded block: `RESIN_EVENT_WAIT_S`, 60 s by default, ~60x the worst observed step). The
+/// runtime's error names the recipe and the step. It is fatal for the step, as any error after
+/// the step's device work began is (the device state is unknown), so the in-flight requests get
+/// the named error and the process stops -- which is the prompt exit the old ten-minute blind
+/// window lacked. The runtime also counts consecutive deadlines; that count is on the line, so
+/// a run of them (a wedged device, not one slow step) is visible as such in the log.
+pub(crate) fn bounded_wait(
+    py: Python<'_>,
+    glue: &resin_gaudi::Glue,
+    slot: i32,
+    spin_ns: i64,
+    what: &str,
+) -> PyResult<()> {
+    py.detach(|| glue.wait(slot, spin_ns)).map_err(|error| {
+        let run = py.detach(|| glue.wait_timeouts());
+        let message = format!(
+            "{what}: {error} [deadline {run} consecutive time(s), {} collectives issued]",
+            py.detach(|| glue.ccl_count())
+        );
+        log::error!(target: "resin::ds41", "{message}");
+        post_accept(py, message)
+    })
+}
+
 pub(crate) fn since(start: Instant) -> u64 {
     start.elapsed().as_nanos() as u64
 }
