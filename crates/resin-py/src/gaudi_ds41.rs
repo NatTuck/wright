@@ -888,12 +888,14 @@ impl Ds41Executor {
             let glue = self.glue.get();
             let (event, spin) = (self.image.events + k as i32, self.spin_ns);
             let start = Instant::now();
+            // "the table image", not "an image": this is the host staging copy of the position
+            // and rope tables, and a serving log that says "image upload" reads as vision input.
             bounded_wait(
                 py,
                 &glue.glue,
                 event,
                 spin,
-                "image upload",
+                "table image upload",
                 self.native_steps,
             )?;
             self.timings.image_wait += since(start);
@@ -921,7 +923,7 @@ impl Ds41Executor {
                 &glue.glue,
                 event,
                 spin,
-                "image upload",
+                "prefill table upload",
                 self.native_steps,
             )?;
             self.timings.image_wait += since(start);

@@ -74,6 +74,44 @@ def test_runtime_identity_covers_the_runtime_headers():
         assert f'"{name}"' in identity, f"{name} is included by runtime.cpp but not in RUNTIME_IDENTITY"
 
 
+SYNAPSE_TYPES = Path("/usr/include/habanalabs/synapse_common_types.h")
+
+
+def test_the_busy_status_is_the_sdks_not_a_literal():
+    """`wait.h::poll` takes the platform's busy status as a parameter, and runtime.cpp passes
+    `synBusy`. The first version compared against a literal 1 believing that was busy; it is 22,
+    so every in-flight event read as a failure and a healthy 20,939-token prefill died on its
+    first chunk boundary. Three things are pinned here:
+
+    - wait.h contains no numeric busy literal (the value can only come from the SDK);
+    - runtime.cpp passes `synBusy` (not a number);
+    - the C++ test's pinned fallback equals the header's value, so a test built without the SDK
+      still uses the real status.
+    """
+    wait_h = (NATIVE / "wait.h").read_text()
+    assert "status != busy" in wait_h, "poll must compare against the busy parameter"
+    for line in wait_h.splitlines():
+        code = line.split("//")[0]
+        # no `status != <number>` / `status == <number>` other than the named constants
+        for op in ("!=", "=="):
+            if f"status {op}" in code:
+                rhs = code.split(f"status {op}", 1)[1].strip().split()[0].rstrip(");,")
+                assert rhs in ("SUCCESS", "busy"), (op, rhs, line)
+    runtime = (NATIVE / "runtime.cpp").read_text()
+    assert "wait::poll(int(s), int(synBusy), " in runtime, "runtime.cpp must pass synBusy"
+
+    pinned = re.search(r"static constexpr int kBusy = (\d+);", (NATIVE / "wait_test.cpp").read_text())
+    assert pinned, "the C++ test must pin a fallback busy status"
+    if SYNAPSE_TYPES.exists():
+        declared = re.search(r"synBusy\s*=\s*(\d+)", SYNAPSE_TYPES.read_text())
+        assert declared, "synBusy is not in the SDK header"
+        assert pinned.group(1) == declared.group(1), (
+            f"the C++ test's pinned busy status ({pinned.group(1)}) is not the SDK's "
+            f"({declared.group(1)})"
+        )
+        assert int(declared.group(1)) not in (0, 1), "busy is neither success nor 1"
+
+
 def test_decision_headers_need_no_synapse():
     """The decision headers must stay free of Synapse, or the tests above cannot be built
     without the SDK and the module's premise is gone."""

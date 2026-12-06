@@ -376,7 +376,7 @@ static int event_wait_bounded(int slot) {
     const int64_t deadline = rg_now_ns() + deadline_ns;
     for (;;) {
         synStatus s = synEventQuery(g_ev[slot]);
-        switch (wait::poll(int(s), rg_now_ns(), deadline)) {
+        switch (wait::poll(int(s), int(synBusy), rg_now_ns(), deadline)) {
             case wait::Verdict::Done: g_wait_timeouts.done(); return 0;
             case wait::Verdict::Failed: fail(s, "synEventQuery"); return -1;
             case wait::Verdict::Expired: {
