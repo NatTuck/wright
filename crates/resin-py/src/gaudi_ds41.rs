@@ -414,6 +414,9 @@ pub(crate) struct Ds41Executor {
     /// when this call's decode step was submitted (`decide`), and its rows: the span a completion or a
     /// verification measures its own cost over
     step_started: Option<(Instant, usize)>,
+    /// a follower's lease, from the driver's step frame (`Replay::set_frame`): the KV the plan was
+    /// built with. None on the deciding rank, whose own switch is the lease.
+    frame_lease: Option<i64>,
     /// the last verify step's rows, its anchors and the drafts each row verified: what the
     /// measurement harness prints beside the step's time (issue #11)
     last_verify: Option<LastVerify>,
@@ -1351,7 +1354,9 @@ impl Ds41Executor {
             })
             .max()
             .unwrap_or(0);
-        if longest + self.draft_tokens > self.max_seq_len {
+        // the lease, not the switch: after a runtime switch-off a row still sits under the KV the
+        // Engine leased for the plan it was admitted with
+        if longest + self.decode_lookahead(rows) > self.max_seq_len {
             return Err(PyValueError::new_err(format!(
                 "a row exceeds {} positions",
                 self.max_seq_len
@@ -1363,7 +1368,11 @@ impl Ds41Executor {
     /// `_decode_lookahead`: the positions the Engine leases past a decode row's token (none for steps of more
     /// than DSPARK_ROWS rows, and none while drafting is off).
     fn decode_lookahead(&self, rows: usize) -> i64 {
-        self.drafting.lookahead(rows)
+        // A follower takes the driver's lease from the step frame: its own switch is not the driver's
+        // (`set_drafting` refuses on a follower), and the Engine's cache check requires a plan's block
+        // table to be exactly the range the driver leased.
+        self.frame_lease
+            .unwrap_or_else(|| self.drafting.lease(rows))
     }
 
     /// `_speculating`: whether this decode step verifies drafts. The decision was made once for this
@@ -2324,6 +2333,7 @@ impl Ds41Executor {
             choice,
             decided_here: None,
             step_started: None,
+            frame_lease: None,
             last_verify: None,
             ranks: None,
             scoring,
@@ -2457,7 +2467,7 @@ impl Ds41Executor {
     fn release(&mut self, py: Python<'_>, sequence_ids: Vec<u64>) -> PyResult<()> {
         if let Some(ranks) = self.ranks.as_ref() {
             self.timings.announce +=
-                ranks.announce(py, OP_RELEASE, None, false, false, &sequence_ids)?;
+                ranks.announce(py, OP_RELEASE, None, false, false, 0, &sequence_ids)?;
         }
         self.release_ids(py, &sequence_ids)
     }
@@ -2517,7 +2527,7 @@ impl Ds41Executor {
     /// The driver: tell the followers to stop serving.
     fn close(&mut self, py: Python<'_>) -> PyResult<()> {
         if let Some(ranks) = self.ranks.take() {
-            self.timings.announce += ranks.announce(py, OP_CLOSE, None, false, false, &[])?;
+            self.timings.announce += ranks.announce(py, OP_CLOSE, None, false, false, 0, &[])?;
         }
         Ok(())
     }
@@ -3209,8 +3219,9 @@ impl Ds41Executor {
             }
         }
         let speculating = self.speculating(plan);
+        let lease = self.decode_lookahead(plan.sequence_ids.len());
         self.timings.announce +=
-            ranks.announce(py, op, Some(plan), feedback.is_some(), speculating, &[])?;
+            ranks.announce(py, op, Some(plan), feedback.is_some(), speculating, lease, &[])?;
         Ok(())
     }
 
@@ -3227,8 +3238,9 @@ impl Ds41Executor {
 impl Replay for Ds41Executor {
     const HARVESTS: bool = true;
 
-    fn set_speculating(&mut self, decision: Option<bool>) {
+    fn set_frame(&mut self, decision: Option<bool>, lease: Option<i64>) {
         self.drafting.decided = decision;
+        self.frame_lease = lease;
     }
 
     fn set_fixed(&mut self, fixed: Option<usize>) {
