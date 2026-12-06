@@ -20,6 +20,12 @@ the anchors and drafts are what the drafter actually produced.
 The run is eight decode steps: the boot dominates (~1-2 min), and that is the point -- this is the
 harness a fix is measured with, not a test that runs in a loop.
 
+The second test in this file is the overlap one: ``test_an_overlap_run_that_flips_the_policy_keeps_its
+_tokens`` runs the same engine with ``enable_overlap=True`` (the production shape, which the
+measurement above cannot see), forces the draft policy to turn drafting off and back on mid-run, and
+asserts the token stream is identical to the same run with drafting off. It is the validation the
+overlap path needs; the measurement is the attribution.
+
     DS41_CKPT=/path/to/DeepSeek-V4.1-Flash-1017 VT_HPU_CARDS=0,1,2,3 \\
         .venv/bin/python -m pytest models/gaudi/tests/test_ds41_draft_measure_device.py -s
 """
@@ -85,7 +91,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _worker(rank: int, cards: list[str], path: str, token: bytes, out: str) -> None:
+def _worker(
+    rank: int, cards: list[str], path: str, token: bytes, out: str, mode: str = "measure"
+) -> None:
     from resin import Engine, SamplingParams
     from resin._resin import GaudiRanks
     from resin_models_gaudi import ranks as par
@@ -108,7 +116,10 @@ def _worker(rank: int, cards: list[str], path: str, token: bytes, out: str) -> N
     # The driver's close is what tells the followers to stop, so it runs even when the measurement
     # fails: a failure then shows as this rank's own error, not as their closed channel.
     try:
-        result = _measure(Engine, SamplingParams, runner)
+        if mode == "flip":
+            result = _flip(Engine, SamplingParams, runner)
+        else:
+            result = _measure(Engine, SamplingParams, runner)
     except BaseException as error:
         import traceback
 
@@ -235,8 +246,75 @@ def _measure(Engine, SamplingParams, runner) -> dict:
     }
 
 
-def test_a_two_row_decode_step_can_be_attributed():
-    """Prints one line a step; the assertion is only that the measurement ran."""
+def _flip(Engine, SamplingParams, runner) -> dict:
+    """An overlapping run in which the policy turns drafting off and back on, and the same run plain."""
+    from resin.bench import set_drafting
+
+    target = int(os.environ.get("DS41_OVERLAP_TOKENS", "120"))
+    limit = int(os.environ.get("DS41_OVERLAP_STEPS", "240"))
+    engine = Engine(
+        runner,
+        max_running_requests=STREAMS,
+        context_length=CONTEXT,
+        prefix_cache=True,
+        # the production shape, and the one the measurement below cannot see
+        enable_overlap=True,
+    )
+    executor = getattr(runner, "executor", None)
+    if executor is None:
+        raise RuntimeError("the runner has no native executor: this measures the native path")
+    rows = int(getattr(runner.runner_config, "max_speculative_rows", STREAMS))
+    prompt = [100 + index % 1000 for index in range(PROMPT)]
+    greedy = SamplingParams(max_output_tokens=target + 8, temperature=0.0)
+
+    def run(drafting: bool, fixed: int | None) -> dict:
+        set_drafting(engine, runner, drafting, rows if drafting else 0)
+        # The fixed acceptance is what forces the flip: with no draft accepted, a verify step commits
+        # one token for a step of rows * (k + 1) columns, so the policy goes plain within a step or
+        # two -- and probes again once `probe_after` plain steps have run.
+        executor.fixed_acceptance = fixed
+        streams = [engine.submit(prompt, sampling_params=greedy) for _ in range(STREAMS)]
+        index = {stream.request_id: i for i, stream in enumerate(streams)}
+        tokens: list[list[int]] = [[] for _ in streams]
+        kinds: list[bool] = []
+        speculation = tuple(executor.speculation)
+        steps = 0
+        while steps < limit and min(len(t) for t in tokens) < target and engine.has_work():
+            steps += 1
+            emitted = False
+            for event in engine.step():
+                if getattr(event, "token_id", None) is not None:
+                    emitted = True
+                    tokens[index[event.request_id]].append(event.token_id)
+            spec = tuple(executor.speculation)
+            # a step that emitted a token is a decode step; the verify counter says which kind it ran
+            if emitted:
+                kinds.append(spec[0] > speculation[0])
+            speculation = spec
+        # the loop stops at the bound whatever the streams have left: drain before taking results
+        drained = 0
+        while engine.has_work() and drained < 2 * limit:
+            list(engine.step())
+            drained += 1
+        for stream in streams:
+            stream.take_result()
+        pairs = list(zip(kinds, kinds[1:]))
+        return {
+            "tokens": tokens,
+            "steps": steps,
+            "verify_steps": sum(1 for kind in kinds if kind),
+            "plain_steps": sum(1 for kind in kinds if not kind),
+            "verify_to_plain": any(a and not b for a, b in pairs),
+            "plain_to_verify": any(not a and b for a, b in pairs),
+        }
+
+    drafted = run(drafting=True, fixed=0)
+    plain = run(drafting=False, fixed=None)
+    return {"drafting_on": drafted, "drafting_off": plain, "tokens": target}
+
+
+def _spawn(out_name: str, mode: str) -> dict:
+    """Run one worker on the four cards and return its JSON result."""
     from resin.process import spawn
 
     entries = [Path(f"/sys/class/accel/accel{i}") for i in CARDS[:RANKS]]
@@ -245,12 +323,12 @@ def test_a_two_row_decode_step_can_be_attributed():
     # and a worker's write into it then fails with ENOENT -- after the measurement has already run,
     # so the whole run is lost to a path. The first run of this harness died exactly that way.
     out_dir = tempfile.mkdtemp(prefix="ds41-measure-out-")
-    out = os.path.join(out_dir, "measure")
+    out = os.path.join(out_dir, out_name)
     path = os.path.join(tempfile.mkdtemp(prefix="ds41-measure-"), "group")
     try:
         spawn(
             _worker,
-            args=(cards, path, secrets.token_bytes(16), out),
+            args=(cards, path, secrets.token_bytes(16), out, mode),
             devices=[f"pci:{c}" for c in cards],
         )
         result = json.loads(Path(f"{out}.json").read_text())
@@ -259,6 +337,19 @@ def test_a_two_row_decode_step_can_be_attributed():
         shutil.rmtree(out_dir, ignore_errors=True)
     if "error" in result:
         raise AssertionError(f"{result['error']}\n{result.get('traceback', '')}")
+    return result
+
+
+def _first_difference(a: list[int], b: list[int], limit: int) -> int:
+    for index in range(min(limit, len(a), len(b))):
+        if a[index] != b[index]:
+            return index
+    return min(limit, len(a), len(b))
+
+
+def test_a_two_row_decode_step_can_be_attributed():
+    """Prints one line a step; the assertion is only that the measurement ran."""
+    result = _spawn("measure", "measure")
     assert result["steps"], "no decode step ran"
     print(
         "summary: {} steps, {} verify, {} plain; wall ms {}".format(
@@ -268,3 +359,52 @@ def test_a_two_row_decode_step_can_be_attributed():
             [round(step["wall_ms"], 1) for step in result["steps"]],
         )
     )
+
+
+def test_an_overlap_run_that_flips_the_policy_keeps_its_tokens():
+    """The policy turns drafting off and back on mid-run, with overlap; the tokens must not move.
+
+    The overlap path is the production shape (``enable_overlap`` defaults true) and it is the one the
+    measurement above cannot see, because that runs without overlap. Here the policy is forced to
+    flip -- a fixed acceptance of zero makes every verify step useless, so it goes plain within a
+    step or two and probes again after ``probe_after`` plain steps -- and the token stream is compared
+    with the same run where drafting is off throughout. Greedy sampling with no draft accepted
+    commits the target's own sample either way, so any difference is a real defect: a lost or
+    repeated token across the transition, a rank out of step, or KV written for a draft that was
+    never committed.
+
+    ``DS41_OVERLAP_TOKENS`` (default 120) is how many tokens each stream produces before the
+    comparison; ``DS41_OVERLAP_STEPS`` (default 240) bounds the steps. The test skips -- rather than
+    passing -- when the policy did not flip both ways inside that bound, because a run that never
+    exercised the transition proves nothing.
+    """
+    result = _spawn("flip", "flip")
+    on = result["drafting_on"]
+    off = result["drafting_off"]
+    if not (on["verify_to_plain"] and on["plain_to_verify"]):
+        pytest.skip(
+            "the policy did not flip both ways in {} steps (verify_to_plain={}, "
+            "plain_to_verify={}): raise DS41_OVERLAP_STEPS".format(
+                on["steps"], on["verify_to_plain"], on["plain_to_verify"]
+            )
+        )
+    target = result["tokens"]
+    print(
+        "flip: {} steps, {} verify / {} plain, verify_to_plain={}, plain_to_verify={}; "
+        "{} tokens a stream".format(
+            on["steps"],
+            on["verify_steps"],
+            on["plain_steps"],
+            on["verify_to_plain"],
+            on["plain_to_verify"],
+            target,
+        )
+    )
+    for index, (drafted, plain) in enumerate(zip(on["tokens"], off["tokens"])):
+        assert len(drafted) >= target and len(plain) >= target, (
+            f"stream {index} produced {len(drafted)}/{len(plain)} tokens, under the {target} compared"
+        )
+        assert drafted[:target] == plain[:target], (
+            f"stream {index} diverged at token "
+            f"{_first_difference(drafted, plain, target)} of {target} across the policy's flip"
+        )

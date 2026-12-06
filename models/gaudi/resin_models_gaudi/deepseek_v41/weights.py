@@ -570,8 +570,10 @@ def _finite_draft_table(name: str, table: np.ndarray) -> None:
     objects -- the anchor is a valid token id either way. So the table is checked where it is read.
     """
     if table.dtype == np.uint16:
-        # bf16 bits: exponent 0xFF is an inf or a NaN (and both are poison here)
-        bad = ((table.astype(np.uint32) >> 7) & 0xFF) == 0xFF
+        # bf16 bits: exponent 0xFF is an inf or a NaN (and both are poison here). The mask is done in
+        # uint16 -- the same bits as widening to uint32 first, without a 132 MB temporary per table on
+        # every rank.
+        bad = ((table >> 7) & 0xFF) == 0xFF
     elif table.dtype.kind == "f":
         bad = ~np.isfinite(table)
     else:
@@ -585,9 +587,11 @@ def _finite_draft_table(name: str, table: np.ndarray) -> None:
 
 
 def _draft_rank_slices(sl: RankSlices, stage: int) -> None:
-    """A DSpark stage shards its heads, output groups, expert width and vocabulary across the ranks. A
-    rank whose slice of one of them is empty holds no rows of that table at all: nobody wrote it, and
-    the draft program that reads it produces a column with no finite logit (issue #11).
+    """Belt and braces: an empty rank slice is rejected here as well as by `RankSlices::of`, which is
+    the only producer and cannot make one (it rejects a non-dividing heads/group/expert width, and the
+    vocabulary slice is non-empty by construction). The check stays so that a future caller that builds
+    a partition some other way cannot hand the draft program a rank that holds no rows -- the state the
+    warning calls "a rank slice nobody wrote".
     """
     for name, part in (
         ("heads", sl.heads),
