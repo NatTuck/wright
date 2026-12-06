@@ -59,10 +59,21 @@ CARDS = _granted_cards()
 CHECKPOINT = Path(os.environ.get("DS41_CKPT", ""))
 RANKS = 4
 # Two greedy streams: the issue's shape is a 2-row verify step, where one row accepting nothing is
-# routine and every row accepting nothing is the dead-drafter signature.
-STREAMS = 2
-STEPS = 8
-CONTEXT = 4096
+# routine and every row accepting nothing is the dead-drafter signature. Override the width with
+# ``DS41_MEASURE_STREAMS``: at two rows the draft policy may decide that a verify step does not pay
+# (a verify costs a plain step of rows * (k + 1) columns, so it needs most drafts accepted), and
+# then no verify step runs at all -- which is itself the answer for the issue, but leaves the
+# drafter unobserved. A wider batch is where drafting pays, so that is where it can be measured.
+STREAMS = int(os.environ.get("DS41_MEASURE_STREAMS", "2"))
+STEPS = int(os.environ.get("DS41_MEASURE_STEPS", "12"))
+# The deployment's shape is 512k, and a decode step's cost grows with the positions it attends over, so
+# the context and the prompt are both overridable: the issue's request was ~24k positions.
+CONTEXT = int(os.environ.get("DS41_MEASURE_CONTEXT", "4096"))
+PROMPT = int(os.environ.get("DS41_MEASURE_PROMPT", "64"))
+# The issue's deployment ran `--spec-draft-n-max 3`, so a 2-row verify step is 2 * 4 = 8 columns --
+# the shape TODO.md measures at 63.8 ms, against the ~225 ms the issue reports. Without this the
+# runner loads no DSpark and every step is plain, which is what the first run of this harness did.
+DRAFT = 3
 
 pytestmark = pytest.mark.skipif(
     len(CARDS) < RANKS
@@ -87,6 +98,7 @@ def _worker(rank: int, cards: list[str], path: str, token: bytes, out: str) -> N
         max_batch_size=STREAMS + 2,
         max_seq_len=CONTEXT,
         engram="host",
+        draft_tokens=DRAFT,
         native_ranks=group,
     )
     if rank > 0:
@@ -129,10 +141,16 @@ def _measure(Engine, SamplingParams, runner) -> dict:
     executor = getattr(runner, "executor", None)
     if executor is None:
         raise RuntimeError("the runner has no native executor: this measures the native path")
+    # The drafts are switched on the way a serving boot switches them on: the Engine's lease and the
+    # runner's DSpark switch move together. Without it `Drafting::on` is false and every step is
+    # plain -- the first run of this harness measured only plain steps for exactly that reason.
+    from resin.bench import set_drafting
+
+    set_drafting(engine, runner, True, runner.runner_config.max_speculative_rows)
     drafts_each = int(getattr(runner, "speculative_tokens", 0) or 0)
     columns = STREAMS * (drafts_each + 1)
 
-    prompt = [100 + index for index in range(64)]
+    prompt = [100 + index % 1000 for index in range(PROMPT)]
     greedy = SamplingParams(max_output_tokens=STEPS + 2, temperature=0.0)
     streams = [engine.submit(prompt, sampling_params=greedy) for _ in range(STREAMS)]
 
@@ -140,12 +158,22 @@ def _measure(Engine, SamplingParams, runner) -> dict:
     speculation = tuple(executor.speculation)
     steps: list[dict] = []
     tokens: dict[int, list[int]] = {stream.request_id: [] for stream in streams}
+    # A long prompt is prefilled in chunks, and a chunk is a step too: it emits no tokens. Only a
+    # step that emits a token is a decode step, which is the cost this measures -- counting prefill
+    # chunks as steps made a 24k prompt's eight steps all prefill.
     while engine.has_work() and len(steps) < STEPS:
         started = time.perf_counter()
         events = list(engine.step())
         wall = (time.perf_counter() - started) * 1e3
+        emitted = 0
         for event in events:
-            tokens.setdefault(event.request_id, []).append(event.token_id)
+            if getattr(event, "token_id", None) is not None:
+                emitted += 1
+                tokens.setdefault(event.request_id, []).append(event.token_id)
+        if not emitted:
+            counters = dict(executor.timings)
+            speculation = tuple(executor.speculation)
+            continue
         now = dict(executor.timings)
         host = {name: now[name] - counters.get(name, 0) for name in now}
         counters = now
@@ -190,6 +218,13 @@ def _measure(Engine, SamplingParams, runner) -> dict:
             flush=True,
         )
 
+    # The loop stops at STEPS whatever the streams have left, so a stream may still be unfinished:
+    # drain it (bounded) before taking the result, or `take_result` raises "request has not
+    # completed yet" and the whole measurement is lost after it has already printed.
+    drained = 0
+    while engine.has_work() and drained < 2 * STEPS:
+        list(engine.step())
+        drained += 1
     for stream in streams:
         stream.take_result()
     return {
@@ -200,13 +235,17 @@ def _measure(Engine, SamplingParams, runner) -> dict:
     }
 
 
-def test_a_two_row_decode_step_can_be_attributed(tmp_path):
+def test_a_two_row_decode_step_can_be_attributed():
     """Prints one line a step; the assertion is only that the measurement ran."""
     from resin.process import spawn
 
     entries = [Path(f"/sys/class/accel/accel{i}") for i in CARDS[:RANKS]]
     cards = [os.path.basename(os.path.realpath(e / "device")) for e in entries]
-    out = str(tmp_path / "measure")
+    # Not pytest's tmp_path: two pytest processes on this box reap each other's base temp directory,
+    # and a worker's write into it then fails with ENOENT -- after the measurement has already run,
+    # so the whole run is lost to a path. The first run of this harness died exactly that way.
+    out_dir = tempfile.mkdtemp(prefix="ds41-measure-out-")
+    out = os.path.join(out_dir, "measure")
     path = os.path.join(tempfile.mkdtemp(prefix="ds41-measure-"), "group")
     try:
         spawn(
@@ -214,9 +253,10 @@ def test_a_two_row_decode_step_can_be_attributed(tmp_path):
             args=(cards, path, secrets.token_bytes(16), out),
             devices=[f"pci:{c}" for c in cards],
         )
+        result = json.loads(Path(f"{out}.json").read_text())
     finally:
         shutil.rmtree(os.path.dirname(path), ignore_errors=True)
-    result = json.loads(Path(f"{out}.json").read_text())
+        shutil.rmtree(out_dir, ignore_errors=True)
     if "error" in result:
         raise AssertionError(f"{result['error']}\n{result.get('traceback', '')}")
     assert result["steps"], "no decode step ran"
