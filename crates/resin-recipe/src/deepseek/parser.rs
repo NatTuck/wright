@@ -49,17 +49,16 @@ enum Stage {
     Broken,
 }
 
-/// A DSML marker. The sentinel inside it is accepted whatever its provenance: the model emits
-/// `｜DSML｜` both as the control token and spelled out as ordinary tokens, and the vendor parser
-/// (`encoding.py`) reads tool calls from text alone.
+/// A marker, matched by text alone. Provenance is deliberately ignored: the DSML sentinel is
+/// spelled both ways -- `control()` pushes the token as text, and the model also writes it out as
+/// ordinary tokens -- and the vendor parser (`encoding.py`) reads tool calls from text with no
+/// token-id check, so a marker that required the control token would miss a well-formed call.
+/// Protocol is told apart from prose by the opener's `\n\n<` prefix, not by provenance. The
+/// thinking markers are a different matter and do keep the distinction: they are matched by token
+/// id in `control()`, which is what keeps a literal `</think>` in ordinary text from ending the
+/// reasoning block.
 struct Marker {
     text: String,
-    special: Vec<bool>,
-    /// Whether the bytes' provenance is irrelevant. The DSML sentinel is spelled both ways --
-    /// `control()` pushes the token as text, and the model also writes it out literally -- so no
-    /// DSML marker can require it. The thinking markers still do: that is what keeps a literal
-    /// `</think>` in ordinary text from ending the reasoning block.
-    any_special: bool,
     /// Text that must not immediately precede the match. The opener's own DSML sits at the same
     /// offset a stray sentinel would, and the only thing telling them apart is the `\n\n<` before
     /// it: without this, the first half of a split opener reads as the closing half of a call the
@@ -71,20 +70,13 @@ impl Marker {
     fn plain(text: &str) -> Self {
         Self {
             text: text.to_owned(),
-            special: vec![false; text.len()],
-            any_special: false,
             not_after: "",
         }
     }
 
     fn dsml(before: &str, after: &str) -> Self {
-        let text = format!("{before}{DSML}{after}");
-        let mut special = vec![false; text.len()];
-        special[before.len()..before.len() + DSML.len()].fill(true);
         Self {
-            text,
-            special,
-            any_special: true,
+            text: format!("{before}{DSML}{after}"),
             not_after: "",
         }
     }
@@ -94,8 +86,6 @@ impl Marker {
     fn sentinel() -> Self {
         Self {
             text: DSML.to_owned(),
-            special: vec![false; DSML.len()],
-            any_special: true,
             not_after: OPENER_BEFORE,
         }
     }
@@ -106,6 +96,8 @@ impl Marker {
 #[derive(Default)]
 struct Buffer {
     text: AttributedText,
+    /// Which bytes came from a control token. Markers ignore it (see `Marker`); `skip_whitespace`
+    /// still reads it, so a sentinel is never consumed as whitespace.
     special: Vec<bool>,
 }
 
@@ -128,8 +120,6 @@ impl Buffer {
 
     fn matches(&self, at: usize, marker: &Marker, length: usize) -> bool {
         self.text.as_bytes().get(at..at + length) == Some(&marker.text.as_bytes()[..length])
-            && (marker.any_special
-                || self.special.get(at..at + length) == Some(&marker.special[..length]))
             && (marker.not_after.is_empty() || !self.follows(at, marker.not_after))
     }
 
@@ -663,6 +653,12 @@ impl Grammar for DeepSeekV41Grammar {
                         let name = AttributedText::plain(std::mem::take(&mut self.name));
                         self.content(name, "", events);
                     } else {
+                        // `ParameterName` also holds text outside the buffer, and it is NOT
+                        // returned. A half-written key cannot go into the argument object without
+                        // a value being invented for it, and as content next to a call that has
+                        // already gone out it would read as a second, unrelated thing. Unlike the
+                        // tool name, nothing is lost unseen: the call is delivered and this
+                        // warning says the turn was cut short.
                         events.warn("DeepSeek ended its turn inside a tool call");
                     }
                     let delta = self.buffer.take(self.buffer.text.len());
