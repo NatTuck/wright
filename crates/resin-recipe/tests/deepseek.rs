@@ -458,6 +458,53 @@ fn a_literal_block_followed_by_prose_parses_and_reports_the_prose() {
 }
 
 #[test]
+fn a_closing_parameter_tag_inside_a_value_ends_the_value_for_either_spelling() {
+    // The one place the provenance change can drop model bytes: a complete `</｜DSML｜ parameter>`
+    // written inside a string value. It ends the value there, as the control spelling always did
+    // and as the vendor's `tool_parameter_end_token` does; the call is delivered with what it had,
+    // the leftover comes back as content, and the break is reported. Both spellings, same turn.
+    let text = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">a</｜DSML｜ parameter>b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    let mut turns = Vec::new();
+    for response in [ids(text), literal_ids(text)] {
+        let mut parser = parser(false);
+        let mut events = parser.semantic_feed(&response).unwrap();
+        events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+        let (reasoning, content, tools) = semantic(&events);
+        assert!(reasoning.is_empty());
+        assert_eq!(tools, vec![("f".to_owned(), json!({"q": "a"}))]);
+        assert!(
+            content.contains("b</｜DSML｜ parameter>"),
+            "the leftover was dropped: {content:?}"
+        );
+        assert!(
+            parser
+                .warnings()
+                .iter()
+                .any(|w| w.contains("malformed DSML tool markup")),
+            "the break is not reported: {:?}",
+            parser.warnings()
+        );
+        turns.push((content, parser.warnings()));
+    }
+    assert_eq!(turns[0].0, turns[1].0, "the spelling changed the content");
+    assert!(
+        turns[0]
+            .1
+            .iter()
+            .filter(|w| w.contains("malformed DSML tool markup"))
+            .count()
+            == turns[1]
+                .1
+                .iter()
+                .filter(|w| w.contains("malformed DSML tool markup"))
+                .count(),
+        "the spelling changed the report: {:?} vs {:?}",
+        turns[0].1,
+        turns[1].1
+    );
+}
+
+#[test]
 fn partial_marker_and_unicode_flush_when_generation_is_truncated() {
     let mut parser = parser(false);
     let mut events = parser.semantic_feed(&ids("answer\n\n<")).unwrap();
