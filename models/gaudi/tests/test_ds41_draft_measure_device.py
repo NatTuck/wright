@@ -81,14 +81,20 @@ PROMPT = int(os.environ.get("DS41_MEASURE_PROMPT", "64"))
 # runner loads no DSpark and every step is plain, which is what the first run of this harness did.
 DRAFT = 3
 
-pytestmark = pytest.mark.skipif(
-    len(CARDS) < RANKS
-    or not Path("/usr/include/habanalabs/synapse_api.h").exists()
-    or shutil.which("tpc-clang") is None
-    or not os.environ.get("DS41_CKPT")
-    or not (CHECKPOINT / "config.json").exists(),
-    reason="requires four openable cards, the Synapse SDK, tpc-clang and the DS41 checkpoint",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        len(CARDS) < RANKS
+        or not Path("/usr/include/habanalabs/synapse_api.h").exists()
+        or shutil.which("tpc-clang") is None
+        or not os.environ.get("DS41_CKPT")
+        or not (CHECKPOINT / "config.json").exists(),
+        reason="requires four openable cards, the Synapse SDK, tpc-clang and the DS41 checkpoint",
+    ),
+    # A boot dominates: four cards, the checkpoint, the recipes, then the steps. Measured at ~3m10s a
+    # test, past the 180 s hung-test bound a branch that sets one will apply to everything in the
+    # suite. Ask for the longer bound here; the mark is inert where pytest-timeout is not installed.
+    pytest.mark.timeout(1800),
+]
 
 
 def _worker(
