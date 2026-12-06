@@ -281,17 +281,116 @@ fn a_dsml_spelling_inside_a_tool_argument_is_not_content_markup() {
     );
 }
 
-#[test]
-fn literal_control_spellings_remain_content() {
-    let text = "literal </think> and \n\n<｜DSML｜ calls>";
-    let ordinary: Vec<u32> = text.bytes().map(u32::from).collect();
-    let mut parser = parser(false);
+/// Every byte an ordinary token: the model spelling the `｜DSML｜` sentinel out instead of
+/// emitting it as the control token. The vendor parser (`encoding.py`) reads tool calls from
+/// text alone, so this is the same protocol and must parse the same.
+fn literal_ids(text: &str) -> Vec<u32> {
+    text.bytes().map(u32::from).collect()
+}
+
+fn feed_literal(p: &mut DeepSeekV41Parser, text: &str) -> Vec<Event> {
     let mut events = Vec::new();
-    for id in ordinary {
-        events.extend(parser.semantic_feed(&[id]).unwrap());
+    for chunk in literal_ids(text).chunks(3) {
+        events.extend(p.semantic_feed(chunk).unwrap());
     }
-    events.extend(parser.semantic_feed(&[TOKENS.eos]).unwrap());
+    events
+}
+
+const ONE_CALL: &str = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">v</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+
+#[test]
+fn a_literal_dsml_spelling_parses_the_tool_call() {
+    let mut p = parser(false);
+    let mut events = feed_literal(&mut p, &format!("answer{ONE_CALL}"));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::ToolCallStart { name, .. } if name == "f")),
+        "no call was announced: {events:?}"
+    );
+    events.extend(p.semantic_feed(&[TOKENS.eos]).unwrap());
+    assert_eq!(
+        semantic(&events),
+        (
+            "".into(),
+            "answer".into(),
+            vec![("f".to_owned(), json!({"q": "v"}))]
+        )
+    );
+    assert!(
+        p.warnings().is_empty(),
+        "a well-formed call was flagged: {:?}",
+        p.warnings()
+    );
+}
+
+#[test]
+fn a_mixed_spelling_parses_in_both_directions() {
+    // A control-token opener with every inner tag spelled literally, and the reverse. The model
+    // chooses per token, so the grammar cannot demand one provenance for the opener and another
+    // for the tags inside the block.
+    let (opener, rest) = ONE_CALL.split_at("\n\n<｜DSML｜ calls>".len());
+    let mut response = ids(opener);
+    response.extend(literal_ids(rest));
+    let mut p = parser(false);
+    let mut events = p.semantic_feed(&response).unwrap();
+    events.extend(p.semantic_feed(&[TOKENS.eos]).unwrap());
+    assert_eq!(
+        semantic(&events).2,
+        vec![("f".to_owned(), json!({"q": "v"}))],
+        "control opener, literal inner tags"
+    );
+    let mut response = literal_ids(opener);
+    response.extend(ids(rest));
+    let mut p = parser(false);
+    let mut events = p.semantic_feed(&response).unwrap();
+    events.extend(p.semantic_feed(&[TOKENS.eos]).unwrap());
+    assert_eq!(
+        semantic(&events).2,
+        vec![("f".to_owned(), json!({"q": "v"}))],
+        "literal opener, control inner tags"
+    );
+}
+
+#[test]
+fn an_unterminated_literal_opener_stays_content() {
+    // The opener arrived but no complete call did before EOS. There is no call to deliver, so the
+    // bytes stay content -- and are reported, because the model spent the turn writing protocol.
+    let text = "literal </think> and \n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"wea";
+    let mut p = parser(false);
+    let mut events = Vec::new();
+    for id in literal_ids(text) {
+        events.extend(p.semantic_feed(&[id]).unwrap());
+    }
+    events.extend(p.semantic_feed(&[TOKENS.eos]).unwrap());
     assert_eq!(semantic(&events).1, text);
+    assert!(
+        p.warnings()
+            .iter()
+            .any(|warning| warning.contains("tool call")),
+        "the unterminated opener should be reported: {:?}",
+        p.warnings()
+    );
+}
+
+#[test]
+fn a_literal_block_followed_by_prose_parses_and_reports_the_prose() {
+    // `Stage::Done` delivers whatever follows a closed block as content, with a report. The
+    // vendor parser refuses that text instead ("Unexpected content after tool calls"); we keep
+    // the turn. Pinned here so a change to the grammar is a deliberate one.
+    let mut p = parser(false);
+    let mut events = feed_literal(&mut p, &format!("{ONE_CALL}trailing"));
+    events.extend(p.semantic_feed(&[TOKENS.eos]).unwrap());
+    let (_, content, tools) = semantic(&events);
+    assert_eq!(tools, vec![("f".to_owned(), json!({"q": "v"}))]);
+    assert_eq!(content, "trailing");
+    assert!(
+        p.warnings()
+            .iter()
+            .any(|warning| warning.contains("after the tool calls")),
+        "the trailing text should be reported: {:?}",
+        p.warnings()
+    );
 }
 
 #[test]
@@ -910,7 +1009,10 @@ fn a_short_run_of_ignored_control_tokens_is_still_a_warning() {
     let events = parser.semantic_feed(&ids("hi")).unwrap();
     assert_eq!(semantic(&events).1, "hi");
     assert!(
-        parser.warnings().iter().any(|w| w.contains("sentence-begin")),
+        parser
+            .warnings()
+            .iter()
+            .any(|w| w.contains("sentence-begin")),
         "the stray markers stopped being reported"
     );
 }
