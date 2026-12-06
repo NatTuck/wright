@@ -23,10 +23,20 @@ constexpr int64_t DEFAULT_NS = int64_t(60) * 1'000'000'000;
 
 enum class Verdict { Pending, Done, Failed, Expired };
 
-// One poll's verdict. `status` is the query's: 0 done, 1 busy (synBusy), anything else a failure.
-inline Verdict poll(int status, int64_t now, int64_t deadline) {
-    if (status == 0) return Verdict::Done;
-    if (status != 1) return Verdict::Failed;
+// `synSuccess`: the query says the event's work is done.
+constexpr int SUCCESS = 0;
+
+// One poll's verdict. `status` is the query's; `busy` is the platform's "not yet completed"
+// status, which the caller supplies -- runtime.cpp passes `synBusy`. It is a parameter and not a
+// literal here for a reason worth recording: this header is deliberately free of the SDK so it
+// can be unit-tested without Synapse, and the first version of it compared against `1` on the
+// belief that busy was 1. It is 22 on Gaudi 2 (habanalabs synapse_common_types.h:95), so every
+// in-flight event -- which is every event of a multi-chunk prefill -- read as a FAILURE, and a
+// healthy 20,939-token prefill died on the first chunk boundary. Taking the value from the
+// caller makes the SDK's own enum the only source of truth and leaves nothing here to get wrong.
+inline Verdict poll(int status, int busy, int64_t now, int64_t deadline) {
+    if (status == SUCCESS) return Verdict::Done;
+    if (status != busy) return Verdict::Failed;
     if (now >= deadline) return Verdict::Expired;
     return Verdict::Pending;
 }

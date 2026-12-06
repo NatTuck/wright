@@ -5,6 +5,21 @@
 #include <cstdlib>
 #include <string>
 
+// The busy status comes from the SDK's own enum when its header is there, so this test can never
+// disagree with the platform about what "not yet completed" is -- the earlier version hardcoded
+// `1` and was decoration, which is how a healthy prefill came to be failed in production. A
+// runner without the SDK uses the pinned copy, and tests/test_synapse_wait.py checks the pin
+// against the header (line and value) when it can read it.
+#if __has_include(<habanalabs/synapse_common_types.h>)
+#include <habanalabs/synapse_common_types.h>
+static constexpr int kBusy = synBusy;
+#else
+static constexpr int kBusy = 22;  // synBusy, habanalabs synapse_common_types.h:95 (1.24.2)
+#endif
+// The two values the first version confused: busy is neither success nor 1.
+static_assert(kBusy != wait::SUCCESS, "the busy status is not success");
+static_assert(kBusy != 1, "the busy status is not 1 (it is 22 on Gaudi 2)");
+
 static int failures = 0;
 #define CHECK(cond) \
     do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
@@ -13,7 +28,7 @@ static int failures = 0;
 // when `status` is set to something other than busy.
 struct FakeEvent {
     int64_t ready_at;
-    int status = 1;  // synBusy
+    int status = kBusy;  // the real busy status
 };
 
 // Drive the production decision the way runtime.cpp does, on a fake clock: the loop is the
@@ -27,9 +42,9 @@ struct Clock {
 static int drive(FakeEvent& event, Clock& clock, int64_t deadline_ns, int& polls) {
     int64_t deadline = clock.now + deadline_ns;
     for (;;) {
-        int status = clock.now >= event.ready_at ? 0 : event.status;
+        int status = clock.now >= event.ready_at ? wait::SUCCESS : event.status;
         polls++;
-        switch (wait::poll(status, clock.now, deadline)) {
+        switch (wait::poll(status, kBusy, clock.now, deadline)) {
             case wait::Verdict::Done: return 0;
             case wait::Verdict::Failed: return -2;
             case wait::Verdict::Expired: return -1;
@@ -60,9 +75,22 @@ static void a_wedged_event_expires_at_the_deadline_not_before() {
     CHECK(polls >= 10 && polls <= 13);
 }
 
+// The regression that cost a healthy 20,939-token prefill its request: an in-flight event is the
+// NORMAL case, and its status must read as Pending, never as a failure. The value is the SDK's.
+static void the_real_busy_status_is_pending_not_a_failure() {
+    CHECK(kBusy == 22 || kBusy == synBusy);  // 22 on Gaudi 2; from the header when it is there
+    const int64_t deadline = 1'000 + wait::DEFAULT_NS;
+    CHECK(wait::poll(kBusy, kBusy, 1'000, deadline) == wait::Verdict::Pending);
+    CHECK(wait::poll(kBusy, kBusy, 1'000, deadline) != wait::Verdict::Failed);
+    // A literal 1 must NOT be treated as busy, and the real value must not be treated as done.
+    CHECK(wait::poll(1, kBusy, 1'000, deadline) == wait::Verdict::Failed);
+    CHECK(wait::poll(kBusy, kBusy, deadline, deadline) == wait::Verdict::Expired);
+    CHECK(wait::poll(wait::SUCCESS, kBusy, 1'000, deadline) == wait::Verdict::Done);
+}
+
 static void a_failed_query_is_not_a_deadline() {
     FakeEvent event{INT64_MAX / 2};
-    event.status = 7;  // not synBusy, not synSuccess
+    event.status = 7;  // not the busy status, not synSuccess
     Clock clock;
     int polls = 0;
     CHECK(drive(event, clock, wait::DEFAULT_NS, polls) == -2);
@@ -115,6 +143,7 @@ static void the_deadline_is_overridable_but_never_unbounded() {
 }
 
 int main() {
+    the_real_busy_status_is_pending_not_a_failure();
     a_pending_event_within_the_deadline_completes();
     a_wedged_event_expires_at_the_deadline_not_before();
     a_failed_query_is_not_a_deadline();
