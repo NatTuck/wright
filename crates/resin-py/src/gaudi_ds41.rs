@@ -23,6 +23,7 @@ use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use resin_gaudi::draft_choice::{DraftChoice, Kind, Mode, StepCosts};
 use resin_gaudi::sampling::{self, PARAMS, TOP_MAX as TOP};
 use resin_gaudi::{ds41, speculative, step};
 
@@ -331,6 +332,9 @@ fn pf_debug() -> bool {
     *DEBUG.get_or_init(|| std::env::var("RESIN_DS41_PF_DEBUG").is_ok_and(|v| v == "1"))
 }
 
+/// A verify step's rows, their anchors and the drafts each row verified (`Ds41Executor::last_verify`).
+type LastVerify = (Vec<u64>, Vec<i64>, Vec<Vec<i64>>);
+
 #[pyclass(module = "resin._resin")]
 pub(crate) struct Ds41Executor {
     glue: Py<GaudiGlue>,
@@ -423,16 +427,56 @@ pub(crate) struct Ds41Executor {
     verification: Option<Py<Ds41Verification>>,
     /// enqueued steps that continued the previous one (`DeepSeekV41GaudiRunner.continuations`)
     continuations: u64,
-    /// consecutive verify steps at which every row accepted no draft: the signature of a drafter
-    /// column with no finite logit (an all-NaN Markov column), which drafts token 0 and is always
-    /// rejected. Logged when a run STARTS, not per step: one row accepting nothing is routine, and
-    /// a per-step warning would drown the diagnostics that matter.
-    draft_rejections: u64,
+    /// the run of consecutive verify steps at which every row accepted no draft, by rows: the
+    /// signature of a drafter column with no finite logit (an all-NaN Markov column), which drafts
+    /// token 0 and is always rejected. Kept per batch size, so a b=1 run and a b>1 run cannot reset or
+    /// suppress each other's warning; a run is logged when it starts (b>1) or once it outlasts any
+    /// plausible run of hard tokens (b=1), never per step.
+    zero_accept: std::collections::BTreeMap<usize, u64>,
+    /// the host counters at the last verify step's read (`host_delta`).
+    last_timings: Timings,
+    /// whether a decode step verifies drafts (`resin_gaudi::draft_choice`, unchanged): from each
+    /// row's recent acceptance and this rank's measured step times. Decided once a step on the
+    /// deciding rank and shipped to the followers (`Drafting::decided`), never by a follower.
+    choice: DraftChoice,
+    /// this call's decision: the policy's on the deciding rank, the driver's on a follower
+    decided_here: Option<bool>,
+    /// when this call's decode step was submitted (`decide`), and its rows: the span a completion or a
+    /// verification measures its own cost over
+    step_started: Option<(Instant, usize)>,
+    /// a follower's lease, from the driver's step frame (`Replay::set_frame`): the KV the plan was
+    /// built with. None on the deciding rank, whose own switch is the lease.
+    frame_lease: Option<i64>,
+    /// the last verify step's rows, its anchors and the drafts each row verified: what the
+    /// measurement harness prints beside the step's time (issue #11)
+    last_verify: Option<LastVerify>,
     /// a tensor-parallel model's rank group (`attach_ranks`)
     ranks: Option<Ranked>,
     scoring: Option<ScoreSide>,
     /// a layout's card gate, which a replica on this rank's card shares (`attach_gate`)
     card_gate: Option<Py<CardGate>>,
+}
+
+/// The draft policy's step-cost prior (ms) for DSv4.1 on four cards at 512k: a plain step is
+/// `plain_0 + plain_row * rows`, and a verify step costs what a plain step of `rows * (k + 1)` columns
+/// costs -- the module's own verify form with `launch_row` scaled by the width, and one launch a step
+/// (`group` covers every row a speculative step takes).
+///
+/// The two anchors are the measured decode steps on this box (TODO.md, four cards, 512k: width 1 =
+/// 16.5 ms, width 8 = 63.8 ms), so `plain_row = (63.8 - 16.5) / 7` and `plain_0 = 16.5 - plain_row`.
+/// `DraftChoice::measured` replaces both with this rank's own steps within a few steps of a bucket, so
+/// the prior decides only a bucket's first step -- and it is the one number here that a measurement run
+/// should confirm.
+fn draft_step_costs(k: usize, group: usize) -> StepCosts {
+    let plain_row = (63.8 - 16.5) / 7.0;
+    StepCosts {
+        plain_0: 16.5 - plain_row,
+        plain_row,
+        launch_0: 16.5 - plain_row,
+        launch_row: plain_row * (k + 1) as f64,
+        scale: 1.0,
+        group: group.max(1),
+    }
 }
 
 /// What a decode or prefill pass of a shape runs after its upload.
@@ -1355,7 +1399,9 @@ impl Ds41Executor {
             })
             .max()
             .unwrap_or(0);
-        if longest + self.draft_tokens > self.max_seq_len {
+        // the lease, not the switch: after a runtime switch-off a row still sits under the KV the
+        // Engine leased for the plan it was admitted with
+        if longest + self.decode_lookahead(rows) > self.max_seq_len {
             return Err(PyValueError::new_err(format!(
                 "a row exceeds {} positions",
                 self.max_seq_len
@@ -1367,14 +1413,72 @@ impl Ds41Executor {
     /// `_decode_lookahead`: the positions the Engine leases past a decode row's token (none for steps of more
     /// than DSPARK_ROWS rows, and none while drafting is off).
     fn decode_lookahead(&self, rows: usize) -> i64 {
-        self.drafting.lookahead(rows)
+        // A follower takes the driver's lease from the step frame: its own switch is not the driver's
+        // (`set_drafting` refuses on a follower), and the Engine's cache check requires a plan's block
+        // table to be exactly the range the driver leased.
+        self.frame_lease
+            .unwrap_or_else(|| self.drafting.lease(rows))
     }
 
-    /// `_speculating`: a decode step of up to DSPARK_ROWS rows that verifies drafts, while drafting is on.
+    /// `_speculating`: whether this decode step verifies drafts. The decision was made once for this
+    /// call (`decide`): the policy's on the deciding rank, or the driver's replayed by a follower --
+    /// a follower runs the step from the frame and never calls `decide`, so its decision arrives
+    /// through `Drafting::decided`.
     fn speculating(&self, plan: &BatchPlan) -> bool {
         plan.phase == BatchPhase::Decode
             && !plan.needs_prompt_logprobs()
-            && self.drafting.drafts(plan.sequence_ids.len())
+            && self.decided_here.or(self.drafting.decided).unwrap_or(false)
+    }
+
+    /// The draft decision for this call: the policy's `speculate`, once a decode step, on the rank that
+    /// decides. A follower takes the driver's decision with the call (`Replay::set_speculating`), so the
+    /// ranks cannot draft different rows, and a step that scores prompt logprobs never drafts.
+    fn decide(&mut self, plan: &BatchPlan) {
+        self.decided_here = None;
+        self.step_started = None;
+        if plan.phase != BatchPhase::Decode {
+            return;
+        }
+        let rows = plan.sequence_ids.len();
+        let mut decision = None;
+        if !plan.needs_prompt_logprobs() {
+            decision = self.drafting.deciding(rows);
+            if decision.is_none() {
+                decision = Some(self.choice.speculate(&plan.sequence_ids));
+            }
+        }
+        self.decided_here = decision;
+        // The step's cost is measured from here to the read of its samples (`measured_step`), on the
+        // rank that decides: the read is what waits for the device, and the span is the step's own in
+        // the synchronous path.
+        if self.drafting.decided.is_none() {
+            self.step_started = Some((Instant::now(), rows));
+        }
+    }
+
+    /// The draft policy's `measured` for one step: the span from its submission to the read of its
+    /// samples, which is what waits for the device. With the engine reading each step at once (no
+    /// overlap) that span is the step's own cost; with overlap the read lags a step, so the span
+    /// includes the engine's work between the two calls.
+    ///
+    /// The lag is NOT identical for the two kinds, and the condition matters: a verification is settled
+    /// by the next call's `harvest(0)`, while a plain completion is kept alive (`harvest(1)`) when the
+    /// host Engram gather needs its sample -- so with `engram="card"` a plain step's span covers two
+    /// calls and its rate reads about half, which biases the policy toward drafting. With
+    /// `engram="host"` (the deployment shape) a plain continuation harvests at 0 as well, and the two
+    /// kinds are alike. Only the rank that decides records a measurement.
+    fn measured_step(&mut self, kind: Kind, rows: usize, started: Instant) {
+        if self.drafting.decided.is_some() {
+            return;
+        }
+        self.choice
+            .measured(kind, rows, started.elapsed().as_secs_f64() * 1e3);
+    }
+
+    /// When this call's step was submitted (`decide`): what a completion or a verification records
+    /// its own cost from.
+    fn step_submitted(&self) -> Instant {
+        self.step_started.map_or_else(Instant::now, |(at, _)| at)
     }
 
     #[allow(clippy::needless_range_loop)] // rows index several parallel tables
@@ -1552,6 +1656,7 @@ impl Ds41Executor {
                 starts,
                 anchors,
                 drafts,
+                started: self.step_submitted(),
                 done: None,
             },
         )?;
@@ -1694,6 +1799,10 @@ impl Ds41Executor {
             let rows: Vec<usize> = (0..n).collect();
             let which: Vec<&'static str> = vec!["sampled"; out.tokens.len()];
             self.check_sampled(&out.tokens, &which, &rows, &positions)?;
+            // the synchronous plain step's cost, for the draft policy: this call's span, to here
+            if let Some((started, rows)) = self.step_started {
+                self.measured_step(Kind::Plain, rows, started);
+            }
         }
         self.output(py, plan, &params, &out, prompt)
     }
@@ -2236,8 +2345,28 @@ impl Ds41Executor {
             return Err(PyValueError::new_err("the sampler table is too small"));
         }
         let (slab_rows, window_block_rows, history_block_rows, window_per_slab) = geometry;
-        let (draft_tokens, dspark_rows) =
-            (item(&model, "draft_tokens")?, item(&model, "dspark_rows")?);
+        let draft_tokens: i64 = item(&model, "draft_tokens")?;
+        let dspark_rows: usize = item(&model, "dspark_rows")?;
+        let max_batch_size: usize = item(&model, "max_batch_size")?;
+        let decode_buckets: Vec<usize> = item(&model, "decode_buckets")?;
+        // the policy buckets rows by the compiled decode shapes; a model that names none still needs one
+        let decode_buckets = if decode_buckets.is_empty() {
+            vec![max_batch_size.max(1)]
+        } else {
+            decode_buckets
+        };
+        // The draft policy: the module the qwen and glm paths use, unchanged. Its decision is made
+        // once a decode step on the deciding rank and shipped to the followers with the call
+        // (`Drafting::decided`), so the ranks cannot diverge and no step times are shared.
+        let choice = DraftChoice::new(
+            draft_tokens.max(0) as usize,
+            draft_step_costs(draft_tokens.max(0) as usize, max_batch_size),
+            dspark_rows,
+            0.4 * draft_tokens.max(0) as f64,
+            &decode_buckets,
+            false,
+            Mode::Auto,
+        );
         let engram_host_mode = item::<bool>(&model, "engram_host").unwrap_or(false);
         if engram_host_mode != !engram_host.is_empty() {
             return Err(PyValueError::new_err(
@@ -2289,12 +2418,12 @@ impl Ds41Executor {
             cut: item(&model, "cut")?,
             replay: item(&model, "replay")?,
             prefill_buckets: item(&model, "prefill_buckets")?,
-            decode_buckets: item(&model, "decode_buckets")?,
+            decode_buckets,
             tmax: item(&model, "tmax")?,
             arena: item(&model, "arena")?,
             arena_rows: item(&model, "arena_rows")?,
             one_column: item(&model, "one_column")?,
-            max_batch_size: item(&model, "max_batch_size")?,
+            max_batch_size,
             max_seq_len: item(&model, "max_seq_len")?,
             draft_tokens,
             dspark_rows,
@@ -2314,7 +2443,13 @@ impl Ds41Executor {
             draft,
             verification: None,
             continuations: 0,
-            draft_rejections: 0,
+            zero_accept: std::collections::BTreeMap::new(),
+            last_timings: Timings::default(),
+            choice,
+            decided_here: None,
+            step_started: None,
+            frame_lease: None,
+            last_verify: None,
             ranks: None,
             scoring,
             card_gate: None,
@@ -2412,6 +2547,38 @@ impl Ds41Executor {
         .collect()
     }
 
+    /// The last verify step's rows, anchors and the drafts each row verified. The measurement
+    /// harness prints these beside the step's time: issue #11 is a step that is too slow *and* a
+    /// drafter that drafts token 0, and neither is visible from the outside without both.
+    #[getter]
+    fn last_verify(&self) -> Option<LastVerify> {
+        self.last_verify.clone()
+    }
+
+    /// The run of consecutive verify steps at which every row accepted no draft, by rows
+    /// (`zero_accept`). A dead drafter at b=1 raises no warning -- one row accepting nothing is
+    /// routine -- so the run is where it shows.
+    #[getter]
+    fn zero_accept(&self) -> std::collections::BTreeMap<usize, u64> {
+        self.zero_accept.clone()
+    }
+
+    /// The host time since the last verify step read its samples, per counter (ns). Every verify step
+    /// reads its samples at one point (`Ds41Verification::settle`), so two consecutive reads bracket
+    /// exactly one step's fills, submits and waits -- the terms a step's elapsed does not separate.
+    fn host_delta(&mut self) -> [(&'static str, u64); 6] {
+        let now = self.timings;
+        let prev = std::mem::replace(&mut self.last_timings, now);
+        [
+            ("fill", now.fill.saturating_sub(prev.fill)),
+            ("submit", now.submit.saturating_sub(prev.submit)),
+            ("image_wait", now.image_wait.saturating_sub(prev.image_wait)),
+            ("output_wait", now.output_wait.saturating_sub(prev.output_wait)),
+            ("gate", now.gate.saturating_sub(prev.gate)),
+            ("announce", now.announce.saturating_sub(prev.announce)),
+        ]
+    }
+
     /// The verify steps' acceptance counters: (blocks, drafts, accepted, emitted).
     #[getter]
     fn speculation(&self) -> (u64, u64, u64, u64) {
@@ -2484,7 +2651,7 @@ impl Ds41Executor {
     fn release(&mut self, py: Python<'_>, sequence_ids: Vec<u64>) -> PyResult<()> {
         if let Some(ranks) = self.ranks.as_ref() {
             self.timings.announce +=
-                ranks.announce(py, OP_RELEASE, None, false, false, &sequence_ids)?;
+                ranks.announce(py, OP_RELEASE, None, false, false, 0, &sequence_ids)?;
         }
         self.release_ids(py, &sequence_ids)
     }
@@ -2496,6 +2663,8 @@ impl Ds41Executor {
         py: Python<'_>,
         plan: Bound<'_, BatchPlan>,
     ) -> PyResult<Py<PyAny>> {
+        // the draft decision, once a step, before the driver announces it to the followers
+        slf.borrow_mut().decide(plan.get());
         slf.borrow_mut().lead(py, OP_FORWARD, plan.get(), None)?;
         let out = Self::forward_step(&slf, py, plan);
         if let Some(ranks) = slf.borrow_mut().ranks.as_mut() {
@@ -2513,6 +2682,8 @@ impl Ds41Executor {
         plan: Bound<'_, BatchPlan>,
         feedback: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        // the draft decision, once a step, before the driver announces it to the followers
+        slf.borrow_mut().decide(plan.get());
         slf.borrow_mut()
             .lead(py, OP_ENQUEUE, plan.get(), feedback.as_ref())?;
         let out = Self::enqueue_step(&slf, py, plan, feedback);
@@ -2540,7 +2711,7 @@ impl Ds41Executor {
     /// The driver: tell the followers to stop serving.
     fn close(&mut self, py: Python<'_>) -> PyResult<()> {
         if let Some(ranks) = self.ranks.take() {
-            self.timings.announce += ranks.announce(py, OP_CLOSE, None, false, false, &[])?;
+            self.timings.announce += ranks.announce(py, OP_CLOSE, None, false, false, 0, &[])?;
         }
         Ok(())
     }
@@ -2562,6 +2733,8 @@ pub(crate) struct Ds41Completion {
     scores: bool,
     sequences: Vec<u64>,
     positions: Vec<i64>,
+    /// when the step was submitted: its cost for the draft policy, up to the read of its samples
+    started: Instant,
     output: Option<Py<ForwardOutput>>,
 }
 
@@ -2623,6 +2796,8 @@ impl Ds41Completion {
         if executor.stage_owner[stage] == Some(id) {
             executor.stage_owner[stage] = None;
         }
+        let started = this.borrow().started;
+        executor.measured_step(Kind::Plain, rows, started);
         this.borrow_mut().output = Some(output.clone_ref(py));
         Ok(output)
     }
@@ -2647,6 +2822,15 @@ impl Ds41Completion {
             completion: slf.unbind(),
         })
     }
+}
+
+/// The step a call continues, when it continues one (`enqueue`'s feedback): a verification, a plain
+/// completion, or nothing (the plan's own rows). One value, so the kinds cannot disagree.
+enum Previous {
+    None,
+    /// a plain step's rows' next positions, and the completion whose samples are the next anchors
+    Plain(Vec<i64>, Py<Ds41Completion>),
+    Verify(Py<Ds41Verification>),
 }
 
 /// A plain decode step's continuation: each row's next position; its tokens stay on the device.
@@ -2686,6 +2870,8 @@ pub(crate) struct Ds41Verification {
     starts: Vec<i64>,
     anchors: Vec<i64>,
     drafts: Vec<Vec<i64>>,
+    /// when the step was submitted: its cost for the draft policy, up to the read of its samples
+    started: Instant,
     done: Option<Verified>,
 }
 
@@ -2713,6 +2899,10 @@ impl Ds41Verification {
         };
         executor.wait_stage(py, stage)?;
         let out = executor.staged(stage, b * width);
+        // What this step cost on the host, since the previous verify step read its samples: the fills,
+        // the submits and the two waits, in the executor's own counters. Logged at debug below -- the
+        // info line carries the step's elapsed, and this is the part of it that the elapsed hides.
+        let host = executor.host_delta();
         let samples: Vec<i64> = out.tokens.iter().map(|&t| i64::from(t)).collect();
         // the boundary: every sampled token of the verify is a token of the vocabulary. The row's
         // next anchor is one of them (the sample after its accepted drafts), and an accepted draft
@@ -2749,26 +2939,84 @@ impl Ds41Verification {
                 .stats;
             let (accepted, rows) = stats.accept(&flat, &samples, b, width);
             let counts: Vec<usize> = accepted.iter().map(|&a| a as usize + 1).collect();
+            // The policy's acceptance: each row's accepted drafts, on the rank that decides (a follower
+            // takes the driver's decision, so its own policy state is never read).
+            if executor.drafting.decided.is_none() {
+                executor.choice.verified(&v.sequences, &accepted, None);
+            }
+            let started = v.started;
+            executor.measured_step(Kind::Verify, b, started);
+            executor.last_verify = Some((v.sequences.clone(), v.anchors.clone(), v.drafts.clone()));
+            // What the step cost on the host, and what the drafter produced: the two facts a step that
+            // is too slow, or that drafts nothing, has to be read together with. Debug only -- the info
+            // line carries the step's elapsed, and this is the part of it the elapsed hides.
+            if log::log_enabled!(log::Level::Debug) {
+                let host: Vec<String> = host
+                    .iter()
+                    .map(|(name, ns)| format!("{name}={:.2}ms", *ns as f64 / 1e6))
+                    .collect();
+                let drafts: Vec<String> = v.drafts.iter().map(|d| format!("{d:?}")).collect();
+                log::debug!(
+                    target: "resin::ds41",
+                    "verify step: {b} rows x {width} columns [{}] host {} | starts {:?} anchors {:?} \
+                     drafts {} accepted {:?}",
+                    v.sequences
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    host.join(" "),
+                    v.starts,
+                    v.anchors,
+                    drafts.join(" "),
+                    accepted,
+                );
+            }
             // A step where EVERY row accepted nothing is the signature of a drafter with nothing
             // to draft from: the all-NaN Markov column an out-of-bounds anchor gather or an
             // unwritten rank slice produces drafts token 0 (ds_argmax's clamp), which the target
             // never confirms. One row accepting nothing is routine (a hard token), so the signal is
             // the whole batch, and it is logged when such a RUN starts -- not per step, which would
-            // drown the diagnostics that matter.
-            if b > 1 && accepted.iter().all(|&a| a == 0) {
-                let run = executor.draft_rejections;
-                executor.draft_rejections = run.saturating_add(1);
-                if run == 0 {
-                    log::warn!(
-                        target: "resin::ds41",
-                        "drafts: every row of a {b}-row verify accepted nothing; a drafter column \
-                         with no finite logit drafts token 0, which the target always rejects -- an \
-                         anchor the Markov embedding cannot gather, or a rank slice nobody wrote. \
-                         (Logged once per run.)"
-                    );
-                }
+            // drown the diagnostics that matter. The rows' anchors and the drafts the drafter produced
+            // are on the host already, so the warning shows the column it is about instead of asking
+            // the reader to believe the diagnosis.
+            // The run of zero-accept steps is kept per batch size (`zero_accept`), not in one counter:
+            // at b=1 a single row accepting nothing is routine (a hard token), so that run is warned
+            // about only once it outlasts any plausible run of hard tokens -- and the two batch sizes
+            // must not reset or suppress each other's warning.
+            const ONE_ROW_RUN: u64 = 32;
+            let zero = accepted.iter().all(|&a| a == 0);
+            let run = if zero {
+                let run = executor.zero_accept.entry(b).or_default();
+                *run = run.saturating_add(1);
+                *run
             } else {
-                executor.draft_rejections = 0;
+                executor.zero_accept.insert(b, 0);
+                0
+            };
+            let warn = zero && if b > 1 { run == 1 } else { run == ONE_ROW_RUN };
+            if warn {
+                let by_rows: Vec<(usize, u64)> = executor
+                    .zero_accept
+                    .iter()
+                    .map(|(&rows, &steps)| (rows, steps))
+                    .collect();
+                log::warn!(
+                    target: "resin::ds41",
+                    "drafts: {} accepted nothing for {run} consecutive verify steps; a drafter column \
+                     with no finite logit drafts token 0, which the target always rejects -- an anchor \
+                     the Markov embedding cannot gather, or a rank slice nobody wrote. rows={b} \
+                     columns={width} starts={:?} anchors={:?} drafts={:?} zero-accept runs by rows=\
+                     {by_rows:?} (Logged once per run.)",
+                    if b > 1 {
+                        format!("every row of a {b}-row verify")
+                    } else {
+                        "the one row of a verify".to_owned()
+                    },
+                    v.starts,
+                    v.anchors,
+                    v.drafts,
+                );
             }
             {
                 let mut context = executor.context.borrow_mut(py);
@@ -2945,36 +3193,69 @@ impl Ds41Executor {
         feedback: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let p = plan.get();
-        let native_feedback = feedback.as_ref().and_then(|f| {
-            f.cast::<Ds41Feedback>()
-                .ok()
-                .map(|f| f.get().positions.clone())
-        });
-        let verified = feedback.as_ref().and_then(|f| {
-            f.cast::<Ds41Verification>()
-                .ok()
-                .map(|v| v.clone().unbind())
-        });
-        let python_feedback = feedback.is_some() && native_feedback.is_none() && verified.is_none();
-        if python_feedback {
-            return Err(PyValueError::new_err(
-                "a continuation of a step this executor did not make",
-            ));
-        }
+        // The step this call continues, if any: one cast, so the two cannot disagree about what the
+        // feedback is (a plain step's positions/tokens, a verification, or nothing).
+        let previous = match feedback.as_ref() {
+            None => Previous::None,
+            Some(f) => match f.cast::<Ds41Feedback>() {
+                Ok(plain) => {
+                    let plain = plain.get();
+                    Previous::Plain(plain.positions.clone(), plain.completion.clone_ref(py))
+                }
+                Err(_) => match f.cast::<Ds41Verification>() {
+                    Ok(verified) => Previous::Verify(verified.clone().unbind()),
+                    Err(_) => {
+                        return Err(PyValueError::new_err(
+                            "a continuation of a step this executor did not make",
+                        ));
+                    }
+                },
+            },
+        };
+        // a plain continuation's positions: the rows' next positions, whose tokens are on the device
+        let native_feedback = match &previous {
+            Previous::Plain(positions, _) => Some(positions.clone()),
+            _ => None,
+        };
         let speculating = slf.borrow().speculating(p);
-        if speculating && native_feedback.is_none() {
-            // a speculative step from the plan, or continuing the previous one's verification
+        if speculating {
+            // A speculative step: from the plan's own rows, continuing the previous step's verification,
+            // or continuing a PLAIN step. The last is how the draft policy turns drafting back on in the
+            // middle of a batch -- the probe -- so it cannot be gated on the feedback's kind: a plain
+            // step's samples are this step's anchors, and the host waits for them.
             let mut this = slf.borrow_mut();
             let checked = this.check_cache(p);
             this.gated(py, checked)?;
             this.harvest(py, 0)?;
-            let (starts, anchors) = match &verified {
-                Some(previous) => {
-                    let done = Ds41Verification::settle(previous.bind(py), py, &mut this)?;
+            let rows = p.sequence_ids.len();
+            let (starts, anchors) = match &previous {
+                Previous::Verify(verification) => {
+                    let done = Ds41Verification::settle(verification.bind(py), py, &mut this)?;
                     this.continuations += 1;
                     (done.positions, done.anchors)
                 }
-                None => (
+                Previous::Plain(positions, completion) => {
+                    let (positions, completion) = (positions.clone(), completion.clone_ref(py));
+                    // the borrow has to go: reading the completion takes the executor it belongs to
+                    drop(this);
+                    let output = Ds41Completion::result(completion.bind(py).clone(), py)?;
+                    this = slf.borrow_mut();
+                    let ids = output.bind(py).getattr("token_ids")?;
+                    let ids = ids.cast::<numpy::PyArray1<u32>>()?.readonly();
+                    let anchors: Vec<i64> = ids.as_slice()?.iter().map(|&t| i64::from(t)).collect();
+                    // a feedback that is not this plan's rows cannot be drafted from: `speculate`
+                    // would index `starts[r]` past the end
+                    if positions.len() != rows || anchors.len() != rows {
+                        return Err(PyValueError::new_err(format!(
+                            "a continuation of {rows} rows has {} positions and {} tokens",
+                            positions.len(),
+                            anchors.len()
+                        )));
+                    }
+                    this.continuations += 1;
+                    (positions, anchors)
+                }
+                Previous::None => (
                     p.context_lengths.iter().map(|&c| i64::from(c)).collect(),
                     p.token_ids.iter().map(|&t| i64::from(t)).collect(),
                 ),
@@ -2982,11 +3263,18 @@ impl Ds41Executor {
             let verification = this.speculate(py, &slf.clone().unbind(), p, starts, anchors)?;
             return Ok(verification.into_any());
         }
-        if verified.is_some() {
-            return Err(PyValueError::new_err(
-                "a verification continues only into a speculative step",
-            ));
-        }
+        // A verify step the engine has not read continues into this one, and the draft policy chose a
+        // plain step: that is how drafting turns off mid-run, and it is the only way it can (a verify
+        // leaves its verification as the next call's feedback). The verification is settled for the
+        // rows' next positions and the tokens they committed; the plan's own token for those positions
+        // is the one the verify has not committed yet.
+        let settled = match &previous {
+            Previous::Verify(verification) => {
+                let mut this = slf.borrow_mut();
+                Some(Ds41Verification::settle(verification.bind(py), py, &mut this)?)
+            }
+            _ => None,
+        };
         let n = p.sequence_ids.len();
         let sync = {
             let this = slf.borrow();
@@ -3023,8 +3311,10 @@ impl Ds41Executor {
                 usize::from(native_feedback.is_some())
             },
         )?;
-        let (positions, tokens) = match &native_feedback {
-            Some(positions) if host_continuation => {
+        let (positions, tokens) = match (&native_feedback, &settled) {
+            // the settled verification's rows: their next positions and the tokens they committed
+            (_, Some(done)) => (done.positions.clone(), Some(done.anchors.clone())),
+            (Some(positions), None) if host_continuation => {
                 let (stage, rows) = feeding.ok_or_else(|| {
                     PyValueError::new_err("a host-Engram continuation needs a feeding step's sample")
                 })?;
@@ -3038,8 +3328,8 @@ impl Ds41Executor {
                     .collect();
                 (positions.clone(), Some(sampled))
             }
-            Some(positions) => (positions.clone(), None),
-            None => (
+            (Some(positions), None) => (positions.clone(), None),
+            (None, None) => (
                 p.context_lengths
                     .iter()
                     .map(|&c| i64::from(c))
@@ -3075,6 +3365,7 @@ impl Ds41Executor {
                 scores: p.needs_logprobs(),
                 sequences: p.sequence_ids.clone(),
                 positions,
+                started: this.step_submitted(),
                 output: None,
             },
         )?;
@@ -3112,8 +3403,9 @@ impl Ds41Executor {
             }
         }
         let speculating = self.speculating(plan);
+        let lease = self.decode_lookahead(plan.sequence_ids.len());
         self.timings.announce +=
-            ranks.announce(py, op, Some(plan), feedback.is_some(), speculating, &[])?;
+            ranks.announce(py, op, Some(plan), feedback.is_some(), speculating, lease, &[])?;
         Ok(())
     }
 
@@ -3130,8 +3422,9 @@ impl Ds41Executor {
 impl Replay for Ds41Executor {
     const HARVESTS: bool = true;
 
-    fn set_speculating(&mut self, decision: Option<bool>) {
+    fn set_frame(&mut self, decision: Option<bool>, lease: Option<i64>) {
         self.drafting.decided = decision;
+        self.frame_lease = lease;
     }
 
     fn set_fixed(&mut self, fixed: Option<usize>) {

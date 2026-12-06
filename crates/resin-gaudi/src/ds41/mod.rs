@@ -1459,15 +1459,32 @@ pub struct Drafting {
 }
 
 impl Drafting {
-    /// Whether a decode step of `rows` rows drafts.
-    pub fn drafts(&self, rows: usize) -> bool {
-        self.decided
-            .unwrap_or(self.on && self.tokens > 0 && rows <= self.rows)
+    /// The KV lease: the positions the Engine leases past a decode row's token in a step of `rows` rows.
+    /// This is the runner's switch, NOT this step's decision.
+    ///
+    /// The Engine sizes every decode plan's lease from the runner's switch (`cache_write_lookahead_tokens`,
+    /// gated by `max_speculative_rows`), and its cache check requires a plan's block table to be exactly the
+    /// leased range. So this must not follow `decided`: a step the draft policy runs plain still sits under
+    /// the lease a later verify step writes into -- that is what makes the probe possible -- and a lease that
+    /// shrank with the decision would make the plan's own table too long for its check. On a follower the
+    /// driver's lease arrives in the step frame and wins (`Ds41Executor::decode_lookahead`), because a
+    /// follower's own switch is not the driver's.
+    pub fn lease(&self, rows: usize) -> i64 {
+        if self.on && self.tokens > 0 && rows <= self.rows {
+            self.tokens
+        } else {
+            0
+        }
     }
 
-    /// The positions the Engine leases past a decode row's token in a step of `rows` rows.
-    pub fn lookahead(&self, rows: usize) -> i64 {
-        if self.drafts(rows) { self.tokens } else { 0 }
+    /// Who decides this step: `Some` when this rank must not ask a policy -- a follower replays the
+    /// driver's decision, and a rank that cannot draft at all has nothing to decide. `None` means the
+    /// deciding rank asks the policy, once a decode step.
+    pub fn deciding(&self, rows: usize) -> Option<bool> {
+        if let Some(decision) = self.decided {
+            return Some(decision);
+        }
+        (!self.on || self.tokens <= 0 || rows > self.rows).then_some(false)
     }
 }
 
@@ -2218,31 +2235,75 @@ mod tests {
     }
 
     #[test]
-    fn drafts_only_on_narrow_steps_while_drafting_is_on() {
+    fn the_lease_is_the_switch_and_the_decision_is_the_drivers() {
         let on = Drafting {
             tokens: 3,
             rows: 2,
             on: true,
             decided: None,
         };
+        // the lease: the runner's switch, by rows
         assert_eq!(
-            (1..=4).map(|rows| on.lookahead(rows)).collect::<Vec<_>>(),
+            (1..=4).map(|rows| on.lease(rows)).collect::<Vec<_>>(),
             [3, 3, 0, 0]
         );
         let off = Drafting { on: false, ..on };
-        assert!((1..=64).all(|rows| !off.drafts(rows) && off.lookahead(rows) == 0));
-        // a runner without DSpark never drafts
+        assert!((1..=64).all(|rows| off.lease(rows) == 0));
+        // a runner without DSpark leases nothing
         let none = Drafting { tokens: 0, ..on };
-        assert!(!none.drafts(1) && none.lookahead(1) == 0);
-        // a follower takes the driver's decision, whatever its own switch says
+        assert_eq!(none.lease(1), 0);
+        // the decision: a follower takes the driver's, whatever its own switch says
+        assert_eq!(
+            Drafting {
+                decided: Some(false),
+                ..on
+            }
+            .deciding(1),
+            Some(false)
+        );
+        assert_eq!(
+            Drafting {
+                decided: Some(true),
+                on: false,
+                ..on
+            }
+            .deciding(1),
+            Some(true)
+        );
+        // but the LEASE does not follow the decision: the plan's block table is sized by the switch, and
+        // a plain step still sits under the lease a verify step writes into
+        let plain = Drafting {
+            decided: Some(false),
+            ..on
+        };
+        assert_eq!(plain.lease(1), 3);
+    }
+
+    #[test]
+    fn only_the_deciding_rank_asks_the_policy() {
+        let on = Drafting {
+            tokens: 3,
+            rows: 2,
+            on: true,
+            decided: None,
+        };
+        // the deciding rank: `None` means ask the policy, once a decode step
+        assert_eq!(on.deciding(1), None);
+        assert_eq!(on.deciding(2), None);
+        // a step that cannot draft needs no decision, and must not advance the policy
+        assert_eq!(on.deciding(3), Some(false));
+        assert_eq!(Drafting { on: false, ..on }.deciding(1), Some(false));
+        assert_eq!(Drafting { tokens: 0, ..on }.deciding(1), Some(false));
+        // a follower replays the driver's decision and never asks, whatever its own switch says --
+        // including a decision the follower's own row cap would have refused
         for decided in [false, true] {
             let follower = Drafting {
                 on: !decided,
                 decided: Some(decided),
                 ..on
             };
-            assert_eq!(follower.drafts(1), decided);
-            assert_eq!(follower.lookahead(1), if decided { 3 } else { 0 });
+            assert_eq!(follower.deciding(1), Some(decided));
+            assert_eq!(follower.deciding(3), Some(decided));
         }
     }
 

@@ -466,6 +466,7 @@ def prepare_draft_stage(
         out["mk_head"] = src.read(
             f"{p}.markov_head.head.weight"
         )  # natural order: its input is an embedding row
+    audit_draft_stage(out, cfg, sl, stage)
     return out
 
 
@@ -558,6 +559,83 @@ def _reject_nan_engram_scales(s: np.ndarray) -> None:
     if np.any(s == 0xFF):
         raise ValueError(
             "an Engram scale is 0xFF (e8m0 NaN); reject at load, never substitute"
+        )
+
+
+def _finite_draft_table(name: str, table: np.ndarray) -> None:
+    """A bf16 draft table with an inf or a NaN cannot draft: `rg_ds_argmax_f32` over a column with no
+    finite logit clamps to token 0 (ds_argmax), and the target always rejects token 0.
+
+    An unwritten slice of a checkpoint reads as zeros or as poison, and nothing at the boundary
+    objects -- the anchor is a valid token id either way. So the table is checked where it is read.
+    """
+    if table.dtype == np.uint16:
+        # bf16 bits: exponent 0xFF is an inf or a NaN (and both are poison here). The mask is done in
+        # uint16 -- the same bits as widening to uint32 first, without a 132 MB temporary per table on
+        # every rank.
+        bad = ((table >> 7) & 0xFF) == 0xFF
+    elif table.dtype.kind == "f":
+        bad = ~np.isfinite(table)
+    else:
+        raise ValueError(f"{name}: a bf16 (uint16) or float table expected, got {table.dtype}")
+    count = int(np.count_nonzero(bad))
+    if count:
+        raise ValueError(
+            f"{name}: {count} inf/NaN entries; the Markov column they land in has no finite logit, "
+            "so the drafter would draft token 0 for every row it drafts for"
+        )
+
+
+def _draft_rank_slices(sl: RankSlices, stage: int) -> None:
+    """Belt and braces: an empty rank slice is rejected here as well as by `RankSlices::of`, which is
+    the only producer and cannot make one (it rejects a non-dividing heads/group/expert width, and the
+    vocabulary slice is non-empty by construction). The check stays so that a future caller that builds
+    a partition some other way cannot hand the draft program a rank that holds no rows -- the state the
+    warning calls "a rank slice nobody wrote".
+    """
+    for name, part in (
+        ("heads", sl.heads),
+        ("output groups", sl.group),
+        ("expert width", sl.expert),
+        ("vocabulary", sl.vocab),
+    ):
+        if part.stop <= part.start:
+            raise ValueError(
+                f"DSpark stage {stage}: this rank's {name} slice is empty "
+                f"({part.start}..{part.stop}); a rank slice nobody wrote drafts token 0"
+            )
+
+
+def audit_draft_stage(
+    out: dict[str, np.ndarray], cfg: DeepSeekV41Config, sl: RankSlices, stage: int
+) -> None:
+    """Every table a rank's draft stage reads is written: the rank's sharded slices are non-empty, and
+    the Markov head and embedding -- replicated, full-vocabulary -- are whole and finite.
+
+    Issue #11's warning names both halves: "an anchor the Markov embedding cannot gather, or a rank
+    slice nobody wrote". Both are facts about the checkpoint, so both are checked at load, where a bad
+    checkpoint fails loudly instead of drafting token 0 for a whole run. The device binding checks no
+    shapes (``WeightLoader._plain`` uploads bytes by name), so this is the only place either can be
+    caught.
+    """
+    _draft_rank_slices(sl, stage)
+    if "mk_embed" not in out:
+        return  # not the last stage: its Markov tables are not read
+    markov = cfg.dspark_markov_rank
+    # the checkpoint holds both as (vocab, rank); the graph reads `mk_embed` as its transpose with a
+    # column gather, so the buffer's own shape is the one to check
+    for name in ("mk_embed", "mk_head"):
+        table = out[name]
+        if table.shape != (cfg.vocab_size, markov):
+            raise ValueError(
+                f"{name}: {table.shape} is not ({cfg.vocab_size}, {markov}); a short table is a "
+                "rank slice or a vocabulary range nobody wrote"
+            )
+        _finite_draft_table(name, table)
+    if sl.vocab.stop > cfg.vocab_size:
+        raise ValueError(
+            f"this rank's vocabulary slice {sl.vocab.start}..{sl.vocab.stop} exceeds "
+            f"{cfg.vocab_size}"
         )
 
 

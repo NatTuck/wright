@@ -2407,7 +2407,7 @@ impl GlmExecutor {
     fn release(&mut self, py: Python<'_>, sequence_ids: Vec<u64>) -> PyResult<()> {
         if let Some(ranks) = self.ranks.as_ref() {
             self.timings.announce +=
-                ranks.announce(py, OP_RELEASE, None, false, false, &sequence_ids)?;
+                ranks.announce(py, OP_RELEASE, None, false, false, 0, &sequence_ids)?;
         }
         self.release_ids(py, &sequence_ids)
     }
@@ -2432,7 +2432,7 @@ impl GlmExecutor {
     /// The driver: tell the followers to stop serving.
     fn close(&mut self, py: Python<'_>) -> PyResult<()> {
         if let Some(ranks) = self.ranks.take() {
-            self.timings.announce += ranks.announce(py, OP_CLOSE, None, false, false, &[])?;
+            self.timings.announce += ranks.announce(py, OP_CLOSE, None, false, false, 0, &[])?;
         }
         Ok(())
     }
@@ -2510,7 +2510,9 @@ impl GlmExecutor {
     /// rank can run fails here, before the followers see it). The draft decision goes with the call's GO.
     fn lead(&mut self, py: Python<'_>, op: u8, plan: &BatchPlan, continues: bool) -> PyResult<()> {
         if let Some(ranks) = self.ranks.as_ref().filter(|r| r.driver) {
-            self.timings.announce += ranks.announce(py, op, Some(plan), continues, false, &[])?;
+            let lease = self.decode_lookahead(plan.sequence_ids.len());
+            self.timings.announce +=
+                ranks.announce(py, op, Some(plan), continues, false, lease, &[])?;
         }
         Ok(())
     }
@@ -2786,7 +2788,7 @@ impl Replay for GlmExecutor {
     }
 
     /// The frame's decision is a placeholder (GLM's comes with GO); it stops the follower's own policy.
-    fn set_speculating(&mut self, decision: Option<bool>) {
+    fn set_frame(&mut self, decision: Option<bool>, _lease: Option<i64>) {
         self.forced = decision;
     }
 

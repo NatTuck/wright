@@ -331,6 +331,8 @@ impl Ranked {
 
     /// The driver: send this runner call to the followers, which replay it (`serve`). Returns the nanoseconds it
     /// took.
+    /// The driver: send a step to the followers (the frame's fields, one argument each).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn announce(
         &self,
         py: Python<'_>,
@@ -338,13 +340,16 @@ impl Ranked {
         plan: Option<&BatchPlan>,
         continues: bool,
         speculating: bool,
+        lease: i64,
         ids: &[u64],
     ) -> PyResult<u64> {
         if !self.driver {
             return Ok(0);
         }
         let start = Instant::now();
-        let payload = encode_step(op, continues, speculating, self.fixed, plan, ids)?;
+        let lease = u32::try_from(lease)
+            .map_err(|_| PyValueError::new_err("a negative KV lease does not fit a step frame"))?;
+        let payload = encode_step(op, continues, speculating, self.fixed, lease, plan, ids)?;
         self.group.borrow_mut(py).send_step(py, &payload)?;
         crate::step_trace::mark("announced", i64::from(op));
         Ok(start.elapsed().as_nanos() as u64)
@@ -415,7 +420,10 @@ pub(crate) trait Replay:
     /// The executor's rank group, when this rank is a follower.
     fn follower_group(&self, py: Python<'_>) -> Option<Py<GaudiRanks>>;
     /// The driver's draft decision for the call it replays (None: after the call).
-    fn set_speculating(&mut self, _decision: Option<bool>) {}
+    /// The driver's draft decision and the KV lease it planned the call with (None: after the call). A
+    /// follower must not derive either from its own switch: the lease is the driver's, and the Engine's
+    /// cache check requires a plan's block table to be exactly that range.
+    fn set_frame(&mut self, _decision: Option<bool>, _lease: Option<i64>) {}
     /// The driver's benchmark acceptance (`fixed_acceptance`), from each call's frame: a follower accepts drafts as
     /// the driver does, or its positions and states part from the plans.
     fn set_fixed(&mut self, _fixed: Option<usize>) {}
@@ -463,7 +471,7 @@ pub(crate) fn serve<E: Replay>(slf: &Bound<'_, E>, py: Python<'_>) -> PyResult<u
                 };
                 {
                     let mut executor = slf.borrow_mut();
-                    executor.set_speculating(Some(frame.speculating));
+                    executor.set_frame(Some(frame.speculating), Some(i64::from(frame.lease)));
                     executor.set_fixed(frame.fixed);
                 }
                 let previous = last.take();
@@ -484,7 +492,7 @@ pub(crate) fn serve<E: Replay>(slf: &Bound<'_, E>, py: Python<'_>) -> PyResult<u
                     E::replay_enqueue(slf, py, plan, feedback)
                         .and_then(|out| harvest(previous).map(|()| out))
                 };
-                slf.borrow_mut().set_speculating(None);
+                slf.borrow_mut().set_frame(None, None);
                 out.map(|out| last = Some(out))
             }
             OP_RELEASE => E::replay_release(slf, py, &frame.ids),
