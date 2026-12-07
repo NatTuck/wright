@@ -62,6 +62,28 @@ def test_step_ring(tmp_path):
     assert result.stdout.strip() == "step_ring_test: ok"
 
 
+def test_the_capture_is_on_disk_before_the_failure_is_published(tmp_path):
+    """The stall capture's one guarantee: the diag file is written before the failure is published.
+
+    diag_test.cpp drives the deadline path on a fake clock and reads the file back from inside the
+    publish callback. Without this the guarantee has no CI coverage, and the branch's whole point
+    is that a stall never loses its capture."""
+    import shutil
+    import subprocess
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"{cxx} is required to build the diag test")
+    binary = tmp_path / "diag_test"
+    subprocess.run(
+        [cxx, "-std=c++17", "-Wall", f"-I{NATIVE}", str(NATIVE / "diag_test.cpp"), "-o", str(binary)],
+        check=True,
+    )
+    result = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert "diag_test: ok" in result.stdout, result.stdout
+
+
 def test_runtime_identity_covers_the_runtime_headers():
     """Every header the runtime includes must key the runtime's cache identity, or an edit to it
     is served stale from the artifact cache."""
