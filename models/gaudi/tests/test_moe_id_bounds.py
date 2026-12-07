@@ -68,8 +68,8 @@ def select_ids(scores: np.ndarray, k: int, experts: int) -> list[int]:
 def route(scores: np.ndarray, k: int, experts: int, scale: float = 1.5, real: bool = True) -> tuple[list[int], np.ndarray]:
     """`moe_route_sg.c`'s ids and weights, one token: sqrt(softplus) scores, K largest, normalised.
 
-    `wn = selw * recip(sum + 1e-20) * scale` -- with no finiteness guard, which is the defect: an
-    all-+inf row gives `+inf * recip(+inf) * scale = -inf`.
+    `wn = selw * recip(sum + 1e-20) * scale`, then the kernel's finiteness guard: an all-+inf row
+    gives `+inf * recip(+inf) * scale = -inf`, which the guard turns into 0.
     """
     sg = np.sqrt(np.log1p(np.exp(scores.astype(np.float64)))).astype(np.float32)
     ids = select_ids(sg, k, experts)
@@ -77,6 +77,8 @@ def route(scores: np.ndarray, k: int, experts: int, scale: float = 1.5, real: bo
     total = np.float32(chosen.sum() + 1e-20)
     with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         wn = chosen * np.reciprocal(total) * np.float32(scale if real else 0.0)
+    # the kernel's finiteness guard: |w| < 3.4e38 (an ordered compare, so NaN fails both sides)
+    wn = np.where((wn < np.float32(3.4e38)) & (wn > np.float32(-3.4e38)), wn, np.float32(0.0))
     return ids, np.asarray(wn, np.float32)
 
 
@@ -88,7 +90,7 @@ def decode_rows(ids: list[int], experts: int, previous: np.ndarray) -> np.ndarra
     """
     out = previous.copy()
     for m, row in enumerate(ids):
-        if row < 0:  # the only guard in the C this model transcribes
+        if row < 0 or row >= experts:  # no row the tensor does not have
             continue
         out[m] = row  # a store at codes[:, row]
     return out
