@@ -5,9 +5,14 @@
 // its own queue slot, with its own workspace and pinned staging buffers. Each thread issues on its current
 // context (rg_context_use); a thread starts on context 0, which rg_init creates. A process that serves several
 // models gives each model its own context.
+#include "diag.h"
 #include "graph.h"
 #include "step_ring.h"
 #include "wait.h"
+
+// The driver's user-space API, for the device state a stall needs. `hlthunk.h` needs drm.h, which
+// lives in /usr/include/drm (build.py passes -I/usr/include/drm for this translation unit only).
+#include <hlthunk.h>
 #include <hccl.h>
 #include <synapse_common_types.hpp>
 #include <cstdint>
@@ -18,6 +23,8 @@
 #include <unordered_map>
 #include <unistd.h>
 #include <time.h>
+#include <thread>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #if defined(__x86_64__) || defined(__i386__)
@@ -90,6 +97,9 @@ static long g_event_wait_ns() {
 static wait::Timeouts g_wait_timeouts;
 // Defined with the collectives below; read on a deadline for the hang discriminator.
 static std::atomic<uint64_t> g_ccl_count{0};
+// The step ring's storage, here so the deadline path (below) can read it; the accessors are with
+// the rest of the ring further down.
+static step_ring::Ring g_step_ring;
 RG_API int rg_step_ring_tail(char* buf, size_t n, int tail, const char* sep);
 // What the calling thread is waiting for: set by the host around a step (rg_wait_context).
 static thread_local char t_wait_recipe[128] = {0};
@@ -357,6 +367,187 @@ RG_API int rg_memset32(uint64_t dst, uint32_t value, uint64_t count) {
     CTX(c); CHK(synMemsetD32Async(dst, value, count, c->stream)); return 0;
 }
 
+// ---------------------------------------------------------------- the stall capture
+// Best-effort device state, read through the driver's user-space API at the deadline. libhlml.so
+// exports the hlthunk_* entry points (this install has no libhlthunk.so), so they are resolved at
+// run time: no new link dependency, and a missing symbol degrades to a line in the file instead of
+// a boot failure. The CONTROL device is opened, not the compute one: the compute device is
+// Synapse's, acquired exclusively, and opening it here would fail (or worse, disturb the
+// acquisition that is already failing). Each read is recorded with its own outcome.
+static std::string device_probe() {
+    std::string out;
+    // By soname first (this library's rpath points at HABANA_LIB), then by absolute path:
+    // dlopen's search does not always include a calling object's RUNPATH.
+    void* lib = dlopen("libhlml.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) lib = dlopen("/usr/lib/habanalabs/libhlml.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libhlml.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) {
+        diag::addf(out, "  hlml: not loadable (%s); no device state read\n", dlerror());
+        return out;
+    }
+    auto sym = [lib](const char* name) { return dlsym(lib, name); };
+    using OpenByModule = int (*)(uint32_t);
+    using StatusInfo = int (*)(int);
+    using BusyEngines = int (*)(int, struct hlthunk_engines_idle_info*);
+    using Utilization = int (*)(int, uint32_t, uint32_t*);
+    using SyncManager = int (*)(int, int, struct hlthunk_sync_manager_info*);
+    using CsCounters = int (*)(int, struct hl_info_cs_counters*);
+    using ResetCount = int (*)(int, struct hlthunk_reset_count_info*);
+    using Close = int (*)(int);
+    auto open_by_module = OpenByModule(sym("hlthunk_open_control_by_module_id"));
+    if (!open_by_module) {
+        diag::addf(out, "  hlml: hlthunk_open_control_by_module_id not found\n");
+        dlclose(lib);
+        return out;
+    }
+    const int fd = open_by_module(g_module);
+    if (fd < 0) {
+        diag::addf(out,
+                   "  control device: open by module %u failed (%d); no device state read\n",
+                   g_module, fd);
+        dlclose(lib);
+        return out;
+    }
+    diag::addf(out, "  control device: module %u, fd %d\n", g_module, fd);
+    if (auto status = StatusInfo(sym("hlthunk_get_device_status_info"))) {
+        const int st = status(fd);
+        diag::addf(out, "  device status: %d (%s)\n", st,
+                   st == 0 ? "operational" : st < 0 ? "query failed" : "NOT operational");
+    }
+    if (auto busy = BusyEngines(sym("hlthunk_get_busy_engines_mask"))) {
+        struct hlthunk_engines_idle_info info = {};
+        if (busy(fd, &info) == 0) {
+            // The host-readable form of the DFA's "Engines Status": which engines are still busy.
+            diag::addf(out, "  is idle: %u   busy engines:", info.is_idle);
+            for (uint64_t word : info.mask)
+                if (word) diag::addf(out, " 0x%llx", (unsigned long long)word);
+            diag::addf(out, "\n");
+        } else {
+            diag::addf(out, "  busy engines: query failed\n");
+        }
+    }
+    if (auto util = Utilization(sym("hlthunk_get_device_utilization"))) {
+        uint32_t rate = 0;
+        if (util(fd, 100, &rate) == 0) diag::addf(out, "  utilization: %u%%\n", rate);
+        else diag::addf(out, "  utilization: query failed\n");
+    }
+    if (auto sync = SyncManager(sym("hlthunk_get_sync_manager_info"))) {
+        // Exhausted sync objects/monitors would make every wait hang with the device healthy.
+        struct hlthunk_sync_manager_info info = {};
+        if (sync(fd, 0, &info) == 0) {
+            diag::addf(out, "  sync manager (dcore 0): first free sob %u, monitor %u, cq %u\n",
+                       info.first_available_sync_object, info.first_available_monitor,
+                       info.first_available_cq);
+        } else {
+            diag::addf(out, "  sync manager: query failed\n");
+        }
+    }
+    if (auto cs = CsCounters(sym("hlthunk_get_cs_counters_info"))) {
+        struct hl_info_cs_counters info = {};
+        if (cs(fd, &info) == 0) {
+            diag::addf(out,
+                       "  cs counters: queue_full_drop %llu, parsing_drop %llu, out_of_mem_drop %llu, "
+                       "device_in_reset_drop %llu, max_cs_in_flight_drop %llu, validation_drop %llu\n",
+                       (unsigned long long)info.total_queue_full_drop_cnt,
+                       (unsigned long long)info.total_parsing_drop_cnt,
+                       (unsigned long long)info.total_out_of_mem_drop_cnt,
+                       (unsigned long long)info.total_device_in_reset_drop_cnt,
+                       (unsigned long long)info.total_max_cs_in_flight_drop_cnt,
+                       (unsigned long long)info.total_validation_drop_cnt);
+        } else {
+            diag::addf(out, "  cs counters: query failed\n");
+        }
+    }
+    if (auto reset = ResetCount(sym("hlthunk_get_reset_count_info"))) {
+        struct hlthunk_reset_count_info info = {};
+        if (reset(fd, &info) == 0)
+            diag::addf(out, "  resets: hard %u, soft %u\n", info.hard_reset_count,
+                       info.soft_reset_count);
+    }
+    if (auto close_fd = Close(sym("hlthunk_close"))) close_fd(fd);
+    dlclose(lib);
+    return out;
+}
+
+// The probe's text, for a hardware-free check of the degrade path (no device: it must say so, not
+// crash). Returns the bytes written, or -1 on a bad buffer.
+RG_API int rg_diag_probe(char* buf, size_t n) {
+    if (!buf || n == 0) return -1;
+    const std::string text = device_probe();
+    const size_t copy = text.size() < n - 1 ? text.size() : n - 1;
+    memcpy(buf, text.data(), copy);
+    buf[copy] = 0;
+    return int(copy);
+}
+
+// The DFA. There is NO manual DFA trigger in the driver's user-space API (no HL_DEBUG_OP for it,
+// no module parameter, and debugfs is not mounted), and the only DFA this install produces is
+// Synapse/SCAL's own: it is written when the NO-PROGRESS TDR fires, and that TDR is 600 s.
+//
+// The number matters, and it is measured, not inferred. notes/long-context/dfa-analysis.md (two
+// stalls on 2026-12-06) gives stall -> TDR as 13:00:56.23 -> 13:10:57.43 (601.2 s) and
+// 16:26:14.11 -> 16:36:14.95 (600.8 s); the DFA's own queue lines say
+// `engines timeout: 30000000 us  no-progress-timeout: 600000000 us` and "since armed"
+// 601,269,824 us; and the dfa_logs.N.zip mtimes are the TDR's minute (13:11, 16:36), i.e. the
+// archive is written BY the TDR. The 30 s figure is the per-ENGINE timeout
+// ("timeout 30000000" on each queue), NOT the trigger -- reading it as the trigger is what made an
+// earlier version of this window 90 s, which would have exited 510 s before the dump existed and
+// repeated the failure it was built to prevent.
+//
+// The dump is collected INSIDE the process, and the TDR then kills the process, so a rank that
+// exits first destroys it -- which is what happened at 23:47: our 60 s deadline failed the
+// request, the actor exited, the container restarted, and no dump was written. So after the capture
+// is on disk the rank blocks in `synEventSynchronize` (where it waits the full 600 s in the
+// measured events) and stays alive until the TDR lands or the cap. The cap is enforced from a
+// watchdog thread, because a Synapse call that never returns must not hold the process past it.
+//
+// The price is stated plainly: publication (which is what exits the process in this architecture)
+// is delayed by up to the cap. That is the cost of the dump, and we pay it.
+//   RESIN_DFA_WAIT_S: the cap in seconds, default 660 = the 600 s no-progress TDR plus a minute for
+//   the dump and its archive to land. 0 skips the window (no dump); a value below 600 cannot see a
+//   TDR at all.
+static int64_t dfa_cap_ns() {
+    static int64_t ns = [] {
+        const char* env = getenv("RESIN_DFA_WAIT_S");
+        // 660 = the 600 s no-progress TDR + 60 s for the dump and its archive. See the note above.
+        double seconds = env ? strtod(env, nullptr) : 660.0;
+        if (!(seconds >= 0.0)) seconds = 660.0;
+        return int64_t(seconds * 1e9);
+    }();
+    return ns;
+}
+
+// The capture file the DFA window appends its outcome to (thread-local: one wait at a time).
+static thread_local char t_diag_path[512] = {0};
+
+static void dfa_window(int slot) {
+    const int64_t cap = dfa_cap_ns();
+    if (cap <= 0) {
+        diag::append(t_diag_path, "dfa window: skipped (RESIN_DFA_WAIT_S=0)\n");
+        return;
+    }
+    // The watchdog: `_exit` rather than a hang, because the container's restart policy is what
+    // recovers a wedged rank and an 11-minute stall is worse than a restart.
+    const int64_t cap_ns = cap;
+    std::thread([cap_ns] {
+        struct timespec ts = {time_t(cap_ns / 1000000000), long(cap_ns % 1000000000)};
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+        }
+        _exit(70);
+    }).detach();
+    const int64_t started = rg_now_ns();
+    // The blocking wait Synapse's watchdog runs in. It returns when the TDR fires (an error: the
+    // device is failed and the DFA has been written) or if the event somehow completes.
+    synStatus s = synEventSynchronize(g_ev[slot]);
+    char line[512];
+    snprintf(line, sizeof(line),
+             "dfa window: blocked %.1f s in synEventSynchronize; it returned status %d (%s); Synapse's "
+             "DFA (dfa_log.txt etc. under HABANA_LOGS) is written on its TDR, before this returned\n",
+             double(rg_now_ns() - started) / 1e9, int(s),
+             s == synSuccess ? "the event completed" : "device failed: the DFA path");
+    diag::append(t_diag_path, line);
+}
+
 // ---------------------------------------------------------------- events
 // A small pool of reusable stream events (g_ev), for completions that wait on one step only. A slot records
 // the work issued so far on the current context.
@@ -368,6 +559,46 @@ RG_API int rg_event_record(int slot) {
     g_ev_context[slot] = t_context;
     return 0;
 }
+// The context the capture needs, from what this wait already holds.
+static diag::Context diag_context(int slot, int64_t deadline_ns, int status) {
+    diag::Context ctx;
+    ctx.module = g_module;
+    ctx.pid = int(getpid());
+    ctx.slot = slot;
+    ctx.recipe = t_wait_recipe;
+    ctx.programs = t_wait_step;
+    ctx.deadline_s = deadline_ns / 1000000000;
+    ctx.timeouts = g_wait_timeouts.count;
+    ctx.collectives = int64_t(g_ccl_count.load(std::memory_order_relaxed));
+    ctx.now_ns = rg_now_ns();
+    ctx.query_status = status;
+    return ctx;
+}
+
+// Capture, write, THEN fail -- in that order, for every way this wait can fail. The capture is the
+// evidence; a failure published first would take the process (and the device state) with it, which
+// is exactly what the 23:47 hang lost.
+//
+// `head` builds the error message; it runs only after the file is on disk, and receives the path
+// (or "" and the reason there is none, so a lost capture is never silent).
+template <class Head>
+static int capture_then_fail(int slot, int64_t deadline_ns, int status, Head head) {
+    const std::string probe = device_probe();
+    diag::on_deadline(diag_context(slot, deadline_ns, status), g_step_ring, probe.c_str(),
+                      [&](const char* path, const char* error) {
+                          if (path && *path) {
+                              snprintf(t_diag_path, sizeof(t_diag_path), "%s", path);
+                          } else {
+                              t_diag_path[0] = 0;
+                          }
+                          // The DFA first (the rank has to stay alive for Synapse's TDR to write
+                          // it), then the message, which names the file.
+                          if (status == int(synBusy)) dfa_window(slot);
+                          head(path, error);
+                      });
+    return -1;
+}
+
 // Poll the slot to the hard deadline. 0 done, -1 on an error (a failed query, or the deadline).
 // On the deadline the error names the recipe and the step, and the consecutive-timeout counter
 // advances; a completed wait resets it. Never an unbounded block.
@@ -378,17 +609,30 @@ static int event_wait_bounded(int slot) {
         synStatus s = synEventQuery(g_ev[slot]);
         switch (wait::poll(int(s), int(synBusy), rg_now_ns(), deadline)) {
             case wait::Verdict::Done: g_wait_timeouts.done(); return 0;
-            case wait::Verdict::Failed: fail(s, "synEventQuery"); return -1;
-            case wait::Verdict::Expired: {
+            case wait::Verdict::Failed:
+                // A query that fails outright is the same evidence problem as a deadline: capture
+                // before the process goes.
+                return capture_then_fail(slot, deadline_ns, int(s), [&](const char* path, const char* error) {
+                    fail(s, "synEventQuery");
+                    const size_t used = strnlen(g_err, sizeof(g_err));
+                    snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s",
+                             (path && *path) ? path : (error ? error : "not written"));
+                });
+            case wait::Verdict::Expired:
                 g_wait_timeouts.expired();
-                // The collective count at the stall is the cross-rank discriminator, and the
-                // ring's tail puts the last steps' counts on the line too (see `the step ring`).
-                wait::expire_message(g_err, sizeof(g_err), slot, deadline_ns, t_wait_recipe, t_wait_step,
-                                     int64_t(g_ccl_count.load(std::memory_order_relaxed)));
-                const size_t used = strnlen(g_err, sizeof(g_err));
-                rg_step_ring_tail(g_err + used, sizeof(g_err) - used, step_ring::TAIL, "\n  step ring: ");
-                return -1;
-            }
+                return capture_then_fail(slot, deadline_ns, int(s), [&](const char* path, const char* error) {
+                    // The collective count at the stall is the cross-rank discriminator, and the
+                    // ring's tail puts the last steps' counts on the line too (see `the step ring`).
+                    wait::expire_message(g_err, sizeof(g_err), slot, deadline_ns, t_wait_recipe,
+                                         t_wait_step,
+                                         int64_t(g_ccl_count.load(std::memory_order_relaxed)));
+                    size_t used = strnlen(g_err, sizeof(g_err));
+                    snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s",
+                             (path && *path) ? path : (error ? error : "not written"));
+                    used = strnlen(g_err, sizeof(g_err));
+                    rg_step_ring_tail(g_err + used, sizeof(g_err) - used, step_ring::TAIL,
+                                      "\n  step ring: ");
+                });
             case wait::Verdict::Pending: break;
         }
         struct timespec ts = {0, wait::SLEEP_NS};
@@ -816,8 +1060,6 @@ RG_API int64_t rg_ccl_count() { return int64_t(g_ccl_count.load(std::memory_orde
 // The last steps' collective counts, in memory instead of logged; the ordering and the reason
 // are in step_ring.h. Read on demand only: the bounded wait's deadline (the tail in its error
 // message) and the diagnostic accessor below.
-static step_ring::Ring g_step_ring;
-
 // Record a finished step: the host's program-run count and the kind. The collective count is
 // read here, in the same translation unit as the counter, so a step costs one FFI call and the
 // two can never be read out of order by a caller.

@@ -74,6 +74,92 @@ def test_runtime_identity_covers_the_runtime_headers():
         assert f'"{name}"' in identity, f"{name} is included by runtime.cpp but not in RUNTIME_IDENTITY"
 
 
+def test_diag_capture(tmp_path):
+    """The stall capture: what the process knows at a deadline, written to disk BEFORE the failure
+    is published. No device, no Synapse, a temp directory.
+
+    The 23:47 hang on this branch fired the bounded wait, failed the request, and the process
+    exited before Synapse's own TDR could write a DFA: the one hang on the new code has no
+    device-state capture. The ordering assertion is the point -- the publish callback runs inside
+    `diag::on_deadline` and reads the file back, so a capture that happens after publication (or
+    not at all) fails."""
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"{cxx} is required to build the diag test")
+    binary = tmp_path / "diag_test"
+    subprocess.run(
+        [cxx, "-std=c++17", "-Wall", f"-I{NATIVE}", str(NATIVE / "diag_test.cpp"), "-o", str(binary)],
+        check=True,
+    )
+    result = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "diag_test: ok"
+
+
+def test_the_capture_is_written_before_the_failure_is_published():
+    """The structural half of the ordering: the deadline message is built INSIDE the publish
+    callback that `diag::on_deadline` runs after the file is on disk, and every failing path of a
+    bounded wait goes through it. A message built before the write would be the bug again."""
+    runtime = (NATIVE / "runtime.cpp").read_text()
+    assert runtime.count("wait::expire_message(") == 1, "one place builds the deadline message"
+    capture = runtime.index("static int capture_then_fail")
+    assert runtime.index("wait::expire_message(") > capture, (
+        "the deadline message must be built in capture_then_fail's publish callback, after the "
+        "capture file is written"
+    )
+    assert "diag::on_deadline" in runtime[capture : runtime.index("// Poll the slot to the hard deadline")]
+    # Both ways this wait can fail capture first: a deadline, and a query that fails outright.
+    assert runtime.count("return capture_then_fail(") == 2, (
+        "the deadline and a failed query both capture before failing"
+    )
+    # And the file is the pointer the error line carries.
+    assert r'snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s"' in runtime
+
+
+def test_the_dfa_window_outlasts_the_no_progress_tdr():
+    """The DFA is written by SCAL's 600 s no-progress TDR, not by the 30 s per-ENGINE timeout, and a
+    hold shorter than the TDR exits before the dump exists -- the same evidence loss it is there to
+    prevent. Measured (notes/long-context/dfa-analysis.md): stall -> TDR 13:00:56.23 -> 13:10:57.43
+    (601.2 s) and 16:26:14.11 -> 16:36:14.95 (600.8 s); the DFA's own queue lines say
+    `engines timeout: 30000000 us  no-progress-timeout: 600000000 us`; the dfa_logs.N.zip mtimes are
+    the TDR's minute. An earlier version of this window defaulted to 90 s by misreading the 30 s
+    engine timeout as the trigger, which would have exited 510 s before the dump."""
+    runtime = (NATIVE / "runtime.cpp").read_text()
+    default = re.search(r"strtod\(env, nullptr\) : (\d+)\.0;", runtime)
+    assert default, "dfa_cap_ns must have a literal default"
+    seconds = float(default.group(1))
+    assert seconds >= 600, (
+        f"RESIN_DFA_WAIT_S defaults to {seconds} s, but the no-progress TDR is 600 s: a shorter "
+        "window cannot see a dump"
+    )
+    assert "no-progress-timeout: 600000000 us" in runtime, "the measured TDR bound must be cited"
+    assert "no-progress TDR" in runtime
+
+
+def test_the_device_probe_degrades_without_a_device():
+    """`rg_diag_probe` (the same probe the deadline runs) must say what it could not read instead
+    of crashing or lying. Checked only where a runtime library has been built."""
+    import ctypes
+    import glob
+
+    cache = Path(os.environ.get("RESIN_GAUDI_CACHE", str(Path.home() / ".cache/resin/gaudi")))
+    built = glob.glob(str(cache / "**" / "libresin_gaudi_rt.so"), recursive=True)
+    if not built:
+        pytest.skip("no built libresin_gaudi_rt.so to probe")
+    lib = ctypes.CDLL(max(built, key=os.path.getmtime))  # the newest build, not an older cache entry
+    if not hasattr(lib, "rg_diag_probe"):
+        pytest.skip("the newest built runtime predates rg_diag_probe")
+    lib.rg_diag_probe.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    buf = ctypes.create_string_buffer(4096)
+    n = lib.rg_diag_probe(buf, 4096)
+    text = buf.value.decode()
+    assert n > 0 and len(text) == n
+    # No card is open in this process, so every line must be an honest failure or a read.
+    assert "control device" in text or "hlml" in text
+    for line in text.rstrip("\n").splitlines():
+        assert line.startswith("  "), line
+
+
 SYNAPSE_TYPES = Path("/usr/include/habanalabs/synapse_common_types.h")
 
 
