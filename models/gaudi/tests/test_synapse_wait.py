@@ -136,7 +136,7 @@ def test_the_device_probe_degrades_without_a_device():
     assert n > 0 and len(text) == n
     # No card is open in this process, so every line must be an honest failure or a read.
     assert "control device" in text or "hlml" in text
-    for line in text.strip().splitlines():
+    for line in text.rstrip("\n").splitlines():
         assert line.startswith("  "), line
 
 
