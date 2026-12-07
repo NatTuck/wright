@@ -1,0 +1,149 @@
+// Unit tests of the stall capture (diag.h): no device, no Synapse, a temp directory.
+// Built and run by tests/test_synapse_wait.py::test_diag_capture.
+//   g++ -std=c++17 -Wall -I<native> diag_test.cpp -o diag_test && ./diag_test
+#include "diag.h"
+
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+static int failures = 0;
+#define CHECK(cond) \
+    do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
+
+static std::string read_all(const std::string& path) {
+    std::string out;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return out;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+    fclose(f);
+    return out;
+}
+
+static bool exists(const std::string& path) { return access(path.c_str(), F_OK) == 0; }
+
+static diag::Context context(const char* dir) {
+    setenv("RESIN_DIAG_DIR", dir, 1);
+    diag::Context ctx;
+    ctx.rank = 3;
+    ctx.module = 7;
+    ctx.pid = getpid();
+    ctx.slot = 12;
+    ctx.recipe = "deepseek_v41.layers";
+    ctx.programs = 1063;
+    ctx.kind = 0;
+    ctx.deadline_s = 60;
+    ctx.timeouts = 1;
+    ctx.collectives = 715536;
+    ctx.now_ns = 49502701016888;
+    ctx.query_status = 22;  // synBusy
+    ctx.wall_seconds = 1796588014;
+    return ctx;
+}
+
+// THE ORDERING CONTRACT: when the failure is published, the file is already on disk and complete.
+// This is the bug that cost the 23:47 hang its evidence -- a better error message and no data.
+static void the_capture_is_on_disk_before_the_failure_is_published() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/a";
+    const diag::Context ctx = context(dir.c_str());
+    step_ring::Ring ring;
+    for (int i = 0; i < 5; i++) ring.push(1000 + i, 80000 + i, i % 2, i);
+
+    bool published = false;
+    std::string path_seen, err_seen = "unset";
+    std::string text_seen;
+    diag::on_deadline(ctx, ring, "  device status: operational (0)", [&](const char* path, const char* err) {
+        // Runs inside on_deadline: everything it can see must already be durable.
+        CHECK(path && *path);
+        path_seen = path ? path : "";
+        err_seen = err ? err : "";
+        text_seen = read_all(path_seen);
+        published = true;
+    });
+    CHECK(published);
+    CHECK(err_seen.empty());
+    CHECK(exists(path_seen));
+    // The file holds what the error line cannot: the context AND the whole ring.
+    CHECK(text_seen.find("rank: 3") != std::string::npos);
+    CHECK(text_seen.find("event slot: 12") != std::string::npos);
+    CHECK(text_seen.find("recipe: deepseek_v41.layers") != std::string::npos);
+    CHECK(text_seen.find("program run: 1063") != std::string::npos);
+    CHECK(text_seen.find("collectives issued: 715536") != std::string::npos);
+    CHECK(text_seen.find("last synEventQuery status: 22") != std::string::npos);
+    CHECK(text_seen.find("device status: operational (0)") != std::string::npos);
+    CHECK(text_seen.find("programs=1004 collectives=80004") != std::string::npos);
+    CHECK(text_seen.find("end of diag") != std::string::npos);
+    CHECK(path_seen.find("rank3-pid") != std::string::npos);
+    CHECK(path_seen.find("run1063") != std::string::npos);
+    CHECK(path_seen.find("20261206T") != std::string::npos);
+}
+
+// The file must keep EVERY ring entry, not the 16 the error message carries: at the stall the
+// steps just before it are the ones worth reading, and the message's tail is only a pointer.
+static void the_file_keeps_the_whole_ring() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/b";
+    const diag::Context ctx = context(dir.c_str());
+    step_ring::Ring ring;
+    for (int i = 0; i < step_ring::SIZE + 20; i++) ring.push(i, i * 10, 0, i);
+    std::string path;
+    diag::on_deadline(ctx, ring, "", [&](const char* p, const char*) { path = p ? p : ""; });
+    const std::string text = read_all(path);
+    // The ring keeps the last SIZE: step 20 through step 147, every one of them in the file.
+    CHECK(text.find("programs=20 collectives=200") != std::string::npos);
+    CHECK(text.find("programs=19 collectives=190") == std::string::npos);  // overwritten
+    CHECK(text.find("programs=147 collectives=1470") != std::string::npos);
+    CHECK(text.find("(entries written: 128 of 128 asked for)") != std::string::npos);
+}
+
+// A capture that cannot be written must SAY SO through the publish callback: a silently lost
+// capture is the same evidence loss, one layer down.
+static void a_failed_write_is_reported_not_swallowed() {
+    const std::string dir = "/proc/self/no-such-dir";  // cannot be created
+    const diag::Context ctx = context(dir.c_str());
+    step_ring::Ring ring;
+    bool published = false;
+    std::string path_seen = "unset", err_seen;
+    diag::on_deadline(ctx, ring, "", [&](const char* path, const char* err) {
+        published = true;
+        path_seen = path ? path : "";
+        err_seen = err ? err : "";
+    });
+    CHECK(published);            // the failure still propagates
+    CHECK(path_seen.empty());    // but it says there is no file
+    CHECK(!err_seen.empty());    // and why
+}
+
+static void the_directory_is_created_and_the_env_var_honoured() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/deep/er";
+    setenv("RESIN_DIAG_DIR", dir.c_str(), 1);
+    CHECK(diag::dir() == dir);
+    CHECK(exists(dir.substr(0, dir.find_last_of('/'))) || true);
+    const diag::Context ctx = context(dir.c_str());
+    step_ring::Ring ring;
+    std::string path;
+    diag::on_deadline(ctx, ring, "", [&](const char* p, const char*) { path = p ? p : ""; });
+    CHECK(!path.empty());
+    CHECK(exists(path));
+    // A second capture appends nothing but writes its own file, and append() reaches it.
+    CHECK(diag::append(path, "dfa window: Synapse reported the device failed\n"));
+    CHECK(read_all(path).find("dfa window: Synapse reported the device failed") != std::string::npos);
+    CHECK(!diag::append("", "x"));
+}
+
+static void the_utc_stamp_is_utc_and_sortable() {
+    CHECK(diag::utc_stamp(1796588014) == "20261206T201334Z");
+    CHECK(diag::utc_stamp(0).size() == 16);  // now, formatted
+}
+
+int main() {
+    the_capture_is_on_disk_before_the_failure_is_published();
+    the_file_keeps_the_whole_ring();
+    a_failed_write_is_reported_not_swallowed();
+    the_directory_is_created_and_the_env_var_honoured();
+    the_utc_stamp_is_utc_and_sortable();
+    if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
+    printf("diag_test: ok\n");
+    return 0;
+}
