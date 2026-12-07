@@ -116,6 +116,26 @@ def test_the_capture_is_written_before_the_failure_is_published():
     assert r'snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s"' in runtime
 
 
+def test_the_dfa_window_outlasts_the_no_progress_tdr():
+    """The DFA is written by SCAL's 600 s no-progress TDR, not by the 30 s per-ENGINE timeout, and a
+    hold shorter than the TDR exits before the dump exists -- the same evidence loss it is there to
+    prevent. Measured (notes/long-context/dfa-analysis.md): stall -> TDR 13:00:56.23 -> 13:10:57.43
+    (601.2 s) and 16:26:14.11 -> 16:36:14.95 (600.8 s); the DFA's own queue lines say
+    `engines timeout: 30000000 us  no-progress-timeout: 600000000 us`; the dfa_logs.N.zip mtimes are
+    the TDR's minute. An earlier version of this window defaulted to 90 s by misreading the 30 s
+    engine timeout as the trigger, which would have exited 510 s before the dump."""
+    runtime = (NATIVE / "runtime.cpp").read_text()
+    default = re.search(r"strtod\(env, nullptr\) : (\d+)\.0;", runtime)
+    assert default, "dfa_cap_ns must have a literal default"
+    seconds = float(default.group(1))
+    assert seconds >= 600, (
+        f"RESIN_DFA_WAIT_S defaults to {seconds} s, but the no-progress TDR is 600 s: a shorter "
+        "window cannot see a dump"
+    )
+    assert "no-progress-timeout: 600000000 us" in runtime, "the measured TDR bound must be cited"
+    assert "no-progress TDR" in runtime
+
+
 def test_the_device_probe_degrades_without_a_device():
     """`rg_diag_probe` (the same probe the deadline runs) must say what it could not read instead
     of crashing or lying. Checked only where a runtime library has been built."""

@@ -141,6 +141,11 @@ inline std::string body(const Context& ctx, const step_ring::Ring& ring, const c
     addf(out, "\n");
     addf(out, "device state (best effort; a read that failed says so instead of lying):\n");
     addf(out, "%s\n", (probe && *probe) ? probe : "  (not collected)");
+    addf(out,
+         "\nnote: after this file is written the rank blocks in synEventSynchronize for up to "
+         "RESIN_DFA_WAIT_S (default 660 s) so SCAL's 600 s no-progress TDR can write its DFA "
+         "(dfa_log.txt etc. under HABANA_LOGS). Measured stall -> TDR: 601.2 s and 600.8 s "
+         "(notes/long-context/dfa-analysis.md).\n");
     addf(out, "\nend of diag\n");
     return out;
 }

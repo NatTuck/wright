@@ -481,25 +481,37 @@ RG_API int rg_diag_probe(char* buf, size_t n) {
 }
 
 // The DFA. There is NO manual DFA trigger in the driver's user-space API (no HL_DEBUG_OP for it,
-// no module parameter) and the only DFA this install produces is Synapse's own: it fires on its
-// no-progress TDR -- `scalTdrFailed`, "No progress on any stream for a long time" -- with a 30 s
-// per-stream timeout (the DFA's own "Oldest work in each queue" lines say `timeout 30000000`),
-// and writes dfa_log.txt / dfa_recipes.txt / dfa_api.txt / dfa_dmesg.txt / dfa_nic_info.txt under
-// HABANA_LOGS, archived as dfa_logs.N.zip. It is collected INSIDE the process, so a process that
-// exits first destroys it -- which is what happened at 23:47: our 60 s deadline failed the request,
-// the actor exited, the container restarted, and no dump was written.
+// no module parameter, and debugfs is not mounted), and the only DFA this install produces is
+// Synapse/SCAL's own: it is written when the NO-PROGRESS TDR fires, and that TDR is 600 s.
 //
-// So after the capture is on disk the rank blocks in Synapse's own wait, which is where that
-// watchdog runs, and stays alive until Synapse reacts (the TDR firing: the query stops returning
-// synBusy) or the cap. The cap is enforced from a watchdog thread, because a Synapse call that
-// never returns must not hold the process past it.
-//   RESIN_DFA_WAIT_S: the cap in seconds (default 90 = 3x Synapse's 30 s stream timeout; set 660
-//   to also cover a 10-minute driver TDR, or 0 to skip the window entirely).
+// The number matters, and it is measured, not inferred. notes/long-context/dfa-analysis.md (two
+// stalls on 2026-12-06) gives stall -> TDR as 13:00:56.23 -> 13:10:57.43 (601.2 s) and
+// 16:26:14.11 -> 16:36:14.95 (600.8 s); the DFA's own queue lines say
+// `engines timeout: 30000000 us  no-progress-timeout: 600000000 us` and "since armed"
+// 601,269,824 us; and the dfa_logs.N.zip mtimes are the TDR's minute (13:11, 16:36), i.e. the
+// archive is written BY the TDR. The 30 s figure is the per-ENGINE timeout
+// ("timeout 30000000" on each queue), NOT the trigger -- reading it as the trigger is what made an
+// earlier version of this window 90 s, which would have exited 510 s before the dump existed and
+// repeated the failure it was built to prevent.
+//
+// The dump is collected INSIDE the process, and the TDR then kills the process, so a rank that
+// exits first destroys it -- which is what happened at 23:47: our 60 s deadline failed the
+// request, the actor exited, the container restarted, and no dump was written. So after the capture
+// is on disk the rank blocks in `synEventSynchronize` (where it waits the full 600 s in the
+// measured events) and stays alive until the TDR lands or the cap. The cap is enforced from a
+// watchdog thread, because a Synapse call that never returns must not hold the process past it.
+//
+// The price is stated plainly: publication (which is what exits the process in this architecture)
+// is delayed by up to the cap. That is the cost of the dump, and we pay it.
+//   RESIN_DFA_WAIT_S: the cap in seconds, default 660 = the 600 s no-progress TDR plus a minute for
+//   the dump and its archive to land. 0 skips the window (no dump); a value below 600 cannot see a
+//   TDR at all.
 static int64_t dfa_cap_ns() {
     static int64_t ns = [] {
         const char* env = getenv("RESIN_DFA_WAIT_S");
-        double seconds = env ? strtod(env, nullptr) : 90.0;
-        if (!(seconds >= 0.0)) seconds = 90.0;
+        // 660 = the 600 s no-progress TDR + 60 s for the dump and its archive. See the note above.
+        double seconds = env ? strtod(env, nullptr) : 660.0;
+        if (!(seconds >= 0.0)) seconds = 660.0;
         return int64_t(seconds * 1e9);
     }();
     return ns;
