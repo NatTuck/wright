@@ -184,11 +184,16 @@ def test_mx4_decs_rows_follow_ids(device, recipes):
 def test_mx4_decs_rejects_an_id_past_the_slots(device, recipes):
     """An id at or past the slot count must not be read as an expert row.
 
-    `mx4_dec.c` used to guard only `row < 0`. An id of INT_MAX -- which the router produced for a
-    NaN score, because `cand` stays GONE, `idx` is +3e38 and the f32->i32 conversion saturates --
-    was then used as an expert index, so `codes`/`scales` were read at `base + INT_MAX * stride`: a
-    wild device address, which per the manual "appears to work and can fault the card
-    asynchronously". The row must be skipped (left as it was) instead of read.
+    `mx4_dec.c` used to guard only `row < 0`, so an id of INT_MAX was used as an expert index and
+    `codes`/`scales` were read at `base + INT_MAX * stride`: a wild device address, which per the
+    manual "appears to work and can fault the card asynchronously".
+
+    The router does NOT produce that id for a NaN score -- measured here, a NaN column comes back
+    0..K-1 (see test_router_weights_are_finite_and_ids_in_range) -- so this test hands the decode
+    the id directly. The bound is still necessary: the router masks lanes at or past E to its GONE
+    floor and those padded lanes win the selection when every real logit is below it, so a padded
+    lane index at or past E is reachable, and any future producer can hand over any id at all. The
+    row must be skipped (left as it was) instead of read.
     """
     rng = np.random.default_rng(41)
     experts, k_len = 6, 10240

@@ -7,7 +7,7 @@
 // tensors: 0 codes (ceil(K/2), M) u8, low nibble first | 1 scales (ceil(K/32), M) u8 E8M0 | 2 out (K, M) FP8
 //   With SLOTS (mx4_decs.c): 2 ids i32  3 ktab (E) i32 | 4 out (K, M): row m of out decodes row e of codes and
 //   scales with k = ktab[e], where e = ids[m % R, m / R] for ids (64, T) when R > 0, or e = ids[m] for ids (M) when
-//   R = 0 (e < 0: row m is not written).
+//   R = 0 (e < 0 or e >= E: row m is not written -- no row the tensor does not have is read).
 // params: k (SLOTS: R, u0: the slots start u0 units (of 2048 elements) into each row of codes and scales). index space: [ceil(K/2048), M]; one member = 2048 elements = 64 blocks. A row's tail is written past
 // K, and the store of the tail is capped at the tensor's dim 0. Rows of K >= 8192 use the 32-vector loop.
 #include "common.h"
@@ -68,11 +68,24 @@ void main(tensor codes, tensor scales, tensor out, int k)
 #ifdef SLOTS
         int5 ic = {R ? m % R : m, R ? m / R : 0, 0, 0, 0};
         const int row = s_i32_ld_g(gen_addr(ic, ids));
-        // An id at or past the slot count is not an expert either. `codes`/`scales` are read at
+        // An id at or past the slot count is not an expert either: `codes`/`scales` are read at
         // base + row * stride, so an unclamped id is a wild device address (the manual: it
-        // "appears to work and can fault the card asynchronously"). ds_xsum.c:34 clamps the same
-        // value the same way; this is the check that was missing. E is ktab's own dim 0, so the
-        // bound travels with the tensor and needs no new parameter.
+        // "appears to work and can fault the card asynchronously").
+        //
+        // MEASURED on the card, this guard is not reachable from a NaN score: Gaudi 2's min/max
+        // guards return the non-NaN operand, so the router's softplus sanitises a NaN logit into a
+        // finite score and the ids come back 0..K-1 (test_ds41_kernels.py::
+        // test_router_weights_are_finite_and_ids_in_range). The bound is still necessary because
+        // OTHER routes to an out-of-range id exist -- the router masks lanes at or past E to its
+        // GONE floor, and those padded lanes win the selection when every real logit is below that
+        // floor (all -inf), so the id can be a padded lane index at or past E; and any future
+        // producer can hand this kernel an arbitrary id.
+        //
+        // ds_xsum.c:34 is the precedent for the same class of bug, but not the same treatment: it
+        // CLAMPS (e >= E ? E - 1 : e), which is right for a gather that must land on some expert.
+        // Here skipping is right: a row the tensor does not have must not be read at all, and the
+        // caller's weight is zero for a route with no expert. E is ktab's own dim 0, so the bound
+        // travels with the tensor and needs no new parameter.
         if (row < 0 || row >= E_slots) continue;
         int5 kc = {row, 0, 0, 0, 0};
         const int k = s_i32_ld_g(gen_addr(kc, ktab));
