@@ -2,9 +2,20 @@
 // Copyright Aaron Botsis
 // MoE router, sigmoid scoring (GLM-5.3-Flash, noaux_tc with one group): s = sigmoid(logit); the K
 // largest of s + bias are chosen (ties: lowest index), their weights are s normalized over the K and
-// scaled: w_k = scale * s_k / (sum s + 1e-20). A route with no expert -- a padding token (t >=
-// meta[1]) or an id outside [0, E) (a NaN score saturates the index to INT_MAX) -- gets id 0 and
-// weight 0: an id the decode can address, and a product the combine multiplies by zero.
+// scaled: w_k = scale * s_k / (sum s + 1e-20).
+//
+// A route with no expert gets weight 0. That is what the fix is for, and it is a WEIGHT-finiteness
+// fix, not an id-range one: MEASURED on the card, an all-NaN score column does not saturate the
+// index -- the scoring path's min/max guards return the non-NaN operand, so softplus turns NaN
+// into a finite score, every lane ties, and the ids come back 0..K-1 with uniform finite weights.
+// The measured non-finite case is a different row: all +inf scores make selw and sum +inf, so
+// w_k = +inf * recip(+inf) * scale = -inf, and that weight reached the combine
+// (test_ds41_kernels.py::test_router_weights_are_finite_and_ids_in_range).
+//
+// Two clamps, for two reasons: a weight outside +-3.4e38 is stored as 0 (the combine multiplies a
+// finite product by zero instead of by an infinity), and an id outside [0, E) is stored as 0 (the
+// decode can address it; the bound is defensive -- see mx4_dec.c on why the padded lanes can still
+// produce one). A padding token (t >= meta[1]) keeps its real id and gets weight 0.
 // tensors: 0 lg (>=E,T) f32 (router GEMM output)  1 bias (E) f32  2 meta i32 [pos0, n_real]
 //        | 3 ids (64,T) i32 (lanes 0..K-1: global expert ids)  4 wts (64,T) f32
 // -DSSP: s = sqrt(softplus(logit)), up to 384 experts (NV 6); otherwise the same.
@@ -84,20 +95,18 @@ void main(tensor lg, tensor bias, tensor meta, tensor ids, tensor wts, int K, in
         NL_REDUCE_ADD(v_f32_sel_less_f32_b(lanef, (float)K, selw, 0.0f), IDX, sum);
         const float real = t < n_real ? 1.0f : 0.0f;
         int5 oc = {0, t, 0, 0, 0};
-        // An emitted id must be an expert the decode can address, and a route with no expert must
-        // be expert 0 with weight 0 -- never an id out of range, and never an unwritten row.
-        //
-        // The hole: `cand` starts at GONE and the index is recovered as `-nmi`. When no lane
-        // compares equal to the maximum -- which is what a NaN score does, since
-        // sel_eq(NaN, NaN) is false for every lane -- `nmi` stays GONE, `idx` is +3e38, and the
-        // f32->i32 conversion saturates to INT_MAX. mx4_dec then uses that as an expert row and
-        // reads codes/scales at base + INT_MAX * stride: a wild device address, which per the
-        // manual "appears to work and can fault the card asynchronously" -- the mechanism by which
-        // an MME can be left parked while the command stream counts the launch complete.
+        // A weight that is not finite must not leave this kernel, and an id the decode cannot
+        // address must not either. The weight half is the measured one: a row of all +inf scores
+        // gives selw = +inf and sum = +inf, so w = +inf * recip(+inf) * scale = -inf, and that
+        // reached the combine. (A NaN row does NOT: the scoring path's min/max guards return the
+        // non-NaN operand, so softplus makes the score finite, every lane ties, and the ids come
+        // back 0..K-1 with uniform finite weights. The `cand`-stays-GONE path that would saturate
+        // to INT_MAX is unreachable for NaN on this hardware; it stays here as the bound for the
+        // padded lanes and for any future producer.)
         //
         // The second half: `dec` (the decode's output) is an anonymous, reused workspace tensor,
-        // so a route the decode skips keeps the PREVIOUS launch's expert weights. Writing expert 0
-        // with weight 0 makes that product finite and multiplies it by zero, which costs nothing
+        // so a route the decode skips keeps the PREVIOUS launch's expert weights. Zeroing the
+        // weight makes that product finite and multiplies it by zero, which costs nothing
         // on a step whose routes are all real (the only cost is one extra expert-0 decode per
         // padding route, and the alternative -- zeroing the same rows in the decode -- writes the
         // same bytes). The weight is zeroed with the id so a non-finite `wn` cannot survive.

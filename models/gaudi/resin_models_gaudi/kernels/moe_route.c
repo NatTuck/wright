@@ -2,8 +2,11 @@
 // Copyright Aaron Botsis
 // MoE router: the K largest of E = 512 expert logits per token (ties: lowest index), routing
 // weights = softmax over the chosen K (== softmax over all E, top-K, renormalized).
-// A route with no expert -- a padding token (t >= meta[1], a prefill chunk's bucket tail) or an id
-// outside [0, lanes) (a NaN score saturates the index to INT_MAX) -- gets id 0 and weight 0.
+// A route with no expert gets weight 0: a padding token (t >= meta[1], a prefill chunk's bucket
+// tail) keeps its real id, and a weight that is not finite -- measured on the sigmoid-scored twin,
+// an all-+inf row makes it -inf -- is stored as 0 so it cannot reach the combine. An id outside
+// [0, lanes) is stored as 0 as well; that bound is defensive (mx4_dec.c explains why an
+// out-of-range id can still arise, from the padded lanes, without any NaN).
 // tensors: 0 lg (>=E,T) f32 (router GEMM output; rows >= E are ignored)  1 meta i32 [pos0, n_real]
 //        | 2 ids (64,T) i32 (lanes 0..K-1: global expert ids, rest 0)  2 wts (64,T) f32 (rest 0)
 // params: K (<= 64). index space: [T]
@@ -52,11 +55,14 @@ void main(tensor lg, tensor meta, tensor ids, tensor wts, int K)
         NL_REDUCE_ADD(e, IDX, sum);
         int5 oc = {0, t, 0, 0, 0};
         const float real = t < n_real ? 1.0f : 0.0f;
-        // The same clamp as moe_route_sg.c: an id the decode can address, and expert 0 with weight
-        // 0 for a route that has no expert (a NaN score saturates the index to INT_MAX; the
-        // padding rows past E can be selected when every real logit is -inf). The bound is `lg`'s
-        // own row count -- this kernel is handed logits padded to ROUTER_LANES, so it cannot know
-        // E itself; mx4_dec rejects a row past E with its own check.
+        // The same two clamps as moe_route_sg.c, for the same two reasons: a non-finite weight is
+        // stored as 0 (the combine must never multiply by an infinity), and an id outside
+        // [0, lanes) is stored as 0. The id bound is defensive -- the padded rows past E can be
+        // selected when every real logit is -inf, and a NaN score does NOT saturate the index (the
+        // min/max guards return the non-NaN operand, so the score is finite and the lanes tie).
+        // The bound is `lg`'s own row count -- this kernel is handed logits padded to
+        // ROUTER_LANES, so it cannot know E itself; mx4_dec rejects a row past E with its own
+        // check.
         const int lanes = get_dim_size(lg, 0);
         const float lf = (float)lanes;
         const float64 ok = v_f32_sel_less_f32_b(seli, lf, v_f32_sel_less_f32_b(seli, 0.0f, (float64)0.0f, (float64)1.0f), (float64)0.0f);
