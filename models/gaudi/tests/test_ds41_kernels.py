@@ -181,6 +181,92 @@ def test_mx4_decs_rows_follow_ids(device, recipes):
         np.testing.assert_array_equal(out[row], want, err_msg=f"row {row}")
 
 
+def test_mx4_decs_rejects_an_id_past_the_slots(device, recipes):
+    """An id at or past the slot count must not be read as an expert row.
+
+    `mx4_dec.c` used to guard only `row < 0`. An id of INT_MAX -- which the router produced for a
+    NaN score, because `cand` stays GONE, `idx` is +3e38 and the f32->i32 conversion saturates --
+    was then used as an expert index, so `codes`/`scales` were read at `base + INT_MAX * stride`: a
+    wild device address, which per the manual "appears to work and can fault the card
+    asynchronously". The row must be skipped (left as it was) instead of read.
+    """
+    rng = np.random.default_rng(41)
+    experts, k_len = 6, 10240
+    codes = rng.integers(0, 256, (experts, k_len // 2), dtype=np.uint8)
+    scales = (rng.integers(115, 125, (experts, k_len // 32)) + 3 * np.arange(experts)[:, None]).astype(
+        np.uint8
+    )
+    ks = scales.max(axis=1).astype(np.int64) - 127 - 5
+    int_max = int(np.iinfo(np.int32).max)
+    ids = [int_max, experts, experts + 1, 2]
+    stale = np.full((len(ids), k_len), 0xEE, np.uint8)
+    out = run_dec(device, recipes, codes, scales, ks, flat=False, ids=ids, stale=stale)
+    for row, expert in enumerate(ids):
+        if expert < 0 or expert >= experts:
+            # not an expert: the row is not read and is left exactly as it was
+            np.testing.assert_array_equal(out[row], stale[row], err_msg=f"row {row}, id {expert}")
+            continue
+        want = mx4_ref(codes[slice(expert, expert + 1)], scales[slice(expert, expert + 1)], int(ks[expert]))[0]
+        np.testing.assert_array_equal(out[row], want, err_msg=f"row {row}, id {expert}")
+
+
+def test_router_weights_are_finite_and_ids_in_range(device, recipes):
+    """A degenerate score row must not put a non-finite weight into the combine.
+
+    MEASURED on the card (Gaudi 2, this box), four rows through `rg_moe_route_ssp_f32`:
+
+    | scores | ids | wts |
+    |---|---|---|
+    | clean, increasing | the 6 largest, descending | finite, summing to `scale` |
+    | all NaN | `0..K-1` | `1/K * scale` each, finite |
+    | all +inf | `0` six times | **-inf** |
+    | all -inf | `0..K-1` | `0` |
+
+    So the NaN row is *not* the dangerous one: `sel_eq(NaN, NaN)` is true on this hardware (the
+    compare is not-less-and-not-greater), every lane matches the maximum, and the selection
+    degenerates to the K lowest indices with uniform finite weights. Nor does any row produce an
+    out-of-range id or INT_MAX -- the `GONE` floor never wins, because a real lane's `sg + bias`
+    cannot go below it.
+
+    The all-+inf row is the real defect: `selw` and `sum` are +inf, so
+    `wn = +inf * recip(+inf) * scale` is -inf, and every product of that route is multiplied by it.
+    That is what this test pins: **ids in [0, E), weights finite**.
+    """
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import F32, I32
+
+    E, K, T, scale = 384, 6, 4, 1.5
+    # lg is declared (E, T); Habana tensors are dim0-fastest, so a numpy (T, E) row-major buffer
+    # binds to it exactly (the convention every test in this file uses).
+    logits = np.zeros((T, E), np.float32)
+    logits[0, :] = np.arange(E, dtype=np.float32) * 0.01  # clean, distinct, increasing
+    logits[1, :] = np.nan
+    logits[2, :] = np.inf
+    logits[3, :] = -np.inf
+    bias = np.zeros(E, np.float32)
+    g = Graph(device, "t_ds41_route_degenerate")
+    ids, wts = g.input("ids", (64, T), I32), g.input("wts", (64, T), F32)
+    g.node(
+        "rg_moe_route_ssp_f32",
+        [g.input("lg", (E, T), F32), g.input("bias", (E,), F32), g.input("meta", (4,), I32)],
+        [ids, wts],
+        struct.pack("iif", K, E, scale),
+    )
+    out = Run(device, recipes, g)(
+        {"lg": logits, "bias": bias, "meta": np.array([0, T, 0, 0], np.int32)},
+        ["ids", "wts"],
+    )
+    for t, what in enumerate(("clean", "all NaN", "all +inf", "all -inf")):
+        got, w = out["ids"][t, :K], out["wts"][t, :K]
+        assert np.all((got >= 0) & (got < E)), f"{what}: ids {got.tolist()} outside [0, {E})"
+        assert np.all(np.isfinite(w)), f"{what}: non-finite weights {w.tolist()} reach the combine"
+    # the clean row is untouched: the six largest, descending, and the weights are the reference's
+    s_ = np.sqrt(np.log1p(np.exp(logits[0].astype(np.float64))))
+    assert out["ids"][0, :K].tolist() == list(range(E - 1, E - 1 - K, -1))
+    pick = s_[out["ids"][0, :K]]
+    np.testing.assert_allclose(out["wts"][0, :K], scale * pick / (pick.sum() + 1e-20), rtol=2e-5)
+
+
 class Run:
     """Compile a graph, bind numpy inputs and output buffers by name, launch once."""
 

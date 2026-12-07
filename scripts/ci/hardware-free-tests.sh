@@ -18,6 +18,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 echo "+ timeout 240 uv run --no-sync python -m pytest -q tests models/gaudi/tests/... (see below)"
 timeout 240 uv run --no-sync python -m pytest -q tests \
   models/gaudi/tests/test_ds41_draft_tables.py \
+  models/gaudi/tests/test_moe_id_bounds.py \
   models/gaudi/tests/test_gguf.py \
   models/gaudi/tests/test_ml4_cache.py \
   models/gaudi/tests/test_qwen_checkpoint.py \
