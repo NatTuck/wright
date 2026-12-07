@@ -2,7 +2,9 @@
 // Copyright Aaron Botsis
 // MoE router, sigmoid scoring (GLM-5.3-Flash, noaux_tc with one group): s = sigmoid(logit); the K
 // largest of s + bias are chosen (ties: lowest index), their weights are s normalized over the K and
-// scaled: w_k = scale * s_k / (sum s + 1e-20). Padding tokens (t >= meta[1]) get ids -1, weights 0.
+// scaled: w_k = scale * s_k / (sum s + 1e-20). A route with no expert -- a padding token (t >=
+// meta[1]) or an id outside [0, E) (a NaN score saturates the index to INT_MAX) -- gets id 0 and
+// weight 0: an id the decode can address, and a product the combine multiplies by zero.
 // tensors: 0 lg (>=E,T) f32 (router GEMM output)  1 bias (E) f32  2 meta i32 [pos0, n_real]
 //        | 3 ids (64,T) i32 (lanes 0..K-1: global expert ids)  4 wts (64,T) f32
 // -DSSP: s = sqrt(softplus(logit)), up to 384 experts (NV 6); otherwise the same.
@@ -82,9 +84,36 @@ void main(tensor lg, tensor bias, tensor meta, tensor ids, tensor wts, int K, in
         NL_REDUCE_ADD(v_f32_sel_less_f32_b(lanef, (float)K, selw, 0.0f), IDX, sum);
         const float real = t < n_real ? 1.0f : 0.0f;
         int5 oc = {0, t, 0, 0, 0};
-        const float64 wn = selw * nl_recip(sum + 1e-20f) * (scale * real);
-        v_f32_st_tnsr(oc, wts, v_f32_sel_less_f32_b(lanef, (float)K, wn, 0.0f));
+        // An emitted id must be an expert the decode can address, and a route with no expert must
+        // be expert 0 with weight 0 -- never an id out of range, and never an unwritten row.
+        //
+        // The hole: `cand` starts at GONE and the index is recovered as `-nmi`. When no lane
+        // compares equal to the maximum -- which is what a NaN score does, since
+        // sel_eq(NaN, NaN) is false for every lane -- `nmi` stays GONE, `idx` is +3e38, and the
+        // f32->i32 conversion saturates to INT_MAX. mx4_dec then uses that as an expert row and
+        // reads codes/scales at base + INT_MAX * stride: a wild device address, which per the
+        // manual "appears to work and can fault the card asynchronously" -- the mechanism by which
+        // an MME can be left parked while the command stream counts the launch complete.
+        //
+        // The second half: `dec` (the decode's output) is an anonymous, reused workspace tensor,
+        // so a route the decode skips keeps the PREVIOUS launch's expert weights. Writing expert 0
+        // with weight 0 makes that product finite and multiplies it by zero, which costs nothing
+        // on a step whose routes are all real (the only cost is one extra expert-0 decode per
+        // padding route, and the alternative -- zeroing the same rows in the decode -- writes the
+        // same bytes). The weight is zeroed with the id so a non-finite `wn` cannot survive.
         const float64 io = v_f32_sel_less_f32_b(lanef, (float)K, seli, 0.0f);
-        v_i32_st_tnsr(oc, ids, v_convert_f32_to_i32_b(real == 1.0f ? io : (float64)-1.0f, SW_RHNE, 0, 1, 0));
+        const float64 ok = v_f32_sel_less_f32_b(io, Ef, v_f32_sel_less_f32_b(io, 0.0f, (float64)0.0f, (float64)1.0f), (float64)0.0f);
+        const float64 wn = selw * nl_recip(sum + 1e-20f) * (scale * real);
+        // A non-finite weight must not reach the combine, and it does not take a NaN score to make
+        // one: MEASURED on the card, a row whose scores are all +inf gives selw = +inf and
+        // sum = +inf, so wn = +inf * recip(+inf) * scale = -inf, and every downstream product of
+        // that route is multiplied by it. (An all-NaN row does NOT do this: it routes ids 0..K-1
+        // with finite 1/K * scale weights, also measured.) The bound is the codebase's own large
+        // finite literal (softmax_rows.c:31); an ordered compare, so NaN fails both sides.
+        const float64 finite = v_f32_sel_less_f32_b(wn, 3.4e38f, v_f32_sel_grt_f32_b(wn, -3.4e38f, (float64)1.0f, (float64)0.0f), (float64)0.0f);
+        const float64 idv = v_f32_sel_eq_f32_b(ok, (float64)1.0f, io, (float64)0.0f);
+        const float64 wv = v_f32_sel_eq_f32_b(ok, (float64)1.0f, v_f32_sel_eq_f32_b(finite, (float64)1.0f, wn, (float64)0.0f), (float64)0.0f);
+        v_f32_st_tnsr(oc, wts, v_f32_sel_less_f32_b(lanef, (float)K, wv, 0.0f));
+        v_i32_st_tnsr(oc, ids, v_convert_f32_to_i32_b(idv, SW_RHNE, 0, 1, 0));
     }
 }

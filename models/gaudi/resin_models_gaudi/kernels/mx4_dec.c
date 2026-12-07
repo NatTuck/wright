@@ -62,12 +62,18 @@ void main(tensor codes, tensor scales, tensor out, int k)
 #define FINAL(TB, SL, PRED) v_u8_st_tnsr(oc, out, v_u8_shuffle_b(TB, SL, 0, undef8), 0, PRED, 0); oc[0] += 256;
 #ifdef SLOTS
     scalar_cache_reset();
+    const int E_slots = get_dim_size(ktab, 0);  // the slot count: a row at or past it is no expert
 #endif
     for (int m = off[1]; m < end[1]; m++) {
 #ifdef SLOTS
         int5 ic = {R ? m % R : m, R ? m / R : 0, 0, 0, 0};
         const int row = s_i32_ld_g(gen_addr(ic, ids));
-        if (row < 0) continue;
+        // An id at or past the slot count is not an expert either. `codes`/`scales` are read at
+        // base + row * stride, so an unclamped id is a wild device address (the manual: it
+        // "appears to work and can fault the card asynchronously"). ds_xsum.c:34 clamps the same
+        // value the same way; this is the check that was missing. E is ktab's own dim 0, so the
+        // bound travels with the tensor and needs no new parameter.
+        if (row < 0 || row >= E_slots) continue;
         int5 kc = {row, 0, 0, 0, 0};
         const int k = s_i32_ld_g(gen_addr(kc, ktab));
         {
