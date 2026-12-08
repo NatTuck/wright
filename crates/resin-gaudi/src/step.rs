@@ -229,6 +229,13 @@ pub enum Call {
     Record {
         slot: i32,
     },
+    /// The collective gate (wait.h): recorded right after the collective it waits for, so a recorded
+    /// run shows the pairing -- every AllGather/AllReduce is followed by exactly one Gate -- and a
+    /// test can hold the device stream to the same contract. `kind` names the collective on the
+    /// gate's error line.
+    Gate {
+        kind: &'static str,
+    },
 }
 
 /// Where a program's calls go.
@@ -237,6 +244,9 @@ pub trait Stream {
     fn launch(&mut self, recipe: i32, slots: &[c_int], addresses: &[u64]) -> Result<(), String>;
     fn all_gather(&mut self, send: u64, recv: u64, count: u64, bf16: bool) -> Result<(), String>;
     fn all_reduce(&mut self, address: u64, count: u64, bf16: bool) -> Result<(), String>;
+    /// The collective gate: wait, through the bounded poll, for the collective just issued. The device
+    /// stream records COLLECTIVE_SLOT and polls it (wait.h); the recorder records the pairing.
+    fn gate(&mut self, kind: &'static str) -> Result<(), String>;
     fn copy(&mut self, dst: u64, src: u64, bytes: u64) -> Result<(), String>;
     fn copy_multi(&mut self, src: &[u64], bytes: &[u64], dst: &[u64]) -> Result<(), String>;
     fn upload(&mut self, dst: u64, host: u64, bytes: u64) -> Result<(), String>;
@@ -290,7 +300,8 @@ impl Stream for Recorder {
             recv,
             count,
             bf16,
-        })
+        })?;
+        self.gate("all_gather")
     }
 
     fn all_reduce(&mut self, address: u64, count: u64, bf16: bool) -> Result<(), String> {
@@ -298,7 +309,12 @@ impl Stream for Recorder {
             address,
             count,
             bf16,
-        })
+        })?;
+        self.gate("all_reduce")
+    }
+
+    fn gate(&mut self, kind: &'static str) -> Result<(), String> {
+        self.keep(Call::Gate { kind })
     }
 
     fn copy(&mut self, dst: u64, src: u64, bytes: u64) -> Result<(), String> {
@@ -402,6 +418,15 @@ fn prof_line(recipe: i32, us: f64) {
 }
 
 const FENCE_SLOT: c_int = 63;
+// The collective gate's slot (wait.h COLLECTIVE_SLOT): after every collective, its event is recorded
+// here and waited for through the bounded poll. Beside the fence's. The runtime owns the number
+// (rg_ccl_gate records it); this is the step side's contract with it, checked against the fence's.
+const COLLECTIVE_SLOT: c_int = 62;
+const _: () = assert!(COLLECTIVE_SLOT + 1 == FENCE_SLOT && COLLECTIVE_SLOT < 64);
+// The RESIN_STEP_SYNC waits' slot: a stream sync is now "record here, bounded-wait here" so that it
+// has the step waits' deadline and diag instead of an unbounded synStreamSynchronize (repro5 hung
+// in one and no rank wrote a diag).
+const SYNC_SLOT: c_int = 61;
 
 fn fence_sides() -> u8 {
     match std::env::var("RESIN_STEP_FENCE").as_deref() {
@@ -413,8 +438,19 @@ fn fence_sides() -> u8 {
 }
 
 const SYNC_LAUNCH: u8 = 1;
+// `RESIN_STEP_SYNC=collective` is accepted for compatibility and still means "wait after every
+// collective" -- which the gate now ALWAYS does (see `Stream::gate`), through the bounded poll rather
+// than an unbounded synStreamSynchronize (repro5: every rank hung in one, none wrote a diag). So this
+// bit never reaches `done`'s sync: `all_gather` / `all_reduce` pass `0`. It stays here so the parser
+// keeps accepting the value an operator may have set.
 const SYNC_COLLECTIVE: u8 = 2;
 const SYNC_COPY: u8 = 4;
+
+/// The kinds of `RESIN_STEP_SYNC` that still select a stream sync in `done`: a collective's wait is the
+/// gate's, so `collective` is not among them however it was spelled (`all` included).
+fn sync_selects_a_sync(kinds: u8) -> u8 {
+    kinds & (SYNC_LAUNCH | SYNC_COPY)
+}
 
 fn sync_kinds() -> u8 {
     let Ok(value) = std::env::var("RESIN_STEP_SYNC") else {
@@ -479,16 +515,22 @@ impl<'a> CardStream<'a> {
     }
 
     /// A call of `kind` is issued: with `RESIN_STEP_SYNC` (or every `RESIN_STEP_SYNC_EVERY` calls), wait until the
-    /// stream has done it.
+    /// stream has done it -- through the bounded wait (record SYNC_SLOT, poll to the deadline), never
+    /// an unbounded block: repro5's `RESIN_STEP_SYNC=collective` left every rank in a synStreamSynchronize
+    /// with no deadline and no diag.
     fn done(&mut self, kind: u8, result: Result<(), String>) -> Result<(), String> {
         result?;
         self.calls += 1;
         let d = self.debug;
-        if d.sync_after & kind != 0 || (d.every > 0 && self.calls.is_multiple_of(d.every)) {
-            self.glue.sync()?;
+        if sync_selects_a_sync(d.sync_after) & kind != 0
+            || (d.every > 0 && self.calls.is_multiple_of(d.every))
+        {
+            self.glue.record(SYNC_SLOT)?;
+            self.glue.wait(SYNC_SLOT, 0)?;
         }
         Ok(())
     }
+
 }
 
 impl Stream for CardStream<'_> {
@@ -523,7 +565,10 @@ impl Stream for CardStream<'_> {
         let status = unsafe { (self.glue.allgather)(send, recv, count, c_int::from(bf16)) };
         self.check(status, || "allgather".to_owned())?;
         self.fence(2)?;
-        self.done(SYNC_COLLECTIVE, Ok(()))
+        // The gate IS the collective's wait (it drained the stream up to here), so a RESIN_STEP_SYNC
+        // collective sync would wait for nothing new: count the call, do not sync again.
+        self.done(0, Ok(()))?;
+        self.gate("all_gather")
     }
 
     fn all_reduce(&mut self, address: u64, count: u64, bf16: bool) -> Result<(), String> {
@@ -532,7 +577,20 @@ impl Stream for CardStream<'_> {
         let status = unsafe { (self.glue.allreduce)(address, address, count, c_int::from(bf16)) };
         self.check(status, || "allreduce".to_owned())?;
         self.fence(2)?;
-        self.done(SYNC_COLLECTIVE, Ok(()))
+        self.done(0, Ok(()))?;
+        self.gate("all_reduce")
+    }
+
+    /// The collective gate (wait.h): after a collective is issued on this context's stream, record
+    /// COLLECTIVE_SLOT there and wait for it through the bounded poll. On the deadline the error names
+    /// the collective (ordinal, kind), the recipe and the run, and the capture is the step wait's.
+    /// Happy path: a stream marker and a host poll -- no device work, no sync that was not there
+    /// (the host already blocked on this stream at the step's end event; it now does so here).
+    fn gate(&mut self, kind: &'static str) -> Result<(), String> {
+        // SAFETY: the runtime checks the slot and names the kind on its error line.
+        let k = std::ffi::CString::new(kind).map_err(|_| "a collective kind with a NUL byte".to_owned())?;
+        let status = unsafe { (self.glue.ccl_gate)(k.as_ptr()) };
+        self.check(status, || format!("collective gate after {kind}"))
     }
 
     fn copy(&mut self, dst: u64, src: u64, bytes: u64) -> Result<(), String> {
@@ -1175,6 +1233,93 @@ mod tests {
     /// ranks that ran the same path, and the thing that differs when they did not. A rank that
     /// takes another arm of a select makes another set of collectives, and the count is where it
     /// shows -- the hang discriminator (equal at the stall: device fault; different: divergence).
+    /// `RESIN_STEP_SYNC`: the kinds that still select a stream sync in `done`. A collective's wait is the
+    /// gate's (always on, bounded), so `collective` selects none however it is spelled -- `all` included
+    /// -- and a copy or launch still does. The unbounded `synStreamSynchronize` this replaces was where
+    /// repro5 left every rank with no deadline and no diag.
+    #[test]
+    fn step_sync_collective_selects_no_stream_sync_because_the_gate_is_the_wait() {
+        assert_eq!(sync_selects_a_sync(SYNC_LAUNCH), SYNC_LAUNCH);
+        assert_eq!(sync_selects_a_sync(SYNC_COPY), SYNC_COPY);
+        assert_eq!(sync_selects_a_sync(SYNC_COLLECTIVE), 0, "the gate is the collective's wait");
+        assert_eq!(
+            sync_selects_a_sync(SYNC_LAUNCH | SYNC_COLLECTIVE | SYNC_COPY),
+            SYNC_LAUNCH | SYNC_COPY,
+            "`all` still syncs copies and launches, never a collective twice"
+        );
+        assert_eq!(sync_selects_a_sync(0), 0);
+    }
+
+    /// The collective gate (wait.h, "the collective gate"): issue #8's real fault was an HCCL AllGather
+    /// whose network completion was lost on one rank, fire-and-forget on the stream, first noticed at the
+    /// step's end event and diagnosed only by the 600 s TDR. Every collective is now followed by its gate
+    /// -- a bounded wait on the collective's own event, naming the collective on its deadline. This holds
+    /// the recorded execution to that contract: each AllGather/AllReduce is IMMEDIATELY followed by one
+    /// Gate of its kind, and no Gate appears without a collective before it.
+    #[test]
+    fn every_collective_is_followed_by_its_gate_and_no_gate_stands_alone() {
+        let reduce = Op::AllReduce {
+            address: 1.into(),
+            count: 2.into(),
+            bf16: false,
+        };
+        let gather = Op::AllGather {
+            send: 1.into(),
+            recv: 2.into(),
+            count: 4.into(),
+            bf16: true,
+        };
+        let program = one_section(1, |b| {
+            b.push(launch(1)).unwrap();
+            b.push(gather).unwrap();
+            b.push(reduce.clone()).unwrap();
+            b.push(launch(2)).unwrap();
+            b.push(reduce).unwrap();
+        });
+        let mut recorder = Recorder::default();
+        program.run(&[0], &[0], &mut recorder).unwrap();
+        let kinds: Vec<&str> = recorder
+            .calls
+            .iter()
+            .filter_map(|call| match call {
+                Call::AllGather { .. } => Some("all_gather"),
+                Call::AllReduce { .. } => Some("all_reduce"),
+                Call::Gate { kind } => Some(kind),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["all_gather", "all_gather", "all_reduce", "all_reduce", "all_reduce", "all_reduce"],
+            "each collective, then its gate of the same kind: gather, reduce, reduce"
+        );
+        // The pairing, stated as the property rather than the sequence: for every collective at i, the
+        // next recorded call is its gate; for every gate at i, the call before it is the collective.
+        for (i, call) in recorder.calls.iter().enumerate() {
+            match call {
+                Call::AllGather { .. } | Call::AllReduce { .. } => {
+                    let kind = matches!(call, Call::AllGather { .. }).then_some("all_gather").unwrap_or("all_reduce");
+                    assert!(
+                        matches!(&recorder.calls[i + 1], Call::Gate { kind: k } if *k == kind),
+                        "collective at {i} is not immediately gated: {:?}",
+                        recorder.calls[i + 1]
+                    );
+                }
+                Call::Gate { kind } => {
+                    let is_gather = matches!(&recorder.calls[i - 1], Call::AllGather { .. });
+                    let is_reduce = matches!(&recorder.calls[i - 1], Call::AllReduce { .. });
+                    assert!(
+                        (is_gather && *kind == "all_gather") || (is_reduce && *kind == "all_reduce"),
+                        "gate at {i} does not follow its own collective"
+                    );
+                }
+                _ => {}
+            }
+        }
+        // The count the runtime logs is unchanged by the gate: one per collective, gates not counted.
+        assert_eq!(recorder.collectives(), 3);
+    }
+
     #[test]
     fn the_collective_count_is_the_same_on_agreeing_ranks_and_differs_on_a_diverged_one() {
         let reduce = Op::AllReduce {
@@ -1374,6 +1519,10 @@ mod tests {
                     count: 3,
                     bf16: true
                 },
+                // the collective gate follows every collective (wait.h)
+                Call::Gate {
+                    kind: "all_gather"
+                },
             ]
         );
         let error = a.calls(&[first], &[]).unwrap_err();
@@ -1555,8 +1704,12 @@ mod tests {
                                                 .iter()
                                                 .map(|call| match call {
                                                     Call::Launch { recipe, .. } => *recipe,
+                                                    // the collective gate (wait.h) is recorded after
+                                                    // every collective; it selects nothing
+                                                    Call::Gate { .. } => -2,
                                                     _ => -1,
                                                 })
+                                                .filter(|r| *r != -2)
                                                 .collect::<Vec<_>>()
                                         });
                                         match (expected, got) {

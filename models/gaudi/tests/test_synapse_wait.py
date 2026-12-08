@@ -108,10 +108,20 @@ def test_the_capture_is_written_before_the_failure_is_published():
         "capture file is written"
     )
     assert "diag::on_deadline" in runtime[capture : runtime.index("// Poll the slot to the hard deadline")]
-    # Both ways this wait can fail capture first: a deadline, and a query that fails outright.
-    assert runtime.count("return capture_then_fail(") == 2, (
-        "the deadline and a failed query both capture before failing"
+    # Both ways a wait can fail capture first: a deadline, and a query that fails outright -- and
+    # there are two bounded waits now: the step event's (event_wait_bounded) and the collective
+    # gate's (collective_wait_bounded, wait.h "the collective gate"). Each captures on both of its
+    # failing paths, so four, and the gate's deadline message is built in its own publish callback.
+    assert runtime.count("return capture_then_fail(") == 4, (
+        "the step wait and the collective gate each capture before failing, on a deadline and on a "
+        "failed query"
     )
+    gate = runtime.index("static int collective_wait_bounded")
+    assert runtime.index("wait::collective_expire_message(") > gate, (
+        "the collective's deadline message is built in its capture_then_fail publish callback, "
+        "after the capture file is written"
+    )
+    assert runtime.count("wait::collective_expire_message(") == 1, "one place names a lost collective"
     # And the file is the pointer the error line carries.
     assert r'snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s"' in runtime
 
@@ -123,15 +133,20 @@ def test_the_dfa_window_outlasts_the_no_progress_tdr():
     (601.2 s) and 16:26:14.11 -> 16:36:14.95 (600.8 s); the DFA's own queue lines say
     `engines timeout: 30000000 us  no-progress-timeout: 600000000 us`; the dfa_logs.N.zip mtimes are
     the TDR's minute. An earlier version of this window defaulted to 90 s by misreading the 30 s
-    engine timeout as the trigger, which would have exited 510 s before the dump."""
+    engine timeout as the trigger, which would have exited 510 s before the dump.) The default
+    lives in wait.h (DFA_CAP_DEFAULT_NS) so the fake-clock test can hold it too; runtime.cpp reads
+    it through wait::dfa_cap_ns_from_env. It was 660 until 2026-12-08 22:31, when a 56 MB dfa_log
+    and a 284 MB synapse log took ~100 s past the TDR and the cap left that and nothing more."""
     runtime = (NATIVE / "runtime.cpp").read_text()
-    default = re.search(r"strtod\(env, nullptr\) : (\d+)\.0;", runtime)
-    assert default, "dfa_cap_ns must have a literal default"
+    wait_h = (NATIVE / "wait.h").read_text()
+    default = re.search(r"DFA_CAP_DEFAULT_NS = int64_t\((\d+)\)", wait_h)
+    assert default, "the DFA window's default must be a literal in wait.h (DFA_CAP_DEFAULT_NS)"
     seconds = float(default.group(1))
-    assert seconds >= 600, (
-        f"RESIN_DFA_WAIT_S defaults to {seconds} s, but the no-progress TDR is 600 s: a shorter "
-        "window cannot see a dump"
+    assert seconds >= 720, (
+        f"RESIN_DFA_WAIT_S defaults to {seconds} s; the no-progress TDR is 600 s and a large dump "
+        "took ~100 s past it: a shorter window cannot see the dump land"
     )
+    assert "wait::dfa_cap_ns_from_env" in runtime, "runtime.cpp must take the cap from wait.h"
     assert "no-progress-timeout: 600000000 us" in runtime, "the measured TDR bound must be cited"
     assert "no-progress TDR" in runtime
 

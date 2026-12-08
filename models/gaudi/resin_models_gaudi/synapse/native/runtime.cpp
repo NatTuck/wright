@@ -503,17 +503,11 @@ RG_API int rg_diag_probe(char* buf, size_t n) {
 //
 // The price is stated plainly: publication (which is what exits the process in this architecture)
 // is delayed by up to the cap. That is the cost of the dump, and we pay it.
-//   RESIN_DFA_WAIT_S: the cap in seconds, default 660 = the 600 s no-progress TDR plus a minute for
-//   the dump and its archive to land. 0 skips the window (no dump); a value below 600 cannot see a
-//   TDR at all.
+//   RESIN_DFA_WAIT_S: the cap in seconds, default 720 (wait.h DFA_CAP_DEFAULT_NS; was 660 = the 600 s
+//   no-progress TDR plus a minute, until a 340 MB dump took ~100 s past the TDR and left that and
+//   nothing more). 0 skips the window (no dump); a value below 600 cannot see a TDR at all.
 static int64_t dfa_cap_ns() {
-    static int64_t ns = [] {
-        const char* env = getenv("RESIN_DFA_WAIT_S");
-        // 660 = the 600 s no-progress TDR + 60 s for the dump and its archive. See the note above.
-        double seconds = env ? strtod(env, nullptr) : 660.0;
-        if (!(seconds >= 0.0)) seconds = 660.0;
-        return int64_t(seconds * 1e9);
-    }();
+    static int64_t ns = wait::dfa_cap_ns_from_env(getenv("RESIN_DFA_WAIT_S"));
     return ns;
 }
 
@@ -626,6 +620,46 @@ static int event_wait_bounded(int slot) {
                     wait::expire_message(g_err, sizeof(g_err), slot, deadline_ns, t_wait_recipe,
                                          t_wait_step,
                                          int64_t(g_ccl_count.load(std::memory_order_relaxed)));
+                    size_t used = strnlen(g_err, sizeof(g_err));
+                    snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s",
+                             (path && *path) ? path : (error ? error : "not written"));
+                    used = strnlen(g_err, sizeof(g_err));
+                    rg_step_ring_tail(g_err + used, sizeof(g_err) - used, step_ring::TAIL,
+                                      "\n  step ring: ");
+                });
+            case wait::Verdict::Pending: break;
+        }
+        struct timespec ts = {0, wait::SLEEP_NS};
+        nanosleep(&ts, nullptr);
+    }
+}
+
+// The collective gate (wait.h, "the collective gate"): the same bounded poll as the step event, on
+// COLLECTIVE_SLOT, and on the deadline the error names the COLLECTIVE -- its ordinal on this rank and
+// its kind -- so the line says which network completion was lost where. The capture, the DFA window and
+// the ring tail are the step wait's, unchanged: every path that records evidence still records it.
+// `collective` is read here, at the wait, so it is the ordinal of the collective just issued (the
+// caller increments g_ccl_count inside the HCCL call, before this).
+static int collective_wait_bounded(int slot, const char* kind) {
+    const int64_t deadline_ns = g_event_wait_ns();
+    const int64_t deadline = rg_now_ns() + deadline_ns;
+    const int64_t collective = int64_t(g_ccl_count.load(std::memory_order_relaxed));
+    for (;;) {
+        synStatus s = synEventQuery(g_ev[slot]);
+        switch (wait::collective_gate_poll(int(s), int(synBusy), rg_now_ns(), deadline)) {
+            case wait::Verdict::Done: g_wait_timeouts.done(); return 0;
+            case wait::Verdict::Failed:
+                return capture_then_fail(slot, deadline_ns, int(s), [&](const char* path, const char* error) {
+                    fail(s, "synEventQuery (collective gate)");
+                    const size_t used = strnlen(g_err, sizeof(g_err));
+                    snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s",
+                             (path && *path) ? path : (error ? error : "not written"));
+                });
+            case wait::Verdict::Expired:
+                g_wait_timeouts.expired();
+                return capture_then_fail(slot, deadline_ns, int(s), [&](const char* path, const char* error) {
+                    wait::collective_expire_message(g_err, sizeof(g_err), slot, collective, kind, deadline_ns,
+                                                    t_wait_recipe, t_wait_step, collective);
                     size_t used = strnlen(g_err, sizeof(g_err));
                     snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s",
                              (path && *path) ? path : (error ? error : "not written"));
@@ -1095,6 +1129,22 @@ RG_API int rg_ccl_allgather(uint64_t send, uint64_t recv, uint64_t count, int dt
     if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclAllGather failed: %d", int(r)); return -1; }
     g_ccl_count.fetch_add(1, std::memory_order_relaxed);
     return 0;
+}
+
+// The collective gate (wait.h): after a collective has been ISSUED on this context's stream, record
+// COLLECTIVE_SLOT there (a stream marker, no device work) and wait for it through the bounded poll.
+// `kind` names the collective on the error line. Every rank calls this right after its own issue, so
+// a rank whose network completion is lost fails HERE, within RESIN_EVENT_WAIT_S, with the collective's
+// ordinal on the line -- and its peers, still in their gate or their step-channel frame, learn it.
+// No retry, no re-issue: a lost completion leaves the device state unknown (wait.h).
+RG_API int rg_ccl_gate(const char* kind) {
+    if (!g_dev) { snprintf(g_err, sizeof(g_err), "collective gate: no device"); return -1; }
+    CTX(c);
+    constexpr int slot = wait::COLLECTIVE_SLOT;
+    if (!g_ev[slot]) CHK(synEventCreate(&g_ev[slot], g_dev, 0));
+    CHK(synEventRecord(g_ev[slot], c->stream));
+    g_ev_context[slot] = t_context;
+    return collective_wait_bounded(slot, kind ? kind : "?");
 }
 
 // Destroy every communicator of the process.

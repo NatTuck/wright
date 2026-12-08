@@ -1526,6 +1526,17 @@ fn step_call(call: step::Call) -> StepCall {
             count,
             bf16,
         } => ("allreduce", vec![address, count, u64::from(bf16)]),
+        // The collective gate (wait.h): recorded right after the collective it waits for. Exposed with
+        // the collective's kind in its name -- ("gate:all_gather", []) -- so the native-only tests hold
+        // every collective in a program to its gate without reading a pointer.
+        Call::Gate { kind } => (
+            match kind {
+                "all_gather" => "gate:all_gather",
+                "all_reduce" => "gate:all_reduce",
+                _ => "gate",
+            },
+            Vec::new(),
+        ),
         Call::Copy { dst, src, bytes } => ("copy", vec![dst, src, bytes]),
         Call::CopyMulti { src, bytes, dst } => (
             "copy_multi",

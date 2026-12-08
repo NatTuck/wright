@@ -83,4 +83,66 @@ inline void expire_message(char* out, size_t size, int slot, int64_t deadline_ns
              (long long)collectives);
 }
 
+// ---- the collective gate
+//
+// The fault this names (measured 2026-12-08, scal_log 16:06 / 22:30 x3 / 22:51): an HCCL AllGather is
+// issued by every rank in the same order, three ranks' devices retire it, and ONE rank's network
+// completion never arrives (`network_completion_queue_*_00` short by exactly the collectives it is
+// waiting on, every other queue idle, no NIC error). The collective was fire-and-forget on the compute
+// stream, so the host first noticed at the END of the step's event wait -- or, under
+// RESIN_STEP_SYNC, in an unbounded synStreamSynchronize -- and the only diagnostic was Synapse's
+// 600 s no-progress TDR. With the fence off, the peers are left in their step-channel gate for the
+// whole window and the driver's gate has no deadline.
+//
+// The gate: after every collective the host records one event (COLLECTIVE_SLOT) on the stream and
+// polls it through the SAME bounded poll as the step event. A lost completion is then a named
+// failure at the collective, within RESIN_EVENT_WAIT_S, on the victim rank -- and the peers fail at
+// their gate with that rank named. It does NOT retry, re-issue or recover: a lost completion is a
+// fault to be surfaced (wait.h's post-accept contract: the device state is unknown after one).
+//
+// Happy path, from the code: an event record is a stream marker, not a kernel or a copy -- no device
+// work is added; and the host was already going to block on this stream's completion at the step's
+// end event. The gate moves that one host-side observation forward to each collective. The cost is
+// one synEventRecord plus a host poll per collective (~81 per verify step), and the step's own end
+// event is unchanged.
+
+// The event slot the gate records. Beside the fence's 63 (step.rs FENCE_SLOT): both are the step
+// path's own, below anything a model allocates through `event_slots` (which hands out from 0).
+constexpr int COLLECTIVE_SLOT = 62;
+
+// One poll of the gate: the same decision as the step event's wait, on the collective's own event.
+inline Verdict collective_gate_poll(int status, int busy, int64_t now, int64_t deadline) {
+    return poll(status, busy, now, deadline);
+}
+
+// The head of the error a collective's deadline produces. `collective` is the rank's running count of
+// collectives issued (g_ccl_count): every rank of a group issues the same collectives in the same
+// order, so the peers compare their own count against the victim's and the difference says how far
+// past the lost one they got (repro4: the three followers 11 short at the head's all-gather; repro5:
+// the driver 1 short at a layer reduce). The runtime appends the step ring's tail, as for a step wait.
+inline void collective_expire_message(char* out, size_t size, int slot, int64_t collective,
+                                      const char* kind, int64_t deadline_ns, const char* recipe,
+                                      int64_t run, int64_t collectives) {
+    snprintf(out, size,
+             "collective wait: slot %d collective %lld (%s) pending after %.0f s (recipe %s, program run %lld, collectives %lld); a network completion was lost on this rank -- compare the peers' collective counts",
+             slot, (long long)collective, (kind && *kind) ? kind : "?", double(deadline_ns) / 1e9,
+             (recipe && *recipe) ? recipe : "?", (long long)run, (long long)collectives);
+}
+
+// The DFA window's cap, from RESIN_DFA_WAIT_S. The window blocks the rank in synEventSynchronize so
+// Synapse's 600 s no-progress TDR can write its DFA, and a cap that fires first loses the dump. The
+// dump is not small -- 2026-12-08 22:31: dfa_log 56 MB, dfa_api 4.7 MB, synapse_runtime 284 MB,
+// written ~100 s after the TDR -- so the old 660 left that and nothing more. Default 720 s or more;
+// 0 skips the window (documented); anything unparsable or negative is the default.
+constexpr int64_t DFA_CAP_DEFAULT_NS = int64_t(720) * 1'000'000'000;
+constexpr int64_t DFA_CAP_MAX_S = 1e9;
+
+inline int64_t dfa_cap_ns_from_env(const char* env) {
+    if (!env || !*env) return DFA_CAP_DEFAULT_NS;
+    char* end = nullptr;
+    double seconds = strtod(env, &end);
+    if (end == env || !std::isfinite(seconds) || seconds < 0.0 || seconds > DFA_CAP_MAX_S) return DFA_CAP_DEFAULT_NS;
+    return int64_t(seconds * 1e9);
+}
+
 }  // namespace wait

@@ -142,6 +142,62 @@ static void the_deadline_is_overridable_but_never_unbounded() {
     CHECK(wait::deadline_ns_from_env("1.5x") == wait::DEFAULT_NS);
 }
 
+// The collective gate (issue #8's real fault: an HCCL AllGather whose network completion is lost on one
+// rank, scal_log 16:06 / 22:30 / 22:51). Every collective records COLLECTIVE_SLOT after itself and the host
+// waits on it through the same bounded poll as the step event, so a lost completion is a NAMED failure at
+// the collective within the deadline, not a 600 s no-progress TDR. The slot sits beside the fence's 63.
+static void the_collective_gate_slot_sits_beside_the_fence_and_inside_the_pool() {
+    CHECK(wait::COLLECTIVE_SLOT == 62);
+    CHECK(wait::COLLECTIVE_SLOT < 63);  // the fence's slot (step.rs FENCE_SLOT)
+    CHECK(wait::COLLECTIVE_SLOT >= 0 && wait::COLLECTIVE_SLOT < 64);  // runtime.cpp kEvents
+}
+
+// The gate's expiry line names the collective by its ordinal (the cross-rank key: every rank issues the
+// same collectives in the same order, so the victim's ordinal is what the peers compare against), the
+// recipe and the program run -- so the line says WHICH collective on WHICH rank, not "a stream stalled".
+static void the_collective_expiry_message_names_the_ordinal_recipe_and_run() {
+    char out[1024];
+    wait::collective_expire_message(out, sizeof(out), wait::COLLECTIVE_SLOT, 2468, "all_gather",
+                                    wait::DEFAULT_NS, "deepseek_v41.layers", 74, 2468);
+    std::string message(out);
+    CHECK(message.find("collective 2468") != std::string::npos);
+    CHECK(message.find("all_gather") != std::string::npos);
+    CHECK(message.find("after 60 s") != std::string::npos);
+    CHECK(message.find("slot 62") != std::string::npos);
+    CHECK(message.find("recipe deepseek_v41.layers") != std::string::npos);
+    CHECK(message.find("program run 74") != std::string::npos);
+    CHECK(message.find("collectives 2468") != std::string::npos);
+    CHECK(message.find("network completion") != std::string::npos);
+    // Without a context the line says so, as the step wait's does.
+    wait::collective_expire_message(out, sizeof(out), wait::COLLECTIVE_SLOT, 5, "all_reduce",
+                                    wait::DEFAULT_NS, "", -1, 5);
+    message = out;
+    CHECK(message.find("recipe ?") != std::string::npos);
+    CHECK(message.find("all_reduce") != std::string::npos);
+}
+
+// The gate is a pending/done/expired decision on the collective's own event, same poll as the step event:
+// it must never turn a busy collective into a failure, and a done one must cost no more than one poll.
+static void the_collective_gate_poll_is_the_bounded_poll() {
+    const int64_t deadline = 1'000 + wait::DEFAULT_NS;
+    CHECK(wait::collective_gate_poll(kBusy, kBusy, 1'000, deadline) == wait::Verdict::Pending);
+    CHECK(wait::collective_gate_poll(wait::SUCCESS, kBusy, 1'000, deadline) == wait::Verdict::Done);
+    CHECK(wait::collective_gate_poll(kBusy, kBusy, deadline, deadline) == wait::Verdict::Expired);
+    CHECK(wait::collective_gate_poll(1, kBusy, 1'000, deadline) == wait::Verdict::Failed);
+}
+
+// The DFA window's cap must outlast the dump it waits for: a 56 MB dfa_log + a 284 MB synapse log took
+// ~100 s past the TDR on 2026-12-08 22:31, and the 660 s cap left only that. Default 720 or more; the
+// variable still overrides; never negative.
+static void the_dfa_window_cap_outlasts_a_large_dump() {
+    CHECK(wait::dfa_cap_ns_from_env(nullptr) >= 720'000'000'000ll);
+    CHECK(wait::dfa_cap_ns_from_env("") >= 720'000'000'000ll);
+    CHECK(wait::dfa_cap_ns_from_env("900") == 900'000'000'000ll);
+    CHECK(wait::dfa_cap_ns_from_env("0") == 0);  // the documented skip
+    CHECK(wait::dfa_cap_ns_from_env("-5") >= 720'000'000'000ll);  // a negative is the default
+    CHECK(wait::dfa_cap_ns_from_env("abc") >= 720'000'000'000ll);
+}
+
 int main() {
     the_real_busy_status_is_pending_not_a_failure();
     a_pending_event_within_the_deadline_completes();
@@ -150,6 +206,10 @@ int main() {
     the_expiry_message_names_the_recipe_and_the_step();
     the_counter_counts_consecutive_deadlines_and_resets_on_success();
     the_deadline_is_overridable_but_never_unbounded();
+    the_collective_gate_slot_sits_beside_the_fence_and_inside_the_pool();
+    the_collective_expiry_message_names_the_ordinal_recipe_and_run();
+    the_collective_gate_poll_is_the_bounded_poll();
+    the_dfa_window_cap_outlasts_a_large_dump();
     if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
     printf("wait_test: ok\n");
     return 0;
