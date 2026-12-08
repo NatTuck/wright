@@ -284,7 +284,7 @@ class TestArtifactCache:
             cache.publish_from(source, "module.so", identity="kernel")
         message = str(raised.value)
         assert str(source) in message
-        assert "disappeared" in message
+        assert "missing" in message
         assert "publish" in message
         assert not (cache.root / "module.so").exists()
 

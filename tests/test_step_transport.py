@@ -453,3 +453,45 @@ def test_the_socket_directory_fits_the_path_limit(tmp_path, monkeypatch):
     finally:
         os.rmdir(directory)
         os.rmdir(short)
+
+
+def test_socket_directory_uses_a_short_scratch_root_without_tmp_fallbacks(
+    tmp_path, monkeypatch
+):
+    from resin.backend import step_transport
+
+    scratch = tmp_path / "scratch"
+    monkeypatch.setenv("RESIN_SCRATCH_DIR", str(scratch))
+    monkeypatch.delenv("TMPDIR", raising=False)
+    monkeypatch.setattr(step_transport, "_SOCKET_FALLBACKS", ())
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory")
+    monkeypatch.setattr(
+        step_transport.tempfile, "gettempdir", lambda: str(blocked / "system-tmp")
+    )
+
+    directory = step_transport.socket_directory()
+    try:
+        assert directory.startswith(str(scratch))
+        assert len(os.path.join(directory, "channel").encode()) < 108
+    finally:
+        os.rmdir(directory)
+
+
+def test_socket_directory_names_the_failure_when_no_candidate_fits(
+    tmp_path, monkeypatch
+):
+    from resin.backend import step_transport
+
+    long = tmp_path / ("x" * 90)
+    monkeypatch.setenv("RESIN_SCRATCH_DIR", str(long))
+    monkeypatch.delenv("TMPDIR", raising=False)
+    monkeypatch.setattr(step_transport, "_SOCKET_FALLBACKS", ())
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory")
+    monkeypatch.setattr(
+        step_transport.tempfile, "gettempdir", lambda: str(blocked / "system-tmp")
+    )
+
+    with pytest.raises(RuntimeError, match="no writable scratch directory can hold"):
+        step_transport.socket_directory()

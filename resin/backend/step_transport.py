@@ -16,6 +16,7 @@ import socket
 import sys
 import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal, Protocol
 
 import torch
@@ -24,6 +25,7 @@ from resin.backend.command_transport import CommandTransport
 from resin.backend.control_plane import ControlOperation, ControlPlane
 from resin.backend.topology import ParallelGroups, RankGroup
 from resin.scratch import mkdtemp as scratch_mkdtemp
+from resin.scratch import root as scratch_root
 
 logger = logging.getLogger(__name__)
 
@@ -285,14 +287,49 @@ class _SetupError(RuntimeError):
     pass
 
 
+_SOCKET_PATH_LIMIT = 108
+# The last-resort directory for a socket path when the configured scratch roots are too long.
+# Kept as a module value so a test can prove the call succeeds when it is unavailable.
+_SOCKET_FALLBACKS = (Path("/tmp"),)
+
+
+def _socket_candidates() -> list[Path]:
+    candidates: list[Path] = []
+    try:
+        candidates.append(scratch_root())
+    except OSError:
+        pass
+    fallbacks = {Path(tempfile.gettempdir()).expanduser(), *_SOCKET_FALLBACKS}
+    candidates.extend(sorted(fallbacks, key=lambda path: len(str(path))))
+    unique: list[Path] = []
+    for path in candidates:
+        if path not in unique:
+            unique.append(path)
+    return unique
+
+
 def socket_directory(prefix: str = "wright-step-", name: str = "channel") -> str:
-    """A new private directory in which a socket path for ``name`` fits the 108-byte limit of
-    Unix sockets: in the temporary directory, else in /tmp. The caller removes it."""
-    directory = str(scratch_mkdtemp(prefix))
-    if len(os.path.join(directory, name).encode()) < 100:
-        return directory
-    os.rmdir(directory)
-    return tempfile.mkdtemp(prefix=prefix, dir="/tmp")
+    """A new private directory in which a socket path for ``name`` fits the 108-byte limit.
+
+    The configured scratch root is preferred when its path is short enough; otherwise the shortest
+    of the system temporary directory and ``/tmp`` is used.  Every candidate is checked before it is
+    returned, and an unavailable or unwritable one is skipped.  The caller removes the directory.
+    """
+
+    errors: list[str] = []
+    for candidate in _socket_candidates():
+        try:
+            directory = scratch_mkdtemp(prefix, directory=candidate)
+        except OSError as error:
+            errors.append(f"{candidate}: {error}")
+            continue
+        if len(os.path.join(str(directory), name).encode()) < _SOCKET_PATH_LIMIT:
+            return str(directory)
+        shutil.rmtree(directory, ignore_errors=True)
+        errors.append(f"{candidate}: socket path exceeds {_SOCKET_PATH_LIMIT} bytes")
+    raise RuntimeError(
+        f"no writable scratch directory can hold a {name!r} socket: {'; '.join(errors)}"
+    )
 
 
 def _connect(groups: ParallelGroups, timeout: float) -> StepTransport:

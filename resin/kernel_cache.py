@@ -393,9 +393,9 @@ def _atomic_copy_artifact(source: Path, destination: Path) -> tuple[int, str]:
         source_file = source.open("rb")
     except FileNotFoundError as error:
         raise FileNotFoundError(
-            f"build output {source} disappeared before it could be published to "
-            f"{destination}: {error}. The build scratch directory was removed while the "
-            "build was running."
+            f"build output {source} is missing before it can be published to "
+            f"{destination}: {error}. The build may not have finished it, or the scratch "
+            "directory may have been removed."
         ) from error
     with source_file:
         source_mode = stat.S_IMODE(os.fstat(source_file.fileno()).st_mode)

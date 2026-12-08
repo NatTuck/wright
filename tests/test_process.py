@@ -31,26 +31,23 @@ def _fail(rank: int, ready_path: str) -> None:
     time.sleep(60)
 
 
+def _wait_for(path: Path, message: str) -> None:
+    deadline = time.monotonic() + 10
+    while not path.exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError(message)
+        time.sleep(0.01)
+
+
 def _fail_when_released(rank: int, ready_path: str, release_path: str) -> None:
     """Hold rank 0 until the parent has deleted the group's error directory, then fail."""
     if rank == 1:
         Path(ready_path).touch()
-        deadline = time.monotonic() + 10
-        while not Path(release_path).exists():
-            if time.monotonic() > deadline:
-                raise RuntimeError("parent did not release the failure")
-            time.sleep(0.01)
+        _wait_for(Path(release_path), "parent did not release the failure")
         time.sleep(60)
         return
-    deadline = time.monotonic() + 10
-    while not Path(ready_path).exists():
-        if time.monotonic() > deadline:
-            raise RuntimeError("peer did not start")
-        time.sleep(0.01)
-    while not Path(release_path).exists():
-        if time.monotonic() > deadline:
-            raise RuntimeError("parent did not release the failure")
-        time.sleep(0.01)
+    _wait_for(Path(ready_path), "peer did not start")
+    _wait_for(Path(release_path), "parent did not release the failure")
     raise ValueError("traceback survived a deleted error directory")
 
 
@@ -81,6 +78,36 @@ def test_a_worker_traceback_survives_a_deleted_error_directory(tmp_path: Path) -
             context.join(timeout=15)
         assert "traceback survived a deleted error directory" in str(raised.value)
         assert "ValueError" in raised.value.worker_traceback
+    finally:
+        context.close()
+
+
+def test_a_failure_report_falls_back_to_stderr_when_its_parent_is_a_file(
+    tmp_path: Path, capsys
+) -> None:
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory")
+
+    resin.process._write_failure_report(0, str(blocked / "0.txt"), "Traceback: the cause")
+
+    stderr = capsys.readouterr().err
+    assert "could not write failure report" in stderr
+    assert "Traceback: the cause" in stderr
+
+
+def test_spawn_places_failure_reports_under_the_scratch_root(
+    monkeypatch, tmp_path: Path
+) -> None:
+    configured = tmp_path / "scratch"
+    configured.mkdir()
+    monkeypatch.setattr(resin.process, "scratch_root", lambda: configured)
+    context = resin.process.spawn(
+        _sleep, devices=["cpu"], numa="off", join=False
+    )
+    try:
+        report = context._error_path(0)
+        assert report.parent.parent == configured
+        assert configured.is_dir()
     finally:
         context.close()
 
@@ -158,7 +185,8 @@ def test_worker_exception_stops_and_reaps_peers(tmp_path: Path) -> None:
 def test_nonzero_exit_is_reported() -> None:
     with pytest.raises(resin.process.ProcessError, match="rank 0.*code 7") as raised:
         resin.process.spawn(_exit, devices=["cpu"], numa="off")
-    assert raised.value.worker_traceback == ""
+    assert "no failure report was written" in raised.value.worker_traceback
+    assert "stderr" in raised.value.worker_traceback
 
 
 @pytest.mark.parametrize("code", [None, 0])

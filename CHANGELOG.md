@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Build scratch and worker failure reports survive a removed temporary directory.** Build staging,
+  trace staging, progress boards, socket directories, and per-rank failure reports now use a resilient
+  scratch root. `RESIN_SCRATCH_DIR` selects it explicitly; `TMPDIR` still takes precedence over the
+  durable fallbacks and is created if missing. A read-only configured directory is skipped, a removed
+  root is recreated, and stale scratch entries are swept after a day. A build output that vanishes
+  before publication now names the source and destination instead of a bare `FileNotFoundError`, and a
+  worker whose report directory disappears still delivers its traceback (or prints it to stderr).
 - **DeepSeek-V4.1-Flash: bounded replay removed.** Every prompt token now executes every backbone layer, and
   every layer publishes complete window and compressed/index state before the next chunk. A nonzero
   `RESIN_DS41_REPLAY` (or constructor `replay`) is refused at startup instead of silently selecting the retired

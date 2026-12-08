@@ -6,29 +6,52 @@ there before publishing them into a durable cache, and worker failure reports li
 removal used to turn into a bare ``FileNotFoundError`` and lose the cause of a rank failure.
 
 This module resolves one scratch root per call site from ordered writable locations.  An explicit
-``TMPDIR`` or ``RESIN_SCRATCH_DIR`` wins; otherwise user-owned state/cache and the configured Resin
-cache directory are tried before the system temporary directory.  A root removed during the
-process's lifetime is recreated on the next use; individual temporary directories remain unique and
-private.
+``RESIN_SCRATCH_DIR`` or ``TMPDIR`` wins; otherwise user-owned state/cache and the configured Resin
+cache directory are tried before the system temporary directory.  A configured directory that does
+not exist is created.  A root removed or made unwritable during the process's lifetime is skipped for
+the next candidate, or recreated on the next use when it is still writable.  Individual temporary
+directories remain unique and private.  Stale entries from a killed process are swept after a day.
 """
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import tempfile
-from collections.abc import Iterator
+import time
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+
+_STALE_AFTER_SECONDS = 24 * 60 * 60
+_SWEEP_INTERVAL_SECONDS = 60 * 60
+_SCRATCH_PREFIXES = (
+    "resin-gaudi-build-",
+    "resin-gaudi-skip-validation-",
+    "resin-gaudi-pack-",
+    "resin-gaudi-recipe-",
+    "resin-process-",
+    "resin-synapse-trace-",
+    "wright-progress-",
+    "wright-step-",
+    "wright-replicas-",
+    "wright-ranks-",
+)
+_last_sweep: dict[Path, float] = {}
 
 
 def _ensure_directory(directory: Path) -> Path:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not os.access(directory, os.W_OK | os.X_OK):
+        raise PermissionError(
+            errno.EACCES, "scratch directory is not writable", str(directory)
+        )
     return directory
 
 
 def _candidate_roots() -> Iterator[Path]:
-    """Ordered writable locations, most durable and user-specific first."""
+    """Ordered writable locations, most explicit and durable first."""
 
     explicit = os.environ.get("RESIN_SCRATCH_DIR")
     if explicit:
@@ -53,54 +76,96 @@ def _candidate_roots() -> Iterator[Path]:
     if resin_cache:
         yield Path(resin_cache).expanduser() / "scratch"
 
+    yield Path(tempfile.gettempdir()).expanduser()
+
+
+def _sweep_stale(directory: Path, *, now: float | None = None) -> None:
+    """Remove old entries this module owns, ignoring anything else in the directory."""
+
+    current = time.time() if now is None else now
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith(_SCRATCH_PREFIXES):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            age = current - entry.stat().st_mtime
+        except OSError:
+            continue
+        if age > _STALE_AFTER_SECONDS:
+            shutil.rmtree(entry, ignore_errors=True)
+
+
+def _maybe_sweep(directory: Path) -> None:
+    current = time.monotonic()
+    if current - _last_sweep.get(directory, 0.0) < _SWEEP_INTERVAL_SECONDS:
+        return
+    _last_sweep[directory] = current
+    _sweep_stale(directory)
+
+
+def _select_root(candidate: Path) -> Path:
+    selected = _ensure_directory(candidate)
+    _maybe_sweep(selected)
+    return selected
+
 
 def root() -> Path:
-    """The directory scratch entries are created under.
+    """The first writable directory scratch entries are created under.
 
-    An explicit ``TMPDIR`` or ``RESIN_SCRATCH_DIR`` is honoured first.  Otherwise the root is
-    user-owned state or cache, or the configured Resin cache directory; the system temporary
-    directory is only a last resort.  Each candidate is created on demand, so a host that makes
-    one location read-only does not force builds back onto ``/tmp``.
+    ``RESIN_SCRATCH_DIR`` and ``TMPDIR`` are honoured first; a missing configured directory is
+    created rather than skipped.  A directory that exists but is not writable is skipped.
     """
 
-    seen: set[Path] = set()
-    first_error: OSError | None = None
+    errors: list[OSError] = []
     for candidate in _candidate_roots():
-        if candidate in seen:
-            continue
-        seen.add(candidate)
         try:
-            return _ensure_directory(candidate)
+            return _select_root(candidate)
         except OSError as error:
-            if first_error is None:
-                first_error = error
-    fallback = Path(tempfile.gettempdir()).expanduser()
-    if fallback in seen:
-        assert first_error is not None
-        raise first_error
-    return _ensure_directory(fallback)
+            errors.append(error)
+    raise RuntimeError(f"no writable scratch directory: {errors}") from errors[-1]
 
 
 def _make_temporary(prefix: str, directory: Path) -> Path:
-    """``mkdtemp`` under ``directory``, recreating a root that was removed since ``root()``."""
+    """``mkdtemp`` under ``directory``, recreating it once if it vanished."""
 
-    try:
-        return Path(tempfile.mkdtemp(prefix=prefix, dir=directory))
-    except FileNotFoundError:
-        _ensure_directory(directory)
-        return Path(tempfile.mkdtemp(prefix=prefix, dir=directory))
+    for attempt in range(2):
+        try:
+            return Path(tempfile.mkdtemp(prefix=prefix, dir=directory))
+        except FileNotFoundError:
+            if attempt:
+                raise
+            _ensure_directory(directory)
+    raise AssertionError("unreachable")
 
 
-def mkdtemp(prefix: str) -> Path:
-    """A private directory under :func:`root`; the caller removes it."""
+def mkdtemp(prefix: str, *, directory: Path | None = None) -> Path:
+    """A private directory under a writable scratch root; the caller removes it.
 
-    directory = root()
-    return _make_temporary(prefix, directory)
+    ``directory`` names one candidate explicitly (used by socket setup).  Otherwise every candidate
+    is tried in order, so a root that became unwritable after selection does not fail the caller.
+    """
+
+    if directory is not None:
+        return _make_temporary(prefix, _select_root(directory))
+
+    errors: list[OSError] = []
+    for candidate in _candidate_roots():
+        try:
+            selected = _select_root(candidate)
+            return _make_temporary(prefix, selected)
+        except OSError as error:
+            errors.append(error)
+    raise RuntimeError(f"no writable scratch directory: {errors}") from errors[-1]
 
 
 @contextmanager
-def temporary_directory(prefix: str) -> Iterator[Path]:
-    """A private directory under :func:`root`, removed on exit."""
+def temporary_directory(prefix: str) -> Generator[Path, None, None]:
+    """A private directory under a writable scratch root, removed on exit."""
 
     directory = mkdtemp(prefix)
     try:

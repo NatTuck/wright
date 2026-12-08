@@ -121,8 +121,12 @@ class ProcessContext:
             process = self.processes[rank]
             try:
                 detail = self._error_path(rank).read_text(encoding="utf-8")
-            except OSError:
-                detail = ""
+            except OSError as error:
+                detail = (
+                    f"no failure report was written for rank {rank} at "
+                    f"{self._error_path(rank)} ({error}); the worker may have printed its "
+                    "traceback to stderr"
+                )
             failures.append((rank, process.pid, process.exitcode, detail))
         return ProcessError(failures)
 

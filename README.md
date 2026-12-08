@@ -1467,6 +1467,11 @@ separated by commas), `CC`, and `CXX`.
 blocks (default `200`, `0` to block at once). A flag overrides its
 variable, and a variable overrides the default. The server shows the values at startup.
 
+`RESIN_SCRATCH_DIR` names the directory for temporary build output and worker failure reports. If it is
+unset, `TMPDIR` is used when set (and is created if it does not exist); otherwise Wright tries user state,
+user cache, and the configured Resin cache directory before the system temporary directory. A configured
+directory that exists but is not writable is skipped, so a read-only `TMPDIR` does not stop a build.
+
 A variable that Synapse reads for its graph compiler changes the recipes. The next start then compiles
 again.
 
