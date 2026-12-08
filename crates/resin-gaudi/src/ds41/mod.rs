@@ -703,8 +703,19 @@ fn fill_impl(
         for (lane, value) in values.into_iter().enumerate() {
             w.set(tables.slots, s * 8 + lane, value);
         }
+        // THE MASK: `lat_pages` is what the window gather reads (`ds_gather_win_blk.c`, tensor 1), and a page
+        // left at -1 makes it emit idx = -1, which the attention masks. A bounded replay's floor is the first
+        // column pass 2 does NOT compute, so every page below it is left non-resident: the columns whose
+        // windows reach into the skipped span then get a SHORT window instead of reading the zeroed rows that
+        // `zero_win` writes - a zero row dequantises to a VALID key and enters the softmax at exp(0) = 1,
+        // diluting every such column. `zero_win` still runs: it is issue #8's poison guard for recycled pages,
+        // and this mask is additive to it, not a replacement.
+        let masked = floor.map_or(0, |floor| floor.max(0) / page);
         for p in 0..pages {
             let pg = key0 / page + p as i64;
+            if pg < masked {
+                continue;
+            }
             if pg <= last[k] / page {
                 lat0[s * pages + p] =
                     padded(window(k), window_width, pg - rows.window_first[k], 0)?;
@@ -746,6 +757,12 @@ fn fill_impl(
         let win0 = window(0);
         let pg_lo = (positions[0] - (sliding - 1)).max(0) / page;
         let pg_hi = last[0] / page;
+        // A bounded replay's floor: every page that lies WHOLLY below it is left non-resident (-1) so the
+        // window gather emits `idx = -1` and masks it, instead of reading the zeroed rows `zero_win` writes.
+        // A zero row dequantises to a VALID key and enters the softmax at exp(0) = 1, which dilutes every
+        // column whose window reaches into the skipped span; a masked page gives that column a short window
+        // instead. `zero_win` still runs - the mask is additive, and the zeroing is issue #8's poison guard
+        // for recycled pages, which the mask does not replace.
         for (&table, &offset) in tables.win_pos.iter().zip(&model.layer_rows) {
             w.fill(table, wp, -1);
             for pg in pg_lo..=pg_hi {

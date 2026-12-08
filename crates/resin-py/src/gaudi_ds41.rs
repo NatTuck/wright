@@ -2400,6 +2400,9 @@ impl Ds41Executor {
             .ok_or_else(|| PyValueError::new_err("bounded replay is off"))?;
         let n = positions.len();
         let t = self.bucket(n, true)?;
+        // the first column pass 2 does NOT compute: the fill masks every window page below it, and `zero_win`
+        // zeroes everything below it. One value, used by both, so they cannot disagree.
+        let wfloor = floor - (self.sliding_window - 1);
         let prepared = self.take_prep(sequence, positions[0], n, t)?;
         let k = self.image_for(py, prepared)?;
         let counts = self.fill_with(
@@ -2454,7 +2457,9 @@ impl Ds41Executor {
             &keep_rows,
             &positions[skip..],
             Some(&tokens[skip..]),
-            Some(floor),
+            // `wfloor`, not the suffix `floor`: the fill masks every window page below the floor, and the span
+            // pass 2 does NOT compute starts at wfloor. The plain path passes None and masks nothing.
+            Some(wfloor),
             Some(plan_row),
         )?;
         self.set_counts(&counts);
@@ -2482,7 +2487,6 @@ impl Ds41Executor {
         // owner's e4m3 bytes, and `lat_pages >= 0` would make them valid keys). Zeroing at the suffix `floor`
         // instead would take out the donor columns' pages - the ones pass 2 is about to write and the suffix
         // is about to read.
-        let wfloor = floor - (self.sliding_window - 1);
         let mut before: Vec<(Arc<step::Program>, usize)> = Vec::with_capacity(2);
         let zeroed = self.zero_win(rows, positions, wfloor)?;
         if section_debug_on() {
