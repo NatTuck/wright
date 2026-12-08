@@ -384,7 +384,9 @@ def main() -> None:
     parser.add_argument("--rank", type=int, default=0)
     parser.add_argument("--slabs", type=int, default=1024)
     parser.add_argument("--max-seq-len", type=int, default=16384)
-    parser.add_argument("--replay", type=int, default=0)
+    parser.add_argument(
+        "--replay", type=int, default=0, help="must be 0: bounded replay is retired"
+    )
     parser.add_argument(
         "--context", type=int, default=1024, help="decode rows' prompt length"
     )

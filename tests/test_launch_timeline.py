@@ -102,11 +102,11 @@ def test_a_window_reports_host_elapsed_and_its_device_floor(tmp_path, capsys):
     """A window's measured time is host elapsed; its floor is the device bytes its launches declare. The tool
     must print both and must not present their quotient as a ratio — host time is not device time."""
     rows = [(0.0, 0, "glm_embed_T2048"), (5_000_000.0, 1, "ds41_ffn_paged_T2048"),
-            (9_000_000.0, 2, "ds41_owner_store_T2048_r1_G2048")]
+            (9_000_000.0, 2, "ds41_attn_out_wo_T2048")]
     write_log(tmp_path, 11, rows)
-    run(tmp_path, "--spans", "family", "--between", "glm_embed", "ds41_owner_store")
+    run(tmp_path, "--spans", "family", "--between", "glm_embed", "ds41_attn_out_wo")
     out = capsys.readouterr().out
-    assert "window 'glm_embed'..'ds41_owner_store': 3 launches" in out
+    assert "window 'glm_embed'..'ds41_attn_out_wo': 3 launches" in out
     assert "9.0 ms of HOST elapsed" in out
     # the ffn_paged launch declares the whole per-card expert set: 384*3*5120*2304*0.5/4 bytes
     assert "MB, a" in out and "device floor at the full envelope" in out

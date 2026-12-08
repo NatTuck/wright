@@ -7,21 +7,23 @@ replay suffix. The paired 20k RED evidence for the retired path remains in ``not
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 
 from resin_models_gaudi.deepseek_v41.cache import CacheGeometry
 from resin_models_gaudi.deepseek_v41.runner import (
     REPLAY_TOKENS,
     DeepSeekV41GaudiRunner,
-    _replay_tokens,
+    _validate_replay,
 )
 
 
 def test_full_layer_is_the_default(monkeypatch):
     monkeypatch.delenv("RESIN_DS41_REPLAY", raising=False)
     assert REPLAY_TOKENS == 0
-    assert _replay_tokens(None) == 0
-    assert _replay_tokens(0) == 0
+    _validate_replay(None)
+    _validate_replay(0)
 
 
 def test_a_nonzero_environment_setting_is_refused(monkeypatch):
@@ -48,6 +50,16 @@ def test_a_negative_setting_is_refused(monkeypatch):
         DeepSeekV41GaudiRunner("/definitely/not/a/checkpoint", replay=-1)
 
 
-def test_the_cache_layout_requests_no_replay_suffix():
+@pytest.mark.parametrize("raw", ["", "abc"])
+def test_a_malformed_environment_setting_names_its_variable(monkeypatch, raw):
+    monkeypatch.setenv("RESIN_DS41_REPLAY", raw)
+    with pytest.raises(ValueError, match="RESIN_DS41_REPLAY=.*not an integer.*bounded replay is retired"):
+        DeepSeekV41GaudiRunner("/definitely/not/a/checkpoint")
+
+
+def test_the_cache_layout_has_no_replay_knob_and_requests_no_suffix():
+    # The signature assertion is RED on the retired implementation, whose optional replay argument made the
+    # value assertion below pass without proving that the runner had retired replay.
+    assert "replay" not in inspect.signature(CacheGeometry.layout).parameters
     geometry = CacheGeometry(2, (0, 1), (1, 1), 128, 256)
     assert geometry.layout(64).replay_suffix_tokens == 0

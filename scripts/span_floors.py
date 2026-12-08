@@ -131,12 +131,6 @@ def _attn_out_wo_bytes(name: str) -> float:
     return HEAD_DIM * HEADS * t * 4 + 2 * o_lora * t * 4 + HIDDEN * t * 2
 
 
-def _owner_store_bytes(name: str) -> float:
-    # the cut layer's latent KV for the kept span: T x 1 kv head x 512 dim x K+V x 1 B (fp8)
-    t = _t(name)
-    return float(t * 2 * 512)
-
-
 FLOORS: dict[str, Floor] = {
     "glm_embed": Floor(
         "tpc",
@@ -153,11 +147,6 @@ FLOORS: dict[str, Floor] = {
         _ffn_paged_bytes,
         "all 384 routed experts touched per chunk: 384*3*5120*2304 params at 0.5 B (fp4) over 4 cards, "
         "one layer; T does not change it above T*top/384 >= 1 row per expert",
-    ),
-    "ds41_owner_store": Floor(
-        "tpc",
-        _owner_store_bytes,
-        "kept-span latent KV write: T*1 kv head*512 dim*2 (K and V)*1 B (fp8)",
     ),
     "ds41_attn_out_tile": Floor(
         "tpc",

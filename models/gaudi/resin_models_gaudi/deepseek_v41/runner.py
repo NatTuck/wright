@@ -47,14 +47,20 @@ CONTINUATION_PUBLISH_TOKENS = 2048
 REPLAY_TOKENS = 0
 
 
-def _replay_tokens(replay: int | None) -> int:
-    """The validated replay setting: zero, or a refusal.
+def _validate_replay(replay: int | None) -> None:
+    """Refuse every nonzero or malformed bounded-replay setting.
 
     Both public configuration routes are checked. A nonzero environment value is rejected even when an explicit
     argument says zero, because leaving a nonzero setting in the environment would otherwise look supported while
-    silently doing something else. A malformed value raises from ``int`` rather than being ignored.
+    silently doing something else.
     """
-    configured = int(os.environ.get("RESIN_DS41_REPLAY", REPLAY_TOKENS))
+    raw = os.environ.get("RESIN_DS41_REPLAY")
+    try:
+        configured = REPLAY_TOKENS if raw is None else int(raw)
+    except ValueError:
+        raise ValueError(
+            f"RESIN_DS41_REPLAY={raw!r}: not an integer; bounded replay is retired"
+        ) from None
     if configured != 0:
         raise ValueError(
             f"RESIN_DS41_REPLAY={configured}: bounded replay is retired; full-layer prefill requires 0"
@@ -63,7 +69,6 @@ def _replay_tokens(replay: int | None) -> int:
         raise ValueError(
             f"replay={replay}: bounded replay is retired; full-layer prefill requires 0"
         )
-    return 0
 
 
 class DeepSeekV41GaudiRunner:
@@ -101,7 +106,7 @@ class DeepSeekV41GaudiRunner:
         ``native_ranks``: this process's ``resin._resin.GaudiRanks``, a tensor-parallel replica without Gloo (in
         place of ``groups``): the group makes the HCCL communicator and agrees the cache capacity, and after the
         start rank 0's native executor sends each runner call to the other ranks, which ``serve``."""
-        _replay_tokens(replay)
+        _validate_replay(replay)
         if max_batch_size > MAX_BATCH:
             raise ValueError(f"max_batch_size exceeds {MAX_BATCH}")
         self.prefill_chunk_size = prefill_chunk_size

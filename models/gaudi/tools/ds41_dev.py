@@ -1,7 +1,7 @@
 """A warm DeepSeek-V4.1 process: the weights stay on the cards while scripts run against them.
 
 usage: ds41_dev.py CHECKPOINT DIR [--layers N] [--ranks R | --slice R/N] [--engram host|card]
-                   [--profile PDIR] [--dspark] [--replay K]
+                   [--profile PDIR] [--dspark] [--replay 0]
 
 Each rank loads the weights once, then runs every new DIR/*.py in name order with ``exec``. A script sees
 ``device``, ``cfg``, ``rank``, ``nranks``, ``weights`` (name -> device address), ``build()`` (a fresh

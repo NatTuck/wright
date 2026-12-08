@@ -813,9 +813,9 @@ impl Ds41Executor {
     /// The next prefill chunk's prefetch spec, predicted by replicating the engine's chunk-end rule
     /// (`planning.rs::schedule_ready_prefix`): a continuation chunk runs up to `tmax` tokens, but its end
     /// rounds down to the cache checkpoint alignment (LCM of the groups' block tokens), capped at the
-    /// restorable end (`prefill_length - replay_suffix_tokens`). This matches replay-mode chunks (which
-    /// the replay suffix shortens) as well as whole chunks. The consuming fill still verifies the exact
-    /// tokens before using the bytes, so any residual mismatch only costs a fallback gather.
+    /// restorable end (`prefill_length - replay_suffix_tokens`). This matches chunks a layout's replay suffix
+    /// shortens as well as whole chunks. The consuming fill still verifies the exact tokens before using the
+    /// bytes, so any residual mismatch only costs a fallback gather.
     #[allow(clippy::manual_checked_ops)] // the alignment division is guarded by `alignment > 0`
     fn prefetch_spec(
         &self,
@@ -942,7 +942,7 @@ impl Ds41Executor {
 
     /// Join and validate the in-flight prefetch against this step. Returns the per-layer byte count to
     /// copy when the ring holds exactly this step's embeddings (same pos0/n/bucket, same `before` and
-    /// tokens, worker succeeded). On a key mismatch the slot is LEFT in place (a replay kept-span fill
+    /// tokens, worker succeeded). On a key mismatch the slot is LEFT in place (a fill that misses the slot
     /// must not discard the next chunk's prefetch); only a matching slot is taken and joined.
     fn take_ready_prefetch(
         &mut self,
