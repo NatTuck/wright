@@ -6,6 +6,7 @@ import ctypes
 import multiprocessing as mp
 import os
 import signal
+import sys
 import time
 import traceback
 from collections.abc import Callable, Sequence
@@ -17,6 +18,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
 import resin
+from resin.scratch import root as scratch_root
 
 #: How long a peer that is failing on its own is given to finish before it is terminated. A
 #: worker writes its traceback and exits within microseconds of raising, but its teardown can be
@@ -51,6 +53,31 @@ class ProcessError(RuntimeError):
         )
 
 
+def _write_failure_report(rank: int, error_path: str, detail: str) -> None:
+    """Persist a worker's traceback for the parent, recreating a vanished report directory.
+
+    The parent needs the traceback even when the scratch root has been removed underneath the
+    group.  If the file cannot be written, print the same report to stderr rather than replacing
+    the cause with the reporting failure.
+    """
+
+    path = Path(error_path)
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_text(detail, encoding="utf-8")
+    except OSError as report_error:
+        try:
+            print(
+                f"resin worker rank {rank}: could not write failure report {path}: "
+                f"{report_error}",
+                file=sys.stderr,
+            )
+            print(detail, file=sys.stderr)
+        except OSError:
+            # stderr may itself be closed; the original exception still propagates below.
+            pass
+
+
 def _run_worker(rank: int, fn: Callable[..., Any], args: tuple, error_path: str):
     try:
         fn(rank, *args)
@@ -59,7 +86,7 @@ def _run_worker(rank: int, fn: Callable[..., Any], args: tuple, error_path: str)
             raise
         # A file cannot fill a pipe while the parent is busy starting or waiting
         # for other workers. Read it only after this process has exited.
-        Path(error_path).write_text(traceback.format_exc(), encoding="utf-8")
+        _write_failure_report(rank, error_path, traceback.format_exc())
         if isinstance(error, SystemExit):
             raise
         raise SystemExit(1) from None
@@ -263,7 +290,9 @@ def spawn(
     if not devices or any(not isinstance(device, str) for device in devices):
         raise ValueError("devices must contain at least one device string")
     args = tuple(args)
-    context = ProcessContext(TemporaryDirectory(prefix="resin-process-"))
+    context = ProcessContext(
+        TemporaryDirectory(prefix="resin-process-", dir=scratch_root())
+    )
     multiprocessing = mp.get_context("spawn")
     try:
         for rank, device in enumerate(devices):

@@ -389,7 +389,15 @@ def _atomic_copy_artifact(source: Path, destination: Path) -> tuple[int, str]:
     # Open the source before creating anything at the destination.  A missing,
     # unreadable, or non-file build output therefore cannot disturb an existing
     # durable artifact or readiness record.
-    with source.open("rb") as source_file:
+    try:
+        source_file = source.open("rb")
+    except FileNotFoundError as error:
+        raise FileNotFoundError(
+            f"build output {source} disappeared before it could be published to "
+            f"{destination}: {error}. The build scratch directory was removed while the "
+            "build was running."
+        ) from error
+    with source_file:
         source_mode = stat.S_IMODE(os.fstat(source_file.fileno()).st_mode)
         destination.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary_name = tempfile.mkstemp(

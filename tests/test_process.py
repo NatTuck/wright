@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -28,6 +29,60 @@ def _fail(rank: int, ready_path: str) -> None:
         raise ValueError("worker exception detail")
     Path(ready_path).touch()
     time.sleep(60)
+
+
+def _fail_when_released(rank: int, ready_path: str, release_path: str) -> None:
+    """Hold rank 0 until the parent has deleted the group's error directory, then fail."""
+    if rank == 1:
+        Path(ready_path).touch()
+        deadline = time.monotonic() + 10
+        while not Path(release_path).exists():
+            if time.monotonic() > deadline:
+                raise RuntimeError("parent did not release the failure")
+            time.sleep(0.01)
+        time.sleep(60)
+        return
+    deadline = time.monotonic() + 10
+    while not Path(ready_path).exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError("peer did not start")
+        time.sleep(0.01)
+    while not Path(release_path).exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError("parent did not release the failure")
+        time.sleep(0.01)
+    raise ValueError("traceback survived a deleted error directory")
+
+
+def test_a_worker_traceback_survives_a_deleted_error_directory(tmp_path: Path) -> None:
+    """The group's scratch directory can be removed while its workers run.
+
+    A worker must recreate the report directory and still deliver its traceback; the failure
+    report is the only evidence of the cause, and losing it leaves "exited with code 1".
+    """
+    ready = tmp_path / "ready"
+    release = tmp_path / "release"
+    context = resin.process.spawn(
+        _fail_when_released,
+        (str(ready), str(release)),
+        devices=["cpu", "cpu"],
+        numa="off",
+        join=False,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            if time.monotonic() > deadline:
+                raise AssertionError("worker did not start")
+            time.sleep(0.01)
+        shutil.rmtree(context._error_path(0).parent)
+        release.touch()
+        with pytest.raises(resin.process.ProcessError) as raised:
+            context.join(timeout=15)
+        assert "traceback survived a deleted error directory" in str(raised.value)
+        assert "ValueError" in raised.value.worker_traceback
+    finally:
+        context.close()
 
 
 def _exit(rank: int) -> None:

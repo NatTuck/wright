@@ -431,7 +431,7 @@ def test_the_socket_directory_fits_the_path_limit(tmp_path, monkeypatch):
 
     long = tmp_path / ("x" * 90)
     long.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(long))
+    monkeypatch.setenv("TMPDIR", str(long))
     directory = step_transport.socket_directory()
     try:
         assert directory.startswith("/tmp/wright-step-")
@@ -446,7 +446,7 @@ def test_the_socket_directory_fits_the_path_limit(tmp_path, monkeypatch):
         os.rmdir(directory)
     # A short temporary directory is used as it is.
     short = tempfile.mkdtemp(prefix="s", dir="/tmp")
-    monkeypatch.setattr(tempfile, "tempdir", short)
+    monkeypatch.setenv("TMPDIR", short)
     directory = step_transport.socket_directory()
     try:
         assert directory.startswith(short)

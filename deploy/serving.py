@@ -1219,12 +1219,11 @@ def serve_gaudi_ranks(parser, args, spec, replicated: list[dict] | None = None) 
         parent=os.getpid(),
         control_port=port,
     )
-    import tempfile
-
+    from resin.scratch import temporary_directory
     from resin_models_gaudi.loading.progress import Board
 
     with (
-        tempfile.TemporaryDirectory(prefix="wright-progress-") as board_directory,
+        temporary_directory(prefix="wright-progress-") as board_directory,
         ExitStack() as cleanup,
     ):
         # The ranks report startup progress to one shared board, and rank 0 shows it.

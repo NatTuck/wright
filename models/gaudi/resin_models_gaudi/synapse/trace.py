@@ -48,9 +48,10 @@ import csv
 import gzip
 import json
 import os
-import tempfile
 from dataclasses import asdict
 from pathlib import Path
+
+from resin.scratch import temporary_directory
 
 _PHASES = {"B", "E", "X", "i", "M", "V"}
 
@@ -234,7 +235,7 @@ def perfetto_trace(
             for _ in range(passes):
                 run_pass()
         finally:
-            with tempfile.TemporaryDirectory(prefix="resin-synapse-trace-") as staging:
+            with temporary_directory(prefix="resin-synapse-trace-") as staging:
                 tsv = Path(staging) / f"{name}.tsv"
                 device.prof_stop(tsv)
                 events = chrome_events(tsv)

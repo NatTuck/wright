@@ -269,6 +269,25 @@ class TestArtifactCache:
         cache.publish_from(artifact, artifact, identity="kernel")
         assert cache.validate(artifact, identity="kernel")
 
+    def test_publish_from_names_a_vanished_build_output(
+        self, tmp_path: Path
+    ) -> None:
+        """A build scratch removed between compile and publish must name what disappeared.
+
+        This is the measured cold-cache boot failure: /tmp was removed underneath the ranks and
+        the only error was a bare FileNotFoundError on a scratch path.
+        """
+        root = tmp_path
+        cache = ArtifactCache(root / "durable", "test-abi")
+        source = root / "scratch" / "module.so"
+        with pytest.raises(FileNotFoundError) as raised:
+            cache.publish_from(source, "module.so", identity="kernel")
+        message = str(raised.value)
+        assert str(source) in message
+        assert "disappeared" in message
+        assert "publish" in message
+        assert not (cache.root / "module.so").exists()
+
     def test_load_or_build_from_propagates_failures_without_readiness(
         self, tmp_path: Path
     ) -> None:

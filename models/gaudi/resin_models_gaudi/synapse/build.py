@@ -14,7 +14,6 @@ import logging
 import os
 import re
 import subprocess
-import tempfile
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +24,7 @@ from pathlib import Path
 from blake3 import blake3
 
 from resin.kernel_cache import ArtifactCache
+from resin.scratch import temporary_directory
 from resin_models_gaudi.loading.progress import progress
 
 PACKAGE = Path(__file__).resolve().parent.parent
@@ -279,7 +279,7 @@ def build_native(cache_root: str | os.PathLike[str] | None = None) -> NativeLibr
             logger = logging.getLogger("wright")
             logger.info(f"building the {len(kernel_sources())} kernels for this Synapse version")
             start = time.monotonic()
-            with tempfile.TemporaryDirectory(prefix="resin-gaudi-build-") as tmp:
+            with temporary_directory(prefix="resin-gaudi-build-") as tmp:
                 scratch = Path(tmp)
                 _build(scratch)
                 (scratch / KERNEL_MANIFEST).write_text(manifest)
@@ -316,7 +316,7 @@ def build_skip_validation(cache_root: str | os.PathLike[str] | None = None) -> P
     with open(store.root / "skip-validation.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not store.validate(artifact, identity=identity):
-            with tempfile.TemporaryDirectory(prefix="resin-gaudi-skip-validation-") as tmp:
+            with temporary_directory(prefix="resin-gaudi-skip-validation-") as tmp:
                 out = Path(tmp) / SKIP_VALIDATION_LIBRARY
                 _run(CC, *CFLAGS, "-shared", "-o", out, source)
                 store.publish_from(out, artifact, identity=identity)
@@ -340,7 +340,7 @@ def build_pack(cache_root: str | os.PathLike[str] | None = None) -> Path:
     with open(store.root / "pack.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not store.validate(artifact, identity=identity):
-            with tempfile.TemporaryDirectory(prefix="resin-gaudi-pack-") as tmp:
+            with temporary_directory(prefix="resin-gaudi-pack-") as tmp:
                 out = Path(tmp) / PACK_LIBRARY
                 _run(CC, *CFLAGS, "-shared", "-o", out, NATIVE / "pack.c")
                 store.publish_from(out, artifact, identity=identity)

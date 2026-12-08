@@ -11,7 +11,6 @@ from __future__ import annotations
 import ctypes as C
 import mmap
 import os
-import tempfile
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +23,7 @@ import numpy as np
 from blake3 import blake3
 
 from resin.kernel_cache import ArtifactCache
+from resin.scratch import temporary_directory
 from resin_models_gaudi.loading.progress import info, logger, progress
 from resin_models_gaudi.synapse.build import default_cache_root
 from resin_models_gaudi.synapse.runtime import ITEM_SIZE, Device, SynapseError
@@ -408,7 +408,7 @@ class RecipeCache:
         artifact = self._artifact(graph, identity)
         device = self.device
         loaded = {"from_cache": True, "seconds": 0.0}
-        with tempfile.TemporaryDirectory(prefix="resin-gaudi-recipe-") as scratch:
+        with temporary_directory(prefix="resin-gaudi-recipe-") as scratch:
             source = Path(scratch) / artifact.name
 
             def load(path: Path) -> int:

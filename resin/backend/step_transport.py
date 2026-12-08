@@ -23,6 +23,7 @@ import torch
 from resin.backend.command_transport import CommandTransport
 from resin.backend.control_plane import ControlOperation, ControlPlane
 from resin.backend.topology import ParallelGroups, RankGroup
+from resin.scratch import mkdtemp as scratch_mkdtemp
 
 logger = logging.getLogger(__name__)
 
@@ -287,7 +288,7 @@ class _SetupError(RuntimeError):
 def socket_directory(prefix: str = "wright-step-", name: str = "channel") -> str:
     """A new private directory in which a socket path for ``name`` fits the 108-byte limit of
     Unix sockets: in the temporary directory, else in /tmp. The caller removes it."""
-    directory = tempfile.mkdtemp(prefix=prefix)
+    directory = str(scratch_mkdtemp(prefix))
     if len(os.path.join(directory, name).encode()) < 100:
         return directory
     os.rmdir(directory)
