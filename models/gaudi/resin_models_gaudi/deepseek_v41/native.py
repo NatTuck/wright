@@ -163,12 +163,12 @@ def build_executor(runner):
                 f"({ {t: [hex(x) for x in a] for t, a in addrs.items()} })"
             )
         addresses = list(next(iter(addrs.values())))
-        # the column makes two runs comparable: a kept pass and a plain prefill start their final chunk at
-        # different positions, so column 0 is a different token in each (RESIN_DS41_SECTION_DEBUG_COL)
+        # name the absolute column explicitly so runs are comparable (RESIN_DS41_SECTION_DEBUG_COL); the retired
+        # replay harness demonstrated how implicit column zero could denote different absolute tokens
         column = int(os.environ.get("RESIN_DS41_SECTION_DEBUG_COL", "0"))
         # the carried inputs, read at the same section: X (column-contiguous, 4 streams), both pbufs
         # (column-contiguous) and both cbufs (whose 24 lanes are PLANES of the SHAPE's T, so the plane stride
-        # is passed per run - 2048 for a plain chunk, 512 for a kept pass)
+        # is passed per run - for example 2048 or 512 for ordinary full-layer buckets)
         tshape = int(os.environ.get("RESIN_DS41_SECTION_DEBUG_T", "2048"))
         H = m.d.hidden
         parts = [

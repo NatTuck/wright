@@ -428,8 +428,8 @@ fn section_debug(
         // the copy through the runtime's buffer and syncs it, which is how the Python dump reads the same address.
         // SAFETY: `address` is the model's own `x_ffn` for this layer, an allocation of the loaded runtime, and
         // the host buffer holds `bytes` of it.
-        // `column` makes two runs comparable: a kept pass and a plain prefill of the same prompt start their
-        // final chunk at different positions, so column 0 is a different token in each.
+        // `column` names the absolute position explicitly so runs are comparable; the retired replay harness
+        // demonstrated how implicit column zero could denote different absolute tokens.
         let at = address + column as u64 * bytes as u64;
         let read = unsafe { glue.read_back(floats.as_mut_ptr() as u64, at, bytes as u64) };
         if let Err(error) = read {

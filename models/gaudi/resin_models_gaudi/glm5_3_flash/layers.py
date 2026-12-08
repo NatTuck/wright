@@ -218,7 +218,7 @@ class LayerGraph:
         Xo = self.input("X_out", (NS * H, T), F32)
         self._rt = None
         if T > LONG_T:
-            # bound, not a graph temporary: bounded replay's compact carries `r` to the kept span
+            # bound, not a graph temporary: callers that carry or inspect the site's r need its graph address
             self._rt = self.input("rt", (64, T), F32)
             self.node("rg_mhc_post_f32", [X, y, coef], [Xo, self._rt], struct.pack("fi", self.d.eps, 0))
         else:

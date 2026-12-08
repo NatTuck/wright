@@ -2097,29 +2097,29 @@ class DeepSeekV41Gaudi:
             # gather_fwd_f32(full, last)) -- so "which column the sampler read" is measured, not inferred
             last = int(dev.d2h(self.sample_table + _SAMPLE_LAST, (1,), np.int32)[0])
             print(f"[head {tag}] sampled tok_out {toks.tolist()} sampler last {last}")
-        # RESIN_DS41_DUMP_ARENA: are the window keys of a replayed chunk's donor columns actually IN the arena?
-        # The design says pass 2 stores them (each layer's pre-graph runs rg_mla_store_p2_f32 over its `rows`),
-        # and the suffix's gather reads them through win_pos.{layer}. If they are absent (Synapse DCE on an
-        # output nobody consumes) the design cannot work no matter how the span is computed. This reads the page
-        # table and then the arena rows themselves, per page, so "stored" is a byte count and not an assumption.
+        # RESIN_DS41_DUMP_ARENA: verify that window keys of an ordinary full-layer prefill are actually IN the
+        # arena. This retains the original fixed 512-column shape and absolute capture positions so captures from
+        # before and after replay retirement remain comparable. It reads the page table and then the arena rows
+        # themselves, per page, so "stored" is a byte count and not an assumption.
         if _os.environ.get("RESIN_DS41_DUMP_ARENA"):
-            # Are the window keys of a replayed chunk's donor columns actually IN the arena? The design says
-            # pass 2 stores them (each layer's pre-graph runs rg_mla_store_p2_f32 over its `rows`) and the
-            # suffix's gather reads them through win_pos.{layer}. Three cases this separates: not stored (the
-            # DCE hazard layers.py:977 warns about), stored but not read (lat_pages/klen elsewhere), stored and
-            # read but computed from a wrong input. The arena is (512, PR, NB) u8, so row r is at
-            # ((r >> 10) * 1024 + (r & 1023)) * 512 bytes (arena_bytes = arena_blocks * 1024 * 512).
-            cut = next(i for i, r in enumerate(self.cfg.compress_ratios[: self.n_layers]) if r == 1)
-            tb2 = self.tables[Shape(512, True)]  # the kept pass's bucket: kept = replay + window - 1 = 383
+            # Three cases this separates: not stored (the DCE hazard layers.py warns about), stored but not read
+            # (lat_pages/klen elsewhere), stored and read but computed from a wrong input. The arena is
+            # (512, PR, NB) u8, so row r is at ((r >> 10) * 1024 + (r & 1023)) * 512 bytes
+            # (arena_bytes = arena_blocks * 1024 * 512). The capture names preserve the retired harness's
+            # positions without claiming that a current full-layer pass has donor or skipped columns.
+            source_layer = next(
+                i for i, r in enumerate(self.cfg.compress_ratios[: self.n_layers]) if r == 1
+            )
+            tb2 = self.tables[Shape(512, True)]  # the original capture shape, now an ordinary full-layer pass
 
             def row_bytes(row, n=512):
                 at = ((row >> 10) * 1024 + (row & 1023)) * 512
                 return dev.d2h(self.arena + at, (n,), np.uint8)
 
-            spots = [("donors", (374, 400, 450, 500, 511)),
-                     ("stale", (247, 300, 373)),
+            spots = [("former-donors", (374, 400, 450, 500, 511)),
+                     ("former-stale", (247, 300, 373)),
                      ("early", (0, 100, 255))]
-            for layer in (cut, self.n_layers - 1):
+            for layer in (source_layer, self.n_layers - 1):
                 wp = dev.d2h(self.table + tb2.off[f"win_pos.{layer}"], (self.pages,), np.int32)
                 print(f"[arena {tag}] L{layer}: resident pages {int((wp >= 0).sum())}/{self.pages}, "
                       f"lat0 {wp[:8].tolist()}")
@@ -2137,9 +2137,8 @@ class DeepSeekV41Gaudi:
                     print(f"[arena {tag}]   {label}: " + "  ".join(out))
         # RESIN_DS41_DUMP_COL: the residual at a CHOSEN column. The x buffers are (4H, T) f32 with T
         # contiguous (the card's dim-0-contiguous layout), so column c is a contiguous 4H block at c*16*H bytes.
-        # This is what makes two runs comparable: the final chunk starts at a different position under bounded
-        # replay (374) than without it (512), so column 0 is a different token in each - the trap that made an
-        # earlier per-layer comparison void. Passing the column explicitly removes the default that hid it.
+        # Naming the absolute column explicitly is what makes two runs comparable; the retired replay harness
+        # demonstrated how comparing implicit column zero could compare different absolute tokens.
         if _os.environ.get("RESIN_DS41_DUMP_COL"):
             c = int(_os.environ["RESIN_DS41_DUMP_COL"])
             # the head's own output at that column: logits is (V_r, T) dim-0-contiguous, so column c of this
@@ -2153,8 +2152,8 @@ class DeepSeekV41Gaudi:
                   f"values {np.round(lg[top], 3).tolist()}")
             # THE PER-COMPONENT COSINES at this column: X (the 4 residual streams), p (the carried partial) and
             # c's 24 lanes. X and p are column-contiguous (dim 0 contiguous, so column c starts at c*width); c's
-            # lanes are PLANES, so lane j of column c is at j*T + c with T = the shape's T (512 for a kept pass,
-            # 2048 for a plain chunk) - passed in, because guessing it is how three earlier reads went wrong.
+            # lanes are PLANES, so lane j of column c is at j*T + c with T = the shape's T (for example 512 or
+            # 2048 for an ordinary full-layer chunk) - passed in, because guessing it is how earlier reads went wrong.
             T = int(_os.environ.get("RESIN_DS41_DUMP_T", "2048"))
             xa = dev.d2h(self.x[0] + c * 16 * H, (4 * H,), np.float32).reshape(4, H)
             print(f"[parts {tag}] X col {c}: norms {[round(float(np.linalg.norm(xa[i])), 5) for i in range(4)]} "

@@ -509,19 +509,17 @@ class Ds41Executor:
     REGISTERS: Final[int]
     R_BYTES: Final[int]
     R_IMAGE: Final[int]
-    R_KEPT: Final[int]
     R_SCORE_BYTES: Final[int]
     R_SCORE_COL: Final[int]
-    R_SKIP: Final[int]
     R_STAGE: Final[int]
     R_TOKBYTES: Final[int]
     def __new__(cls, /, *, glue: GaudiGlue, fill: Ds41Fill, context: Ds41Context, layout: CacheLayout, shapes: dict[tuple[int, bool], dict], image: tuple[int, Incomplete, int, int], staging: tuple[Incomplete, int, int, tuple[int, int, int, int, int]], sample: tuple[Incomplete, int], geometry: tuple[int, int, int, int], model: dict, draft: dict |None = None, scoring: dict |None = None) -> Ds41Executor:
         """
-        `shapes`: per (columns, prefill) a dict of `step` and `io` (`GaudiProgram`s) and `compact` (kept bucket ->
-        the io section). `image`: (device table, pinned host copies, stride, first event slot); `staging`: (pinned
-        sets, stride, first event slot, (tok, lp, top_idx, top_lp, bytes) offsets); `sample`: (pinned sampler
-        table, offset of its `last`); `geometry`: (slab rows, WINDOW block rows, HISTORY block rows, WINDOW blocks
-        per slab); `model`: a dict of the model's numbers.
+        `shapes`: per (columns, prefill) a dict of `step` and `io` (`GaudiProgram`s). `image`: (device table,
+        pinned host copies, stride, first event slot); `staging`: (pinned host copies, stride, first event slot,
+        (tok, lp, top_idx, top_lp, bytes) offsets); `sample`: (pinned sampler table, offset of its `last`);
+        `geometry`: (slab rows, WINDOW block rows, HISTORY block rows, WINDOW blocks per slab); `model`: a dict
+        of the model's numbers.
         """
     def attach_gate(self, /, gate: CardGate) -> None:
         """
@@ -653,11 +651,10 @@ class Ds41Fill:
         """
         Byte offsets of a shape's tables: a dict of the `Tables` fields.
         """
-    def fill(self, /, t: int, host: Incomplete, column: Incomplete, pos0: Incomplete, real: Incomplete, window_first: Incomplete, window_indptr: Incomplete, window: Incomplete, window_ids: Incomplete, history_indptr: Incomplete, history: Incomplete, before_indptr: Incomplete, before: Incomplete, positions: Incomplete, tokens: Incomplete |None = None, with_tokens: bool = True, prefill: bool = False, floor: int |None = None) -> tuple[bool, bool, int, bool, bool, int, int, int, int, bool, bool]:
+    def fill(self, /, t: int, host: Incomplete, column: Incomplete, pos0: Incomplete, real: Incomplete, window_first: Incomplete, window_indptr: Incomplete, window: Incomplete, window_ids: Incomplete, history_indptr: Incomplete, history: Incomplete, before_indptr: Incomplete, before: Incomplete, positions: Incomplete, tokens: Incomplete |None = None, with_tokens: bool = True, prefill: bool = False) -> tuple[bool, bool, int, bool, bool, int, int, int, int, bool, bool]:
         """
         Write step `t`'s tables (`prefill`: a prefill shape) into `host` (`with_tokens`: also the tokens and their
-        Engram rows; `floor`: no window reaches before that position); returns (sparse, cand, ixc, radix1, radix2,
-        ix1, ix2, pf1, pf2, dense1, dense2).
+        Engram rows); returns (sparse, cand, ixc, radix1, radix2, ix1, ix2, pf1, pf2, dense1, dense2).
         """
     def fill_draft(self, /, t: int, host: Incomplete, pos0: Incomplete, window_first: Incomplete, window_indptr: Incomplete, window: Incomplete, anchors: Incomplete, block: int, noise: int, stages: int) -> None:
         """
