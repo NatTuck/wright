@@ -174,7 +174,10 @@ def build_executor(runner):
                 f"({ {t: [hex(x) for x in a] for t, a in addrs.items()} })"
             )
         addresses = list(next(iter(addrs.values())))
-        debug_x_ffn = (recipes, addresses, 16 * m.d.hidden)  # a (4, hidden) f32 column
+        # the column makes two runs comparable: a kept pass and a plain prefill start their final chunk at
+        # different positions, so column 0 is a different token in each (RESIN_DS41_SECTION_DEBUG_COL)
+        column = int(os.environ.get("RESIN_DS41_SECTION_DEBUG_COL", "0"))
+        debug_x_ffn = (recipes, addresses, 16 * m.d.hidden, column)  # a (4, hidden) f32 column
         print(
             f"[sections] reading x_ffn of ffn recipes {recipes} per layer "
             f"({len(addresses)} layers, {sorted({hex(a) for a in addresses})}, {16 * m.d.hidden} bytes)"
@@ -248,7 +251,9 @@ def _sampler(io, m, sample, s: Shape, R: int) -> None:
 
 def _compact(io, E, m, cut, Tf: int, Tk: int) -> None:
     """``_compact`` of a step of Tf columns into one of Tk: the streams X (NS H, T) and partial p (H, T) column by
-    column, the coefficients c (24 rows of T) row by row, through the scratch buffer."""
+    column, the coefficients c ((T, 24), so 24 rows of T) row by row, through the scratch buffer. The gather's
+    row stride is the FULL shape's Tf and the scratch's is the KEPT shape's Tk, because the graph that reads
+    ``c`` back is built per shape; see the note above the coefficient copies."""
     H = m.d.hidden
     X, c, p = cut
     sx, sp = m.replay_scratch, m.replay_scratch + 4 * NS * H * Tk
@@ -256,6 +261,17 @@ def _compact(io, E, m, cut, Tf: int, Tk: int) -> None:
     for src, dst, width in ((X, sx, NS * H), (p, sp, H)):
         io.copy(dst, (src, E.R_SKIP, 4 * width), (0, E.R_KEPT, 4 * width))
         io.copy(src, dst, (0, E.R_KEPT, 4 * width))
+    # The coefficients are one (T, 24) block in the card's layout (dim 0 contiguous), so each of the 24
+    # coefficient ROWS is a run of T floats and the compacted copy of row j is the run [skip, skip + kept) of
+    # it. The gather and the scatter therefore use DIFFERENT strides, and that asymmetry is the point:
+    #   - the gather reads the FULL chunk's shape, whose rows are Tf = bucket(n) long, hence `4 * Tf * j`;
+    #   - the scratch is laid out for the KEPT pass's shape, whose rows are Tk = bucket(kept) long, hence
+    #     `4 * Tk * j`, and the scatter back into `c` must match the kept pass's view of the same buffer
+    #     (`lg.input("c", (T, 24), F32)` is built per shape, so the kept pass reads row j at j * Tk) - which is
+    #     exactly what one contiguous `io.copy(c, sc, 4 * 24 * Tk)` does.
+    # So the contiguous scatter is correct and a "mirrored" per-row one is not: it would place row j at
+    # j * Tf, where the kept pass does not read it. This looked like an off-by-stride bug for a while and is
+    # not one; the comment exists so it does not get "fixed" again.
     for j in range(24):
         io.copy(sc + 4 * Tk * j, (c + 4 * Tf * j, E.R_SKIP, 4), (0, E.R_KEPT, 4))
     io.copy(c, sc, 4 * 24 * Tk)

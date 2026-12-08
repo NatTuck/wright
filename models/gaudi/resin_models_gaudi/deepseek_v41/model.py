@@ -2137,6 +2137,84 @@ class DeepSeekV41Gaudi:
             # gather_fwd_f32(full, last)) -- so "which column the sampler read" is measured, not inferred
             last = int(dev.d2h(self.sample_table + _SAMPLE_LAST, (1,), np.int32)[0])
             print(f"[head {tag}] sampled tok_out {toks.tolist()} sampler last {last}")
+        # RESIN_DS41_DUMP_ARENA: are the window keys of a replayed chunk's donor columns actually IN the arena?
+        # The design says pass 2 stores them (each layer's pre-graph runs rg_mla_store_p2_f32 over its `rows`),
+        # and the suffix's gather reads them through win_pos.{layer}. If they are absent (Synapse DCE on an
+        # output nobody consumes) the design cannot work no matter how the span is computed. This reads the page
+        # table and then the arena rows themselves, per page, so "stored" is a byte count and not an assumption.
+        if _os.environ.get("RESIN_DS41_DUMP_ARENA"):
+            # Are the window keys of a replayed chunk's donor columns actually IN the arena? The design says
+            # pass 2 stores them (each layer's pre-graph runs rg_mla_store_p2_f32 over its `rows`) and the
+            # suffix's gather reads them through win_pos.{layer}. Three cases this separates: not stored (the
+            # DCE hazard layers.py:977 warns about), stored but not read (lat_pages/klen elsewhere), stored and
+            # read but computed from a wrong input. The arena is (512, PR, NB) u8, so row r is at
+            # ((r >> 10) * 1024 + (r & 1023)) * 512 bytes (arena_bytes = arena_blocks * 1024 * 512).
+            cut = next(i for i, r in enumerate(self.cfg.compress_ratios[: self.n_layers]) if r == 1)
+            tb2 = self.tables[Shape(512, True)]  # the kept pass's bucket: kept = replay + window - 1 = 383
+
+            def row_bytes(row, n=512):
+                at = ((row >> 10) * 1024 + (row & 1023)) * 512
+                return dev.d2h(self.arena + at, (n,), np.uint8)
+
+            spots = [("donors", (374, 400, 450, 500, 511)),
+                     ("stale", (247, 300, 373)),
+                     ("early", (0, 100, 255))]
+            for layer in (cut, self.n_layers - 1):
+                wp = dev.d2h(self.table + tb2.off[f"win_pos.{layer}"], (self.pages,), np.int32)
+                print(f"[arena {tag}] L{layer}: resident pages {int((wp >= 0).sum())}/{self.pages}, "
+                      f"lat0 {wp[:8].tolist()}")
+                for label, positions in spots:
+                    out = []
+                    for pos in positions:
+                        lat0 = int(wp[pos >> 7])
+                        if lat0 < 0:
+                            out.append(f"p{pos}:page-not-resident")
+                            continue
+                        raw = row_bytes(lat0 + (pos & 127))
+                        out.append(f"p{pos}:nz{int((raw != 0).sum())}/512 "
+                                   f"s{int(raw.astype(np.int64).sum())} "
+                                   f"h{raw[:6].tobytes().hex()}")
+                    print(f"[arena {tag}]   {label}: " + "  ".join(out))
+        # RESIN_DS41_DUMP_COL: the residual at a CHOSEN column. The x buffers are (4H, T) f32 with T
+        # contiguous (the card's dim-0-contiguous layout), so column c is a contiguous 4H block at c*16*H bytes.
+        # This is what makes two runs comparable: the final chunk starts at a different position under bounded
+        # replay (374) than without it (512), so column 0 is a different token in each - the trap that made an
+        # earlier per-layer comparison void. Passing the column explicitly removes the default that hid it.
+        if _os.environ.get("RESIN_DS41_DUMP_COL"):
+            c = int(_os.environ["RESIN_DS41_DUMP_COL"])
+            # the head's own output at that column: logits is (V_r, T) dim-0-contiguous, so column c of this
+            # rank's slice is a contiguous V_r block at c * V_r. This is what the emitted token comes from, and
+            # it is the only thing that distinguishes "the residual differs by 5% in norm" (a scalar summary)
+            # from "the residual points somewhere else" (which is what would flip a 3-nat margin).
+            lg = dev.d2h(self.logits + c * 4 * d.vocab, (d.vocab,), np.float32)
+            top = np.argsort(lg)[::-1][:5]
+            print(f"[head-col {tag}] logits col {c}: norm {np.linalg.norm(lg):.4f} "
+                  f"argmax {int(top[0])} top5 {top.tolist()} "
+                  f"values {np.round(lg[top], 3).tolist()}")
+            # THE PER-COMPONENT COSINES at this column: X (the 4 residual streams), p (the carried partial) and
+            # c's 24 lanes. X and p are column-contiguous (dim 0 contiguous, so column c starts at c*width); c's
+            # lanes are PLANES, so lane j of column c is at j*T + c with T = the shape's T (512 for a kept pass,
+            # 2048 for a plain chunk) - passed in, because guessing it is how three earlier reads went wrong.
+            T = int(_os.environ.get("RESIN_DS41_DUMP_T", "2048"))
+            xa = dev.d2h(self.x[0] + c * 16 * H, (4 * H,), np.float32).reshape(4, H)
+            print(f"[parts {tag}] X col {c}: norms {[round(float(np.linalg.norm(xa[i])), 5) for i in range(4)]} "
+                  f"head16 " + " ".join(" ".join(f"{v:.5f}" for v in xa[i][:16]) for i in range(4)))
+            for k in (0, 1):
+                pa = dev.d2h(self.pbuf[k] + c * 4 * H, (H,), np.float32)
+                print(f"[parts {tag}] p[{k}] col {c}: norm {np.linalg.norm(pa):.5f} head32 "
+                      + " ".join(f"{v:.5f}" for v in pa[:32]))
+            # BOTH ping-pong buffers: which one holds the last write depends on the step's flip parity, so
+            # reading only cbuf[0] would report "the coefficients are zero" when it is simply the other buffer.
+            for cb in (0, 1):
+                cc = dev.d2h(self.cbuf[cb], (24 * T,), np.float32).reshape(24, T)[:, c]
+                print(f"[parts {tag}] c[{cb}] col {c} T {T} nz {int((cc != 0).sum())}/24: all24 "
+                      + " ".join(f"{v:.6f}" for v in cc))
+            for k in (0, 1):
+                a = dev.d2h(self.x[k] + c * 16 * H, (4 * H,), np.float32)
+                st = a.reshape(4, H)
+                print(f"[head-col {tag}] x[{k}] col {c}: norm {np.linalg.norm(a):.6f} "
+                      f"streams {[round(float(np.linalg.norm(st[i])), 4) for i in range(4)]} "
+                      f"first8 {np.round(a[:8], 5).tolist()}")
         logits = dev.d2h(self.logits, (d.vocab,), np.float32)
         srt = np.sort(logits)[::-1]
         p = np.exp(logits - logits.max())
@@ -2146,7 +2224,9 @@ class DeepSeekV41Gaudi:
               f"top2 {srt[1]:.3f} margin {srt[0] - srt[1]:.3f} entropy {ent:.3f} "
               f"top1 p {p.max():.4f} top5 ids {np.argsort(logits)[::-1][:5].tolist()}")
         # is the residual (or its mean over the 4 streams) an embedding row?
-        emb = np.asarray(dev.d2h(self.w["emb"], (d.vocab, H), np.float32))
+        # the whole embedding matrix is 2.6 GiB of d2h: skip it when only the arena read is wanted
+        emb = (np.zeros((d.vocab, H), np.float32) if _os.environ.get("RESIN_DS41_DUMP_ARENA")
+               else np.asarray(dev.d2h(self.w["emb"], (d.vocab, H), np.float32)))
         h = a.reshape(4, H).mean(0)
         en = np.linalg.norm(emb, axis=1)
         num = emb @ h

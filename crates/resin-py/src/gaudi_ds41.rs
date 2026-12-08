@@ -396,6 +396,7 @@ fn section_debug(
     recipes: &[i32],
     addresses: &[u64],
     bytes: usize,
+    column: usize,
 ) -> Result<usize, step::RunError> {
     let mut floats = vec![0f32; bytes / 4];
     let hidden = floats.len() / 4;
@@ -444,7 +445,10 @@ fn section_debug(
         // the copy through the runtime's buffer and syncs it, which is how the Python dump reads the same address.
         // SAFETY: `address` is the model's own `x_ffn` for this layer, an allocation of the loaded runtime, and
         // the host buffer holds `bytes` of it.
-        let read = unsafe { glue.read_back(floats.as_mut_ptr() as u64, address, bytes as u64) };
+        // `column` makes two runs comparable: a kept pass and a plain prefill of the same prompt start their
+        // final chunk at different positions, so column 0 is a different token in each.
+        let at = address + column as u64 * bytes as u64;
+        let read = unsafe { glue.read_back(floats.as_mut_ptr() as u64, at, bytes as u64) };
         if let Err(error) = read {
             println!(
                 "[sections] {}: read at {address:#x} failed: {error}",
@@ -472,14 +476,25 @@ fn section_debug(
             .sqrt();
         let max = floats.iter().fold(0f64, |m, &v| m.max(f64::from(v).abs()));
         let finite = floats.iter().all(|value| value.is_finite());
+        // The first 32 components as well as the norm: a norm is a scalar and two residuals can agree on it
+        // while pointing elsewhere, which is exactly what a full logit-scale disagreement out of a 5% norm
+        // difference looks like. cos over the leading components (plus the stream norms) is enough to tell a
+        // rotated vector from a merely rescaled one across two runs.
+        let head: Vec<String> = floats
+            .iter()
+            .take(32)
+            .map(|value| format!("{value:.5}"))
+            .collect();
         println!(
-            "[sections] {}: |x_ffn| {norm:.4} streams [{}] max {max:.4} finite {finite} at {address:#x}",
+            "[sections] {}: |x_ffn| {norm:.4} streams [{}] max {max:.4} finite {finite} at {address:#x} \
+             head [{}]",
             named.name,
             streams
                 .iter()
                 .map(|value| format!("{value:.2}"))
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join(" "),
+            head.join(" ")
         );
     }
     Ok(issued)
@@ -582,7 +597,7 @@ pub(crate) struct Ds41Executor {
     /// divergence is localised to its first layer. The slot is a constructor argument because a `Program` holds
     /// addresses, not tensor names: without the slot there is nothing to look for but "the first binding",
     /// which is how the earlier per-layer dump printed the same number 40 times and named a fake locus.
-    debug_x_ffn: Option<(Vec<i32>, Vec<u64>, usize)>,
+    debug_x_ffn: Option<(Vec<i32>, Vec<u64>, usize, usize)>,
     draft: Option<DraftSide>,
     /// the last speculative step, until its samples are read
     verification: Option<Py<Ds41Verification>>,
@@ -1367,7 +1382,7 @@ impl Ds41Executor {
             match debug {
                 // A debug execution path: it changes step timing by design (a sync per section). Unset, the
                 // production path below is byte-identical to what it was before this existed.
-                Some((recipes, addresses, bytes)) => section_debug(
+                Some((recipes, addresses, bytes, column)) => section_debug(
                     &glue.glue,
                     &steps,
                     &registers,
@@ -1375,6 +1390,7 @@ impl Ds41Executor {
                     recipes,
                     addresses,
                     *bytes,
+                    *column,
                 ),
                 None => step::run_sequence(&steps, &registers, &mut stream),
             }
@@ -2186,24 +2202,24 @@ impl Ds41Executor {
             // and its position-only tables (RESIN_DS41_PREP=1), into the copy that chunk will take
             let mut prep_spec = self.prep_spec(&ids, s, n, p)?;
             if replay {
-                // The kept span must carry the WHOLE sliding window of every column it keeps for the suffix's
-                // sake. `floor` is the suffix boundary (the last `replay` columns), and the first column there
-                // attends [floor - window + 1, floor] - all of it BEFORE the span, i.e. inside the span
-                // `zero_win` zeroes, where a zero key enters the softmax with weight exp(0) = 1 in every layer
-                // after the cut (the accuracy audit's Finding 2). Keeping `replay` columns alone therefore
-                // corrupts the suffix's KV and its first sampled token: measured, the 20k prompt emits
-                // "PPPP..." with replay on and the right key with RESIN_DS41_REPLAY=0.
+                // A layer's WINDOW key is a projection of that layer's input, so a layer-L window key for
+                // position p exists only if layers cut..L ran on p. Pass 1 (layers 0..cut + the owner store)
+                // produces the COMPRESSED stream for the whole chunk and is sufficient for it; the window
+                // stream cannot be replayed at all. So pass 2 must run over the kept suffix PLUS the
+                // `window - 1` columns before it: those columns' window KEYS are then real, which is all the
+                // suffix needs, and their own attention OUTPUTS are discarded (the compact extracts only the
+                // suffix's stream) - which is what terminates the recursion.
                 //
-                // So the span starts `window - 1` columns EARLIER and those columns are the real keys the
-                // suffix's windows read. Its END is unchanged, which is why `logits = kept - 1` still names the
-                // chunk's last column. `wfloor` is passed as the replay's floor, so both halves move together:
-                // the fill's `floor` (the `wslots` lane 6 `kmin` the gather clamps at) and `zero_win`'s
-                // boundary. Moving only one of them leaves the bug alive.
+                // `floor` stays the suffix boundary: it is what the fill writes as each column's visible count
+                // and what `replay_chunk` keeps in `kept`. `wfloor` is the first column pass 2 runs, and it is
+                // the only boundary `zero_win` may zero to - zeroing at `floor` would zero the donor columns'
+                // own pages after pass 2 wrote them, and before it wrote them at all it left the suffix's
+                // windows reading zero keys (weight exp(0) = 1 in every post-cut layer).
                 let wfloor = floor - (self.sliding_window - 1);
                 let kept = (n as i64).min((p + n as i64 - p.max(wfloor)).max(0)) as usize;
                 let logits = (last && kept > 0).then(|| kept - 1);
                 let t = self.replay_chunk(
-                    py, sequence, r, chunk, &positions, &rows, &before, kept, wfloor, logits,
+                    py, sequence, r, chunk, &positions, &rows, &before, kept, floor, logits,
                     next_spec, prep_spec.take(), &splices,
                 )?;
                 self.seen(py, sequence, p, chunk)?;
@@ -2327,9 +2343,11 @@ impl Ds41Executor {
     }
 
     /// `launch_replay`: every column through the layers before the cut and the cut owner's store; then the last
-    /// `kept` columns, compacted, through the cut layer and every later one, the injection and the head
-    /// (`logits` relative to the kept columns) at their own bucket, no window reaching before `floor`. Returns
-    /// the kept columns' bucket (None: nothing kept).
+    /// `kept` columns (the suffix plus the `sliding_window - 1` donor columns before it), compacted, through the
+    /// cut layer and every later one, the injection and the head (`logits` relative to the kept columns) at
+    /// their own bucket. The donors are why the suffix's windows read real keys; their outputs are dropped by
+    /// the compact, and only the span before them is zeroed. Returns the kept columns' bucket (None: nothing
+    /// kept).
     #[allow(clippy::too_many_arguments)]
     fn replay_chunk(
         &mut self,
@@ -2428,9 +2446,25 @@ impl Ds41Executor {
             shape: (tk, true),
             sections: self.sections(cut, self.n_layers, logits.map(Some)),
         };
-        // the skipped span's upper-layer window rows are zero before the kept columns' windows read them
+        // The span NO column of this pass reads: pass 2 runs [wfloor, end), so every kept column's window
+        // [c-127, c] lies inside it and finds real keys. What is zeroed here is only what no kept column's
+        // window reaches, which is what `zero_win` is for (issue #8: a recycled page carries an earlier
+        // owner's e4m3 bytes, and `lat_pages >= 0` would make them valid keys). Zeroing at the suffix `floor`
+        // instead would take out the donor columns' pages - the ones pass 2 is about to write and the suffix
+        // is about to read.
+        let wfloor = floor - (self.sliding_window - 1);
         let mut before: Vec<(Arc<step::Program>, usize)> = Vec::with_capacity(2);
-        if let Some((program, section, runs)) = self.zero_win(rows, positions, floor)? {
+        let zeroed = self.zero_win(rows, positions, wfloor)?;
+        if section_debug_on() {
+            // the arithmetic, per chunk, next to the span it zeroes: what pass 2 runs and what it cannot
+            println!(
+                "[replay] pos0 {} n {n} kept {kept} skip {skip} floor {floor} wfloor {wfloor} tk {tk} \
+                 zeroed {} positions",
+                positions[0],
+                zeroed.as_ref().map_or(0, |(_, _, runs)| *runs)
+            );
+        }
+        if let Some((program, section, runs)) = zeroed {
             self.registers[R_ZERO] = runs as u64;
             before.push((program, section));
         }
@@ -2504,7 +2538,7 @@ impl Ds41Executor {
         scoring: Option<Bound<'_, PyDict>>,
         media: bool,
         // `(recipes, slot, bytes)`: `RESIN_DS41_SECTION_DEBUG`'s per-section `x_ffn` read (the field's comment)
-        debug_x_ffn: Option<(Vec<i32>, Vec<u64>, usize)>,
+        debug_x_ffn: Option<(Vec<i32>, Vec<u64>, usize, usize)>,
     ) -> PyResult<Self> {
         let scoring = match scoring {
             Some(d) => {
@@ -2670,6 +2704,10 @@ impl Ds41Executor {
             let bucket_of = |n: usize| prefill_buckets.iter().copied().find(|&bucket| n <= bucket);
             let (suffix, span) = (replay as usize, (replay + sliding_window - 1) as usize);
             let (from, to) = (bucket_of(suffix), bucket_of(span));
+            // `replay_scratch` is sized `bucket(replay)` (model.py:1588) and `_compact` writes `Tk = bucket(kept)`
+            // into it, so a span that buckets wider than the suffix would overflow the scratch as well as need a
+            // recipe the shape set does not compile. Both halves of that are pinned here.
+            debug_assert!(to.is_some() && to <= from);
             if from != to {
                 return Err(PyValueError::new_err(format!(
                     "bounded replay keeps {suffix} + {} columns: buckets {from:?} and {to:?} differ, so the \
