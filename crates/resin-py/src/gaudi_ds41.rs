@@ -397,6 +397,7 @@ fn section_debug(
     addresses: &[u64],
     bytes: usize,
     column: usize,
+    parts: &[(String, u64, u64, usize)],
 ) -> Result<usize, step::RunError> {
     let mut floats = vec![0f32; bytes / 4];
     let hidden = floats.len() / 4;
@@ -485,6 +486,34 @@ fn section_debug(
             .take(32)
             .map(|value| format!("{value:.5}"))
             .collect();
+        // The carried inputs at THIS section: X (column-contiguous), p (column-contiguous) and c (whose lanes
+        // are PLANES, so lane j is at j*plane_bytes + column*4). Read here rather than in dump_step, because
+        // dump_step runs after the last step and a coefficient state read there is layer 39's, not layer 20's.
+        // a comma-separated list, so one run can read several sections (layer 0, layer 1, ...)
+        let parts_layers = std::env::var("RESIN_DS41_PARTS_LAYER").unwrap_or_else(|_| "layer 20".to_owned());
+        if parts_layers.split(',').any(|name| name.trim() == named.name) {
+            for (label, base, plane_bytes, width) in parts {
+                let plane = (*plane_bytes as usize) / 4;
+                let floats = if plane > 0 { plane * width } else { *width };
+                let at = if plane > 0 { *base } else { *base + column as u64 * (*width as u64) * 4 };
+                let mut buf = vec![0f32; floats];
+                // SAFETY: the buffer is a live device allocation of the loaded runtime of at least `floats`
+                // floats from `at` (c is 24 planes of T, X and p are columns of their own width).
+                if unsafe { glue.read_back(buf.as_mut_ptr() as u64, at, (floats * 4) as u64) }.is_ok() {
+                    let v: Vec<f32> = (0..*width)
+                        .map(|j| if plane > 0 { buf[j * plane + column] } else { buf[j] })
+                        .collect();
+                    let head: Vec<String> = v.iter().take(32).map(|x| format!("{x:.5}")).collect();
+                    let n2 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
+                    println!(
+                        "[parts {}] {label} norm {n2:.5} first{} [{}]",
+                        named.name,
+                        v.len().min(32),
+                        head.join(" ")
+                    );
+                }
+            }
+        }
         println!(
             "[sections] {}: |x_ffn| {norm:.4} streams [{}] max {max:.4} finite {finite} at {address:#x} \
              head [{}]",
@@ -597,7 +626,7 @@ pub(crate) struct Ds41Executor {
     /// divergence is localised to its first layer. The slot is a constructor argument because a `Program` holds
     /// addresses, not tensor names: without the slot there is nothing to look for but "the first binding",
     /// which is how the earlier per-layer dump printed the same number 40 times and named a fake locus.
-    debug_x_ffn: Option<(Vec<i32>, Vec<u64>, usize, usize)>,
+    debug_x_ffn: Option<(Vec<i32>, Vec<u64>, usize, usize, Vec<(String, u64, u64, usize)>)>,
     draft: Option<DraftSide>,
     /// the last speculative step, until its samples are read
     verification: Option<Py<Ds41Verification>>,
@@ -1382,7 +1411,7 @@ impl Ds41Executor {
             match debug {
                 // A debug execution path: it changes step timing by design (a sync per section). Unset, the
                 // production path below is byte-identical to what it was before this existed.
-                Some((recipes, addresses, bytes, column)) => section_debug(
+                Some((recipes, addresses, bytes, column, parts)) => section_debug(
                     &glue.glue,
                     &steps,
                     &registers,
@@ -1391,6 +1420,7 @@ impl Ds41Executor {
                     addresses,
                     *bytes,
                     *column,
+                    parts,
                 ),
                 None => step::run_sequence(&steps, &registers, &mut stream),
             }
@@ -2538,7 +2568,7 @@ impl Ds41Executor {
         scoring: Option<Bound<'_, PyDict>>,
         media: bool,
         // `(recipes, slot, bytes)`: `RESIN_DS41_SECTION_DEBUG`'s per-section `x_ffn` read (the field's comment)
-        debug_x_ffn: Option<(Vec<i32>, Vec<u64>, usize, usize)>,
+        debug_x_ffn: Option<(Vec<i32>, Vec<u64>, usize, usize, Vec<(String, u64, u64, usize)>)>,
     ) -> PyResult<Self> {
         let scoring = match scoring {
             Some(d) => {

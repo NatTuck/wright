@@ -177,7 +177,19 @@ def build_executor(runner):
         # the column makes two runs comparable: a kept pass and a plain prefill start their final chunk at
         # different positions, so column 0 is a different token in each (RESIN_DS41_SECTION_DEBUG_COL)
         column = int(os.environ.get("RESIN_DS41_SECTION_DEBUG_COL", "0"))
-        debug_x_ffn = (recipes, addresses, 16 * m.d.hidden, column)  # a (4, hidden) f32 column
+        # the carried inputs, read at the same section: X (column-contiguous, 4 streams), both pbufs
+        # (column-contiguous) and both cbufs (whose 24 lanes are PLANES of the SHAPE's T, so the plane stride
+        # is passed per run - 2048 for a plain chunk, 512 for a kept pass)
+        tshape = int(os.environ.get("RESIN_DS41_SECTION_DEBUG_T", "2048"))
+        H = m.d.hidden
+        parts = [
+            ("X0", m.x[0], 0, 4 * H),
+            ("p0", m.pbuf[0], 0, H),
+            ("p1", m.pbuf[1], 0, H),
+            ("c0", m.cbuf[0], 4 * tshape, 24),
+            ("c1", m.cbuf[1], 4 * tshape, 24),
+        ]
+        debug_x_ffn = (recipes, addresses, 16 * H, column, parts)
         print(
             f"[sections] reading x_ffn of ffn recipes {recipes} per layer "
             f"({len(addresses)} layers, {sorted({hex(a) for a in addresses})}, {16 * m.d.hidden} bytes)"
@@ -255,9 +267,10 @@ def _compact(io, E, m, cut, Tf: int, Tk: int) -> None:
     row stride is the FULL shape's Tf and the scratch's is the KEPT shape's Tk, because the graph that reads
     ``c`` back is built per shape; see the note above the coefficient copies."""
     H = m.d.hidden
-    X, c, p = cut
+    X, c, p, rt = cut
     sx, sp = m.replay_scratch, m.replay_scratch + 4 * NS * H * Tk
     sc = sp + 4 * H * Tk
+    sr = sc + 4 * 24 * Tk
     for src, dst, width in ((X, sx, NS * H), (p, sp, H)):
         io.copy(dst, (src, E.R_SKIP, 4 * width), (0, E.R_KEPT, 4 * width))
         io.copy(src, dst, (0, E.R_KEPT, 4 * width))
@@ -275,3 +288,9 @@ def _compact(io, E, m, cut, Tf: int, Tk: int) -> None:
     for j in range(24):
         io.copy(sc + 4 * Tk * j, (c + 4 * Tf * j, E.R_SKIP, 4), (0, E.R_KEPT, 4))
     io.copy(c, sc, 4 * 24 * Tk)
+    # the site's r: (64, T) dim-0-contiguous, so 64 rows of T - carried exactly like the coefficients, because
+    # a kept column's coefficients are computed with the r of the stream that feeds them and the kept pass
+    # would otherwise read pass 1's r at the wrong columns (offset by `skip`).
+    for j in range(64):
+        io.copy(sr + 4 * Tk * j, (rt + 4 * Tf * j, E.R_SKIP, 4), (0, E.R_KEPT, 4))
+        io.copy(rt + 4 * Tf * j, sr + 4 * Tk * j, (0, E.R_KEPT, 4))

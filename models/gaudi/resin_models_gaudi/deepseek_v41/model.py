@@ -1430,12 +1430,18 @@ class DeepSeekV41Gaudi:
         }
         self.x = [buf(4 * 4 * H * T) for _ in range(3)]
         self.cbuf = [buf(4 * 24 * T), buf(4 * 24 * T)]
+        # the mHC site's r (1/rms of a token's flattened streams), (64, T) f32, ONE buffer rather than a
+        # graph-internal temporary: bounded replay's compact has to carry it to the kept span (a kept column's
+        # coefficients are computed with the r of the stream that feeds them), and a graph temporary has no
+        # address for the executor to copy from.
+        self.rt = buf(4 * 64 * T)
         self.pbuf = [buf(4 * H * T), buf(4 * H * T)]
         self.pall = [
             buf(4 * H * GATHER_T * self.nranks) for _ in range(2)
         ]  # the partials all-gathered
         W = nh * T
         self.io = {
+            "rt": self.rt,
             # the image spans' features, (H, T) f32 in the card's layout (dim 0 contiguous),
             # packed in span order, and the flat (3 * (MAX_SPANS + 1),) i32 table `rg_splice_f32`
             # reads: [nspans, 0, 0], then [first, count, off] per span with `off` into the packed
@@ -2559,7 +2565,7 @@ class DeepSeekV41Gaudi:
                         )
             if not WINDOW_ONLY and layer == self.cut and s.prefill:  # (no compressor under the probe)
                 prog.store = self._op(self.r["store", s], layer, {**common, **attn_io})
-                prog.cut = (attn_io["X"], attn_io["c"], attn_io["p"])
+                prog.cut = (attn_io["X"], attn_io["c"], attn_io["p"], self.rt)
             cin, pin = c[cnext], p[pnext]
             cnext, pnext = 1 - cnext, 1 - pnext
             other = next(k for k in (0, 1) if k != cur)

@@ -218,7 +218,8 @@ class LayerGraph:
         Xo = self.input("X_out", (NS * H, T), F32)
         self._rt = None
         if T > LONG_T:
-            self._rt = self.tensor((64, T), F32)
+            # bound, not a graph temporary: bounded replay's compact carries `r` to the kept span
+            self._rt = self.input("rt", (64, T), F32)
             self.node("rg_mhc_post_f32", [X, y, coef], [Xo, self._rt], struct.pack("fi", self.d.eps, 0))
         else:
             self.node("rg_mhc_res_f32", [X, y, coef], [Xo])
