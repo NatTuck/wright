@@ -1471,6 +1471,9 @@ variable, and a variable overrides the default. The server shows the values at s
 unset, `TMPDIR` is used when set (and is created if it does not exist); otherwise Wright tries user state,
 user cache, and the configured Resin cache directory before the system temporary directory. A configured
 directory that exists but is not writable is skipped, so a read-only `TMPDIR` does not stop a build.
+Old build-staging directories are swept after a day. Directories owned by a running server (rank
+failure reports, progress boards, step sockets) are never swept; a SIGKILLed server can therefore
+leave a handful of those behind per boot.
 
 A variable that Synapse reads for its graph compiler changes the recipes. The next start then compiles
 again.

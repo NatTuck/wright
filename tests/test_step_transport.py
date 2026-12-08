@@ -6,7 +6,9 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import shutil
 import sys
+import tempfile
 import threading
 import time
 from datetime import timedelta
@@ -425,8 +427,6 @@ def test_a_failed_send_closes_the_channel(tmp_path):
 
 
 def test_the_socket_directory_fits_the_path_limit(tmp_path, monkeypatch):
-    import tempfile
-
     from resin.backend import step_transport
 
     long = tmp_path / ("x" * 90)
@@ -460,7 +460,10 @@ def test_socket_directory_uses_a_short_scratch_root_without_tmp_fallbacks(
 ):
     from resin.backend import step_transport
 
-    scratch = tmp_path / "scratch"
+    scratch = Path(tempfile.mkdtemp(prefix="s", dir=tempfile.gettempdir()))
+    if len(os.path.join(str(scratch), "wright-step-12345678", "channel").encode()) >= 108:
+        shutil.rmtree(scratch, ignore_errors=True)
+        pytest.skip("the system temporary directory is too long for a socket path")  # ty: ignore[too-many-positional-arguments]
     monkeypatch.setenv("RESIN_SCRATCH_DIR", str(scratch))
     monkeypatch.delenv("TMPDIR", raising=False)
     monkeypatch.setattr(step_transport, "_SOCKET_FALLBACKS", ())
@@ -473,6 +476,29 @@ def test_socket_directory_uses_a_short_scratch_root_without_tmp_fallbacks(
     directory = step_transport.socket_directory()
     try:
         assert directory.startswith(str(scratch))
+        assert len(os.path.join(directory, "channel").encode()) < 108
+    finally:
+        os.rmdir(directory)
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_socket_directory_uses_the_temp_fallback_when_no_scratch_root_exists(
+    tmp_path, monkeypatch
+):
+    from resin.backend import step_transport
+
+    def no_root():
+        raise RuntimeError("no writable scratch directory")
+
+    fallback = tmp_path / "system-tmp"
+    fallback.mkdir()
+    monkeypatch.setattr(step_transport, "scratch_root", no_root)
+    monkeypatch.setattr(step_transport, "_SOCKET_FALLBACKS", ())
+    monkeypatch.setattr(step_transport.tempfile, "gettempdir", lambda: str(fallback))
+
+    directory = step_transport.socket_directory()
+    try:
+        assert directory.startswith(str(fallback))
         assert len(os.path.join(directory, "channel").encode()) < 108
     finally:
         os.rmdir(directory)

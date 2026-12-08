@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import multiprocessing as mp
 import os
+import shutil
 import signal
 import sys
 import time
@@ -14,11 +15,10 @@ from contextlib import nullcontext
 from multiprocessing.connection import wait
 from multiprocessing.process import BaseProcess
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
 import resin
-from resin.scratch import root as scratch_root
+from resin.scratch import mkdtemp as scratch_mkdtemp
 
 #: How long a peer that is failing on its own is given to finish before it is terminated. A
 #: worker writes its traceback and exits within microseconds of raising, but its teardown can be
@@ -102,7 +102,7 @@ class ProcessContext:
     placement is disabled.
     """
 
-    def __init__(self, directory: TemporaryDirectory[str]) -> None:
+    def __init__(self, directory: Path) -> None:
         self.processes: list[BaseProcess] = []
         self.placements: list[resin.numa.Binding | None] = []
         self._directory = directory
@@ -113,7 +113,7 @@ class ProcessContext:
         self._error: ProcessError | None = None
 
     def _error_path(self, rank: int) -> Path:
-        return Path(self._directory.name) / f"{rank}.txt"
+        return self._directory / f"{rank}.txt"
 
     def _failure(self, ranks: Sequence[int]) -> ProcessError:
         failures = []
@@ -126,6 +126,11 @@ class ProcessContext:
                     f"no failure report was written for rank {rank} at "
                     f"{self._error_path(rank)} ({error}); the worker may have printed its "
                     "traceback to stderr"
+                )
+            if not detail:
+                detail = (
+                    f"no failure report was written for rank {rank} at "
+                    f"{self._error_path(rank)}; the worker may have printed its traceback to stderr"
                 )
             failures.append((rank, process.pid, process.exitcode, detail))
         return ProcessError(failures)
@@ -257,7 +262,7 @@ class ProcessContext:
         if self._closed:
             return
         self._reap(grace)
-        self._directory.cleanup()
+        shutil.rmtree(self._directory, ignore_errors=True)
         self._closed = True
 
     def __enter__(self) -> ProcessContext:
@@ -294,9 +299,7 @@ def spawn(
     if not devices or any(not isinstance(device, str) for device in devices):
         raise ValueError("devices must contain at least one device string")
     args = tuple(args)
-    context = ProcessContext(
-        TemporaryDirectory(prefix="resin-process-", dir=scratch_root())
-    )
+    context = ProcessContext(scratch_mkdtemp("resin-process-"))
     multiprocessing = mp.get_context("spawn")
     try:
         for rank, device in enumerate(devices):

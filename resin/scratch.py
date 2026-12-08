@@ -31,8 +31,13 @@ _SCRATCH_PREFIXES = (
     "resin-gaudi-skip-validation-",
     "resin-gaudi-pack-",
     "resin-gaudi-recipe-",
-    "resin-process-",
     "resin-synapse-trace-",
+)
+# These directories live for the lifetime of a server (report files, progress boards, sockets).
+# They are intentionally never swept: an age check cannot distinguish a live one from an abandoned
+# one, and deleting a live rank's report or socket recreates the failure this module prevents.
+_LIVE_PREFIXES = (
+    "resin-process-",
     "wright-progress-",
     "wright-step-",
     "wright-replicas-",
@@ -88,6 +93,8 @@ def _sweep_stale(directory: Path, *, now: float | None = None) -> None:
     except OSError:
         return
     for entry in entries:
+        if entry.name.startswith(_LIVE_PREFIXES):
+            continue
         if not entry.name.startswith(_SCRATCH_PREFIXES):
             continue
         try:
@@ -121,12 +128,17 @@ def root() -> Path:
     created rather than skipped.  A directory that exists but is not writable is skipped.
     """
 
-    errors: list[OSError] = []
-    for candidate in _candidate_roots():
-        try:
-            return _select_root(candidate)
-        except OSError as error:
-            errors.append(error)
+    errors: list[OSError | RuntimeError] = []
+    try:
+        for candidate in _candidate_roots():
+            try:
+                return _select_root(candidate)
+            except OSError as error:
+                errors.append(error)
+    except (OSError, RuntimeError) as error:
+        errors.append(error)
+    if not errors:
+        raise RuntimeError("no writable scratch directory")
     raise RuntimeError(f"no writable scratch directory: {errors}") from errors[-1]
 
 
@@ -140,7 +152,8 @@ def _make_temporary(prefix: str, directory: Path) -> Path:
             if attempt:
                 raise
             _ensure_directory(directory)
-    raise AssertionError("unreachable")
+    else:
+        raise AssertionError("unreachable")
 
 
 def mkdtemp(prefix: str, *, directory: Path | None = None) -> Path:
@@ -153,13 +166,18 @@ def mkdtemp(prefix: str, *, directory: Path | None = None) -> Path:
     if directory is not None:
         return _make_temporary(prefix, _select_root(directory))
 
-    errors: list[OSError] = []
-    for candidate in _candidate_roots():
-        try:
-            selected = _select_root(candidate)
-            return _make_temporary(prefix, selected)
-        except OSError as error:
-            errors.append(error)
+    errors: list[OSError | RuntimeError] = []
+    try:
+        for candidate in _candidate_roots():
+            try:
+                selected = _select_root(candidate)
+                return _make_temporary(prefix, selected)
+            except OSError as error:
+                errors.append(error)
+    except (OSError, RuntimeError) as error:
+        errors.append(error)
+    if not errors:
+        raise RuntimeError("no writable scratch directory")
     raise RuntimeError(f"no writable scratch directory: {errors}") from errors[-1]
 
 

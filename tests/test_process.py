@@ -100,16 +100,29 @@ def test_spawn_places_failure_reports_under_the_scratch_root(
 ) -> None:
     configured = tmp_path / "scratch"
     configured.mkdir()
-    monkeypatch.setattr(resin.process, "scratch_root", lambda: configured)
-    context = resin.process.spawn(
-        _sleep, devices=["cpu"], numa="off", join=False
-    )
+    monkeypatch.setattr(resin.process, "scratch_mkdtemp", lambda _prefix: configured)
+    context = resin.process.spawn(_sleep, devices=["cpu"], numa="off", join=False)
     try:
         report = context._error_path(0)
-        assert report.parent.parent == configured
+        assert report.parent == configured
         assert configured.is_dir()
     finally:
         context.close()
+
+
+def test_a_present_but_empty_report_is_not_reported_as_a_bare_exit(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import Mock
+
+    context = resin.process.ProcessContext(tmp_path)
+    context.processes = [Mock(pid=123, exitcode=1)]  # type: ignore[list-item]
+    (tmp_path / "0.txt").write_text("", encoding="utf-8")
+
+    error = context._failure([0])
+
+    assert "no failure report was written" in error.worker_traceback
+    assert "stderr" in error.worker_traceback
 
 
 def _exit(rank: int) -> None:

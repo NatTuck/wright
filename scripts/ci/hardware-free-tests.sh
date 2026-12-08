@@ -27,6 +27,7 @@ timeout 240 uv run --no-sync python -m pytest -q tests \
   models/gaudi/tests/test_qwen_vision_preprocess.py \
   models/gaudi/tests/test_qwen_vision_rope_binding.py \
   models/gaudi/tests/test_sampling_plan.py \
+  models/gaudi/tests/test_scratch_recipe_compile.py \
   models/gaudi/tests/test_synapse_wait.py \
   models/gaudi/tests/test_trace.py \
   --ignore=tests/recipe_fuzz \

@@ -297,7 +297,7 @@ def _socket_candidates() -> list[Path]:
     candidates: list[Path] = []
     try:
         candidates.append(scratch_root())
-    except OSError:
+    except (OSError, RuntimeError):
         pass
     fallbacks = {Path(tempfile.gettempdir()).expanduser(), *_SOCKET_FALLBACKS}
     candidates.extend(sorted(fallbacks, key=lambda path: len(str(path))))

@@ -13,19 +13,6 @@ import pytest
 from resin import scratch
 
 
-@pytest.fixture(autouse=True)
-def _clear_scratch_environment(monkeypatch):
-    for name in (
-        "RESIN_SCRATCH_DIR",
-        "TMPDIR",
-        "XDG_STATE_HOME",
-        "XDG_CACHE_HOME",
-        "RESIN_GAUDI_CACHE",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(tempfile, "tempdir", None)
-
-
 def test_default_root_is_user_state_not_the_system_temporary_directory(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -44,6 +31,7 @@ def test_an_explicit_temporary_directory_is_honoured(monkeypatch, tmp_path: Path
     assert scratch.root() == configured
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permission bits")
 def test_a_read_only_existing_temporary_directory_falls_through(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -148,87 +136,29 @@ def test_an_explicit_temporary_directory_is_used_for_mkdtemp(
         shutil.rmtree(directory)
 
 
-def test_the_sweep_removes_only_old_entries_with_owned_prefixes(
+def test_the_sweep_removes_only_old_build_staging_and_never_live_entries(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "scratch"
     root.mkdir()
     stale = root / "resin-gaudi-recipe-stale"
     fresh = root / "resin-gaudi-recipe-fresh"
+    live = [
+        root / "resin-process-live",
+        root / "wright-progress-live",
+        root / "wright-step-live",
+        root / "wright-ranks-live",
+    ]
     unrelated = root / "someone-elses-file"
-    for entry in (stale, fresh, unrelated):
+    for entry in (stale, fresh, *live, unrelated):
         entry.mkdir()
     old = time.time() - 25 * 60 * 60
-    os.utime(stale, (old, old))
+    for entry in (stale, *live):
+        os.utime(entry, (old, old))
 
     scratch._sweep_stale(root)
 
     assert not stale.exists()
     assert fresh.exists()
+    assert all(entry.exists() for entry in live)
     assert unrelated.exists()
-
-
-def test_recipe_compile_stages_under_the_scratch_helper(monkeypatch, tmp_path: Path):
-    """A revert to tempfile.TemporaryDirectory in graph.compile must fail this gate."""
-    from contextlib import contextmanager
-    from types import SimpleNamespace
-    from typing import Any, cast
-
-    from resin_models_gaudi.synapse import graph as graph_module
-
-    staged: list[Path] = []
-
-    @contextmanager
-    def fake_temporary_directory(prefix: str):
-        directory = tmp_path / "recipe-scratch"
-        directory.mkdir()
-        staged.append(directory)
-        try:
-            yield directory
-        finally:
-            shutil.rmtree(directory)
-
-    class Lib:
-        @staticmethod
-        def rg_recipe_load(_handle: int, _path: bytes) -> int:
-            return 0
-
-        @staticmethod
-        def rg_recipe_name(_handle: int, _name: bytes) -> int:
-            return 0
-
-    class Device:
-        lib = Lib()
-
-        @staticmethod
-        def check(status: int, _message: str) -> int:
-            return status
-
-    class Store:
-        @staticmethod
-        def load_or_build_from(
-            _artifact: Path, *, source: Path, identity: str, load, build
-        ) -> int:
-            assert identity == "graph-identity"
-            assert source.parent == tmp_path / "recipe-scratch"
-            return 1
-
-    monkeypatch.setattr(
-        graph_module, "temporary_directory", fake_temporary_directory
-    )
-    cache = graph_module.RecipeCache.__new__(graph_module.RecipeCache)
-    cache.device = cast(Any, Device())
-    cache.store = cast(Any, Store())
-    graph = cast(
-        Any,
-        SimpleNamespace(
-            name="test",
-            identity=lambda: "graph-identity",
-            handle=0,
-            tensors={},
-        ),
-    )
-    handle = cache.compile(graph)
-
-    assert handle.handle == 1
-    assert staged == [tmp_path / "recipe-scratch"]
