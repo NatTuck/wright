@@ -46,13 +46,39 @@ def test_a_step_makes_the_calls_its_registers_choose():
     assert calls == [
         ("launch", [7, 0, 0x1000, 1, 0x2000, 1, 0x9000 + 3 * 4096]),
         ("allreduce", [0x1000, 3 * 1024, 1]),
+        # the collective gate (wait.h) follows every collective on the recorded stream
+        ("gate:all_reduce", []),
         ("launch", [10]),
         ("launch", [11]),
         ("launch", [21]),
         ("download", [0x7000, 0x3000, 12]),
         ("record", [5]),
     ]
+    # The contract, stated as the property: every collective entry is IMMEDIATELY followed by its gate,
+    # and no gate stands without its collective. This holds the Python-visible recording to the Rust
+    # Recorder test (step.rs: every_collective_is_followed_by_its_gate_and_no_gate_stands_alone).
+    assert_every_collective_is_gated(calls)
     assert [c[1][0] for c in p.calls([0, 0, 1], [0]) if c[0] == "launch"] == [7, 20]
+
+
+COLLECTIVES = {"allreduce": "gate:all_reduce", "allgather": "gate:all_gather"}
+
+
+def assert_every_collective_is_gated(calls) -> None:
+    """Each allreduce/allgather entry is followed by exactly one gate of its kind, and each gate follows
+    its own collective: a lost network completion is named at the collective (wait.h), never unobserved."""
+    gates = 0
+    for i, (kind, _) in enumerate(calls):
+        if kind in COLLECTIVES:
+            assert i + 1 < len(calls) and calls[i + 1] == (COLLECTIVES[kind], []), (
+                f"collective at {i} ({kind}) is not immediately gated: {calls[i + 1 : i + 2]}"
+            )
+            gates += 1
+        elif kind.startswith("gate:"):
+            assert i > 0 and COLLECTIVES.get(calls[i - 1][0]) == kind, (
+                f"gate at {i} does not follow its own collective"
+            )
+    assert gates == sum(1 for k, _ in calls if k in COLLECTIVES)
 
 
 def test_collectives_are_refused_where_ranks_could_disagree():

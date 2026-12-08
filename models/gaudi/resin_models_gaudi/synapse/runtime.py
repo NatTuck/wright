@@ -343,13 +343,21 @@ class Device:
     # ---- events
     EVENT_SLOTS = 64
     """The runtime's event slots (``kEvents`` in runtime.cpp), all handed out by ``event_slots``."""
+    RESERVED_EVENT_SLOTS = 3
+    """The step path's own slots at the top of the pool, which no model may take: 61 is the
+    ``RESIN_STEP_SYNC`` wait's, 62 the collective gate's (``wait.h`` COLLECTIVE_SLOT), 63 the fence's
+    (``step.rs`` FENCE_SLOT). A model that recorded one of these could overwrite a gate's event and a
+    lost collective completion would be silently missed."""
 
     def event_slots(self, count: int) -> int:
-        """The first of ``count`` event slots that no other model of this process uses."""
+        """The first of ``count`` event slots that no other model of this process uses, below the
+        step path's reserved three."""
         first = self._events
-        if first + count > self.EVENT_SLOTS:
+        ceiling = self.EVENT_SLOTS - self.RESERVED_EVENT_SLOTS
+        if first + count > ceiling:
             raise SynapseError(
-                f"event slots: {count} more do not fit in {self.EVENT_SLOTS}"
+                f"event slots: {count} more do not fit in the {ceiling} a model may use "
+                f"({self.EVENT_SLOTS} less the step path's reserved {self.RESERVED_EVENT_SLOTS})"
             )
         self._events += count
         return first

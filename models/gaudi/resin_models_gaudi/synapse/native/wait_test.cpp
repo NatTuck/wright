@@ -167,7 +167,13 @@ static void the_collective_expiry_message_names_the_ordinal_recipe_and_run() {
     CHECK(message.find("recipe deepseek_v41.layers") != std::string::npos);
     CHECK(message.find("program run 74") != std::string::npos);
     CHECK(message.find("collectives 2468") != std::string::npos);
-    CHECK(message.find("network completion") != std::string::npos);
+    // The gate observes that the collective did not complete; it cannot know the cause, so the line
+    // hedges (a lost completion, an earlier wedged op, a slow peer) and does not claim a rank or that
+    // the peers will name one.
+    CHECK(message.find("did not complete") != std::string::npos);
+    CHECK(message.find("slow peer") != std::string::npos);
+    CHECK(message.find("on this rank") == std::string::npos);
+    CHECK(message.find("was lost on") == std::string::npos);
     // Without a context the line says so, as the step wait's does.
     wait::collective_expire_message(out, sizeof(out), wait::COLLECTIVE_SLOT, 5, "all_reduce",
                                     wait::DEFAULT_NS, "", -1, 5);
@@ -196,6 +202,24 @@ static void the_dfa_window_cap_outlasts_a_large_dump() {
     CHECK(wait::dfa_cap_ns_from_env("0") == 0);  // the documented skip
     CHECK(wait::dfa_cap_ns_from_env("-5") >= 720'000'000'000ll);  // a negative is the default
     CHECK(wait::dfa_cap_ns_from_env("abc") >= 720'000'000'000ll);
+    // Parsed like the step deadline: the WHOLE string must be the number. "60s" is no longer taken
+    // as 60 (a behaviour change from the first version, on purpose: one parser, one rule).
+    CHECK(wait::dfa_cap_ns_from_env("60s") >= 720'000'000'000ll);
+    CHECK(wait::dfa_cap_ns_from_env("inf") >= 720'000'000'000ll);
+    CHECK(wait::dfa_cap_ns_from_env(" 900 ") == 900'000'000'000ll);
+}
+
+// The collective gate's own window: 0 by default, so a collective deadline publishes its failure at
+// RESIN_EVENT_WAIT_S and does not block for SCAL's 600 s TDR -- the capture already holds the
+// discriminator. A deployment can opt back into the dump with >= 600.
+static void the_collective_gate_has_no_dfa_window_by_default() {
+    CHECK(wait::collective_dfa_cap_ns_from_env(nullptr) == 0);
+    CHECK(wait::collective_dfa_cap_ns_from_env("") == 0);
+    CHECK(wait::collective_dfa_cap_ns_from_env("0") == 0);
+    CHECK(wait::collective_dfa_cap_ns_from_env("720") == 720'000'000'000ll);
+    CHECK(wait::collective_dfa_cap_ns_from_env("-9") == 0);
+    CHECK(wait::collective_dfa_cap_ns_from_env("720s") == 0);
+    CHECK(wait::collective_dfa_cap_ns_from_env(" 660 ") == 660'000'000'000ll);
 }
 
 int main() {
@@ -210,6 +234,7 @@ int main() {
     the_collective_expiry_message_names_the_ordinal_recipe_and_run();
     the_collective_gate_poll_is_the_bounded_poll();
     the_dfa_window_cap_outlasts_a_large_dump();
+    the_collective_gate_has_no_dfa_window_by_default();
     if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
     printf("wait_test: ok\n");
     return 0;

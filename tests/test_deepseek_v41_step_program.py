@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import resin._resin as native
+from tests.test_gaudi_step_program import assert_every_collective_is_gated
 
 pytestmark = pytest.mark.skipif(
     not hasattr(native, "GaudiProgram"), reason="resin built without the gaudi feature"
@@ -44,11 +45,14 @@ class Device:
 
     def allreduce(self, address: int, count: int, *, bf16: bool = False) -> None:
         self.lib.calls.append(("allreduce", [address, count, int(bf16)]))
+        # the collective gate (wait.h) follows every collective on the recorded stream
+        self.lib.calls.append(("gate:all_reduce", []))
 
     def allgather(
         self, send: int, recv: int, count: int, *, bf16: bool = False
     ) -> None:
         self.lib.calls.append(("allgather", [send, recv, count, int(bf16)]))
+        self.lib.calls.append(("gate:all_gather", []))
 
     def check(self, status: int, what: str) -> None:
         assert status >= 0, what
@@ -207,6 +211,10 @@ def test_the_step_program_makes_the_launch_loops_calls(nranks: int, T: int):
                 counts,
                 logits,
             )
+            # The new contract as a property, not just a sequence: the fake Device appends the gate
+            # after each collective (as the Rust Recorder does), so `expected` carries it; this holds
+            # the real program's recording to the pairing, across every arm of every select.
+            assert_every_collective_is_gated(program.calls(registers(M, m, counts, logits), got))
         compared += 1
     assert compared == 2 ** len(FLAGS)
     # `_R_PFSEL` picks between a layer's plain and its prefiltered selection, and the plain one is the

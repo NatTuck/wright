@@ -91,23 +91,47 @@ inline void expire_message(char* out, size_t size, int slot, int64_t deadline_ns
 // waiting on, every other queue idle, no NIC error). The collective was fire-and-forget on the compute
 // stream, so the host first noticed at the END of the step's event wait -- or, under
 // RESIN_STEP_SYNC, in an unbounded synStreamSynchronize -- and the only diagnostic was Synapse's
-// 600 s no-progress TDR. With the fence off, the peers are left in their step-channel gate for the
-// whole window and the driver's gate has no deadline.
+// 600 s no-progress TDR, after a ten-minute hang in which the server was "healthy" and admitted
+// nothing.
 //
 // The gate: after every collective the host records one event (COLLECTIVE_SLOT) on the stream and
-// polls it through the SAME bounded poll as the step event. A lost completion is then a named
-// failure at the collective, within RESIN_EVENT_WAIT_S, on the victim rank -- and the peers fail at
-// their gate with that rank named. It does NOT retry, re-issue or recover: a lost completion is a
-// fault to be surfaced (wait.h's post-accept contract: the device state is unknown after one).
+// polls it through the SAME bounded poll as the step event. A collective that does not retire is
+// then a NAMED failure at the collective within RESIN_EVENT_WAIT_S, with the collective's ordinal and
+// kind on the line. It does NOT retry, re-issue or recover: after a deadline the device state is
+// unknown (the post-accept contract), and a fault is surfaced, never papered over.
 //
-// Happy path, from the code: an event record is a stream marker, not a kernel or a copy -- no device
-// work is added; and the host was already going to block on this stream's completion at the step's
-// end event. The gate moves that one host-side observation forward to each collective. The cost is
-// one synEventRecord plus a host poll per collective (~81 per verify step), and the step's own end
-// event is unchanged.
+// What the gate can and cannot say. It observes ONE fact: this rank's collective N did not complete
+// within the deadline. It does NOT know why. The measured cause was a lost network completion, but a
+// wedged operation earlier on the same stream, or a peer that is slow or late for its own reasons,
+// produce the same event. So the message names the collective and hedges the cause; the diag capture
+// (the device probe's queue counters, the step ring's tail) is what tells the cases apart AFTER the
+// fact. And the peers do not name this rank: each rank waits on its own collectives, so the others
+// fail at their own gate (or at their step-channel frame when this rank stops replying) with their
+// own ordinal on the line; comparing the counts across ranks is the discriminator, and it is read
+// from the per-rank captures, not from one rank's message.
+//
+// Happy path, stated accurately. An event record is a stream marker, not a kernel or a copy: the gate
+// adds NO device work, and the stream's work is byte-identical. But the gate IS a host block inside
+// every collective: before, the host issued collective N and ran ahead (launching layer N+1 ... up
+// to the step's end) and blocked only at the step's end event; now it blocks on N before issuing N+1.
+// So at most ONE collective is in flight per rank, and the device can idle for the poll's latency
+// (~50 us cadence) at each of the ~81 collectives of a verify step. MEASURED on the warm TP4 server,
+// same request class: 1-row 3/3 step 26.0 -> 26.7 ms (+2.7 %), 2-row 0/6 16.8 -> 17.0 ms, decode
+// tok/s unchanged (median 153/154 -> 152/149).
+//
+// A hypothesis, explicitly UNPROVEN: that one-collective-in-flight is also what PREVENTED the wedge
+// in the three clean cold boots under the gate (repro6/7/8, versus 2 of 2 cold boots wedged without
+// it). The measured fault was a lost completion; nothing in the evidence says the host's run-ahead
+// depth caused it, and three clean boots do not establish a mechanism. The falsifier: gate only every
+// Nth collective (or queue several collectives before the gate) and run the same cold-boot campaign
+// -- if the wedge returns, the depth is the preventative and the gate can be made cheaper with the
+// same effect; if it stays away, the prevention is the bounded wait itself (or the boots were lucky)
+// and the per-collective block is the price. Do not claim prevention by stream timing on this
+// evidence; run the falsifier.
 
 // The event slot the gate records. Beside the fence's 63 (step.rs FENCE_SLOT): both are the step
-// path's own, below anything a model allocates through `event_slots` (which hands out from 0).
+// path's own, below anything a model allocates through `event_slots` (which hands out from 0 and
+// must ceiling below these three).
 constexpr int COLLECTIVE_SLOT = 62;
 
 // One poll of the gate: the same decision as the step event's wait, on the collective's own event.
@@ -117,14 +141,15 @@ inline Verdict collective_gate_poll(int status, int busy, int64_t now, int64_t d
 
 // The head of the error a collective's deadline produces. `collective` is the rank's running count of
 // collectives issued (g_ccl_count): every rank of a group issues the same collectives in the same
-// order, so the peers compare their own count against the victim's and the difference says how far
-// past the lost one they got (repro4: the three followers 11 short at the head's all-gather; repro5:
-// the driver 1 short at a layer reduce). The runtime appends the step ring's tail, as for a step wait.
+// order, so the counts in the per-rank captures compare directly (repro4: three followers 11 short at
+// the head's all-gather; repro5: the driver 1 short at a layer reduce). The cause is hedged: the gate
+// observed a collective that did not complete, which is what a lost completion, an earlier wedged op
+// on the stream, or a slow peer all look like from here. The runtime appends the step ring's tail.
 inline void collective_expire_message(char* out, size_t size, int slot, int64_t collective,
                                       const char* kind, int64_t deadline_ns, const char* recipe,
                                       int64_t run, int64_t collectives) {
     snprintf(out, size,
-             "collective wait: slot %d collective %lld (%s) pending after %.0f s (recipe %s, program run %lld, collectives %lld); a network completion was lost on this rank -- compare the peers' collective counts",
+             "collective wait: slot %d collective %lld (%s) pending after %.0f s (recipe %s, program run %lld, collectives %lld); the collective did not complete -- a lost network completion, an earlier wedged op on this stream, or a slow peer all read this way; compare the ranks' collective counts",
              slot, (long long)collective, (kind && *kind) ? kind : "?", double(deadline_ns) / 1e9,
              (recipe && *recipe) ? recipe : "?", (long long)run, (long long)collectives);
 }
@@ -132,16 +157,39 @@ inline void collective_expire_message(char* out, size_t size, int slot, int64_t 
 // The DFA window's cap, from RESIN_DFA_WAIT_S. The window blocks the rank in synEventSynchronize so
 // Synapse's 600 s no-progress TDR can write its DFA, and a cap that fires first loses the dump. The
 // dump is not small -- 2026-12-08 22:31: dfa_log 56 MB, dfa_api 4.7 MB, synapse_runtime 284 MB,
-// written ~100 s after the TDR -- so the old 660 left that and nothing more. Default 720 s or more;
-// 0 skips the window (documented); anything unparsable or negative is the default.
+// written ~100 s after the TDR -- so the old 660 left that and nothing more. Default 720 s or more.
+// Parsed like deadline_ns_from_env: the whole string must be a finite non-negative number of seconds
+// (after optional trailing spaces), else the default. BEHAVIOUR CHANGE from the first version, which
+// took any leading number and treated an unparsable value as the default too but accepted "60s";
+// now "60s" is the default, as for the step deadline. 0 still skips the window (no dump).
 constexpr int64_t DFA_CAP_DEFAULT_NS = int64_t(720) * 1'000'000'000;
-constexpr int64_t DFA_CAP_MAX_S = 1e9;
 
 inline int64_t dfa_cap_ns_from_env(const char* env) {
     if (!env || !*env) return DFA_CAP_DEFAULT_NS;
     char* end = nullptr;
     double seconds = strtod(env, &end);
-    if (end == env || !std::isfinite(seconds) || seconds < 0.0 || seconds > DFA_CAP_MAX_S) return DFA_CAP_DEFAULT_NS;
+    while (end && *end == ' ') end++;
+    if (!end || *end != '\0') return DFA_CAP_DEFAULT_NS;
+    if (end == env || !std::isfinite(seconds) || seconds < 0.0) return DFA_CAP_DEFAULT_NS;
+    return int64_t(seconds * 1e9);
+}
+
+// The collective gate's own DFA window, from RESIN_COLLECTIVE_DFA_WAIT_S (seconds). The step wait's
+// window (above) exists so the TDR's dump lands before the process goes; for a COLLECTIVE deadline the
+// gate's own capture already holds the discriminator (the device probe's queue counters, the ring's
+// tail, the ordinal), and a 600 s block before the error is published is the ten-minute hang this
+// gate exists to end. So the gate's window defaults to 0: capture, name the collective, fail, within
+// RESIN_EVENT_WAIT_S of the stall. A deployment that wants SCAL's dump for a collective stall sets it
+// (>= 600 to see a TDR). Parsed as above.
+constexpr int64_t COLLECTIVE_DFA_CAP_DEFAULT_NS = 0;
+
+inline int64_t collective_dfa_cap_ns_from_env(const char* env) {
+    if (!env || !*env) return COLLECTIVE_DFA_CAP_DEFAULT_NS;
+    char* end = nullptr;
+    double seconds = strtod(env, &end);
+    while (end && *end == ' ') end++;
+    if (!end || *end != '\0') return COLLECTIVE_DFA_CAP_DEFAULT_NS;
+    if (end == env || !std::isfinite(seconds) || seconds < 0.0) return COLLECTIVE_DFA_CAP_DEFAULT_NS;
     return int64_t(seconds * 1e9);
 }
 

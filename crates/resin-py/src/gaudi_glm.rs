@@ -741,7 +741,9 @@ impl GlmExecutor {
                 .collect();
             // SAFETY: the Python builder bound device allocations, the pinned host images, staging buffers and
             // sampler tables that this executor keeps, and recipes and event slots of the loaded runtime.
-            let mut stream = unsafe { step::CardStream::new(&glue.glue) };
+            // Name this thread's waits (the step's, and every collective gate's) with the submit's recipe
+            // and run, so a deadline here says what it waited for rather than `recipe ?` and a stale run.
+            let mut stream = unsafe { step::CardStream::with_context(&glue.glue, name, self.native_steps) };
             step::run_sequence(&steps, &registers, &mut stream)
         })
         .map_err(|error| post_accept(py, format!("GLM step {name}: {}", error.message)))?;

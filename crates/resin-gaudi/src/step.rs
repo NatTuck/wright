@@ -485,7 +485,8 @@ impl<'a> CardStream<'a> {
     /// `new`, and name what this thread's event waits are for: the step program `recipe` and
     /// the host's program-run count `run` (not the engine's step id). The runtime's event waits
     /// are bounded (`RESIN_EVENT_WAIT_S`), and on expiry the error names these -- the two facts
-    /// the caller knows and the slot does not.
+    /// the caller knows and the slot does not. This names every collective gate's deadline too
+    /// (GLM, Qwen and DSv4.1 all submit through this), so no model's gate failure prints `recipe ?`.
     ///
     /// # Safety
     /// The contract of [`CardStream::new`].
@@ -582,10 +583,15 @@ impl Stream for CardStream<'_> {
     }
 
     /// The collective gate (wait.h): after a collective is issued on this context's stream, record
-    /// COLLECTIVE_SLOT there and wait for it through the bounded poll. On the deadline the error names
-    /// the collective (ordinal, kind), the recipe and the run, and the capture is the step wait's.
-    /// Happy path: a stream marker and a host poll -- no device work, no sync that was not there
-    /// (the host already blocked on this stream at the step's end event; it now does so here).
+    /// the context's gate event there and wait for it through the bounded poll. On the deadline the
+    /// error names the collective (ordinal, kind), the recipe and the run; the cause is hedged (the
+    /// gate cannot tell a lost completion from an earlier wedged op or a slow peer), and the capture
+    /// is the step wait's. This is a HOST BLOCK inside every collective: the stream's work is
+    /// byte-identical (an event record is a marker, not a kernel), but the host no longer runs ahead
+    /// of the device to the step's end event -- at most one collective is in flight per rank.
+    /// MEASURED: 1-row 3/3 step 26.0 -> 26.7 ms (+2.7 %), decode tok/s unchanged. That this depth
+    /// is what prevented the wedge in three clean cold boots is an UNPROVEN hypothesis; its falsifier
+    /// is to gate every Nth collective and rerun the cold-boot campaign.
     fn gate(&mut self, kind: &'static str) -> Result<(), String> {
         // SAFETY: the runtime checks the slot and names the kind on its error line.
         let k = std::ffi::CString::new(kind).map_err(|_| "a collective kind with a NUL byte".to_owned())?;

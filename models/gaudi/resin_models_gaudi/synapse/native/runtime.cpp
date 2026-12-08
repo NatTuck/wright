@@ -57,6 +57,7 @@ struct Context {
     bool ring_used[kRing] = {};
     int ring_i = 0;
     hcclComm_t comm = nullptr;            // this context's communicator (rg_ccl_init), else the process default
+    synEventHandle ccl_ev = nullptr;      // the collective gate's event, PER CONTEXT (see rg_ccl_gate)
 };
 
 static synDeviceId g_dev;
@@ -145,6 +146,7 @@ static void destroy_context(Context* c) {
     if (c->ring) synHostFree(g_dev, c->ring, 0);
     for (auto& e : c->h2d_ev) if (e) synEventDestroy(e);
     for (auto& e : c->ring_ev) if (e) synEventDestroy(e);
+    if (c->ccl_ev) synEventDestroy(c->ccl_ev);
     synStreamDestroy(c->stream);
     delete c;
 }
@@ -511,18 +513,29 @@ static int64_t dfa_cap_ns() {
     return ns;
 }
 
+// The collective gate's own cap (wait.h COLLECTIVE_DFA_CAP_DEFAULT_NS): a collective deadline names
+// the collective and holds the discriminator in its own capture, so by default it does NOT wait for
+// SCAL's TDR -- the step wait's window is a 600 s block before the process goes, which for a
+// collective is the ten-minute hang this gate exists to end. RESIN_COLLECTIVE_DFA_WAIT_S >= 600
+// opts a deployment back into the dump.
+static int64_t collective_dfa_cap_ns() {
+    static int64_t ns = wait::collective_dfa_cap_ns_from_env(getenv("RESIN_COLLECTIVE_DFA_WAIT_S"));
+    return ns;
+}
+
 // The capture file the DFA window appends its outcome to (thread-local: one wait at a time).
 static thread_local char t_diag_path[512] = {0};
 
-static void dfa_window(int slot) {
-    const int64_t cap = dfa_cap_ns();
-    if (cap <= 0) {
-        diag::append(t_diag_path, "dfa window: skipped (RESIN_DFA_WAIT_S=0)\n");
+// `cap_ns` <= 0 skips the window. The caller names the variable it read, in the skip line.
+static void dfa_window(int slot, synEventHandle ev, int64_t cap_ns, const char* variable) {
+    if (cap_ns <= 0) {
+        diag::append(t_diag_path, "dfa window: skipped (");
+        diag::append(t_diag_path, variable);
+        diag::append(t_diag_path, " <= 0)\n");
         return;
     }
     // The watchdog: `_exit` rather than a hang, because the container's restart policy is what
     // recovers a wedged rank and an 11-minute stall is worse than a restart.
-    const int64_t cap_ns = cap;
     std::thread([cap_ns] {
         struct timespec ts = {time_t(cap_ns / 1000000000), long(cap_ns % 1000000000)};
         while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
@@ -532,7 +545,7 @@ static void dfa_window(int slot) {
     const int64_t started = rg_now_ns();
     // The blocking wait Synapse's watchdog runs in. It returns when the TDR fires (an error: the
     // device is failed and the DFA has been written) or if the event somehow completes.
-    synStatus s = synEventSynchronize(g_ev[slot]);
+    synStatus s = synEventSynchronize(ev);
     char line[512];
     snprintf(line, sizeof(line),
              "dfa window: blocked %.1f s in synEventSynchronize; it returned status %d (%s); Synapse's "
@@ -574,9 +587,13 @@ static diag::Context diag_context(int slot, int64_t deadline_ns, int status) {
 // is exactly what the 23:47 hang lost.
 //
 // `head` builds the error message; it runs only after the file is on disk, and receives the path
-// (or "" and the reason there is none, so a lost capture is never silent).
+// (or "" and the reason there is none, so a lost capture is never silent). `cap_ns` / `variable`:
+// the DFA window this wait takes after the capture -- the step wait's RESIN_DFA_WAIT_S (default
+// 720 s, so SCAL's TDR dump lands) or the collective gate's RESIN_COLLECTIVE_DFA_WAIT_S (default 0:
+// the capture holds the discriminator and the failure is published at the deadline, not 600 s later).
 template <class Head>
-static int capture_then_fail(int slot, int64_t deadline_ns, int status, Head head) {
+static int capture_then_fail(int slot, synEventHandle ev, int64_t deadline_ns, int status, int64_t cap_ns,
+                             const char* variable, Head head) {
     const std::string probe = device_probe();
     diag::on_deadline(diag_context(slot, deadline_ns, status), g_step_ring, probe.c_str(),
                       [&](const char* path, const char* error) {
@@ -585,9 +602,9 @@ static int capture_then_fail(int slot, int64_t deadline_ns, int status, Head hea
                           } else {
                               t_diag_path[0] = 0;
                           }
-                          // The DFA first (the rank has to stay alive for Synapse's TDR to write
-                          // it), then the message, which names the file.
-                          if (status == int(synBusy)) dfa_window(slot);
+                          // The DFA first where this wait has a window (the rank has to stay alive
+                          // for Synapse's TDR to write it), then the message, which names the file.
+                          if (status == int(synBusy)) dfa_window(slot, ev, cap_ns, variable);
                           head(path, error);
                       });
     return -1;
@@ -606,7 +623,7 @@ static int event_wait_bounded(int slot) {
             case wait::Verdict::Failed:
                 // A query that fails outright is the same evidence problem as a deadline: capture
                 // before the process goes.
-                return capture_then_fail(slot, deadline_ns, int(s), [&](const char* path, const char* error) {
+                return capture_then_fail(slot, g_ev[slot], deadline_ns, int(s), dfa_cap_ns(), "RESIN_DFA_WAIT_S", [&](const char* path, const char* error) {
                     fail(s, "synEventQuery");
                     const size_t used = strnlen(g_err, sizeof(g_err));
                     snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s",
@@ -614,7 +631,7 @@ static int event_wait_bounded(int slot) {
                 });
             case wait::Verdict::Expired:
                 g_wait_timeouts.expired();
-                return capture_then_fail(slot, deadline_ns, int(s), [&](const char* path, const char* error) {
+                return capture_then_fail(slot, g_ev[slot], deadline_ns, int(s), dfa_cap_ns(), "RESIN_DFA_WAIT_S", [&](const char* path, const char* error) {
                     // The collective count at the stall is the cross-rank discriminator, and the
                     // ring's tail puts the last steps' counts on the line too (see `the step ring`).
                     wait::expire_message(g_err, sizeof(g_err), slot, deadline_ns, t_wait_recipe,
@@ -634,22 +651,25 @@ static int event_wait_bounded(int slot) {
     }
 }
 
-// The collective gate (wait.h, "the collective gate"): the same bounded poll as the step event, on
-// COLLECTIVE_SLOT, and on the deadline the error names the COLLECTIVE -- its ordinal on this rank and
-// its kind -- so the line says which network completion was lost where. The capture, the DFA window and
-// the ring tail are the step wait's, unchanged: every path that records evidence still records it.
-// `collective` is read here, at the wait, so it is the ordinal of the collective just issued (the
-// caller increments g_ccl_count inside the HCCL call, before this).
-static int collective_wait_bounded(int slot, const char* kind) {
+// The collective gate's wait (wait.h, "the collective gate"): the same bounded poll as the step event,
+// on the CONTEXT's own gate event, and on the deadline the error names the collective -- its ordinal
+// and kind. The gate observes one fact, that this collective did not complete in time; it does not
+// know the cause (a lost completion, an earlier wedged op on the stream, a slow peer read the same
+// here), and the capture's queue counters are what tell them apart. The capture and the ring tail are
+// the step wait's; the DFA window is the gate's own (RESIN_COLLECTIVE_DFA_WAIT_S, default 0), so the
+// failure is published at the deadline rather than after SCAL's 600 s. Every path that records
+// evidence still records it. `collective` is read at the wait, the ordinal just issued (the caller
+// increments g_ccl_count inside the HCCL call, before this).
+static int collective_wait_bounded(int slot, synEventHandle ev, const char* kind) {
     const int64_t deadline_ns = g_event_wait_ns();
     const int64_t deadline = rg_now_ns() + deadline_ns;
     const int64_t collective = int64_t(g_ccl_count.load(std::memory_order_relaxed));
     for (;;) {
-        synStatus s = synEventQuery(g_ev[slot]);
+        synStatus s = synEventQuery(ev);
         switch (wait::collective_gate_poll(int(s), int(synBusy), rg_now_ns(), deadline)) {
             case wait::Verdict::Done: g_wait_timeouts.done(); return 0;
             case wait::Verdict::Failed:
-                return capture_then_fail(slot, deadline_ns, int(s), [&](const char* path, const char* error) {
+                return capture_then_fail(slot, ev, deadline_ns, int(s), collective_dfa_cap_ns(), "RESIN_COLLECTIVE_DFA_WAIT_S", [&](const char* path, const char* error) {
                     fail(s, "synEventQuery (collective gate)");
                     const size_t used = strnlen(g_err, sizeof(g_err));
                     snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s",
@@ -657,7 +677,7 @@ static int collective_wait_bounded(int slot, const char* kind) {
                 });
             case wait::Verdict::Expired:
                 g_wait_timeouts.expired();
-                return capture_then_fail(slot, deadline_ns, int(s), [&](const char* path, const char* error) {
+                return capture_then_fail(slot, ev, deadline_ns, int(s), collective_dfa_cap_ns(), "RESIN_COLLECTIVE_DFA_WAIT_S", [&](const char* path, const char* error) {
                     wait::collective_expire_message(g_err, sizeof(g_err), slot, collective, kind, deadline_ns,
                                                     t_wait_recipe, t_wait_step, collective);
                     size_t used = strnlen(g_err, sizeof(g_err));
@@ -1131,20 +1151,15 @@ RG_API int rg_ccl_allgather(uint64_t send, uint64_t recv, uint64_t count, int dt
     return 0;
 }
 
-// The collective gate (wait.h): after a collective has been ISSUED on this context's stream, record
-// COLLECTIVE_SLOT there (a stream marker, no device work) and wait for it through the bounded poll.
-// `kind` names the collective on the error line. Every rank calls this right after its own issue, so
-// a rank whose network completion is lost fails HERE, within RESIN_EVENT_WAIT_S, with the collective's
-// ordinal on the line -- and its peers, still in their gate or their step-channel frame, learn it.
-// No retry, no re-issue: a lost completion leaves the device state unknown (wait.h).
 RG_API int rg_ccl_gate(const char* kind) {
     if (!g_dev) { snprintf(g_err, sizeof(g_err), "collective gate: no device"); return -1; }
     CTX(c);
-    constexpr int slot = wait::COLLECTIVE_SLOT;
-    if (!g_ev[slot]) CHK(synEventCreate(&g_ev[slot], g_dev, 0));
-    CHK(synEventRecord(g_ev[slot], c->stream));
-    g_ev_context[slot] = t_context;
-    return collective_wait_bounded(slot, kind ? kind : "?");
+    // PER CONTEXT, like h2d_ev and ring_ev, not a process-global g_ev slot: two models on one card
+    // (two contexts) would otherwise record over each other's event and one could read the other's
+    // completion as its own -- a lost completion silently missed. `slot` is only the name on the line.
+    if (!c->ccl_ev) CHK(synEventCreate(&c->ccl_ev, g_dev, 0));
+    CHK(synEventRecord(c->ccl_ev, c->stream));
+    return collective_wait_bounded(wait::COLLECTIVE_SLOT, c->ccl_ev, kind ? kind : "?");
 }
 
 // Destroy every communicator of the process.

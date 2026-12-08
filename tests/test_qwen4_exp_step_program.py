@@ -32,8 +32,11 @@ def rg_run_program(ops) -> list:
             bf16 = kind >> 2 & 1
             if kind & 3 == 1:
                 calls.append(("allreduce", [src, count, bf16]))
+                # the collective gate (wait.h) follows every collective on the recorded stream
+                calls.append(("gate:all_reduce", []))
             elif kind & 3 == 2:
                 calls.append(("allgather", [src, dst, count, bf16]))
+                calls.append(("gate:all_gather", []))
     return calls
 
 
