@@ -546,6 +546,9 @@ pub(crate) struct Ds41Executor {
     /// bounded replay: the cut layer and the kept span (None: off)
     cut: Option<usize>,
     replay: i64,
+    /// the mandatory sliding window every layer attends (`cfg.sliding_window`): the kept span of a bounded
+    /// replay is `replay` columns PLUS this many, so that the kept suffix's windows stay inside real keys
+    sliding_window: i64,
     prefill_buckets: Vec<usize>,
     decode_buckets: Vec<usize>,
     /// a prefill chunk's most tokens
@@ -2183,10 +2186,24 @@ impl Ds41Executor {
             // and its position-only tables (RESIN_DS41_PREP=1), into the copy that chunk will take
             let mut prep_spec = self.prep_spec(&ids, s, n, p)?;
             if replay {
-                let kept = (n as i64).min((p + n as i64 - p.max(floor)).max(0)) as usize;
+                // The kept span must carry the WHOLE sliding window of every column it keeps for the suffix's
+                // sake. `floor` is the suffix boundary (the last `replay` columns), and the first column there
+                // attends [floor - window + 1, floor] - all of it BEFORE the span, i.e. inside the span
+                // `zero_win` zeroes, where a zero key enters the softmax with weight exp(0) = 1 in every layer
+                // after the cut (the accuracy audit's Finding 2). Keeping `replay` columns alone therefore
+                // corrupts the suffix's KV and its first sampled token: measured, the 20k prompt emits
+                // "PPPP..." with replay on and the right key with RESIN_DS41_REPLAY=0.
+                //
+                // So the span starts `window - 1` columns EARLIER and those columns are the real keys the
+                // suffix's windows read. Its END is unchanged, which is why `logits = kept - 1` still names the
+                // chunk's last column. `wfloor` is passed as the replay's floor, so both halves move together:
+                // the fill's `floor` (the `wslots` lane 6 `kmin` the gather clamps at) and `zero_win`'s
+                // boundary. Moving only one of them leaves the bug alive.
+                let wfloor = floor - (self.sliding_window - 1);
+                let kept = (n as i64).min((p + n as i64 - p.max(wfloor)).max(0)) as usize;
                 let logits = (last && kept > 0).then(|| kept - 1);
                 let t = self.replay_chunk(
-                    py, sequence, r, chunk, &positions, &rows, &before, kept, floor, logits,
+                    py, sequence, r, chunk, &positions, &rows, &before, kept, wfloor, logits,
                     next_spec, prep_spec.take(), &splices,
                 )?;
                 self.seen(py, sequence, p, chunk)?;
@@ -2641,6 +2658,26 @@ impl Ds41Executor {
                 "the engram_host flag and the host Engram tables must agree",
             ));
         }
+        // A bounded replay keeps `replay` suffix columns PLUS `sliding_window - 1` behind them (see the
+        // `prefill_row` arithmetic), and the kept span is a bucket: if the two lengths land in different buckets,
+        // the fix silently needs a recipe this shape set does not compile, so fail here instead of at the first
+        // long prompt. 256 and 383 both compile to the 512 pass; a future REPLAY_TOKENS or bucket change that
+        // crosses them must be a deliberate one.
+        let replay: i64 = item(&model, "replay")?;
+        let sliding_window: i64 = item(&model, "sliding_window")?;
+        let prefill_buckets: Vec<usize> = item(&model, "prefill_buckets")?;
+        if replay > 0 {
+            let bucket_of = |n: usize| prefill_buckets.iter().copied().find(|&bucket| n <= bucket);
+            let (suffix, span) = (replay as usize, (replay + sliding_window - 1) as usize);
+            let (from, to) = (bucket_of(suffix), bucket_of(span));
+            if from != to {
+                return Err(PyValueError::new_err(format!(
+                    "bounded replay keeps {suffix} + {} columns: buckets {from:?} and {to:?} differ, so the \
+                     kept span needs a recipe this shape set does not compile ({prefill_buckets:?})",
+                    sliding_window - 1
+                )));
+            }
+        }
         Ok(Self {
             glue,
             model: fill_model,
@@ -2684,8 +2721,9 @@ impl Ds41Executor {
             vocab: item(&model, "vocab")?,
             n_layers: item(&model, "layers")?,
             cut: item(&model, "cut")?,
-            replay: item(&model, "replay")?,
-            prefill_buckets: item(&model, "prefill_buckets")?,
+            replay,
+            sliding_window,
+            prefill_buckets,
             decode_buckets,
             tmax: item(&model, "tmax")?,
             arena: item(&model, "arena")?,

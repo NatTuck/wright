@@ -210,6 +210,7 @@ def build_executor(runner):
             "layers": m.n_layers,
             "cut": m.cut,
             "replay": runner.replay if m.cut is not None else 0,
+            "sliding_window": m.cfg.sliding_window,
             "prefill_buckets": list(PREFILL_BUCKETS),
             "decode_buckets": list(DECODE_BUCKETS),
             "tmax": TMAX,

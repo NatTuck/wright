@@ -475,9 +475,15 @@ def test_every_skipped_position_of_a_replayed_chunk_has_its_window_rows_zeroed()
 
     m = model()
     rng = np.random.default_rng(8)
-    t = 512  # the bucket a 296-column chunk lands in
+    t = 1024  # the bucket a 700-column chunk lands in
     tb = m.tables[Shape(t, True)]
-    chunk_start, n_chunk, floor = 1536, 296, 1576
+    # The SUFFIX boundary is `floor` (the last `replay` columns); the span the replay actually keeps starts
+    # `sliding_window - 1` earlier, at `wfloor`, so that the suffix's first column has its whole window inside
+    # real keys. The zero runs follow `wfloor`, not `floor` -- that is the fix this test now enforces.
+    window = m.cfg.sliding_window
+    replay = m.replay if hasattr(m, "replay") else 256
+    chunk_start, n_chunk, floor = 1536, 700, 1536 + 700 - replay
+    wfloor = floor - (window - 1)
     cut = next(i for i, r in enumerate(m.cfg.compress_ratios[: m.n_layers]) if r == 1)
     arena = 0x1_0000_0000
     # the fixture's block rows are arbitrary (up to 2^20 + the layers' pages): an arena that holds them
@@ -500,8 +506,8 @@ def test_every_skipped_position_of_a_replayed_chunk_has_its_window_rows_zeroed()
         return prefill_row(m, rng, n_chunk, chunk_start)
 
     def skipped_rows_zeroed(row):
-        """The replayed chunk's fill (kept columns from the floor) and its zero runs, against the row's table."""
-        kept_start = max(chunk_start, floor)
+        """The replayed chunk's fill (kept columns from ``wfloor``) and its zero runs, against the row's table."""
+        kept_start = max(chunk_start, wfloor)
         kept = n_chunk - (kept_start - chunk_start)
         positions = np.arange(chunk_start, chunk_start + n_chunk)
         tokens = rng.integers(0, m.cfg.vocab_size, n_chunk)
@@ -510,17 +516,17 @@ def test_every_skipped_position_of_a_replayed_chunk_has_its_window_rows_zeroed()
             h[:] = noise
         m._fill_positions(0, tb, positions, [row])
         m._fill_tokens(0, tb, tokens, n_chunk, [row])
-        native_fill(m, 1, tb, tokens, positions, [row], True, floor)
+        native_fill(m, 1, tb, tokens, positions, [row], True, wfloor)
         # the kept columns' window page table names the row's block for the skipped pages too: the kept
         # columns' windows READ them, which is why they must be zero
         win_pos = m.host[1][tb.off[f"win_pos.{cut}"]: tb.off[f"win_pos.{cut}"] + 4 * m.pages].view(np.int32)
-        skipped_pages = range(chunk_start // PAGE_TOKENS, (floor - 1) // PAGE_TOKENS + 1)
+        skipped_pages = range(chunk_start // PAGE_TOKENS, (wfloor - 1) // PAGE_TOKENS + 1)
         # each skipped page's block, from the row's own table (as the fill's win_pos names it)
         block_rows = {pg: int(row.window[pg - row.window_first]) for pg in skipped_pages}
         for pg, block in block_rows.items():
             assert win_pos[pg] == block + m._layer_rows[cut], f"page {pg}: the kept columns' window reads the row's block"
         built = m._native.zero_win(
-            *_native_rows([row]), positions, floor, cut, arena, arena_rows, _REGISTERS, _R_ZERO
+            *_native_rows([row]), positions, wfloor, cut, arena, arena_rows, _REGISTERS, _R_ZERO
         )
         assert built is not None, "a replayed chunk that skips positions has runs"
         program, section, count = built
@@ -536,12 +542,12 @@ def test_every_skipped_position_of_a_replayed_chunk_has_its_window_rows_zeroed()
         for pg, block_row in block_rows.items():
             for layer in range(cut, layers):
                 page = block_row * 512 + int(m._layer_rows[layer]) * 512
-                for p in range(max(chunk_start, pg * PAGE_TOKENS), min(floor, (pg + 1) * PAGE_TOKENS)):
+                for p in range(max(chunk_start, pg * PAGE_TOKENS), min(wfloor, (pg + 1) * PAGE_TOKENS)):
                     r = p % PAGE_TOKENS
                     want.add((page + r * 512, 128))  # 128 words of codes
                 # the scales: one run of this page's part of the span, in the page's 129th row
                 r_first = max(chunk_start, pg * PAGE_TOKENS) % PAGE_TOKENS
-                r_last = (min(floor, (pg + 1) * PAGE_TOKENS) - 1) % PAGE_TOKENS
+                r_last = (min(wfloor, (pg + 1) * PAGE_TOKENS) - 1) % PAGE_TOKENS
                 want.add((page + 128 * 512 + 4 * r_first, r_last - r_first + 1))
         assert set(memsets) == want, (
             f"{len(want - set(memsets))} runs missing, {len(set(memsets) - want)} extra; first missing "
@@ -552,8 +558,11 @@ def test_every_skipped_position_of_a_replayed_chunk_has_its_window_rows_zeroed()
 
     # a cache hit's tail chunk is the request's FIRST chunk: nothing wrote the skipped span
     kept, count = skipped_rows_zeroed(chunk(computed_before=0, also_earlier=False))
-    assert kept == n_chunk - (floor - chunk_start) and count > 0
+    assert kept == n_chunk - (wfloor - chunk_start) and count > 0
+    # the kept span is the suffix PLUS one sliding window behind it, which is what puts every kept column's
+    # window inside real keys; and it is a bucket, or the kept pass needs a recipe the shape set does not build
+    assert kept == replay + window - 1, (kept, replay, window)
     # and a cold prompt's second chunk replays the same way: same skipped span, same zero runs
     kept2, count2 = skipped_rows_zeroed(chunk(computed_before=chunk_start, also_earlier=True))
     assert (kept2, count2) == (kept, count)
-    print(f"\nfill-level: {count} zero runs for {floor - chunk_start} skipped positions x {m.n_layers + m.stages - cut} layers")
+    print(f"\nfill-level: {count} zero runs for {wfloor - chunk_start} skipped positions x {m.n_layers + m.stages - cut} layers")
