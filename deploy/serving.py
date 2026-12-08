@@ -1298,6 +1298,10 @@ def serve_gaudi_ranks(parser, args, spec, replicated: list[dict] | None = None) 
                 logger.info("stopped during startup")
                 return
             raise
+        finally:
+            # The process directory is durable scratch and is not swept: every exit, including a
+            # signal-handler setup failure before join_stopping_on_signals' own try, must clean it.
+            context.close()
 
 
 def _serve_layout_process(index: int, options: dict, roles: list[tuple]) -> None:

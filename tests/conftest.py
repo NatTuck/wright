@@ -14,11 +14,9 @@ def _clear_scratch_environment(monkeypatch, request):
     Scoped to the modules that exercise scratch selection and process reporting, so unrelated
     tests keep the environment the harness gives them.
     """
-    if request.node.path.name not in {
-        "test_scratch.py",
-        "test_step_transport.py",
-        "test_process.py",
-    }:
+    if not request.node.path.name.startswith(
+        ("test_scratch", "test_step_transport", "test_process")
+    ):
         return
     for name in (
         "RESIN_SCRATCH_DIR",

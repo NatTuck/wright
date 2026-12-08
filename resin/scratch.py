@@ -33,11 +33,14 @@ _SCRATCH_PREFIXES = (
     "resin-gaudi-recipe-",
     "resin-synapse-trace-",
 )
+# Build staging is short-lived: while a build is live its top-level directory's mtime is refreshed
+# at least once per day, so a 24h age means the builder is gone. Do not add long-lived prefixes here.
 # These directories live for the lifetime of a server (report files, progress boards, sockets).
 # They are intentionally never swept: an age check cannot distinguish a live one from an abandoned
 # one, and deleting a live rank's report or socket recreates the failure this module prevents.
 _LIVE_PREFIXES = (
     "resin-process-",
+    "wright-inference-",
     "wright-progress-",
     "wright-step-",
     "wright-replicas-",

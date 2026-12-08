@@ -48,6 +48,7 @@ def test_a_read_only_existing_temporary_directory_falls_through(
         blocked.chmod(0o700)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permission bits")
 def test_mkdtemp_walks_to_another_candidate_when_the_first_is_unwritable(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -145,8 +146,10 @@ def test_the_sweep_removes_only_old_build_staging_and_never_live_entries(
     fresh = root / "resin-gaudi-recipe-fresh"
     live = [
         root / "resin-process-live",
+        root / "wright-inference-live",
         root / "wright-progress-live",
         root / "wright-step-live",
+        root / "wright-replicas-live",
         root / "wright-ranks-live",
     ]
     unrelated = root / "someone-elses-file"
