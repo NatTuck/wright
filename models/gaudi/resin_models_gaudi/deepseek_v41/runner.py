@@ -42,9 +42,28 @@ MAX_BATCH = 64
 # decode continuations cross cache blocks; a chain ends every this many tokens of a row so that the prefix cache
 # can publish (it publishes between chains)
 CONTINUATION_PUBLISH_TOKENS = 2048
-# bounded replay's kept span: a prefill runs the layers after the cut only on a prompt's last this many positions
-REPLAY_TOKENS = 256
+# Full-layer execution is the only prefill semantics. This remains a named zero so old configurations can be
+# rejected explicitly: bounded replay is retired, and a nonzero value must never silently select it again.
+REPLAY_TOKENS = 0
 
+
+def _replay_tokens(replay: int | None) -> int:
+    """The validated replay setting: zero, or a refusal.
+
+    Both public configuration routes are checked. A nonzero environment value is rejected even when an explicit
+    argument says zero, because leaving a nonzero setting in the environment would otherwise look supported while
+    silently doing something else. A malformed value raises from ``int`` rather than being ignored.
+    """
+    configured = int(os.environ.get("RESIN_DS41_REPLAY", REPLAY_TOKENS))
+    if configured != 0:
+        raise ValueError(
+            f"RESIN_DS41_REPLAY={configured}: bounded replay is retired; full-layer prefill requires 0"
+        )
+    if replay is not None and replay != 0:
+        raise ValueError(
+            f"replay={replay}: bounded replay is retired; full-layer prefill requires 0"
+        )
+    return 0
 
 
 class DeepSeekV41GaudiRunner:
@@ -72,8 +91,9 @@ class DeepSeekV41GaudiRunner:
         native_ranks=None,
         log=info,
     ) -> None:
-        """``replay``: bounded replay's kept span (prompt positions whose layers after the cut run; 0: off;
-        None: ``RESIN_DS41_REPLAY``, default REPLAY_TOKENS). See ``DeepSeekV41Gaudi.launch_replay``.
+        """``replay``: retained for configuration compatibility; only 0 (full-layer prefill) is accepted.
+        ``None`` reads ``RESIN_DS41_REPLAY``, which must also be 0. A nonzero value raises ``ValueError``
+        before any device or checkpoint work; it is never silently ignored.
 
         ``defer_cache``: load the weights and stop; :meth:`attach` then makes the cache arena and what
         depends on its capacity. Every rank attaches at the same time (the capacity is agreed over the ranks).
@@ -81,9 +101,7 @@ class DeepSeekV41GaudiRunner:
         ``native_ranks``: this process's ``resin._resin.GaudiRanks``, a tensor-parallel replica without Gloo (in
         place of ``groups``): the group makes the HCCL communicator and agrees the cache capacity, and after the
         start rank 0's native executor sends each runner call to the other ranks, which ``serve``."""
-        if replay is None:
-            replay = int(os.environ.get("RESIN_DS41_REPLAY", REPLAY_TOKENS))
-        self.replay = replay
+        _replay_tokens(replay)
         if max_batch_size > MAX_BATCH:
             raise ValueError(f"max_batch_size exceeds {MAX_BATCH}")
         self.prefill_chunk_size = prefill_chunk_size
@@ -145,7 +163,7 @@ class DeepSeekV41GaudiRunner:
         self.model = DeepSeekV41Gaudi(
             self.device, checkpoint, cfg, capacity=self._fit, max_seq_len=max_seq_len, rank=rank, nranks=nranks,
             layers=num_layers, engram=engram, barrier=barrier, log=log if rank == 0 else (lambda *_: None),
-            dspark=speculative, replay=replay, defer_cache=True, engram_prewarm=engram_prewarm,
+            dspark=speculative, defer_cache=True, engram_prewarm=engram_prewarm,
             media=media, max_batch_size=max_batch_size,
         )  # fmt: skip
         self.media = media
@@ -203,13 +221,13 @@ class DeepSeekV41GaudiRunner:
         a shared arena of ``capacity`` slabs (see ``DeepSeekV41Gaudi.attach``)."""
         if slab_rows is not None:
             self.geometry = self.geometry.with_slab_rows(slab_rows)
-        cfg, geometry, replay = self.config, self.geometry, self.replay
+        cfg, geometry = self.config, self.geometry
         self.model.attach(
             self._fit if capacity is None else capacity, slab_rows=slab_rows, arena=arena
         )
         if self._barrier is not None:
             self._barrier()
-        self.cache_layout = geometry.layout(self.model.capacity, replay)
+        self.cache_layout = geometry.layout(self.model.capacity)
         self._binding = CachePoolBinding(
             self.cache_layout, resource="DeepSeek-V4.1-Flash Gaudi cache"
         )

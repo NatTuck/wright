@@ -1,17 +1,15 @@
 """DeepSeek-V4.1's native step executor (``resin._resin.Ds41Executor``), built at startup.
 
-The model's step programs (``DeepSeekV41Gaudi._step_program``: the embedding, each layer, the DSpark injection, the
-head and bounded replay's owner store) stay as they are. Here each step shape also gets an I/O program whose
-sections the executor runs around them, with the executor's registers (``Ds41Executor.R_*``):
+The model's step programs (``DeepSeekV41Gaudi._step_program``: the embedding, each layer, the DSpark injection and
+the head) stay as they are. Here each step shape also gets an I/O program whose sections the executor runs around
+them, with the executor's registers (``Ds41Executor.R_*``):
 
 - ``upload``: the host copy ``R_IMAGE`` of the table image (``R_BYTES`` bytes) to the device's tables, then that
   copy's event (the copy is free again when it is done);
 - ``tokens``: a continuation's tokens (``R_TOKBYTES`` bytes) from the previous step's samples;
 - ``sample`` (decode shapes): the sampler's table (ring upload) and the sampler over every column;
   ``sample_last``: over one column (a prefill chunk's last; with ranks, the one all-gathered column);
-- ``out``: the sampler's outputs to staging set ``R_STAGE``, then its event;
-- ``compact {Tk}`` (prefill shapes, bounded replay): columns ``R_SKIP`` .. ``R_SKIP + R_KEPT`` of the cut layer's
-  inputs to columns 0 .. of a step of ``Tk`` columns (``DeepSeekV41Gaudi._compact``).
+- ``out``: the sampler's outputs to staging set ``R_STAGE``, then its event.
 
 The executor owns its pinned host copies of the table image, its staging sets and the sampler table; the
 device's table buffer, sampler buffers and event slots are the model's.
@@ -23,7 +21,7 @@ import os
 
 import numpy as np
 
-from resin_models_gaudi.deepseek_v41.cache import ARENA_BLOCK_ROWS, WINDOW_GROUP
+from resin_models_gaudi.deepseek_v41.cache import WINDOW_GROUP
 from resin_models_gaudi.deepseek_v41.model import (
     _SAMPLE_LAST,
     _SAMPLE_TABLE,
@@ -36,7 +34,6 @@ from resin_models_gaudi.deepseek_v41.model import (
     Shape,
     bucket,
 )
-from resin_models_gaudi.glm5_3_flash.weights import NS
 from resin_models_gaudi.synapse import runtime
 
 SCORE_COLUMNS = 64  # prompt positions whose logits come back to the host at a time
@@ -150,16 +147,8 @@ def build_executor(runner):
             io.section("draft_out")  # the drafts (block, rows) of a draft step of this shape
             io.download(drafts.ctypes.data, m.io["dsp_out"], (0, E.R_TOKBYTES, 1))
             io.record(draft["event"])
-        compact = {}
-        if s.prefill and m.cut is not None and prog.cut is not None:
-            largest = bucket(m.replay, True)
-            for tk in PREFILL_BUCKETS:
-                if tk <= min(s.T, largest):
-                    compact[tk] = name = f"compact {tk}"
-                    io.section(name)
-                    _compact(io, E, m, prog.cut, s.T, tk)
         io.finish()
-        shapes[s.T, s.prefill] = {"step": step, "io": io, "compact": compact}
+        shapes[s.T, s.prefill] = {"step": step, "io": io}
         if s.prefill:
             ffn_slots[s.T] = (m.r["ffn", s].handle, [ops["x_ffn"] for ops in prog.layers])
     debug_x_ffn = None
@@ -223,9 +212,6 @@ def build_executor(runner):
         model={
             "vocab": runner.vocab_size,
             "layers": m.n_layers,
-            "cut": m.cut,
-            "replay": runner.replay if m.cut is not None else 0,
-            "sliding_window": m.cfg.sliding_window,
             "prefill_buckets": list(PREFILL_BUCKETS),
             "decode_buckets": list(DECODE_BUCKETS),
             "tmax": TMAX,
@@ -237,9 +223,6 @@ def build_executor(runner):
             "engram_n": m.cfg.engram_max_ngram_size - 1,
             "engram_host": m.engram == "host",
             "spin_ns": int(runtime._SPIN_WAIT * 1e9),
-            # the KV arena: a replayed chunk zeroes its skipped span's upper-layer window rows here (issue #8)
-            "arena": m.arena,
-            "arena_rows": m.arena_blocks * ARENA_BLOCK_ROWS,
         },
         draft=draft,
         scoring=scoring,
@@ -259,38 +242,3 @@ def _sampler(io, m, sample, s: Shape, R: int) -> None:
              "last": m.sample_table + _SAMPLE_LAST},
         )  # fmt: skip
     io.launch(op.recipe.handle, op.slots.tolist(), op.addresses.tolist())
-
-
-def _compact(io, E, m, cut, Tf: int, Tk: int) -> None:
-    """``_compact`` of a step of Tf columns into one of Tk: the streams X (NS H, T) and partial p (H, T) column by
-    column, the coefficients c ((T, 24), so 24 rows of T) row by row, through the scratch buffer. The gather's
-    row stride is the FULL shape's Tf and the scratch's is the KEPT shape's Tk, because the graph that reads
-    ``c`` back is built per shape; see the note above the coefficient copies."""
-    H = m.d.hidden
-    X, c, p, rt = cut
-    sx, sp = m.replay_scratch, m.replay_scratch + 4 * NS * H * Tk
-    sc = sp + 4 * H * Tk
-    sr = sc + 4 * 24 * Tk
-    for src, dst, width in ((X, sx, NS * H), (p, sp, H)):
-        io.copy(dst, (src, E.R_SKIP, 4 * width), (0, E.R_KEPT, 4 * width))
-        io.copy(src, dst, (0, E.R_KEPT, 4 * width))
-    # The coefficients are one (T, 24) block in the card's layout (dim 0 contiguous), so each of the 24
-    # coefficient ROWS is a run of T floats and the compacted copy of row j is the run [skip, skip + kept) of
-    # it. The gather and the scatter therefore use DIFFERENT strides, and that asymmetry is the point:
-    #   - the gather reads the FULL chunk's shape, whose rows are Tf = bucket(n) long, hence `4 * Tf * j`;
-    #   - the scratch is laid out for the KEPT pass's shape, whose rows are Tk = bucket(kept) long, hence
-    #     `4 * Tk * j`, and the scatter back into `c` must match the kept pass's view of the same buffer
-    #     (`lg.input("c", (T, 24), F32)` is built per shape, so the kept pass reads row j at j * Tk) - which is
-    #     exactly what one contiguous `io.copy(c, sc, 4 * 24 * Tk)` does.
-    # So the contiguous scatter is correct and a "mirrored" per-row one is not: it would place row j at
-    # j * Tf, where the kept pass does not read it. This looked like an off-by-stride bug for a while and is
-    # not one; the comment exists so it does not get "fixed" again.
-    for j in range(24):
-        io.copy(sc + 4 * Tk * j, (c + 4 * Tf * j, E.R_SKIP, 4), (0, E.R_KEPT, 4))
-    io.copy(c, sc, 4 * 24 * Tk)
-    # the site's r: (64, T) dim-0-contiguous, so 64 rows of T - carried exactly like the coefficients, because
-    # a kept column's coefficients are computed with the r of the stream that feeds them and the kept pass
-    # would otherwise read pass 1's r at the wrong columns (offset by `skip`).
-    for j in range(64):
-        io.copy(sr + 4 * Tk * j, (rt + 4 * Tf * j, E.R_SKIP, 4), (0, E.R_KEPT, 4))
-        io.copy(rt + 4 * Tf * j, sr + 4 * Tk * j, (0, E.R_KEPT, 4))

@@ -889,30 +889,6 @@ def _compress_store(
     )
 
 
-def owner_store_graph(
-    device: Device,
-    dims: Dims,
-    tokens: int,
-    blocks: int,
-    *,
-    ratio: int,
-    groups: int,
-    state_rows: int = 1,
-) -> Graph:
-    """Bounded replay's cut: a KV owner's first launch reduced to its compressor. The residual (``X_out``), the
-    collapse, and the latents and index keys of every column stored as attention_pre_graph stores them; no
-    queries, window keys or attention. The layers after the owner then run only on the kept columns."""
-    lg = LayerGraph(
-        device, f"owner_store_T{tokens}_r{ratio}_G{groups}_R{state_rows}", dims, tokens
-    )
-    X = lg.residual()
-    _, h32, _, _ = lg.collapse8(X, lg.input("c", (tokens, 24), F32), "attn_norm")
-    _compress_store(
-        lg, lg.arena(blocks), h32, ratio=ratio, groups=groups, state_rows=state_rows
-    )
-    return lg.g
-
-
 def attention_pre_graph(
     device: Device,
     dims: Dims,
@@ -975,8 +951,8 @@ def attention_pre_graph(
     if keys_out is not None:
         keys_out(kn)
     arena = lg.arena(blocks)
-    # the window store's marker: when window_attn=True the window gather consumes it; when False (the bounded
-    # stream does its own window blocks) it must be a PERSISTENT output, else Synapse DCE removes the store
+    # the window store's marker: when window_attn=True the window gather consumes it; when False (the fused
+    # path does its own window blocks) it must be a PERSISTENT output, else Synapse DCE removes the store
     # (no consumer) and the window keys are never written to the arena.
     stored = lg.tensor((64, 1), I32) if window_attn else lg.input("win_stored", (64, 1), I32)
     lg.node(
@@ -991,7 +967,7 @@ def attention_pre_graph(
     q16 = lg.ds_rope(
         lg.view(q, (D, W)), cs, nh, ts=sq, out=lg.input("q_all", (D, W), BF16)
     )
-    if window_attn:  # the window attention part (o1/m1/l1); the bounded stream does its own window blocks
+    if window_attn:  # the window attention part (o1/m1/l1); the fused path does its own window blocks
         table = lg.input("slots", (8, S), I32)
         lp, rp = (
             lg.input("lat_pages", (C // PAGE, S), I32),

@@ -679,10 +679,10 @@ call sites: `prefill_row` (`Some(r)`), `decode_pass` (`None`) and, after the rev
 top of `speculate` (`None` - its verify rows are concatenated, so a `Rows` index *is* the plan row;
 without that it inherited the last prefill row's `Some(r)`, rebased row `r`'s spans onto row 0 and
 left row `r` unmasked, while the drafting fill disagreed in the same step). **There is no field
-now.** `fill` and `fill_with` take `media_row: Option<usize>`, and each of the five fills names it
-at its own call site: the decode fill `None`, the speculative verify fill `None`, the prefill
-chunk fill and both replay fills `Some(r)` (the replay chunk runs a plan row, so it takes that row
-as an argument rather than inheriting it). **A fill must now name its row** - the compiler will not
+now.** `fill` and `fill_with` take `media_row: Option<usize>`, and each of the three remaining fills names it
+at its own call site: the decode fill `None`, the speculative verify fill `None`, and the prefill chunk fill
+`Some(r)` (the retired replay chunk also passed its plan row explicitly rather than inheriting it; bounded
+replay has since been removed). **A fill must now name its row** - the compiler will not
 let one go unnamed, and there is no field left to inherit, which is the real win. It does not make
 the wrong answer a compile error: `None` is type-valid at a prefill site too, and the review proved
 that by passing it there and watching `cargo check` pass. What is gone is the *inheritance*; what

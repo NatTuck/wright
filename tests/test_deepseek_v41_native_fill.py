@@ -1,7 +1,7 @@
 """DeepSeek-V4.1's native step fill (``resin._resin.Ds41Fill``, the ``gaudi`` feature) writes the same host tables,
 byte for byte, and returns the same op counts as the numpy fill it replaced (``ds41_reference``:
 ``_fill_positions``, ``_fill_tokens``, ``_fill_draft``), on CPU: a model object with the checkpoint's geometry and every bucket's tables, no card. Decode
-and verify steps, prefill chunks (with bounded replay's floor), the tokens of a prepared step, and DSpark drafts."""
+and verify steps, prefill chunks, the tokens of a prepared step, and DSpark drafts."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 import resin._resin as native
-from resin_models_gaudi.deepseek_v41.model import _R_ZERO, _REGISTERS, _native_rows
+from resin_models_gaudi.deepseek_v41.model import _native_rows
 
 CHECKPOINT = Path(os.environ.get("DS41_CHECKPOINT", ""))
 pytestmark = [
@@ -147,11 +147,11 @@ def test_native_fill_matches_numpy(far):
                     same_counts(want, got)
 
 
-def native_fill(m, k: int, tb, tokens, positions, rows, with_tokens: bool, floor=None) -> dict:
+def native_fill(m, k: int, tb, tokens, positions, rows, with_tokens: bool) -> dict:
     """``Ds41Fill.fill`` of host copy ``k``, its counts as the reference fill returns them."""
     out = m._native.fill(
         tb.shape.T, m.host[k], *_native_rows(rows), np.asarray(positions, np.int64),
-        None if tokens is None else np.asarray(tokens, np.int64), with_tokens, tb.shape.prefill, floor,
+        None if tokens is None else np.asarray(tokens, np.int64), with_tokens, tb.shape.prefill,
     )  # fmt: skip
     sparse, cand, ixc, pfsel1, pfsel2, ix1, ix2, pf1, pf2, dense1, dense2 = out
     counts = {"sparse": sparse, "cand": cand, 1: ix1, 2: ix2}
@@ -198,7 +198,7 @@ def prefill_row(m, rng, n: int, pos0: int):
 @pytest.mark.parametrize("span", ["start", "dense", "listed", "prefiltered"])
 def test_native_prefill_fill_matches_numpy(span):
     """Prefill chunks of every bucket: from the sequence's start, while the compressed entries fit the dense
-    attention, past it, and past the prefilter's threshold; with and without a replay floor."""
+    attention, past it, and past the prefilter's threshold."""
     from resin_models_gaudi.deepseek_v41.model import PREFILL_BUCKETS, Shape
 
     m = model()
@@ -214,16 +214,12 @@ def test_native_prefill_fill_matches_numpy(span):
             row = prefill_row(m, rng, n, pos0)
             positions = pos0 + np.arange(n)
             tokens = rng.integers(0, m.cfg.vocab_size, n)
-            floor = int(rng.integers(max(0, pos0 - 300), pos0 + 1)) if case % 2 else None
             noise = rng.integers(0, 256, m.host[0].size, dtype=np.uint8)
             for h in m.host:
                 h[:] = noise
             want = m._fill_positions(0, tb, positions, [row])
             m._fill_tokens(0, tb, tokens, n, [row])
-            if floor is not None:
-                slots = tb.v[0]["slots"]
-                slots[slots[:, 0] >= 0, 6] = floor
-            got = native_fill(m, 1, tb, tokens, positions, [row], True, floor)
+            got = native_fill(m, 1, tb, tokens, positions, [row], True)
             same(m, tb, f"{span} T={t} case {case}")
             same_counts(want, got)
             # the bucketed chain's recipes this step needs (its index arm takes ceil(chunks/G) recipe launches)
@@ -339,12 +335,12 @@ _POISON = (0xAB, 0x5A)
 def _poisoned_fill(m, tb, plan, poison):
     for h in m.host:
         h[: tb.nbytes] = poison
-    positions, rows, tokens, with_tokens, floor, draft = plan
+    positions, rows, tokens, with_tokens, draft = plan
     if draft is None:
         m._native.fill(
             tb.shape.T, m.host[0], *_native_rows(rows), np.asarray(positions, np.int64),
             None if tokens is None else np.asarray(tokens, np.int64), with_tokens,
-            tb.shape.prefill, floor,
+            tb.shape.prefill,
         )  # fmt: skip
     else:
         anchors, K = draft
@@ -397,25 +393,24 @@ def test_the_zero_ranges_are_never_written():
             rows, positions, tokens = plan(m, t, rng, far=bool(case))
             single = all(r.real == 1 for r in rows)
             plans.setdefault(Shape(t, False), []).append(
-                (positions, rows, tokens, True, None, None)
+                (positions, rows, tokens, True, None)
             )
             if single:  # a prepared step's tokens come from the device
-                plans[Shape(t, False)].append((positions, rows, None, False, None, None))
+                plans[Shape(t, False)].append((positions, rows, None, False, None))
     for t in PREFILL_BUCKETS:
         for case in range(2):
             n = int(rng.integers(max(1, t // 4 + 1), t + 1)) if t > 32 else int(rng.integers(1, 33))
             pos0 = int(rng.integers(0, 30_000))
-            floor = int(rng.integers(max(0, pos0 - 300), pos0 + 1)) if case else None
             plans.setdefault(Shape(t, True), []).append(
                 (pos0 + np.arange(n), [prefill_row(m, rng, n, pos0)],
-                 rng.integers(0, m.cfg.vocab_size, n), True, floor, None)  # fmt: skip
+                 rng.integers(0, m.cfg.vocab_size, n), True, None)  # fmt: skip
             )
     for b in (1, 2):  # a draft step writes less of the same shape
         shape = Shape(bucket(b * m.block, False), False)
         for case in range(2):
             rows = [prefill_row(m, rng, 1, int(rng.integers(0, 30_000)) if case else 0) for _ in range(b)]
             plans.setdefault(shape, []).append(
-                (None, rows, None, False, None, (rng.integers(0, m.cfg.vocab_size, b), m.block))
+                (None, rows, None, False, (rng.integers(0, m.cfg.vocab_size, b), m.block))
             )
 
     for shape, cases in plans.items():
@@ -439,130 +434,3 @@ def test_the_zero_ranges_are_never_written():
                     f"cleared range are written by the fill, so the clear erases them; first at {first} "
                     f"in table {name}"
                 )
-
-
-def test_every_skipped_position_of_a_replayed_chunk_has_its_window_rows_zeroed():
-    """#8: whatever chunk of a request runs with bounded replay, the positions it skips have their upper-layer
-    window rows ZEROED before the kept columns' windows read them -- never left to an earlier owner.
-
-    Bounded replay runs "the layers after the cut" from `floor` on, so only the kept columns are computed by
-    the attention/FFN stack, and the window KV of the layers at and after the cut for ``[pos0, floor)`` is
-    never written. Every kept column's sliding window reaches back 127 positions over them, and after the
-    first block reuse those rows hold a previous owner's bytes. Measured on the card (issue #8): chunk
-    1,536..1,831 with the floor at 1,576 skipped 1,536..1,575; the kept span's window attention read a row
-    there carrying e4m3 NaN codes in exactly the layer where the first non-finite residual appeared (layer
-    20), and the request collapsed to token 0. The bytes were another owner's (the storm dump and the clean
-    dump one step later are byte-identical on them), so the *read* is the bug.
-
-    The upper layers' rows of the skipped span cannot be written without running those layers, so the replay
-    requires them to be "nothing" -- a cold start's zero row -- and fix B restores that on every replayed
-    chunk: ``Ds41Executor::replay_chunk`` zeroes the code rows AND their f32 scale words (``0.0 * NaN`` is
-    NaN) with the startup memset's own primitive, before the kept pass.
-
-    Both directions of the hole, so the rule cannot pass by disabling replay or by skipping only one chunk
-    kind: a cache hit's tail chunk (the request's first chunk) and a cold prompt's second chunk replay
-    alike. This is the fill-level view: the runs the executor takes (``Ds41Fill.zero_win``, the same
-    function) cover every skipped position's code row and scale word of every layer from the cut on, of the
-    block the row's own table names, and nothing else. The card runs the same program in
-    ``models/gaudi/tests/test_ds41_replay_zero.py``.
-    """
-    from resin_models_gaudi.deepseek_v41.cache import PAGE_TOKENS
-    from resin_models_gaudi.deepseek_v41.model import (
-        PREFILL_BUCKETS,
-        Shape,
-        _native_rows,
-    )
-
-    m = model()
-    rng = np.random.default_rng(8)
-    t = 1024  # the bucket a 700-column chunk lands in
-    tb = m.tables[Shape(t, True)]
-    # The SUFFIX boundary is `floor` (the last `replay` columns); the span the replay actually keeps starts
-    # `sliding_window - 1` earlier, at `wfloor`, so that the suffix's first column has its whole window inside
-    # real keys. The zero runs follow `wfloor`, not `floor` -- that is the fix this test now enforces.
-    window = m.cfg.sliding_window
-    replay = m.replay if hasattr(m, "replay") else 256
-    chunk_start, n_chunk, floor = 1536, 700, 1536 + 700 - replay
-    wfloor = floor - (window - 1)
-    cut = next(i for i, r in enumerate(m.cfg.compress_ratios[: m.n_layers]) if r == 1)
-    arena = 0x1_0000_0000
-    # the fixture's block rows are arbitrary (up to 2^20 + the layers' pages): an arena that holds them
-    arena_rows = (1 << 21) + (m.n_layers + m.stages) * 129 + 1024
-
-    def chunk(computed_before, also_earlier):
-        """The tail chunk as the driver builds it: with an earlier chunk of this request or without one."""
-        if also_earlier:
-            # the earlier chunk of the same request: a full 1,536-column fill from 0, in its own bucket
-            tb_early = m.tables[Shape(min(b for b in PREFILL_BUCKETS if b >= chunk_start), True)]
-            row = prefill_row(m, rng, chunk_start, 0)
-            positions = np.arange(chunk_start)
-            tokens = rng.integers(0, m.cfg.vocab_size, chunk_start)
-            noise = rng.integers(0, 256, m.host[0].size, dtype=np.uint8)
-            for h in m.host:
-                h[:] = noise
-            m._fill_positions(0, tb_early, positions, [row])
-            m._fill_tokens(0, tb_early, tokens, chunk_start, [row])
-            native_fill(m, 1, tb_early, tokens, positions, [row], True, None)
-        return prefill_row(m, rng, n_chunk, chunk_start)
-
-    def skipped_rows_zeroed(row):
-        """The replayed chunk's fill (kept columns from ``wfloor``) and its zero runs, against the row's table."""
-        kept_start = max(chunk_start, wfloor)
-        kept = n_chunk - (kept_start - chunk_start)
-        positions = np.arange(chunk_start, chunk_start + n_chunk)
-        tokens = rng.integers(0, m.cfg.vocab_size, n_chunk)
-        noise = rng.integers(0, 256, m.host[0].size, dtype=np.uint8)
-        for h in m.host:
-            h[:] = noise
-        m._fill_positions(0, tb, positions, [row])
-        m._fill_tokens(0, tb, tokens, n_chunk, [row])
-        native_fill(m, 1, tb, tokens, positions, [row], True, wfloor)
-        # the kept columns' window page table names the row's block for the skipped pages too: the kept
-        # columns' windows READ them, which is why they must be zero
-        win_pos = m.host[1][tb.off[f"win_pos.{cut}"]: tb.off[f"win_pos.{cut}"] + 4 * m.pages].view(np.int32)
-        skipped_pages = range(chunk_start // PAGE_TOKENS, (wfloor - 1) // PAGE_TOKENS + 1)
-        # each skipped page's block, from the row's own table (as the fill's win_pos names it)
-        block_rows = {pg: int(row.window[pg - row.window_first]) for pg in skipped_pages}
-        for pg, block in block_rows.items():
-            assert win_pos[pg] == block + m._layer_rows[cut], f"page {pg}: the kept columns' window reads the row's block"
-        built = m._native.zero_win(
-            *_native_rows([row]), positions, wfloor, cut, arena, arena_rows, _REGISTERS, _R_ZERO
-        )
-        assert built is not None, "a replayed chunk that skips positions has runs"
-        program, section, count = built
-        # the register takes `count` ops (every other register is 0)
-        registers = np.zeros(_REGISTERS, np.uint64)
-        registers[_R_ZERO] = count
-        calls = program.calls(registers, [section])
-        memsets = [(dst - arena, words) for kind, (dst, _value, words) in calls if kind == "memset"]
-        assert len(memsets) == count
-        # every skipped position's code row (512 bytes) and scale word (4 bytes), per layer >= cut
-        layers = m.n_layers + m.stages
-        want = set()
-        for pg, block_row in block_rows.items():
-            for layer in range(cut, layers):
-                page = block_row * 512 + int(m._layer_rows[layer]) * 512
-                for p in range(max(chunk_start, pg * PAGE_TOKENS), min(wfloor, (pg + 1) * PAGE_TOKENS)):
-                    r = p % PAGE_TOKENS
-                    want.add((page + r * 512, 128))  # 128 words of codes
-                # the scales: one run of this page's part of the span, in the page's 129th row
-                r_first = max(chunk_start, pg * PAGE_TOKENS) % PAGE_TOKENS
-                r_last = (min(wfloor, (pg + 1) * PAGE_TOKENS) - 1) % PAGE_TOKENS
-                want.add((page + 128 * 512 + 4 * r_first, r_last - r_first + 1))
-        assert set(memsets) == want, (
-            f"{len(want - set(memsets))} runs missing, {len(set(memsets) - want)} extra; first missing "
-            f"{sorted(want - set(memsets))[:2]}, first extra {sorted(set(memsets) - want)[:2]}"
-        )
-        assert all(value == 0 and kind == "memset" for kind, (_dst, value, _words) in calls)
-        return kept, count
-
-    # a cache hit's tail chunk is the request's FIRST chunk: nothing wrote the skipped span
-    kept, count = skipped_rows_zeroed(chunk(computed_before=0, also_earlier=False))
-    assert kept == n_chunk - (wfloor - chunk_start) and count > 0
-    # the kept span is the suffix PLUS one sliding window behind it, which is what puts every kept column's
-    # window inside real keys; and it is a bucket, or the kept pass needs a recipe the shape set does not build
-    assert kept == replay + window - 1, (kept, replay, window)
-    # and a cold prompt's second chunk replays the same way: same skipped span, same zero runs
-    kept2, count2 = skipped_rows_zeroed(chunk(computed_before=chunk_start, also_earlier=True))
-    assert (kept2, count2) == (kept, count)
-    print(f"\nfill-level: {count} zero runs for {wfloor - chunk_start} skipped positions x {m.n_layers + m.stages - cut} layers")

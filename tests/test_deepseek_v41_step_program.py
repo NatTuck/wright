@@ -140,7 +140,6 @@ def model(nranks: int):
         # a text step's program: the model's own default (`DeepSeekV41Gaudi.embed_img`), no image embed graph
         embed_img=None,
         head=op("x", "logits"),
-        store=op("st", "kv"),
         ixg=[],
     )
     m.n_layers = len(prog.layers)
@@ -236,31 +235,6 @@ def test_the_sections_are_the_parts_of_a_step():
         *(f"layer {i}" for i in range(2, n)),
         "inject",
     ]
-    assert names[n + 4] == "store"
-
-
-def test_bounded_replay_makes_the_launch_loops_calls():
-    """the layers before the cut and the owner store, then the layers from the cut and the head"""
-    M, m, prog = model(2)
-    s = M.Shape(16, True)
-    program = m._step_program(s, prog)
-    counts, logits = next(steps())
-    lib, cut, n = m.device.lib, 2, m.n_layers
-    lib.calls.clear()
-    prog.embed.run(lib)
-    for layer in range(cut):
-        m._run_layer(layer, prog.layers[layer], counts, s, True)
-    prog.store.run(lib)
-    first = list(lib.calls)
-    lib.calls.clear()
-    for layer in range(cut, n):
-        m._run_layer(layer, prog.layers[layer], counts, s, True)
-    prog.inject.run(lib)
-    m._head(prog, "all", s.T, True)
-    second = list(lib.calls)
-    r = registers(M, m, counts, None)
-    assert program.calls(r, [*m._sections(0, cut, None), n + 4]) == first
-    assert program.calls(r, m._sections(cut, n, "all")) == second
 
 
 def test_the_selection_and_dense_flags_are_read():

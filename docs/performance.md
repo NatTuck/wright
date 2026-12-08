@@ -79,7 +79,7 @@ fresh cohort for each cell.
   only the tokens that the prefix cache does not hold from the previous context.
 - A cell decodes some of the sequences that have the context of the cell. The other sequences stay in the
   prefix cache and do not decode. Each request of a cell computes only the closing tokens again. For
-  DeepSeek-V4.1-Flash, it also computes the last 256 prompt tokens again (bounded replay).
+  DeepSeek-V4.1-Flash, a restored history publishes complete full-layer state, so there is no replay suffix.
 - When a cell needs more sequences than the grid has at that context, the benchmark prefills the new sequences
   once. The widest cell of each context runs first, so the narrower cells use its sequences.
 - A request that ends gets the same prompt again, with the next seed.

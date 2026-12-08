@@ -36,9 +36,11 @@ def main() -> None:
     parser.add_argument("--profile")
     parser.add_argument("--dspark", action="store_true", help="load the DSpark stages too")
     parser.add_argument(
-        "--replay", type=int, default=0, help="bounded replay's kept span (launch_replay)"
+        "--replay", type=int, default=0, help="must be 0: bounded replay is retired and nonzero is refused"
     )
     args = parser.parse_args()
+    if args.replay != 0:
+        parser.error("--replay must be 0: bounded replay is retired")
     if args.slice:
         rank, nranks = (int(x) for x in args.slice.split("/"))
         run(rank, nranks, args)
@@ -100,7 +102,7 @@ def run(rank: int, nranks: int, args) -> None:
         return DeepSeekV41Gaudi(
             device, args.checkpoint, cfg, capacity=args.capacity, max_seq_len=args.max_seq_len, rank=rank,
             nranks=nranks, layers=args.layers, engram=args.engram, weights=weights, barrier=barrier, recipes=recipes,
-            log=log, **{"dspark": args.dspark, "replay": args.replay, **options},
+            log=log, **{"dspark": args.dspark, **options},
         )  # fmt: skip
 
     first = make()

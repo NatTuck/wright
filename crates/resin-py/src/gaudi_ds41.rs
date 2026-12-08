@@ -1,18 +1,18 @@
 //! The native step executor of DeepSeek-V4.1 on Gaudi (cargo feature `gaudi`).
 //!
 //! Python builds the model at startup: it loads the weights, compiles the recipes and builds, per step shape,
-//! the step program (`DeepSeekV41Gaudi._step_program`: embedding, layers, injection, head, owner store) and an
+//! the step program (`DeepSeekV41Gaudi._step_program`: embedding, layers, injection, head) and an
 //! I/O program (`deepseek_v41.native`: the table image's upload, the device tokens' copy, the sampler, the
-//! outputs' download, bounded replay's compaction). Each step then runs here without Python: the tables go into
+//! outputs' download). Each step then runs here without Python: the tables go into
 //! a pinned host copy of the table image (`resin_gaudi::ds41`), one copy uploads them, the programs make the
 //! launches, and the samples come back through pinned staging buffers behind events. The runner hands the Engine
 //! this executor's `forward`, `enqueue` and `release`.
 //!
-//! Steps: prefill chunks (each row's in order, bounded replay's two parts, prompt logprobs scored on the host),
-//! plain decode steps (synchronous, or enqueued: a continuation reads its tokens from the previous step's samples
-//! on the device) and DSpark steps (drafts, then a verify step; acceptance on the host). Each step records its
-//! committed tokens in the Engram context (`Ds41Context`), which the next steps' tables read. With a rank group,
-//! rank 0 sends each runner call to the other ranks (`gaudi_ranks::serve`).
+//! Steps: prefill chunks (each row's in order, every layer over every column, prompt logprobs scored on the
+//! host), plain decode steps (synchronous, or enqueued: a continuation reads its tokens from the previous step's
+//! samples on the device) and DSpark steps (drafts, then a verify step; acceptance on the host). Each step
+//! records its committed tokens in the Engram context (`Ds41Context`), which the next steps' tables read. With a
+//! rank group, rank 0 sends each runner call to the other ranks (`gaudi_ranks::serve`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -75,16 +75,10 @@ pub(crate) const R_BYTES: usize = 13;
 pub(crate) const R_STAGE: usize = 14;
 /// bytes of the previous step's sampled tokens that a continuation copies into its tokens
 pub(crate) const R_TOKBYTES: usize = 15;
-/// bounded replay: the columns before the kept ones, and the kept columns
-pub(crate) const R_SKIP: usize = 16;
-pub(crate) const R_KEPT: usize = 17;
 /// prompt logprobs: the first scored column of a download, and its bytes per rank
 pub(crate) const R_SCORE_COL: usize = 18;
 pub(crate) const R_SCORE_BYTES: usize = 19;
-/// bounded replay: how many of the `zero_win` section's memsets the chunk takes (0: none; a non-replayed
-/// chunk never runs the section). The section zeroes the skipped span's upper-layer window rows (issue #8).
-pub(crate) const R_ZERO: usize = 21;
-pub(crate) const REGISTERS: usize = 22;
+pub(crate) const REGISTERS: usize = 21;
 
 /// The I/O program's sections.
 const IO_SECTIONS: [&str; 8] = [
@@ -123,8 +117,6 @@ struct Shaped {
     step: Arc<step::Program>,
     io: Arc<step::Program>,
     io_sections: [Option<usize>; IO_SECTIONS.len()],
-    /// bounded replay: the compaction section of each kept bucket
-    compact: HashMap<usize, usize>,
 }
 
 /// Prompt logprobs: the pinned buffer the scored columns' logits come back to (each rank's part `stride` bytes
@@ -265,16 +257,6 @@ impl Outputs {
         self.lp.extend(other.lp);
         self.top_ids.extend(other.top_ids);
         self.top_lp.extend(other.top_lp);
-    }
-
-    /// `_unsampled`: a row whose chunk only advances the cache
-    fn unsampled() -> Self {
-        Self {
-            tokens: vec![0],
-            lp: vec![0.0],
-            top_ids: vec![0; TOP],
-            top_lp: vec![0.0; TOP],
-        }
     }
 }
 
@@ -587,20 +569,10 @@ pub(crate) struct Ds41Executor {
     sampled: Sampled,
     vocab: u64,
     n_layers: usize,
-    /// bounded replay: the cut layer and the kept span (None: off)
-    cut: Option<usize>,
-    replay: i64,
-    /// the mandatory sliding window every layer attends (`cfg.sliding_window`): the kept span of a bounded
-    /// replay is `replay` columns PLUS this many, so that the kept suffix's windows stay inside real keys
-    sliding_window: i64,
     prefill_buckets: Vec<usize>,
     decode_buckets: Vec<usize>,
     /// a prefill chunk's most tokens
     tmax: usize,
-    /// the KV arena's device address and its rows (512 bytes each): bounded replay zeroes a skipped span's
-    /// upper-layer window rows there (`zero_win`), a 32-bit-word memset per run
-    arena: u64,
-    arena_rows: i64,
     /// tensor parallel: a head of one column all-gathers that column alone
     one_column: bool,
     max_batch_size: usize,
@@ -1206,10 +1178,9 @@ impl Ds41Executor {
         rows: &StepRows,
         positions: &[i64],
         tokens: Option<&[i64]>,
-        floor: Option<i64>,
         media_row: Option<usize>,
     ) -> PyResult<ds41::Counts> {
-        self.fill_with(py, k, shape, rows, positions, tokens, true, floor, false, media_row)
+        self.fill_with(py, k, shape, rows, positions, tokens, true, false, media_row)
     }
 
     /// `fill` (`with_tokens`) or the positions' tables only (`prepare`). `prepped`: host copy `k` already
@@ -1232,7 +1203,6 @@ impl Ds41Executor {
         positions: &[i64],
         tokens: Option<&[i64]>,
         with_tokens: bool,
-        floor: Option<i64>,
         prepped: bool,
         media_row: Option<usize>,
     ) -> PyResult<ds41::Counts> {
@@ -1283,7 +1253,6 @@ impl Ds41Executor {
                     positions,
                     tokens,
                     with_tokens,
-                    floor,
                     cs_all,
                     &host_tables,
                     &media,
@@ -1297,7 +1266,6 @@ impl Ds41Executor {
                     positions,
                     tokens,
                     with_tokens,
-                    floor,
                     cs_all,
                     &host_tables,
                     &media,
@@ -1875,7 +1843,7 @@ impl Ds41Executor {
         // the target step's position tables while the device drafts: only its tokens wait for the drafts
         let tv = self.bucket(b * width, false)?;
         let k2 = self.take_image(py)?;
-        let counts = self.fill_with(py, k2, (tv, false), &verify, &positions, None, false, None, false, None)?;
+        let counts = self.fill_with(py, k2, (tv, false), &verify, &positions, None, false, false, None)?;
         let drafts = {
             let draft = self.draft.as_ref().expect("checked above");
             let glue = self.glue.get();
@@ -2157,7 +2125,7 @@ impl Ds41Executor {
             );
         }
         let k = self.take_image(py)?;
-        let counts = self.fill(py, k, (t, false), &rows, positions, tokens, None, None)?;
+        let counts = self.fill(py, k, (t, false), &rows, positions, tokens, None)?;
         self.set_counts(&counts);
         self.registers[R_COLUMN] = 0;
         self.registers[R_MEDIA] = u64::from(self.media_splice);
@@ -2175,8 +2143,8 @@ impl Ds41Executor {
         Ok((k, t))
     }
 
-    /// One prefill row in chunks of up to `tmax` tokens (bounded replay: the layers after the cut only on the
-    /// prompt's last `replay` positions); returns its last chunk's sample.
+    /// One prefill row in chunks of up to `tmax` tokens, every layer over every column; returns its last
+    /// chunk's sample.
     fn prefill_row(
         &mut self,
         py: Python<'_>,
@@ -2193,8 +2161,6 @@ impl Ds41Executor {
             .map(|&t| i64::from(t))
             .collect();
         let pos0 = i64::from(plan.context_lengths[r]);
-        let floor = i64::from(plan.prefill_lengths[r]) - self.replay;
-        let replay = ds41::replays(self.cut.is_some(), self.replay, floor, request.is_some());
         // this row's splice, if the runner prepared one for it. Its uploads go into the row's
         // OWN pass, ahead of the step program in the same `run_sequence` - never a submit of
         // their own: the runtime's stream is thread-local and the server submits steps from more
@@ -2231,104 +2197,63 @@ impl Ds41Executor {
             let next_spec = self.prefetch_spec(py, plan, r, p + n as i64);
             // and its position-only tables (RESIN_DS41_PREP=1), into the copy that chunk will take
             let mut prep_spec = self.prep_spec(&ids, s, n, p)?;
-            if replay {
-                // A layer's WINDOW key is a projection of that layer's input, so a layer-L window key for
-                // position p exists only if layers cut..L ran on p. Pass 1 (layers 0..cut + the owner store)
-                // produces the COMPRESSED stream for the whole chunk and is sufficient for it; the window
-                // stream cannot be replayed at all. So pass 2 must run over the kept suffix PLUS the
-                // `window - 1` columns before it: those columns' window KEYS are then real, which is all the
-                // suffix needs, and their own attention OUTPUTS are discarded (the compact extracts only the
-                // suffix's stream) - which is what terminates the recursion.
-                //
-                // `floor` stays the suffix boundary: it is what the fill writes as each column's visible count
-                // and what `replay_chunk` keeps in `kept`. `wfloor` is the first column pass 2 runs, and it is
-                // the only boundary `zero_win` may zero to - zeroing at `floor` would zero the donor columns'
-                // own pages after pass 2 wrote them, and before it wrote them at all it left the suffix's
-                // windows reading zero keys (weight exp(0) = 1 in every post-cut layer).
-                let wfloor = floor - (self.sliding_window - 1);
-                let kept = (n as i64).min((p + n as i64 - p.max(wfloor)).max(0)) as usize;
-                let logits = (last && kept > 0).then(|| kept - 1);
-                let t = self.replay_chunk(
-                    py, sequence, r, chunk, &positions, &rows, &before, kept, floor, logits,
-                    next_spec, prep_spec.take(), &splices,
-                )?;
-                self.seen(py, sequence, p, chunk)?;
-                if last {
-                    sampled = Some(match t {
-                        Some(t) if kept > 0 => {
-                            let out = self.sample_now(py, (t, true), params, Some(kept - 1), self.one_column)?;
-                            self.check_prefill_sample(&out, r, p + n as i64)?;
-                            out
-                        }
-                        _ => {
-                            if plan.sampling_mask[r] {
-                                return Err(PyValueError::new_err(
-                                    "a sampled prefill ends before its kept span",
-                                ));
-                            }
-                            Outputs::unsampled()
-                        }
-                    });
-                }
+            let t = self.bucket(n, true)?;
+            let prepared = self.take_prep(sequence, p, n, t)?;
+            let k = self.image_for(py, prepared)?;
+            let counts = self.fill_with(
+                py, k, (t, true), &rows, &positions, Some(chunk), true,
+                prepared.is_some(), Some(r),
+            )?;
+            self.set_counts(&counts);
+            // Launch the next chunk's gather now so it runs under this chunk's blocking submit.
+            if let Some(spec) = next_spec {
+                self.launch_prefetch(py, spec)?;
+            }
+            // and the next chunk's position-only tables, into the copy it will take
+            if let Some(spec) = prep_spec.take() {
+                self.launch_prep(py, self.image.next, &spec, sequence)?;
+            }
+            // the chunk's scored positions (`_Scorer.columns`): their columns need every column's logits
+            let which: Vec<usize> = request.map_or(Vec::new(), |req| {
+                (0..req.positions.len())
+                    .filter(|&k| req.positions[k] >= s && req.positions[k] < s + n)
+                    .collect()
+            });
+            let all = !which.is_empty();
+            let logits = if all {
+                Some(None)
             } else {
-                let t = self.bucket(n, true)?;
-                let prepared = self.take_prep(sequence, p, n, t)?;
-                let k = self.image_for(py, prepared)?;
-                let counts = self.fill_with(
-                    py, k, (t, true), &rows, &positions, Some(chunk), true, None,
-                    prepared.is_some(), Some(r),
-                )?;
-                self.set_counts(&counts);
-                // Launch the next chunk's gather now so it runs under this chunk's blocking submit.
-                if let Some(spec) = next_spec {
-                    self.launch_prefetch(py, spec)?;
-                }
-                // and the next chunk's position-only tables, into the copy it will take
-                if let Some(spec) = prep_spec.take() {
-                    self.launch_prep(py, self.image.next, &spec, sequence)?;
-                }
-                // the chunk's scored positions (`_Scorer.columns`): their columns need every column's logits
-                let which: Vec<usize> = request.map_or(Vec::new(), |req| {
-                    (0..req.positions.len())
-                        .filter(|&k| req.positions[k] >= s && req.positions[k] < s + n)
-                        .collect()
-                });
-                let all = !which.is_empty();
-                let logits = if all {
-                    Some(None)
-                } else {
-                    last.then_some(Some(n - 1))
-                };
-                let column = last && !all && self.one_column;
-                if section_debug_on() {
-                    // The chunk plan, per chunk: the three inputs to the sampled column. `n` real columns in a `t`
-                    // bucket, `last` whether this is the prompt's final chunk, `all` whether scored columns forced
-                    // every column's logits, `one_column` whether this rank group gathers a single column. The
-                    // sampled column is `n-1` only when all four line up; every other combination samples 0.
-                    println!(
-                        "[prefill] n {n} bucket {t} last {last} all {all} one_column {} column {column}                          logits {logits:?}",
-                        self.one_column
-                    );
-                }
-                self.registers[R_COLUMN] = if column { (n - 1) as u64 } else { 0 };
-                self.registers[R_MEDIA] = u64::from(self.media_splice);
-                let sections = self.sections(0, self.n_layers, logits);
-                let pass = Pass {
-                    shape: (t, true),
-                    sections,
-                };
-                self.pass(py, k, &pass, 0, &splices, &[], "prefill")?;
-                self.seen(py, sequence, p, chunk)?;
-                if let (Some(req), Some(out)) = (request, scored.as_deref_mut())
-                    && all
-                {
-                    self.score_chunk(py, (t, true), req, &which, s, out)?;
-                }
-                if last {
-                    let out = self.sample_now(py, (t, true), params, Some(n - 1), column)?;
-                    self.check_prefill_sample(&out, r, p + n as i64)?;
-                    sampled = Some(out);
-                }
+                last.then_some(Some(n - 1))
+            };
+            let column = last && !all && self.one_column;
+            if section_debug_on() {
+                // The chunk plan, per chunk: the three inputs to the sampled column. `n` real columns in a `t`
+                // bucket, `last` whether this is the prompt's final chunk, `all` whether scored columns forced
+                // every column's logits, `one_column` whether this rank group gathers a single column. The
+                // sampled column is `n-1` only when all four line up; every other combination samples 0.
+                println!(
+                    "[prefill] n {n} bucket {t} last {last} all {all} one_column {} column {column}                          logits {logits:?}",
+                    self.one_column
+                );
+            }
+            self.registers[R_COLUMN] = if column { (n - 1) as u64 } else { 0 };
+            self.registers[R_MEDIA] = u64::from(self.media_splice);
+            let sections = self.sections(0, self.n_layers, logits);
+            let pass = Pass {
+                shape: (t, true),
+                sections,
+            };
+            self.pass(py, k, &pass, 0, &splices, &[], "prefill")?;
+            self.seen(py, sequence, p, chunk)?;
+            if let (Some(req), Some(out)) = (request, scored.as_deref_mut())
+                && all
+            {
+                self.score_chunk(py, (t, true), req, &which, s, out)?;
+            }
+            if last {
+                let out = self.sample_now(py, (t, true), params, Some(n - 1), column)?;
+                self.check_prefill_sample(&out, r, p + n as i64)?;
+                sampled = Some(out);
             }
             s += n;
         }
@@ -2344,168 +2269,6 @@ impl Ds41Executor {
         let rows: Vec<usize> = vec![r; out.tokens.len()];
         let positions = [position];
         self.check_sampled(&out.tokens, &sources, &rows, &positions)
-    }
-
-    /// The `zero_win` program of a replayed chunk (``ds41::zero_win_program``): the skipped span's window rows
-    /// of the layers at and after the cut -- their 512 fp8 codes AND their f32 scale words, both, because
-    /// ``0.0 * NaN`` is NaN -- zeroed by `rg_memset32`, the startup memset's own primitive, so the row comes
-    /// out as a cold start's. Built per chunk (the runs' addresses are the chunk's own block table) and run
-    /// ahead of the kept pass's sections. None: nothing to zero.
-    fn zero_win(
-        &self,
-        rows: &StepRows,
-        positions: &[i64],
-        floor: i64,
-    ) -> PyResult<Option<(Arc<step::Program>, usize, usize)>> {
-        ds41::zero_win_program(
-            &self.model,
-            &rows.view(),
-            positions,
-            floor,
-            self.cut.unwrap_or(usize::MAX),
-            self.arena,
-            self.arena_rows,
-            REGISTERS,
-            R_ZERO as step::Register,
-        )
-        .map(|built| built.map(|(p, s, n)| (Arc::new(p), s, n)))
-        .map_err(PyValueError::new_err)
-    }
-
-    /// `launch_replay`: every column through the layers before the cut and the cut owner's store; then the last
-    /// `kept` columns (the suffix plus the `sliding_window - 1` donor columns before it), compacted, through the
-    /// cut layer and every later one, the injection and the head (`logits` relative to the kept columns) at
-    /// their own bucket. The donors are why the suffix's windows read real keys; their outputs are dropped by
-    /// the compact, and only the span before them is zeroed. Returns the kept columns' bucket (None: nothing
-    /// kept).
-    #[allow(clippy::too_many_arguments)]
-    fn replay_chunk(
-        &mut self,
-        py: Python<'_>,
-        sequence: u64,
-        plan_row: usize,
-        tokens: &[i64],
-        positions: &[i64],
-        rows: &StepRows,
-        before: &[i64],
-        kept: usize,
-        floor: i64,
-        logits: Option<usize>,
-        next_spec: Option<PrefetchSpec>,
-        mut prep_spec: Option<PrefetchSpec>,
-        splices: &[(Arc<step::Program>, usize)],
-    ) -> PyResult<Option<usize>> {
-        let cut = self
-            .cut
-            .ok_or_else(|| PyValueError::new_err("bounded replay is off"))?;
-        let n = positions.len();
-        let t = self.bucket(n, true)?;
-        // the first column pass 2 does NOT compute: the fill masks every window page below it, and `zero_win`
-        // zeroes everything below it. One value, used by both, so they cannot disagree.
-        let wfloor = floor - (self.sliding_window - 1);
-        let prepared = self.take_prep(sequence, positions[0], n, t)?;
-        let k = self.image_for(py, prepared)?;
-        let counts = self.fill_with(
-            py, k, (t, true), rows, positions, Some(tokens), true, None, prepared.is_some(),
-            Some(plan_row),
-        )?;
-        self.set_counts(&counts);
-        // The full-chunk fill consumed this chunk's prefetch; launch the next chunk's gather to overlap
-        // the replay passes' blocking submits (the small kept-span fill below gathers normally).
-        if let Some(spec) = next_spec {
-            self.launch_prefetch(py, spec)?;
-        }
-        // and the next chunk's position-only tables, into the copy it will take
-        if let Some(spec) = prep_spec.take() {
-            self.launch_prep(py, self.image.next, &spec, sequence)?;
-        }
-        self.registers[R_COLUMN] = 0;
-        self.registers[R_MEDIA] = u64::from(self.media_splice);
-        let mut sections = self.sections(0, cut, None);
-        sections.push(self.n_layers + 4); // the owner store
-        let pass = Pass {
-            shape: (t, true),
-            sections,
-        };
-        self.pass(py, k, &pass, 0, splices, &[], "replay")?;
-        if kept == 0 {
-            return Ok(None);
-        }
-        let skip = n - kept;
-        let nb = before.len();
-        let mut seen = before.to_vec();
-        seen.extend_from_slice(tokens);
-        let lo = (nb + skip).saturating_sub(self.engram_n);
-        let keep_before = seen[lo..nb + skip].to_vec();
-        let mut keep_rows = StepRows::new();
-        keep_rows.push(
-            0,
-            rows.pos0[0] + skip as i64,
-            kept as i64,
-            rows.window_first[0],
-            &rows.window,
-            &rows.window_ids,
-            &rows.history,
-            &keep_before,
-        );
-        let tk = self.bucket(kept, true)?;
-        let k2 = self.take_image(py)?;
-        let counts = self.fill(
-            py,
-            k2,
-            (tk, true),
-            &keep_rows,
-            &positions[skip..],
-            Some(&tokens[skip..]),
-            // `wfloor`, not the suffix `floor`: the fill masks every window page below the floor, and the span
-            // pass 2 does NOT compute starts at wfloor. The plain path passes None and masks nothing.
-            Some(wfloor),
-            Some(plan_row),
-        )?;
-        self.set_counts(&counts);
-        self.registers[R_SKIP] = skip as u64;
-        self.registers[R_KEPT] = kept as u64;
-        let compact = {
-            let shaped = &self.shapes[&(t, true)];
-            let section = *shaped.compact.get(&tk).ok_or_else(|| {
-                PyValueError::new_err(format!("no compaction from {t} to {tk} columns"))
-            })?;
-            (Arc::clone(&shaped.io), section)
-        };
-        self.registers[R_MEDIA] = u64::from(self.media_splice);
-        self.registers[R_COLUMN] = match logits {
-            Some(c) if self.one_column => c as u64,
-            _ => 0,
-        };
-        let pass = Pass {
-            shape: (tk, true),
-            sections: self.sections(cut, self.n_layers, logits.map(Some)),
-        };
-        // The span NO column of this pass reads: pass 2 runs [wfloor, end), so every kept column's window
-        // [c-127, c] lies inside it and finds real keys. What is zeroed here is only what no kept column's
-        // window reaches, which is what `zero_win` is for (issue #8: a recycled page carries an earlier
-        // owner's e4m3 bytes, and `lat_pages >= 0` would make them valid keys). Zeroing at the suffix `floor`
-        // instead would take out the donor columns' pages - the ones pass 2 is about to write and the suffix
-        // is about to read.
-        let mut before: Vec<(Arc<step::Program>, usize)> = Vec::with_capacity(2);
-        let zeroed = self.zero_win(rows, positions, wfloor)?;
-        if section_debug_on() {
-            // the arithmetic, per chunk, next to the span it zeroes: what pass 2 runs and what it cannot
-            println!(
-                "[replay] pos0 {} n {n} kept {kept} skip {skip} floor {floor} wfloor {wfloor} tk {tk} \
-                 zeroed {} positions",
-                positions[0],
-                zeroed.as_ref().map_or(0, |(_, _, runs)| *runs)
-            );
-        }
-        if let Some((program, section, runs)) = zeroed {
-            self.registers[R_ZERO] = runs as u64;
-            before.push((program, section));
-        }
-        before.push(compact);
-        self.pass(py, k2, &pass, 0, &before, &[], "replay kept")?;
-        self.registers[R_ZERO] = 0;
-        Ok(Some(tk))
     }
 }
 
@@ -2538,18 +2301,12 @@ impl Ds41Executor {
     #[classattr]
     const R_TOKBYTES: usize = R_TOKBYTES;
     #[classattr]
-    const R_SKIP: usize = R_SKIP;
-    #[classattr]
-    const R_KEPT: usize = R_KEPT;
-    #[classattr]
     const R_SCORE_COL: usize = R_SCORE_COL;
     #[classattr]
     const R_SCORE_BYTES: usize = R_SCORE_BYTES;
-    #[classattr]
-    const R_ZERO: usize = R_ZERO;
 
-    /// `shapes`: per (columns, prefill) a dict of `step` and `io` (`GaudiProgram`s) and `compact` (kept bucket ->
-    /// the io section). `image`: (device table, pinned host copies, stride, first event slot); `staging`: (pinned
+    /// `shapes`: per (columns, prefill) a dict of `step` and `io` (`GaudiProgram`s). `image`: (device table,
+    /// pinned host copies, stride, first event slot); `staging`: (pinned
     /// sets, stride, first event slot, (tok, lp, top_idx, top_lp, bytes) offsets); `sample`: (pinned sampler
     /// table, offset of its `last`); `geometry`: (slab rows, WINDOW block rows, HISTORY block rows, WINDOW blocks
     /// per slab); `model`: a dict of the model's numbers.
@@ -2659,24 +2416,12 @@ impl Ds41Executor {
                     "shape {key:?}'s io program lacks upload or out"
                 )));
             }
-            let compact: HashMap<usize, String> = item(d, "compact")?;
-            let compact = compact
-                .into_iter()
-                .map(|(kept, name)| {
-                    io.sections()
-                        .iter()
-                        .position(|s| s.name == name)
-                        .map(|at| (kept, at))
-                        .ok_or_else(|| PyValueError::new_err(format!("no io section {name}")))
-                })
-                .collect::<PyResult<_>>()?;
             built.insert(
                 *key,
                 Shaped {
                     step: step_program,
                     io,
                     io_sections,
-                    compact,
                 },
             );
         }
@@ -2726,30 +2471,7 @@ impl Ds41Executor {
                 "the engram_host flag and the host Engram tables must agree",
             ));
         }
-        // A bounded replay keeps `replay` suffix columns PLUS `sliding_window - 1` behind them (see the
-        // `prefill_row` arithmetic), and the kept span is a bucket: if the two lengths land in different buckets,
-        // the fix silently needs a recipe this shape set does not compile, so fail here instead of at the first
-        // long prompt. 256 and 383 both compile to the 512 pass; a future REPLAY_TOKENS or bucket change that
-        // crosses them must be a deliberate one.
-        let replay: i64 = item(&model, "replay")?;
-        let sliding_window: i64 = item(&model, "sliding_window")?;
         let prefill_buckets: Vec<usize> = item(&model, "prefill_buckets")?;
-        if replay > 0 {
-            let bucket_of = |n: usize| prefill_buckets.iter().copied().find(|&bucket| n <= bucket);
-            let (suffix, span) = (replay as usize, (replay + sliding_window - 1) as usize);
-            let (from, to) = (bucket_of(suffix), bucket_of(span));
-            // `replay_scratch` is sized `bucket(replay)` (model.py:1588) and `_compact` writes `Tk = bucket(kept)`
-            // into it, so a span that buckets wider than the suffix would overflow the scratch as well as need a
-            // recipe the shape set does not compile. Both halves of that are pinned here.
-            debug_assert!(to.is_some() && to <= from);
-            if from != to {
-                return Err(PyValueError::new_err(format!(
-                    "bounded replay keeps {suffix} + {} columns: buckets {from:?} and {to:?} differ, so the \
-                     kept span needs a recipe this shape set does not compile ({prefill_buckets:?})",
-                    sliding_window - 1
-                )));
-            }
-        }
         Ok(Self {
             glue,
             model: fill_model,
@@ -2792,14 +2514,9 @@ impl Ds41Executor {
             },
             vocab: item(&model, "vocab")?,
             n_layers: item(&model, "layers")?,
-            cut: item(&model, "cut")?,
-            replay,
-            sliding_window,
             prefill_buckets,
             decode_buckets,
             tmax: item(&model, "tmax")?,
-            arena: item(&model, "arena")?,
-            arena_rows: item(&model, "arena_rows")?,
             one_column: item(&model, "one_column")?,
             max_batch_size,
             max_seq_len: item(&model, "max_seq_len")?,

@@ -60,7 +60,6 @@ from resin_models_gaudi.glm5_3_flash.layers import sample_graph
 from resin_models_gaudi.glm5_3_flash.model import (
     _Op,
 )
-from resin_models_gaudi.glm5_3_flash.weights import NS
 from resin_models_gaudi.loading.convert import kperm
 from resin_models_gaudi.loading.progress import info, progress, weight_file_bytes
 from resin_models_gaudi.loading.upload import WeightLoader
@@ -160,11 +159,7 @@ _R_MEDIA = 20
 # per index ratio, a prefill step's dense attention and its prefiltered selection
 _R_DENSE = {1: 8, 2: 9}
 _R_PF = {1: 10, 2: 11}
-# bounded replay (issue #8): how many of the executor's `zero_win` memsets a replayed chunk takes -- the
-# skipped span's upper-layer window rows and their scales, zeroed before the kept columns' windows read them.
-# The executor builds that program per chunk; the step program never reads this slot, but its count must cover it.
-_R_ZERO = 21
-_REGISTERS = 22
+_REGISTERS = 21
 # Bytes kept out of the arena for the step tables and the recipes' workspaces. A recipe compiles with its own
 # workspace on the card and keeps it: after the 281 graphs of this model compile, 6.3 GiB of a card's free memory
 # is gone (measured: 20.2 GiB free at attach, 13.9 GiB left after the compile), and it stays gone for the process.
@@ -439,9 +434,6 @@ class _Program:
         self.layers: list[dict] = []
         self.head: _Op | None = None
         self.inject: _Op | None = None
-        # bounded replay (prefill shapes): the cut owner's store-only launch and the buffers of its inputs
-        self.store: _Op | None = None
-        self.cut: tuple[int, int, int] | None = None  # (X, c, p)
 
 
 class DeepSeekV41Gaudi:
@@ -466,15 +458,10 @@ class DeepSeekV41Gaudi:
         barrier: Callable[[], None] | None = None,
         log: Callable[[str], None] = info,
         dspark: bool = False,
-        replay: int = 0,
         defer_cache: bool = False,
     ) -> None:
         """``defer_cache``: stop after the weights and the buffers; :meth:`attach` then makes the cache arena,
-        the step tables and the recipes, which depend on its capacity.
-
-        ``replay``: bounded replay's kept span (0: off). A prefill chunk then runs the layers after the cut
-        (the first ratio-1 layer, the KV owner of every layer after it) only on its columns among the prompt's last
-        ``replay`` positions; see ``launch_replay``."""
+        the step tables and the recipes, which depend on its capacity."""
         if engram not in ("card", "host"):
             raise ValueError(f"engram {engram!r}: 'card' or 'host'")
         self.device, self.cfg, self.log = device, cfg, log
@@ -514,8 +501,6 @@ class DeepSeekV41Gaudi:
         self.recipes = recipes or RecipeCache(device)
         self.src = reader(checkpoint)
         self.engram_layers = tuple(e for e in cfg.engram_layer_ids if e < self.n_layers)
-        self.replay = replay
-        self.cut = self._replay_cut() if replay else None
         self.freqs = {r: layer_frequencies(cfg, r) for r in (0, 1)}
         # index score rows: every compressed entry a ratio-1 owner can hold, in whole 4096-key groups
         self.kmax = -(-(max_seq_len + TMAX) // 4096) * 4096
@@ -631,28 +616,6 @@ class DeepSeekV41Gaudi:
             f"ds41: cache {capacity} slabs, {self.arena_blocks / 1024 * 0.5:.1f} GiB per card "
             f"({free / 2**30:.1f} GiB free at attach, {left / 2**30:.1f} GiB after the recipes compiled)"
         )
-
-    def _replay_cut(self) -> int:
-        """The first ratio-1 layer, when every later layer reads its compressed KV and index keys: the layers
-        after it keep nothing of a prompt's earlier positions but their windows."""
-        cfg, n = self.cfg, self.n_layers
-        ratios = cfg.compress_ratios[:n]
-        cut = next((i for i, r in enumerate(ratios) if r == 1), None)
-        if cut is None or cut not in cfg.kv_source_layers:
-            raise ValueError("bounded replay needs a ratio-1 KV owner")
-        if any(ratios[i] != 1 or cfg.kv_owner(i) != cut for i in range(cut, n)):
-            raise ValueError(
-                f"bounded replay: a layer after {cut} keeps its own compressed KV"
-            )
-        if any(e >= cut for e in self.engram_layers):
-            raise ValueError(f"bounded replay: an Engram layer after {cut}")
-        if self.stages and any(t < cut for t in cfg.dspark_target_layer_ids):
-            raise ValueError(f"bounded replay: a DSpark target layer before {cut}")
-        if not cfg.sliding_window <= self.replay <= TMAX:
-            raise ValueError(
-                f"bounded replay keeps {self.replay} positions: {cfg.sliding_window} to {TMAX}"
-            )
-        return cut
 
     @property
     def workspace_reserve(self) -> int:
@@ -1430,10 +1393,8 @@ class DeepSeekV41Gaudi:
         }
         self.x = [buf(4 * 4 * H * T) for _ in range(3)]
         self.cbuf = [buf(4 * 24 * T), buf(4 * 24 * T)]
-        # the mHC site's r (1/rms of a token's flattened streams), (64, T) f32, ONE buffer rather than a
-        # graph-internal temporary: bounded replay's compact has to carry it to the kept span (a kept column's
-        # coefficients are computed with the r of the stream that feeds them), and a graph temporary has no
-        # address for the executor to copy from.
+        # the mHC site's r (1/rms of a token's flattened streams), (64, T) f32, one bound buffer so every graph
+        # reads the same values.
         self.rt = buf(4 * 64 * T)
         self.pbuf = [buf(4 * H * T), buf(4 * H * T)]
         self.pall = [
@@ -1466,8 +1427,8 @@ class DeepSeekV41Gaudi:
             ),
             "q_all": buf(2 * D * W),
             "o_out": buf(4 * D * W),
-            "win_stored": buf(256),  # window store marker (persistent output keeps the store alive when the
-            # bounded stream skips the pre-graph's window attention; else Synapse DCE removes the store)
+            "win_stored": buf(256),  # window store marker (a persistent output keeps the store alive when the
+            # fused gather reads the keys after the pre-graph has written them; else Synapse DCE removes the store)
             "o1": buf(4 * D * W),
             "m1": buf(4 * W),
             "l1": buf(4 * W),
@@ -1589,9 +1550,6 @@ class DeepSeekV41Gaudi:
         self.sampled_buf = buf(_SAMPLED_BYTES)
         self.sampled = {n: self.sampled_buf + off for n, off in _SAMPLED.items()}
         self.sample_table = buf(_SAMPLE_TABLE)
-        if self.cut is not None:
-            # bounded replay: the kept columns' streams, partial and coefficients pass through here
-            self.replay_scratch = buf(4 * (NS * H + H + 24) * bucket(self.replay, True))
 
     def _graphs(self) -> dict[tuple, object]:
         dev, d, cfg, nb = self.device, self.d, self.cfg, self.arena_blocks
@@ -1607,10 +1565,6 @@ class DeepSeekV41Gaudi:
                 )
             graphs["ffn", s] = L.ffn_graph(dev, d, T, paged=s.prefill and T >= PAGED_T)
             graphs["head", s] = L.head_graph(dev, d, T)
-            if self.cut is not None and s.prefill:
-                graphs["store", s] = L.owner_store_graph(
-                    dev, d, T, nb, ratio=1, groups=T, state_rows=R
-                )
             if self.stages:
                 taps = len(cfg.dspark_target_layer_ids)
                 graphs["inject", s] = L.inject_graph(dev, d, T, self.stages, nb, taps)
@@ -1666,7 +1620,7 @@ class DeepSeekV41Gaudi:
                             query_block=qb, capture=capture, dense=DENSE_KEYS, scores=self.ix_rows(s),
                         )  # fmt: skip
                 else:
-                    # window_attn=False for EVERY shape: prefill's bounded stream and decode's fused listed
+                    # window_attn=False for EVERY shape: prefill's fused listed path and decode's fused listed
                     # path both gather their own window blocks from the arena, so the pre-graph window
                     # attention part (o1/m1/l1) is dead work (decode used to compute it twice); win_stored,
                     # a persistent output, keeps the window STORE alive without a consumer.
@@ -2563,9 +2517,6 @@ class DeepSeekV41Gaudi:
                                 "ix_thr": self.io["ix_thr"],
                             },
                         )
-            if not WINDOW_ONLY and layer == self.cut and s.prefill:  # (no compressor under the probe)
-                prog.store = self._op(self.r["store", s], layer, {**common, **attn_io})
-                prog.cut = (attn_io["X"], attn_io["c"], attn_io["p"], self.rt)
             cin, pin = c[cnext], p[pnext]
             cnext, pnext = 1 - cnext, 1 - pnext
             other = next(k for k in (0, 1) if k != cur)
@@ -2712,8 +2663,8 @@ class DeepSeekV41Gaudi:
         """``_step_launches``' calls of a step of ``s`` as one native program (``resin._resin.GaudiProgram``) with
         a section per part (``_sections``): the embedding, each layer (in ``_run_layer``'s order: the dense or
         plain attention and output launches, and a compressed layer's index launches and selection, chosen by the
-        step's counts, ``_step_registers``), the DSpark injection, the head for every column's logits and for
-        column ``registers[_R_COLUMN]`` (``_head``), and a prefill step's owner store (bounded replay)."""
+        step's counts, ``_step_registers``), the DSpark injection, and the head for every column's logits and for
+        column ``registers[_R_COLUMN]`` (``_head``)."""
         native = self._native_programs.get(s)
         if native is not None:
             return native
@@ -2940,9 +2891,6 @@ class DeepSeekV41Gaudi:
             launch(prog.head)
             if ccl:
                 native.allgather((self.logits, _R_COLUMN, 4 * self.d.vocab), self.logits_all, self.d.vocab)
-        native.section("store")
-        if prog.store is not None:
-            launch(prog.store)
         native.finish()  # the program holds copies of the ops' bindings
         self._native_programs[s] = native
         return native

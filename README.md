@@ -413,10 +413,9 @@ These results are from 2026-11-15, on 8 cards, with no drafts and with DSpark-3.
 - The values are tok/s. DSpark runs only on decode steps of 2 sequences or fewer. Thus, with 8 requests, DSpark-3
   decodes with no drafts.
 - With one request, DSpark-3 gives 1.1 to 1.3 times the rate of no drafts on prose and 1.5 to 1.6 times on code.
-- Prefill is 7,800 tok/s or more from 8K to 64K. The server computes layers 20 to 39 only for the last 256
-  positions of each prompt (bounded replay). The other positions get their keys for these layers from layer 20.
-  This is an approximation of the full model. To compute all positions in all layers, set `RESIN_DS41_REPLAY=0`
-  before you start the server.
+- Prefill figures in this section were measured with the retired bounded-replay approximation, so they are not
+  full-layer rates. DeepSeek-V4.1-Flash now executes every layer for every prompt token; `RESIN_DS41_REPLAY`
+  must be unset or `0`, and any nonzero value is refused at startup.
 
 #### Server check
 
@@ -744,11 +743,12 @@ On GLM-5.3-Flash and DeepSeek-V4.1-Flash, a verify step and a plain step can giv
 a near tie. The kind of step depends on the other requests in the batch and, on GLM-5.3-Flash, on the measured
 step times. Thus, with drafts, two runs of the same greedy request can give different output.
 
-### DeepSeek-V4.1-Flash approximates long prompts
+### DeepSeek-V4.1-Flash runs full-layer prefill
 
-DeepSeek-V4.1-Flash computes layers 20 to 39 only for the last 256 positions of each prompt (bounded replay).
-This is an approximation of the full model. To compute all positions in all layers, set `RESIN_DS41_REPLAY=0`
-before you start the server. Refer to [DeepSeek-V4.1-Flash](#deepseek-v41-flash).
+DeepSeek-V4.1-Flash executes every backbone layer for every prompt token. Bounded replay has been removed: it
+did not compute complete per-layer window state, so it was an approximation of the model rather than a valid
+serving configuration. `RESIN_DS41_REPLAY` is accepted only when unset or `0`; a nonzero value is refused at
+startup. Refer to [DeepSeek-V4.1-Flash](#deepseek-v41-flash).
 
 ### Mistral-Large-4 was not tested again
 

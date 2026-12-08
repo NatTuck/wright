@@ -146,13 +146,13 @@ class CacheGeometry:
             * 4
         )
 
-    def layout(self, parent_capacity: int, replay: int = 0) -> CacheLayout:
-        """``replay``: bounded replay's kept span; a prefix hit then leaves at least that many prompt tokens to
-        compute (the layers after the cut have no windows before it)."""
+    def layout(self, parent_capacity: int) -> CacheLayout:
+        """The cache layout of full-layer prefill: complete per-layer window and compressed state is published
+        before a continuation, so a prefix hit has no replay suffix to rebuild."""
         read = self.window
         return CacheLayout(
             parent_capacity=parent_capacity,
-            replay_suffix_tokens=replay,
+            replay_suffix_tokens=0,
             groups=[
                 CacheGroupLayout(
                     PAGE_TOKENS,

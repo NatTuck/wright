@@ -382,9 +382,8 @@ impl Ds41Fill {
     }
 
     /// Write step `t`'s tables (`prefill`: a prefill shape) into `host` (`with_tokens`: also the tokens and their
-    /// Engram rows; `floor`: no window reaches before that position); returns (sparse, cand, ixc, radix1, radix2,
-    /// ix1, ix2, pf1, pf2, dense1, dense2).
-    #[pyo3(signature = (t, host, column, pos0, real, window_first, window_indptr, window, window_ids, history_indptr, history, before_indptr, before, positions, tokens=None, with_tokens=true, prefill=false, floor=None))]
+    /// Engram rows); returns (sparse, cand, ixc, radix1, radix2, ix1, ix2, pf1, pf2, dense1, dense2).
+    #[pyo3(signature = (t, host, column, pos0, real, window_first, window_indptr, window, window_ids, history_indptr, history, before_indptr, before, positions, tokens=None, with_tokens=true, prefill=false))]
     #[allow(clippy::too_many_arguments)]
     fn fill(
         &self,
@@ -406,7 +405,6 @@ impl Ds41Fill {
         tokens: Option<PyReadonlyArray1<'_, i64>>,
         with_tokens: bool,
         prefill: bool,
-        floor: Option<i64>,
     ) -> PyResult<Ds41Counts> {
         let tables = self.shape(t, prefill)?;
         let cs0 = self.cs[0].bind(py).readonly();
@@ -451,7 +449,6 @@ impl Ds41Fill {
                     positions,
                     tokens,
                     with_tokens,
-                    floor,
                     cs_all,
                     &host_tables,
                     // no image in this step
@@ -479,55 +476,6 @@ impl Ds41Fill {
     #[getter]
     fn layer_rows(&self) -> Vec<i64> {
         self.model.layer_rows.clone()
-    }
-
-    /// The `zero_win` program a replayed chunk runs (issue #8): the memsets that zero the skipped span's
-    /// window rows of the layers at and after `cut`, at the arena address `arena` of `arena_rows` rows, as a
-    /// finished `GaudiProgram` of `registers` registers taking the first `registers[register]` of them.
-    /// Returns (program, section, count), or None when the chunk skips nothing. The device gate builds the
-    /// program the executor builds, from the same rows.
-    #[pyo3(signature = (column, pos0, real, window_first, window_indptr, window, window_ids, history_indptr, history, before_indptr, before, positions, floor, cut, arena, arena_rows, registers, register))]
-    #[allow(clippy::too_many_arguments)]
-    fn zero_win(
-        &self,
-        column: PyReadonlyArray1<'_, i64>,
-        pos0: PyReadonlyArray1<'_, i64>,
-        real: PyReadonlyArray1<'_, i64>,
-        window_first: PyReadonlyArray1<'_, i64>,
-        window_indptr: PyReadonlyArray1<'_, i64>,
-        window: PyReadonlyArray1<'_, i64>,
-        window_ids: PyReadonlyArray1<'_, i64>,
-        history_indptr: PyReadonlyArray1<'_, i64>,
-        history: PyReadonlyArray1<'_, i64>,
-        before_indptr: PyReadonlyArray1<'_, i64>,
-        before: PyReadonlyArray1<'_, i64>,
-        positions: PyReadonlyArray1<'_, i64>,
-        floor: i64,
-        cut: usize,
-        arena: u64,
-        arena_rows: i64,
-        registers: usize,
-        register: u16,
-    ) -> PyResult<Option<(GaudiProgram, usize, usize)>> {
-        let rows = ds41::Rows {
-            column: slice("column", &column)?,
-            pos0: slice("pos0", &pos0)?,
-            real: slice("real", &real)?,
-            window_first: slice("window_first", &window_first)?,
-            window_indptr: slice("window_indptr", &window_indptr)?,
-            window: slice("window", &window)?,
-            window_ids: slice("window_ids", &window_ids)?,
-            history_indptr: slice("history_indptr", &history_indptr)?,
-            history: slice("history", &history)?,
-            before_indptr: slice("before_indptr", &before_indptr)?,
-            before: slice("before", &before)?,
-        };
-        let positions = slice("positions", &positions)?;
-        ds41::zero_win_program(
-            &self.model, &rows, positions, floor, cut, arena, arena_rows, registers, register,
-        )
-        .map(|built| built.map(|(p, s, n)| (GaudiProgram::from_program(p), s, n)))
-        .map_err(PyValueError::new_err)
     }
 
     /// Write the tables of step `t` (`prefill`) that need its `n` tokens into `host`: the tokens (None: the
@@ -1619,13 +1567,6 @@ pub(crate) struct GaudiProgram {
 }
 
 impl GaudiProgram {
-    /// A program built in Rust (``ds41::zero_win_program``): finished, never built on the Python side.
-    pub(crate) fn from_program(program: step::Program) -> Self {
-        Self {
-            stage: Stage::Built(Arc::new(program)),
-        }
-    }
-
     fn builder(&mut self) -> PyResult<&mut step::Builder> {
         match &mut self.stage {
             Stage::Building(builder) => Ok(builder),

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **DeepSeek-V4.1-Flash: bounded replay removed.** Every prompt token now executes every backbone layer, and
+  every layer publishes complete window and compressed/index state before the next chunk. A nonzero
+  `RESIN_DS41_REPLAY` (or constructor `replay`) is refused at startup instead of silently selecting the retired
+  approximation. The approximate path's prefill rates and the 20k RED evidence are not full-layer results.
+
 ## 0.3.0 (2026-11-16)
 
 The rates are tok/s. "1 stream" is one request at a time.
