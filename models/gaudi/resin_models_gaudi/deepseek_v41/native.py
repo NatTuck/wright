@@ -19,6 +19,8 @@ device's table buffer, sampler buffers and event slots are the model's.
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 from resin_models_gaudi.deepseek_v41.cache import ARENA_BLOCK_ROWS, WINDOW_GROUP
@@ -94,6 +96,10 @@ def build_executor(runner):
     scoring = {"host": scores, "stride": sc_stride, "columns": SCORE_COLUMNS, "vocab": V,
                "ranks": m.nranks, "event": dev.event_slots(1)}  # fmt: skip
     shapes = {}
+    # ``RESIN_DS41_SECTION_DEBUG``: the ffn graph's ``X_out`` slot per prefill bucket, which is what the executor's
+    # per-section residual read looks for (``x_ffn`` is ``X_out``). A ``Program`` holds addresses and no names, so
+    # the slot has to come from here; the buckets must agree on it or the read would silently name the wrong tensor.
+    ffn_slots = {}
     for s in m.shapes:
         prog = m._program(s)
         step = m._step_program(s, prog)
@@ -154,6 +160,25 @@ def build_executor(runner):
                     _compact(io, E, m, prog.cut, s.T, tk)
         io.finish()
         shapes[s.T, s.prefill] = {"step": step, "io": io, "compact": compact}
+        if s.prefill:
+            ffn_slots[s.T] = (m.r["ffn", s].handle, [ops["x_ffn"] for ops in prog.layers])
+    debug_x_ffn = None
+    if os.environ.get("RESIN_DS41_SECTION_DEBUG"):
+        # every prefill bucket is its own ffn recipe (its own handle), but the residual column is the same pair of
+        # device buffers in all of them, so the per-layer addresses must agree across buckets
+        recipes = sorted({handle for handle, _ in ffn_slots.values()})
+        addrs = {t: tuple(a) for t, (_, a) in ffn_slots.items()}
+        if len(set(addrs.values())) != 1:
+            raise RuntimeError(
+                "RESIN_DS41_SECTION_DEBUG: the prefill buckets' x_ffn addresses differ "
+                f"({ {t: [hex(x) for x in a] for t, a in addrs.items()} })"
+            )
+        addresses = list(next(iter(addrs.values())))
+        debug_x_ffn = (recipes, addresses, 16 * m.d.hidden)  # a (4, hidden) f32 column
+        print(
+            f"[sections] reading x_ffn of ffn recipes {recipes} per layer "
+            f"({len(addresses)} layers, {sorted({hex(a) for a in addresses})}, {16 * m.d.hidden} bytes)"
+        )
     g = runner.geometry
     layout = runner.cache_layout
     per = g.slab_rows // g.window_block_rows
@@ -202,6 +227,7 @@ def build_executor(runner):
         },
         draft=draft,
         scoring=scoring,
+        debug_x_ffn=debug_x_ffn,
     )
 
 

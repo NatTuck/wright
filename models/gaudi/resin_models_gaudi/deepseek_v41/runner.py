@@ -285,24 +285,16 @@ class DeepSeekV41GaudiRunner:
         if self.native_ranks is not None:
             self.executor.attach_ranks(self.native_ranks)
         self.compiles_at_start = self._compiles_seen = self.device.compile_count
-        if __import__("os").environ.get("RESIN_DS41_DUMP"):
-            import threading
-            import time as _t
-            _dump_path = __import__("os").environ.get("RESIN_DS41_DUMP_PATH", "")
-            if _dump_path:
-                def _dump_loop():
-                    p = _dump_path
-                    last = 0
-                    while True:
-                        try:
-                            m = __import__("os").path.getmtime(p)
-                            if m > last:
-                                last = m
-                                self.model.dump_step("req")
-                        except FileNotFoundError:
-                            pass
-                        _t.sleep(0.5)
-                threading.Thread(target=_dump_loop, daemon=True).start()
+        # REMOVED: a `_dump_loop` thread that watched RESIN_DS41_DUMP_PATH's mtime and called
+        # `self.model.dump_step("req")`. It outlived the engine and the device, so its `dev.d2h`
+        # raised `SynapseError: d2h: no Gaudi device is open` and then rank 0 exited with code -11
+        # (SIGSEGV) -- measured. It also read `self._programs`, whose per-layer buffers are reused
+        # by the launch sequence, so all 40 layers printed the same numbers: a hook that hides
+        # evidence and can kill the rank is not worth repairing in place.
+        #
+        # The one synchronous entry point is `self.model.dump_step(tag)`, called by whoever wants
+        # the numbers (e.g. a harness, right after a step, with the device open). It reads the
+        # tensors the head consumes and needs no thread and no env var.
 
     @property
     def kv_pool_bytes(self) -> int:

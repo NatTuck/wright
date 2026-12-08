@@ -335,6 +335,156 @@ fn pf_debug() -> bool {
 /// A verify step's rows, their anchors and the drafts each row verified (`Ds41Executor::last_verify`).
 type LastVerify = (Vec<u64>, Vec<i64>, Vec<Vec<i64>>);
 
+/// `RESIN_DS41_SECTION_DEBUG` is set: `submit` runs one section at a time and reads the layer's `x_ffn` residual
+/// back after each (see `section_debug`). Off by default: the per-section sync changes step timing by design, so
+/// the production path must not take it. Only consulted when the constructor was given a slot.
+fn section_debug_on() -> bool {
+    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var_os("RESIN_DS41_SECTION_DEBUG").is_some())
+}
+
+/// The address a section's launches of `recipe` bind `slot` to, or `None`: the LAST binding wins, as it does on
+/// the stream (bindings stay on the recipe between launches, so a section may bind a slot more than once and the
+/// last one is what the section leaves there). A dynamic binding is resolved only when it is a constant.
+///
+/// `recipe` is not decoration. Slots are numbered per RECIPE, so a section's other launches (attention, the index
+/// graphs, the tiles) reuse the same small integers for entirely different tensors: matching on the slot alone
+/// picks whichever launch comes last, and the address that comes back is another recipe's slot 3 - which is how
+/// the first version of this read failed with `MMU Mapping for given address is missing` on a device address that
+/// nothing had mapped.
+fn slot_address(ops: &[step::Op], recipes: &[i32], slot: i32) -> Option<u64> {
+    let mut found = None;
+    for op in ops {
+        if let step::Op::Launch(launch) = op {
+            if !recipes.contains(&launch.recipe) {
+                continue;
+            }
+            for (bound, address) in launch.slots.iter().zip(launch.addresses.iter()) {
+                if *bound == slot {
+                    found = Some(*address);
+                }
+            }
+            for (bound, operand) in launch.dynamic.iter() {
+                if *bound == slot {
+                    found = match operand {
+                        step::Operand::Const(value) => Some(*value),
+                        step::Operand::Scaled { .. } => None,
+                    };
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether a section launches `recipe` at all: a section that does not is another graph's (a decode shape's ffn,
+/// a draft step's) and this read has nothing to say about it.
+fn launches(ops: &[step::Op], recipes: &[i32]) -> bool {
+    ops.iter()
+        .any(|op| matches!(op, step::Op::Launch(launch) if recipes.contains(&launch.recipe)))
+}
+
+/// Run `steps` one section at a time, and after every `layer N` section read back that section's `x_ffn` residual
+/// (`slot`, a `(4, hidden)` f32 column) and print its four streams' norms. The first layer whose norms jump or go
+/// non-finite is the locus: every layer before it saw sane input, so the fault is in that layer's own graphs, not
+/// in the prompt's magnitude. A section that binds no such slot says so instead of reusing a stale address.
+fn section_debug(
+    glue: &resin_gaudi::glue::Glue,
+    steps: &[(&step::Program, usize)],
+    registers: &[u64],
+    stream: &mut step::CardStream<'_>,
+    recipes: &[i32],
+    addresses: &[u64],
+    bytes: usize,
+) -> Result<usize, step::RunError> {
+    let mut floats = vec![0f32; bytes / 4];
+    let hidden = floats.len() / 4;
+    let mut issued = 0;
+    for &(program, section) in steps {
+        let one = [(program, section)];
+        issued += step::run_sequence(&one, registers, stream).map_err(|mut error| {
+            error.message = format!("{}: {}", program.sections()[section].name, error.message);
+            error
+        })?;
+        let named = &program.sections()[section];
+        if !named.name.starts_with("layer ") {
+            continue;
+        }
+        if !launches(&named.ops, recipes) {
+            continue;
+        }
+        // The address comes from the model's own per-layer `x_ffn` list, not from the section's bindings: the
+        // binding search named the SAME address for all 40 layers, which no ping-pong buffer can be, so it was
+        // reading another tensor that happens to share the slot number. This is the address the model itself
+        // passes as the ffn graph's `X_out`.
+        let Some(layer) = named.name["layer ".len()..].parse::<usize>().ok() else {
+            println!("[sections] {}: not a layer name", named.name);
+            continue;
+        };
+        let Some(&address) = addresses.get(layer) else {
+            println!("[sections] {}: no address ({} layers known)", named.name, addresses.len());
+            continue;
+        };
+        // The read is only meaningful once the section's work has landed, and the section's own events are the
+        // step's, not ours: sync the context. A failed read is printed and skipped: an instrument must never be
+        // the reason a run dies, and a wrong address has to look like a wrong address, not like the model's fault.
+        if let Err(error) = glue.sync() {
+            println!("[sections] {}: sync failed: {error}", named.name);
+            continue;
+        }
+        if std::env::var_os("RESIN_DS41_SECTION_DEBUG_BIND").is_some() {
+            println!(
+                "[sections] {}: bound {:x?} vs model {address:#x}",
+                named.name,
+                slot_address(&named.ops, recipes, 3)
+            );
+        }
+        // Through `rg_d2h`, not the stream's `rg_d2h_async`: the async copy needs a Synapse-mapped host buffer,
+        // and a diagnostic's own `Vec` is not one (`MMU Mapping for given address is missing`). `rg_d2h` stages
+        // the copy through the runtime's buffer and syncs it, which is how the Python dump reads the same address.
+        // SAFETY: `address` is the model's own `x_ffn` for this layer, an allocation of the loaded runtime, and
+        // the host buffer holds `bytes` of it.
+        let read = unsafe { glue.read_back(floats.as_mut_ptr() as u64, address, bytes as u64) };
+        if let Err(error) = read {
+            println!(
+                "[sections] {}: read at {address:#x} failed: {error}",
+                named.name
+            );
+            continue;
+        }
+        let streams: Vec<f64> = floats
+            .chunks_exact(hidden)
+            .map(|stream| {
+                stream
+                    .iter()
+                    .map(|&value| f64::from(value) * f64::from(value))
+                    .sum::<f64>()
+                    .sqrt()
+            })
+            .collect();
+        let mean: Vec<f32> = (0..hidden)
+            .map(|i| (0..4).map(|s| floats[s * hidden + i]).sum::<f32>() / 4.0)
+            .collect();
+        let norm = mean
+            .iter()
+            .map(|&value| f64::from(value) * f64::from(value))
+            .sum::<f64>()
+            .sqrt();
+        let max = floats.iter().fold(0f64, |m, &v| m.max(f64::from(v).abs()));
+        let finite = floats.iter().all(|value| value.is_finite());
+        println!(
+            "[sections] {}: |x_ffn| {norm:.4} streams [{}] max {max:.4} finite {finite} at {address:#x}",
+            named.name,
+            streams
+                .iter()
+                .map(|value| format!("{value:.2}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+    Ok(issued)
+}
+
 #[pyclass(module = "resin._resin")]
 pub(crate) struct Ds41Executor {
     glue: Py<GaudiGlue>,
@@ -422,6 +572,14 @@ pub(crate) struct Ds41Executor {
     next_id: u64,
     timings: Timings,
     native_steps: u64,
+    /// `RESIN_DS41_SECTION_DEBUG`: `(recipe, slot, bytes)` of the step program's `x_ffn` residual - the prefill
+    /// ffn graph's handle, the slot of its `X_out` in that recipe, and the bytes of its `(4, hidden)` column - or
+    /// `None` (off). The handle is needed with the slot: slots are numbered per recipe.
+    /// `submit` then runs one section at a time and reads that section's `x_ffn` back after each, which is how a
+    /// divergence is localised to its first layer. The slot is a constructor argument because a `Program` holds
+    /// addresses, not tensor names: without the slot there is nothing to look for but "the first binding",
+    /// which is how the earlier per-layer dump printed the same number 40 times and named a fake locus.
+    debug_x_ffn: Option<(Vec<i32>, Vec<u64>, usize)>,
     draft: Option<DraftSide>,
     /// the last speculative step, until its samples are read
     verification: Option<Py<Ds41Verification>>,
@@ -1175,6 +1333,26 @@ impl Ds41Executor {
         // previous call's verification) names the last program that ran -- at worst one program
         // off, and `?` before the first.
         let run = self.native_steps;
+        let debug = self
+            .debug_x_ffn
+            .as_ref()
+            .filter(|_| section_debug_on());
+        if section_debug_on() {
+            // Which sections this submit runs, and the registers that decide WHICH COLUMN the head gathers and the
+            // sampler picks. The head's logits are all zeros after the 20k prefill and not after the 2k one, and
+            // these are the three facts that separate the ways that can happen: a submit with no head section at
+            // all (the runner's chunk plan said "not last"), a head_column whose R_COLUMN is a padding column, or
+            // a head that wrote a different buffer.
+            let names: Vec<&str> = steps
+                .iter()
+                .map(|(program, section)| program.sections()[*section].name.as_str())
+                .collect();
+            println!(
+                "[submit {run} {name}] column {} sections [{}]",
+                self.registers[R_COLUMN],
+                names.join(" ")
+            );
+        }
         py.detach(|| {
             let steps: Vec<(&step::Program, usize)> = steps
                 .iter()
@@ -1183,7 +1361,20 @@ impl Ds41Executor {
             // SAFETY: the Python builder bound device allocations, the pinned host images, staging buffers and
             // sampler table that this executor keeps, and recipes and event slots of the loaded runtime.
             let mut stream = unsafe { step::CardStream::with_context(&glue.glue, name, run) };
-            step::run_sequence(&steps, &registers, &mut stream)
+            match debug {
+                // A debug execution path: it changes step timing by design (a sync per section). Unset, the
+                // production path below is byte-identical to what it was before this existed.
+                Some((recipes, addresses, bytes)) => section_debug(
+                    &glue.glue,
+                    &steps,
+                    &registers,
+                    &mut stream,
+                    recipes,
+                    addresses,
+                    *bytes,
+                ),
+                None => step::run_sequence(&steps, &registers, &mut stream),
+            }
         })
         .map_err(|error| post_accept(py, format!("DeepSeek step {name}: {}", error.message)))?;
         self.timings.submit += since(start);
@@ -2046,6 +2237,16 @@ impl Ds41Executor {
                     last.then_some(Some(n - 1))
                 };
                 let column = last && !all && self.one_column;
+                if section_debug_on() {
+                    // The chunk plan, per chunk: the three inputs to the sampled column. `n` real columns in a `t`
+                    // bucket, `last` whether this is the prompt's final chunk, `all` whether scored columns forced
+                    // every column's logits, `one_column` whether this rank group gathers a single column. The
+                    // sampled column is `n-1` only when all four line up; every other combination samples 0.
+                    println!(
+                        "[prefill] n {n} bucket {t} last {last} all {all} one_column {} column {column}                          logits {logits:?}",
+                        self.one_column
+                    );
+                }
                 self.registers[R_COLUMN] = if column { (n - 1) as u64 } else { 0 };
                 self.registers[R_MEDIA] = u64::from(self.media_splice);
                 let sections = self.sections(0, self.n_layers, logits);
@@ -2268,7 +2469,7 @@ impl Ds41Executor {
     /// table, offset of its `last`); `geometry`: (slab rows, WINDOW block rows, HISTORY block rows, WINDOW blocks
     /// per slab); `model`: a dict of the model's numbers.
     #[new]
-    #[pyo3(signature = (*, glue, fill, context, layout, shapes, image, staging, sample, geometry, model, draft=None, scoring=None, media=false))]
+    #[pyo3(signature = (*, glue, fill, context, layout, shapes, image, staging, sample, geometry, model, draft=None, scoring=None, media=false, debug_x_ffn=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -2285,6 +2486,8 @@ impl Ds41Executor {
         draft: Option<Bound<'_, PyDict>>,
         scoring: Option<Bound<'_, PyDict>>,
         media: bool,
+        // `(recipes, slot, bytes)`: `RESIN_DS41_SECTION_DEBUG`'s per-section `x_ffn` read (the field's comment)
+        debug_x_ffn: Option<(Vec<i32>, Vec<u64>, usize)>,
     ) -> PyResult<Self> {
         let scoring = match scoring {
             Some(d) => {
@@ -2505,6 +2708,7 @@ impl Ds41Executor {
             next_id: 0,
             timings: Timings::default(),
             native_steps: 0,
+            debug_x_ffn,
             draft,
             verification: None,
             continuations: 0,

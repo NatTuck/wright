@@ -43,6 +43,8 @@ pub struct Glue {
     pub(crate) upload_ring: HostCopy,
     /// `rg_d2h_async`: to pinned host memory
     pub(crate) download: HostRead,
+    /// `rg_d2h`: through the runtime's own staging buffer, to any host memory (it syncs per chunk)
+    pub(crate) download_staged: HostRead,
     /// `rg_d2d_async`: (dst, src, bytes)
     pub(crate) copy: DeviceCopy,
     /// `rg_d2d_multi`: (src, bytes, dst, n)
@@ -113,6 +115,7 @@ impl Glue {
                 upload: transmute::<*mut c_void, HostCopy>(symbol(c"rg_h2d_async")?),
                 upload_ring: transmute::<*mut c_void, HostCopy>(symbol(c"rg_h2d_nb")?),
                 download: transmute::<*mut c_void, HostRead>(symbol(c"rg_d2h_async")?),
+                download_staged: transmute::<*mut c_void, HostRead>(symbol(c"rg_d2h")?),
                 copy: transmute::<*mut c_void, DeviceCopy>(symbol(c"rg_d2d_async")?),
                 copy_multi: transmute::<*mut c_void, DeviceCopies>(symbol(c"rg_d2d_multi")?),
                 memset32: transmute::<*mut c_void, Memset32>(symbol(c"rg_memset32")?),
@@ -216,6 +219,22 @@ impl Glue {
     pub fn sync(&self) -> Result<(), String> {
         // SAFETY: a plain call into the loaded runtime.
         self.checked(unsafe { (self.sync)() }, "sync").map(drop)
+    }
+
+    /// Read `bytes` of device memory at `src` into host memory at `host`, through the runtime's staging buffer,
+    /// and wait for it. Unlike `rg_d2h_async`, the host address need not be Synapse-mapped: a plain buffer of the
+    /// caller's is fine, which is what a diagnostic reading a device buffer into a `Vec` has.
+    ///
+    /// # Safety
+    /// `src` is `bytes` of device memory of the loaded runtime's context and `host` is `bytes` of writable host
+    /// memory.
+    pub unsafe fn read_back(&self, host: u64, src: u64, bytes: u64) -> Result<(), String> {
+        // SAFETY: the caller upholds the contract above; the runtime stages the copy and syncs it.
+        self.checked(
+            unsafe { (self.download_staged)(host as *mut c_void, src, bytes) },
+            "d2h",
+        )
+        .map(drop)
     }
 
     /// The slot of persistent tensor `name` in recipe `recipe`.

@@ -2090,6 +2090,53 @@ class DeepSeekV41Gaudi:
         a, b = out["x0"], out["x1"]
         cos = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
         print(f"[dump {tag}] cos(x[0], x[1]) = {cos:.6f}  (1.0 means the layers changed nothing)")
+        # THE HEAD BOUNDARY: what the head wrote (`self.logits`, a [V_r][T] column-major block) against what the
+        # sampler actually reads (`self.logits_all`, the ranks' all-gathered slices, rank-major [R][V_r][T]), and
+        # the token the sampler emitted (`self.sampled_buf`). The whole corruption question is whether these three
+        # agree: the head's own column, the gathered copy, and the sampled token. The old dump read `self.logits`
+        # as one contiguous (V_r,) block, which is row 0's first T values and then row 1's -- a layout mistake, not
+        # a zero buffer; that is what "logits norm 0.000" was.
+        if _os.environ.get("RESIN_DS41_HEAD_DEBUG"):
+            V, T, R = d.vocab, TMAX, max(1, self.nranks)
+            lg = dev.d2h(self.logits, (V * T,), np.float32)
+            la = dev.d2h(self.logits_all, (V * T * R,), np.float32)
+            print(f"[head {tag}] logits: norm {np.linalg.norm(lg):.4f} nonzero {int((lg != 0).sum())} "
+                  f"absmax {np.abs(lg).max():.4f}")
+            print(f"[head {tag}] logits_all: norm {np.linalg.norm(la):.4f} nonzero {int((la != 0).sum())} "
+                  f"absmax {np.abs(la).max():.4f}")
+            # BOTH orders of the same buffer, because the two consumers disagree about it: the all-gather writes
+            # rank r's V_r*T block contiguously (rank SLOWEST, `g = r*V_r + v`), while sample_graph declares the
+            # input (V_r, T, nranks) and permutes it to (V_r, nranks, T) (rank FASTEST, `g = v*nranks + r`).
+            # Whichever order reproduces the token the sampler actually emitted is the buffer's real layout.
+            # THE LAYOUT IS DIM-0-CONTIGUOUS (the card's layout: element (v, t) at t*V_r + v, so a COLUMN is a
+            # contiguous V_r block at offset t*V_r). That is what makes the one-column gather's source
+            # `(self.logits, R_COLUMN, 4*vocab)` correct: it is the column, not a strided slice of one.
+            blocks = [la[r * V * T: (r + 1) * V * T].reshape(T, V) for r in range(R)]
+            slow = np.stack([np.concatenate([blocks[r][c, :] for r in range(R)]) for c in range(T)])
+            fast = np.stack([la.reshape(T, V * R)[c, :].reshape(R, V).T.reshape(-1) for c in range(T)])
+            for name, cols in (("rank-slowest r*V+v", slow), ("rank-fastest v*R+r", fast)):
+                live = np.flatnonzero(np.abs(cols).sum(1) > 0)
+                where = int(live[0]) if len(live) else -1
+                top = np.argsort(cols[where])[::-1][:5] if where >= 0 else np.array([-1])
+                print(f"[head {tag}] {name}: columns with data {live[:4].tolist()}"
+                      f"{'...' if len(live) > 4 else ''} ({len(live)} of {T}); at col {where} "
+                      f"argmax {int(top[0])} top5 {top.tolist()}")
+            cols = slow
+            arg = cols.argmax(1)
+            hit = np.flatnonzero(arg == 100138)
+            print(f"[head {tag}] logits_all rank-major: |col| min {np.linalg.norm(cols, axis=1).min():.4f} "
+                  f"max {np.linalg.norm(cols, axis=1).max():.4f}; columns whose argmax is 100138 (PPPP): "
+                  f"{hit[:12].tolist()}{'...' if len(hit) > 12 else ''} ({len(hit)} of {T})")
+            for c in sorted({0, T - 1, int(hit[0]) if len(hit) else T - 1}):
+                col = cols[c]
+                top = np.argsort(col)[::-1][:5]
+                print(f"[head {tag}]   col {c}: argmax {int(top[0])} top5 {top.tolist()} "
+                      f"values {np.round(col[top], 3).tolist()}")
+            toks = dev.d2h(self.sampled_buf, (16,), np.int32)
+            # the sampler's OWN column selector: `last`, the int32 the sampler's gather reads (sample_graph,
+            # gather_fwd_f32(full, last)) -- so "which column the sampler read" is measured, not inferred
+            last = int(dev.d2h(self.sample_table + _SAMPLE_LAST, (1,), np.int32)[0])
+            print(f"[head {tag}] sampled tok_out {toks.tolist()} sampler last {last}")
         logits = dev.d2h(self.logits, (d.vocab,), np.float32)
         srt = np.sort(logits)[::-1]
         p = np.exp(logits - logits.max())
