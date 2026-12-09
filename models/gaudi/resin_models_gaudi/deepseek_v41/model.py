@@ -910,8 +910,10 @@ class DeepSeekV41Gaudi:
         # writes them, the global gathers read them
         b["cp4_xq"] = buf(tp * H)
         b["cp4_xs"] = buf(4 * tp)
-        b["cp4_ids"] = buf(4 * top * tp)
-        b["cp4_wts"] = buf(4 * top * tp)
+        # the route table is (64, T): 64 lanes a column, not `top` -- the router writes its K routes into the
+        # first lanes and the kernels take K as a parameter
+        b["cp4_ids"] = buf(4 * 64 * tp)
+        b["cp4_wts"] = buf(4 * 64 * tp)
         b["moe_x"] = buf(G * H)
         b["moe_xs"] = buf(4 * G)
         b["moe_ids"] = buf(4 * top * G)
