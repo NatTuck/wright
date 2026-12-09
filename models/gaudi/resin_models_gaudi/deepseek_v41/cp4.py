@@ -302,6 +302,48 @@ def window_seam(rnd: Round, rank: int, ring: int = WIN_RING) -> WindowSeam:
     )
 
 
+def stage_rows(rnd: Round, rank: int, sl: int) -> list[int]:
+    """The window store's ``rows`` table for one slice of the **linear staging** buffer: ``8 * R`` i32, the
+    store's own lanes (``mla_store_p2.c``).
+
+    A store row's lanes are: ``0`` the latent's row, ``3`` the row its scales live in, ``4`` that row's byte
+    offset (four bytes a token), ``1``/``2`` the rope and index-key units (``-1``: this model's window row is
+    one 512-byte latent and its rotation is baked into it), the rest ``-1``. The staging is five pages of 128
+    tokens, each page 128 latent rows and one scale row, so local row ``r`` of a slice sits at page
+    ``1 + r // 128`` (page 0 holds the 128 positions before the slice) and row ``r % 128`` of it. A padded row
+    is ``-1`` in every lane, which the store skips.
+    """
+    out = [-1] * (8 * R)
+    for r in range(R):
+        if rank * rnd.tp + sl * R + r >= rnd.n_real:
+            continue
+        page, within = divmod(WINDOW + r, 128)
+        base = 8 * r
+        out[base + 0] = page * 129 + within
+        out[base + 3] = page * 129 + 128
+        out[base + 4] = within
+    return out
+
+
+def publish_rows(rnd: Round, arena_row: int, page: int = 0) -> list[int]:
+    """The window store's ``rows`` table for the round-ending **publication** into the arena: the positions of
+    the round's last arena page that are real, written into that page.
+
+    ``arena_row`` is that page's first row, which the engine's block table decides at run time, so the host
+    supplies it per round (exactly as the ordinary prefill's ``rows`` table comes from the arena); everything
+    else here is static. The store's lanes are the staging's, but the scale row is the page's own last row.
+    """
+    # the round's last page: the arena page holds 128 positions, of which the tail's are the real ones
+    n = (rnd.real_end - 1) % WINDOW + 1
+    out = [-1] * (8 * WINDOW)
+    for k in range(n):
+        base = 8 * k
+        out[base + 0] = arena_row + k
+        out[base + 3] = arena_row + WINDOW
+        out[base + 4] = k
+    return out
+
+
 def window_linear_slots(rnd: Round, rank: int, sl: int, row: int) -> tuple[int, int]:
     """The ``win_lin_slots`` record of a real row: ``(the linear window's row, unused)``. A row's key is
     written at ``128 + row``, i.e. after the 128 previous positions the seam placed at the bottom."""
@@ -909,8 +951,8 @@ class Cp4:
 
     def slots(self, rnd: Round, rank: int) -> dict[str, list]:
         """Every host table the round's slices upload, by the name the fill writes: the per-row masks, the
-        positions, the linear-window slots and the seam copies."""
-        return {
+        positions, the linear-window slots, the staging's store rows per slice and the seam copies."""
+        out = {
             "win_mask": window_mask(rnd, rank),
             "comp_mask_r1": compressed_mask(rnd, rank, 1),
             "comp_mask_r2": compressed_mask(rnd, rank, 2),
@@ -918,6 +960,9 @@ class Cp4:
             "rope_pos": rope_positions(rnd, rank),
             "comp_gpos_r2": ratio2_group_positions(rnd, rank),
         }
+        for sl in range(rnd.n_slices):
+            out[f"stage_rows.{sl}"] = stage_rows(rnd, rank, sl)
+        return out
 
 
 ACTIVATIONS = (

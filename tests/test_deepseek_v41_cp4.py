@@ -802,3 +802,65 @@ def test_a_round_with_a_kv_source_refuses_by_name_without_the_compressor():
     rnd = round_of()
     with pytest.raises(NotImplementedError, match="compressed seam graph"):
         _program_calls(rnd, CFG, 40, allow_partial=False)
+
+
+# ------------------------------------------------------------------ the staging tables
+def test_the_staging_store_rows_are_the_linear_windows_own_pages():
+    """The store's ``rows`` table (``mla_store_p2.c`` lanes 0/3/4) addresses the staging's page structure: five
+    pages of 128 tokens, each 128 latent rows and one scale row, page 0 holding the 128 positions before the
+    slice. Expectations derived from the page geometry, not from the module's arithmetic."""
+    r = round_of()
+    t = cp4.stage_rows(r, 0, 0)
+
+    def lanes(row):
+        return t[row * 8 : row * 8 + 8]
+
+    # local row r sits at page 1 + r//128, row r%128; the scale row is the page's last row
+    for row in (0, 1, 63, 126, 127, 128, 129, 255, 256, 383, 384, 511):
+        page, within = divmod(128 + row, 128)
+        assert lanes(row) == [page * 129 + within, -1, -1, page * 129 + 128, within, -1, -1, -1]
+    # the 127/128/129 boundary: 127 is the last row of page 1, 128 the first of page 2
+    assert lanes(127)[0] == 1 * 129 + 127 and lanes(127)[3] == 1 * 129 + 128
+    assert lanes(128)[0] == 2 * 129 + 0 and lanes(128)[3] == 2 * 129 + 128
+    assert lanes(129)[4] == 1
+    # every latent row is inside the buffer and no two share a row
+    latent = [lanes(rw)[0] for rw in range(512)]
+    assert len(set(latent)) == 512
+    assert max(latent) < cp4.WIN_STAGE_ROWS
+    assert {lanes(rw)[3] for rw in range(512)} == {p * 129 + 128 for p in range(1, 5)}
+
+
+def test_a_padded_row_stores_nothing():
+    r = round_of(n_real=3 * 1024 + 40)
+    t = cp4.stage_rows(r, 3, 0)
+    for row in range(40, 512):
+        assert t[row * 8 : row * 8 + 8] == [-1] * 8
+    assert t[39 * 8] == 1 * 129 + 39
+    # the other ranks' slices of this round are entirely padding on rank 3's slice 1
+    t = cp4.stage_rows(r, 3, 1)
+    assert t == [-1] * (8 * 512)
+
+
+def test_the_publication_rows_write_the_owners_last_page_into_the_arena():
+    """The round-ending publication is the same store into the arena's window page: lane 0 the page's rows,
+    lane 3 the page's scale row, lane 4 the byte. The page's first row is the engine's (it decides the block),
+    so it is an argument."""
+    r = round_of()
+    t = cp4.publish_rows(r, 5000)
+    assert t[0:8] == [5000, -1, -1, 5000 + cp4.WINDOW, 0, -1, -1, -1]
+    assert t[127 * 8 : 128 * 8] == [5127, -1, -1, 5128, 127, -1, -1, -1]
+    # a short tail publishes only the positions it has
+    short = cp4.publish_rows(round_of(n_real=3 * 1024 + 40), 5000)
+    assert short[39 * 8] == 5039
+    assert short[40 * 8 :] == [-1] * (8 * (cp4.WINDOW - 40))
+
+
+def test_the_rounds_uploaded_tables_include_one_store_table_a_slice():
+    r = round_of()
+    stub = cp4.Cp4(tp=1024, arena=0, layers=40, bytes=0, bindings=cp4.layer_layout(CFG))
+    slots = stub.slots(r, 0)
+    assert set(slots) == {
+        "win_mask", "comp_mask_r1", "comp_mask_r2", "comp_pos", "rope_pos", "comp_gpos_r2",
+        "stage_rows.0", "stage_rows.1",
+    }
+    assert slots["stage_rows.0"] == cp4.stage_rows(r, 0, 0)

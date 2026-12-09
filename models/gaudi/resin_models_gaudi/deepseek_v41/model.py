@@ -350,6 +350,10 @@ class _Tables:
                 add(f"cslots{r}", i32, shape.win_slots, 8)
             for o in geo.owners:
                 add(f"cmp_lat.{o}", i32, shape.win_slots, DENSE_KEYS // PAGE_TOKENS)
+        if model.cp4_requested:
+            # the CP4 round's linear-window store rows: one slice's (8, R) table after another. Only when CP4
+            # is asked for, so the ordinary path's tables are byte-identical to what they were.
+            add("cp4_rows", i32, 8, 512 * 8)
         add("ix_visb", i32, T)
         add("ix_visb2", i32, T)
         add("ix_visc", i32, T)
@@ -927,7 +931,9 @@ class DeepSeekV41Gaudi:
                 "slots": t("slots"),
                 "lat_pages": t(f"lat.{layer}"),
             }
-            # the linear window staging is this layer's arena, with one slot over all 640 keys
+            # the linear window staging is this layer's arena, with one slot over all 640 keys, and its store
+            # rows are the staging's own pages (cp4.stage_rows), one table a slice
+            rows_base = t("cp4_rows")
             common["arena"] = b["win_lin"]
             common["slots"] = b["win_slots"]
             common["lat_pages"] = b["win_pages"]
@@ -955,8 +961,11 @@ class DeepSeekV41Gaudi:
                      "X_eg": b["x2"], "eg_emb": self.io["eg_emb"] if self.engram == "card" else t(f"eg.{layer}")},
                 )  # fmt: skip
             seam["tail"] = self._op(
-                self.r[key], layer, {**common, **attn_io, "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"), "cmp_loff": self.loff[cfg.kv_owner(layer)] if ratio else 0}
-            )
+                self.r[key], layer,
+                {**common, **attn_io, "rows": rows_base + 4 * 8 * C4.R * tail_sl,
+                 "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
+                 "cmp_loff": self.loff[cfg.kv_owner(layer)] if ratio else 0},
+            )  # fmt: skip
             if owner:
                 seam["collectives"].append(("allgather:compressed", C4.comp_seam(rnd, layer, ratio)))
                 seam["collectives"].append(("allgather:index", C4.comp_seam(rnd, layer, ratio)))
@@ -982,7 +991,12 @@ class DeepSeekV41Gaudi:
                     "q_all": sl("q_all", slice_, cfg.num_attention_heads * cfg.head_dim, 2),
                     "o_out": sl("o_out", slice_, cfg.num_attention_heads * cfg.head_dim),
                 }
-                ops = [self._op(self.r[key], layer, {**common, **io})]
+                ops = [
+                    self._op(
+                        self.r[key], layer,
+                        {**common, **io, "rows": rows_base + 4 * 8 * C4.R * slice_},
+                    )
+                ]  # fmt: skip
                 if source:
                     ops.extend(self._cp4_ix_ops(s, ratio, layer, cfg.kv_owner(layer), head))
                 prog["attn"][(layer, slice_)] = ops
