@@ -1286,18 +1286,22 @@ class DeepSeekV41Gaudi:
         # (`attention_out_tile_graph`) is not usable here: it gathers its window block from the arena's
         # positional page table, and a CP4 round's window is the linear staging.
         slots, qb = R // 64, 64
+        # the staging buffer's OWN block count, not the KV pool's: `arena` is a graph shape, and declaring the
+        # pool's blocks made the section 7.7 GiB at an address 330 KiB long -- Synapse's out-of-range check
+        # refused the launch (status 30)
+        stage_blocks = -(-C4.WIN_STAGE_ROWS // C4.ARENA_BLOCK_ROWS)
         for layer in range(self.n_layers):
             ratio = self._ratio(layer)
             residual = self._attention_key(layer, s)[5]
             if not ratio:
                 graphs["cp4/attn", layer] = L.attention_window_graph(
-                    dev, attn, R, slots, C4.WIN_STAGE_KEYS, nb, residual=residual,
+                    dev, attn, R, slots, C4.WIN_STAGE_KEYS, stage_blocks, residual=residual,
                     query_block=qb,
                 )  # fmt: skip
                 continue
             graphs["cp4/attn", layer] = L.attention_graph(
-                dev, attn, R, slots, C4.WIN_STAGE_KEYS, nb, self.pages, ratio=ratio,
-                residual=residual, query_block=qb,
+                dev, attn, R, slots, C4.WIN_STAGE_KEYS, stage_blocks, self.pages,
+                ratio=ratio, residual=residual, query_block=qb,
             )  # fmt: skip
         return graphs
 
