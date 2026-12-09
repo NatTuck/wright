@@ -847,9 +847,12 @@ class DeepSeekV41Gaudi:
         heads, K, top = cfg.num_attention_heads, cfg.num_experts_per_token, cfg.num_experts_per_token
         G = self.nranks * tp
         b = self.cp4.buf
+        self._cp4_buf_sizes: dict[int, int] = {}
 
         def buf(n: int) -> int:
-            return self._malloc(max(256, -(-n // 256) * 256))
+            address = self._malloc(max(256, -(-n // 256) * 256))
+            self._cp4_buf_sizes[address] = max(256, -(-n // 256) * 256)
+            return address
 
         for k in range(3):
             b[f"x{k}"] = buf(4 * tp * hc * H)
@@ -865,9 +868,12 @@ class DeepSeekV41Gaudi:
         # layer 0's incoming partial is zero, and the window-tail launch's side outputs are scratch: the tail
         # exists to store the last slice's keys before the gather, not to produce a partial
         b["p_zero"] = buf(4 * H * tp)
-        b["tail_x"] = buf(4 * hc * H)
-        b["tail_c"] = buf(4 * hc)
-        b["tail_p"] = buf(4 * H)
+        # the window-tail launch's side outputs, sized as the graph declares them: X_out is (4H, T) f32 and
+        # p_out (H, T) f32 at T = R, c_out (T, 24) -- not one column. A short buffer here overruns its
+        # neighbour and Synapse refuses the launch as two overlapping sections (status 30).
+        b["tail_x"] = buf(4 * hc * H * C4.R)
+        b["tail_c"] = buf(4 * hc * C4.R)
+        b["tail_p"] = buf(4 * H * C4.R)
         self.device.memset32(b["p_zero"], 0, H * tp)
         b["rt"] = buf(4 * 64 * tp)
         b["q_all"] = buf(2 * tp * heads * D)
@@ -934,6 +940,11 @@ class DeepSeekV41Gaudi:
         ident[0] = np.arange(tp, dtype=np.int32)
         ones_w = np.zeros((64, tp), np.float32)
         ones_w[0] = 1.0
+        self.cp4.buf_size = {
+            name: self._cp4_buf_sizes[address]
+            for name, address in b.items()
+            if address in self._cp4_buf_sizes
+        }
         b["moe_identity"] = self._cp4_const(ident)
         b["moe_one_w"] = self._cp4_const(ones_w)
         b["moe_one_c"] = self._cp4_const(np.ones((H, cfg.num_routed_experts), np.float32))
@@ -1241,6 +1252,34 @@ class DeepSeekV41Gaudi:
             a = np.ones if n.startswith("rope_b") or n == "one" else np.zeros
             self.consts[n] = self._malloc(max(256, nbytes))
             self.device.h2d(self.consts[n], a(max(256, nbytes) // 4, np.float32))
+
+    def _cp4_check_binds(self, recipe, bound: dict[str, int]) -> None:
+        """Refuse a binding whose recipe-declared tensor does not fit inside the CP4 buffer it lands in.
+
+        A section's byte size is its tensor's declared shape, and Synapse only checks that the section's range
+        is on the card -- not that it fits the buffer the host meant. A buffer sized for one column where the
+        graph declares T of them therefore overruns its neighbour and surfaces as "two sections overlap"
+        (status 30) at a recipe whose name says nothing about the cause. This names it instead.
+        """
+        spans = [
+            (address, address + self.cp4.buf_size[name], name)
+            for name, address in self.cp4.buf.items()
+        ]
+        for name, address in bound.items():
+            tensor = recipe.persistent.get(name)
+            if tensor is None:
+                continue
+            for start, stop, owner in spans:
+                if start <= address < stop:
+                    if address + tensor.nbytes > stop:
+                        raise RuntimeError(
+                            f"{recipe.name}: {name} declares {tensor.nbytes} bytes "
+                            f"({tensor.dims} {tensor.dtype}) but is bound {address - start} bytes into the "
+                            f"CP4 buffer '{owner}', which is only {stop - start} -- {tensor.nbytes} "
+                            "do not fit. A section that runs past its buffer overlaps its neighbour, which "
+                            "Synapse reports as two overlapping sections (status 30)."
+                        )
+                    break
 
     def _ledger_field(self, reading: str, field: str) -> int:
         """A ledger reading's field, or 0 when that point has not been recorded yet (the CP4 compile records
@@ -3144,6 +3183,8 @@ class DeepSeekV41Gaudi:
             for name, unbound in missing.items():
                 print(f"[unbound] {name}: {sorted(unbound)}", flush=True)
             raise ValueError(f"{len(missing)} recipe(s) with unbound names; see [unbound] above")
+        if self.cp4 is not None and self.cp4.buf:
+            self._cp4_check_binds(recipe, bound)
         want = os.environ.get("RESIN_DS41_BIND_DUMP")
         if want and want in recipe.name:
             # name -> address, and any address two names share: Synapse refuses two sections at one range

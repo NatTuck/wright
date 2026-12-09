@@ -1024,6 +1024,8 @@ class Cp4:
     bytes: int
     bindings: Bindings
     buf: dict[str, int] = field(default_factory=dict)
+    buf_size: dict[str, int] = field(default_factory=dict)
+    """each buffer's byte size, so a binding can be checked against the recipe's declared tensor"""
 
     def layer(self, index: int) -> int:
         """the address of layer ``index``'s block of the replicated arena"""
