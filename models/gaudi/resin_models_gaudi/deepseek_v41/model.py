@@ -879,6 +879,9 @@ class DeepSeekV41Gaudi:
             b["cap_x0"] = buf(4 * 4 * H * self.n_layers)
             b["cap_x1"] = buf(4 * 4 * H * self.n_layers)
             b["cap_c"] = buf(4 * COEF_LANES * self.n_layers)
+            # the discriminator: x0 and the coefficient table IMMEDIATELY after the embed launch
+            b["cap_emb_x"] = buf(4 * 4 * H)
+            b["cap_emb_c"] = buf(4 * COEF_LANES)
         # the window-tail launch's side outputs, sized as the graph declares them: X_out is (4H, T) f32 and
         # p_out (H, T) f32 at T = R, c_out (T, 24) -- not one column. A short buffer here overruns its
         # neighbour and Synapse refuses the launch as two overlapping sections (status 30).
@@ -1037,6 +1040,13 @@ class DeepSeekV41Gaudi:
                      "X_out": sl("x0", slice_, 4 * cfg.hidden_size)},
                 )
             )  # fmt: skip
+        # the embed capture: the first thing that should write the residual stream, and the coefficient
+        # table it seeds (lanes 8..23 are the comb matrix's diagonal)
+        if self._cp4_capture:
+            prog["embed_capture"] = [
+                (b["x0"], 4 * cfg.hidden_size, b["cap_emb_x"]),
+                (b["pre_mix1"], COEF_LANES, b["cap_emb_c"]),
+            ]
         # 2. the layers
         for layer in range(self.n_layers):
             ratio = self._ratio(layer)

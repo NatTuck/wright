@@ -343,6 +343,8 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
         if kind == "embed":
             for op in prog["embed"]:
                 launch(op)
+            for src, count, dst in prog.get("embed_capture") or []:
+                native.copy_multi([src], [4 * count], [dst])
         elif kind == "engram":
             launch(prog["seam"][section.layer]["engram"])
         elif kind == "seam":

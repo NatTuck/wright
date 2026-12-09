@@ -271,6 +271,16 @@ class DeepSeekV41GaudiRunner:
                 file=__import__("sys").stderr,
                 flush=True,
             )
+        if "cap_emb_x" in b:
+            ex = np.asarray(dev.d2h(b["cap_emb_x"], (4 * H,), np.float32))
+            ec = np.asarray(dev.d2h(b["cap_emb_c"], (24,), np.float32))
+            print(
+                f"[cp4emb] rank {self.rank} after embed: |x0| {float(np.linalg.norm(ex)):.4f} "
+                f"nonzero {int((ex != 0).sum())}/{4 * H} finite {bool(np.isfinite(ex).all())} | "
+                f"comb lanes 8..23 {np.round(ec[8:24], 4).tolist()}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
         if "cap_x0" in b:
             owner = rnd.owner
             for layer in range(m.n_layers):
