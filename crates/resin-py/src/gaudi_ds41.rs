@@ -2338,7 +2338,11 @@ impl Ds41Executor {
                 table.len()
             )));
         }
-        let out = self.sample_now(py, (ds41::HEAD_COLS, false), &table, Some(0), true)?;
+        // the ONE-COLUMN sampler: its logits_all is declared (V_r, 1, ranks), so rank r's block is at
+        // r * V_r -- which is exactly where a one-column all-gather writes it. The compact (HEAD_COLS)
+        // sampler declares (V_r, HEAD_COLS, ranks), whose column 0 is at r * V_r * HEAD_COLS, so it would read
+        // uninitialised memory for every rank but the first (that was the NaN).
+        let out = self.sample_now(py, (1, false), &table, Some(0), true)?;
         Ok((out.tokens, out.lp))
     }
 
