@@ -1254,7 +1254,10 @@ class DeepSeekV41Gaudi:
                         {"X": sl("x0", slice_, 4 * cfg.hidden_size),
                          "c": sl("pre_mix1", slice_, COEF_LANES),
                          "p": sl("p_ffn0", slice_, cfg.hidden_size),
-                         "X_out": sl("x2", slice_, 4 * cfg.hidden_size),
+                         # X_out and X_eg must be DIFFERENT buffers: the eg graph writes the residual to
+                         # X_out and its combined (post-engram) stream to X_eg, which is what the layer's
+                         # attention reads -- binding both to x2 aliased one launch's two sections (status 30)
+                         "X_out": sl("x1", slice_, 4 * cfg.hidden_size),
                          "X_eg": sl("x2", slice_, 4 * cfg.hidden_size),
                          "eg_emb": self.io["eg_emb"] if self.engram == "card" else t(f"eg.{layer}")},
                     )  # fmt: skip
