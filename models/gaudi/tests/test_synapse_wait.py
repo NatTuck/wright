@@ -136,6 +136,9 @@ def test_the_collective_gate_guards_on_the_acquire_flag_not_the_device_id():
     gate = gate[: gate.index("\n}")]
     assert "!g_dev" not in gate, "the gate must not test the device id's value"
     assert "wait::gate_device_open(g_init, g_dev)" in gate
+    # The spelling grep is the tripwire, not the protection: the protection is the g_init convention
+    # every entry point follows, held by wait.h's gate_device_open predicate and its fake-clock test
+    # (id 0 acquired is open). This assertion exists to catch the literal returning, nothing more.
     assert (NATIVE / "wait.h").read_text().count("inline bool gate_device_open(bool init, uint32_t dev)") == 1
 
 

@@ -103,9 +103,14 @@ inline void expire_message(char* out, size_t size, int slot, int64_t deadline_ns
 // What the gate can and cannot say. It observes ONE fact: this rank's collective N did not complete
 // within the deadline. It does NOT know why. The measured cause was a lost network completion, but a
 // wedged operation earlier on the same stream, or a peer that is slow or late for its own reasons,
-// produce the same event. So the message names the collective and hedges the cause; the diag capture
-// (the device probe's queue counters, the step ring's tail) is what tells the cases apart AFTER the
-// fact. And the peers do not name this rank: each rank waits on its own collectives, so the others
+// produce the same event. So the message names the collective and hedges the cause; what tells the
+// cases apart AFTER the fact is the diag capture's device state (idle/busy engine mask, utilisation,
+// first-free sync indices, drop and reset counters) read against the step ring's tail -- an earlier
+// wedged op shows as unretired work queued BEHIND the collective, a lost completion as nothing
+// retiring at all. (The per-queue outstanding counts that decided this in the first place live in
+// the DFA, and the gate's default path exits before the TDR that writes it: a recurrence that needs
+// them must set RESIN_COLLECTIVE_DFA_WAIT_S >= 660 so the window outlasts the 600 s TDR.)
+// And the peers do not name this rank: each rank waits on its own collectives, so the others
 // fail at their own gate (or at their step-channel frame when this rank stops replying) with their
 // own ordinal on the line; comparing the counts across ranks is the discriminator, and it is read
 // from the per-rank captures, not from one rank's message.
@@ -170,7 +175,9 @@ inline int64_t dfa_cap_ns_from_env(const char* env) {
     double seconds = strtod(env, &end);
     while (end && *end == ' ') end++;
     if (!end || *end != '\0') return DFA_CAP_DEFAULT_NS;
-    if (end == env || !std::isfinite(seconds) || seconds < 0.0) return DFA_CAP_DEFAULT_NS;
+    // The seconds <= 1e9 bound (as deadline_ns_from_env has): 1e10 s overflows int64 nanoseconds and
+    // would wrap into a NEGATIVE cap, which the window reads as "skip" while the message says <= 0.
+    if (end == env || !std::isfinite(seconds) || seconds < 0.0 || seconds > 1e9) return DFA_CAP_DEFAULT_NS;
     return int64_t(seconds * 1e9);
 }
 
@@ -185,11 +192,12 @@ inline bool gate_device_open(bool init, uint32_t dev) {
 
 // The collective gate's own DFA window, from RESIN_COLLECTIVE_DFA_WAIT_S (seconds). The step wait's
 // window (above) exists so the TDR's dump lands before the process goes; for a COLLECTIVE deadline the
-// gate's own capture already holds the discriminator (the device probe's queue counters, the ring's
-// tail, the ordinal), and a 600 s block before the error is published is the ten-minute hang this
-// gate exists to end. So the gate's window defaults to 0: capture, name the collective, fail, within
-// RESIN_EVENT_WAIT_S of the stall. A deployment that wants SCAL's dump for a collective stall sets it
-// (>= 600 to see a TDR). Parsed as above.
+// gate's own capture already holds what the probe can see (idle/busy state, sync indices, drop/reset
+// counters, the step ring, the ordinal), and a 600 s block before the error is published is the
+// ten-minute hang this gate exists to end. So the gate's window defaults to 0: capture, name the
+// collective, fail, within RESIN_EVENT_WAIT_S of the stall. A deployment that wants SCAL's dump --
+// and specifically the per-queue outstanding counts the DFA carries and the probe does not -- sets
+// this >= 660 so the window outlasts the TDR. Parsed as above.
 constexpr int64_t COLLECTIVE_DFA_CAP_DEFAULT_NS = 0;
 
 inline int64_t collective_dfa_cap_ns_from_env(const char* env) {
@@ -198,7 +206,9 @@ inline int64_t collective_dfa_cap_ns_from_env(const char* env) {
     double seconds = strtod(env, &end);
     while (end && *end == ' ') end++;
     if (!end || *end != '\0') return COLLECTIVE_DFA_CAP_DEFAULT_NS;
-    if (end == env || !std::isfinite(seconds) || seconds < 0.0) return COLLECTIVE_DFA_CAP_DEFAULT_NS;
+    // The seconds <= 1e9 bound (as deadline_ns_from_env has): a larger value overflows int64
+    // nanoseconds and would wrap negative, silently skipping the window.
+    if (end == env || !std::isfinite(seconds) || seconds < 0.0 || seconds > 1e9) return COLLECTIVE_DFA_CAP_DEFAULT_NS;
     return int64_t(seconds * 1e9);
 }
 

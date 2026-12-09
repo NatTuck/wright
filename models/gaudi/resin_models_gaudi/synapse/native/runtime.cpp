@@ -514,10 +514,12 @@ static int64_t dfa_cap_ns() {
 }
 
 // The collective gate's own cap (wait.h COLLECTIVE_DFA_CAP_DEFAULT_NS): a collective deadline names
-// the collective and holds the discriminator in its own capture, so by default it does NOT wait for
-// SCAL's TDR -- the step wait's window is a 600 s block before the process goes, which for a
-// collective is the ten-minute hang this gate exists to end. RESIN_COLLECTIVE_DFA_WAIT_S >= 600
-// opts a deployment back into the dump.
+// the collective and its own capture holds what the device probe can see (idle/busy engines, sync
+// indices, drop/reset counters -- NOT the per-queue outstanding counts the DFA carries), so by
+// default it does NOT wait for SCAL's TDR -- the step wait's window is a 600 s block before the
+// process goes, which for a collective is the ten-minute hang this gate exists to end. A recurrence
+// that needs the DFA's queue counters must set RESIN_COLLECTIVE_DFA_WAIT_S >= 660 so the window
+// outlasts the TDR that writes them.
 static int64_t collective_dfa_cap_ns() {
     static int64_t ns = wait::collective_dfa_cap_ns_from_env(getenv("RESIN_COLLECTIVE_DFA_WAIT_S"));
     return ns;
@@ -655,9 +657,11 @@ static int event_wait_bounded(int slot) {
 // on the CONTEXT's own gate event, and on the deadline the error names the collective -- its ordinal
 // and kind. The gate observes one fact, that this collective did not complete in time; it does not
 // know the cause (a lost completion, an earlier wedged op on the stream, a slow peer read the same
-// here), and the capture's queue counters are what tell them apart. The capture and the ring tail are
-// the step wait's; the DFA window is the gate's own (RESIN_COLLECTIVE_DFA_WAIT_S, default 0), so the
-// failure is published at the deadline rather than after SCAL's 600 s. Every path that records
+// here), and what tells them apart is the capture's device state (idle/busy engines, sync indices,
+// drop/reset counters) read against the step ring's tail -- not per-queue counters, which only the
+// DFA holds. The capture and the ring tail are the step wait's; the DFA window is the gate's own
+// (RESIN_COLLECTIVE_DFA_WAIT_S, default 0), so the failure is published at the deadline rather than
+// after SCAL's 600 s. Every path that records
 // evidence still records it. `collective` is read at the wait, the ordinal just issued (the caller
 // increments g_ccl_count inside the HCCL call, before this).
 static int collective_wait_bounded(int slot, synEventHandle ev, const char* kind) {
@@ -1159,6 +1163,9 @@ RG_API int rg_ccl_gate(const char* kind) {
     // PER CONTEXT, like h2d_ev and ring_ev, not a process-global g_ev slot: two models on one card
     // (two contexts) would otherwise record over each other's event and one could read the other's
     // completion as its own -- a lost completion silently missed. `slot` is only the name on the line.
+    // The lazy create below assumes the same serialised context use the h2d/ring events assume (one
+    // card, its gate and its contexts owned by one executor thread at a time); if that ever stops
+    // holding, the create needs the contexts' lock.
     if (!c->ccl_ev) CHK(synEventCreate(&c->ccl_ev, g_dev, 0));
     CHK(synEventRecord(c->ccl_ev, c->stream));
     return collective_wait_bounded(wait::COLLECTIVE_SLOT, c->ccl_ev, kind ? kind : "?");

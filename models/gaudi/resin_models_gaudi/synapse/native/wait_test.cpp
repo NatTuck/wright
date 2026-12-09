@@ -152,9 +152,11 @@ static void the_collective_gate_slot_sits_beside_the_fence_and_inside_the_pool()
     CHECK(wait::COLLECTIVE_SLOT >= 0 && wait::COLLECTIVE_SLOT < 64);  // runtime.cpp kEvents
 }
 
-// The gate's expiry line names the collective by its ordinal (the cross-rank key: every rank issues the
-// same collectives in the same order, so the victim's ordinal is what the peers compare against), the
-// recipe and the program run -- so the line says WHICH collective on WHICH rank, not "a stream stalled".
+// The gate's expiry line names the collective by its ordinal, the recipe and the program run -- so
+// the line says WHICH collective, not "a stream stalled". It names no rank (each rank waits on its
+// own collectives and fails with its own ordinal; the ranks' counts are compared across the per-rank
+// captures), and it hedges the cause (the gate cannot tell a lost completion from an earlier wedged
+// op or a slow peer).
 static void the_collective_expiry_message_names_the_ordinal_recipe_and_run() {
     char out[1024];
     wait::collective_expire_message(out, sizeof(out), wait::COLLECTIVE_SLOT, 2468, "all_gather",
@@ -207,6 +209,10 @@ static void the_dfa_window_cap_outlasts_a_large_dump() {
     CHECK(wait::dfa_cap_ns_from_env("60s") >= 720'000'000'000ll);
     CHECK(wait::dfa_cap_ns_from_env("inf") >= 720'000'000'000ll);
     CHECK(wait::dfa_cap_ns_from_env(" 900 ") == 900'000'000'000ll);
+    // The <= 1e9 bound: 1e10 and 1e300 overflow int64 nanoseconds and would wrap negative (a silent
+    // skip), so they fall back to the default, as the step deadline's parser already does.
+    CHECK(wait::dfa_cap_ns_from_env("1e10") >= 720'000'000'000ll);
+    CHECK(wait::dfa_cap_ns_from_env("1e300") >= 720'000'000'000ll);
 }
 
 // The collective gate's own window: 0 by default, so a collective deadline publishes its failure at
@@ -220,6 +226,9 @@ static void the_collective_gate_has_no_dfa_window_by_default() {
     CHECK(wait::collective_dfa_cap_ns_from_env("-9") == 0);
     CHECK(wait::collective_dfa_cap_ns_from_env("720s") == 0);
     CHECK(wait::collective_dfa_cap_ns_from_env(" 660 ") == 660'000'000'000ll);
+    // The same <= 1e9 bound: a huge value must not wrap negative and skip the window.
+    CHECK(wait::collective_dfa_cap_ns_from_env("1e10") == 0);
+    CHECK(wait::collective_dfa_cap_ns_from_env("1e300") == 0);
 }
 
 // The gate's device guard. synDeviceId is a uint32_t and an acquired card can be id 0 (module 4 on

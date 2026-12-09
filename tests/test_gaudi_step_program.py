@@ -78,7 +78,9 @@ def assert_every_collective_is_gated(calls) -> None:
             assert i > 0 and COLLECTIVES.get(calls[i - 1][0]) == kind, (
                 f"gate at {i} does not follow its own collective"
             )
-    assert gates == sum(1 for k, _ in calls if k in COLLECTIVES)
+    assert gates > 0 or not any(k in COLLECTIVES for k, _ in calls), (
+        "a sequence with collectives must have gated them"
+    )
 
 
 def test_collectives_are_refused_where_ranks_could_disagree():

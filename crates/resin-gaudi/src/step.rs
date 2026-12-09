@@ -531,7 +531,6 @@ impl<'a> CardStream<'a> {
         }
         Ok(())
     }
-
 }
 
 impl Stream for CardStream<'_> {
@@ -1235,10 +1234,6 @@ mod tests {
         );
     }
 
-    /// The per-step collective index the host logs on every rank (`rg_ccl_count`): equal across
-    /// ranks that ran the same path, and the thing that differs when they did not. A rank that
-    /// takes another arm of a select makes another set of collectives, and the count is where it
-    /// shows -- the hang discriminator (equal at the stall: device fault; different: divergence).
     /// `RESIN_STEP_SYNC`: the kinds that still select a stream sync in `done`. A collective's wait is the
     /// gate's (always on, bounded), so `collective` selects none however it is spelled -- `all` included
     /// -- and a copy or launch still does. The unbounded `synStreamSynchronize` this replaces was where
@@ -1326,6 +1321,10 @@ mod tests {
         assert_eq!(recorder.collectives(), 3);
     }
 
+    /// The per-step collective index the host logs on every rank (`rg_ccl_count`): equal across
+    /// ranks that ran the same path, and the thing that differs when they did not. A rank that
+    /// takes another arm of a select makes another set of collectives, and the count is where it
+    /// shows -- the hang discriminator (equal at the stall: device fault; different: divergence).
     #[test]
     fn the_collective_count_is_the_same_on_agreeing_ranks_and_differs_on_a_diverged_one() {
         let reduce = Op::AllReduce {
