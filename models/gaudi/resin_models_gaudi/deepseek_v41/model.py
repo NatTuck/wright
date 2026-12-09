@@ -1164,11 +1164,13 @@ class DeepSeekV41Gaudi:
                      "c_out": sl("pre_mix1", slice_, COEF_LANES)},
                 )  # fmt: skip
             # 2c. the global routed MoE: four gathers, the tiles, one reduce-scatter
+            # the gather's count is in f32 ELEMENTS (the runtime's allgather is f32), so a byte buffer's count
+            # is its bytes / 4: the token table is fp8, the route tables are i32
             prog["moe_ag"][layer] = [
-                ("allgather:moe_tokens", (b["cp4_xq"], b["moe_x"], G * cfg.hidden_size)),
-                ("allgather:moe_scales", (b["cp4_xs"], b["moe_xs"], G)),
-                ("allgather:moe_ids", (b["cp4_ids"], b["moe_ids"], G * cfg.num_experts_per_token)),
-                ("allgather:moe_weights", (b["cp4_wts"], b["moe_wts"], G * cfg.num_experts_per_token)),
+                ("allgather:moe_tokens", (b["cp4_xq"], b["moe_x"], tp * cfg.hidden_size // 4)),
+                ("allgather:moe_scales", (b["cp4_xs"], b["moe_xs"], tp)),
+                ("allgather:moe_ids", (b["cp4_ids"], b["moe_ids"], 64 * tp)),
+                ("allgather:moe_weights", (b["cp4_wts"], b["moe_wts"], 64 * tp)),
             ]
             prog["moe"][layer] = self._op(
                 self.r["cp4/routed", G], layer,
