@@ -395,6 +395,71 @@ def win_slots(rnd: Round, rank: int, heads: int = 64) -> list[int]:
     return out
 
 
+def index_tables(
+    rnd: Round,
+    rank: int,
+    *,
+    heads: int,
+    qb: int,
+    pages: int,
+    kmax: int,
+    pair_rows: int,
+) -> dict[str, list[int]]:
+    """The round's own INDEX tables, flat per slice: the four the tiled chain reads by column.
+
+    The ordinary path's ``Ds41Fill`` writes these for a plan row, and the round cannot use them (the step
+    tables are ``TMAX`` wide and a round is ``4*Tp``), so a compressed layer selected its keys out of the
+    previous ordinary step's tables -- which is why the round agreed with the ordinary arm on the ratio-0
+    layers and diverged from the first KV source onward.
+
+    - ``ix_vis{r}`` (R,) -- the compressed entries column ``c`` can see, ``(pos + 1) / ratio`` (the fill's own
+      arithmetic: a ratio-r group completes at the odd position, so the count is the position over the ratio).
+    - ``blk{r}`` (R, 2) -- per query block: its first position and the entries its last column sees. Everything
+      the chain needs per group is derived from this and ``ix_vis`` on the device (``ds_ix_gslot``).
+    - ``ix_visb{r}`` (R,) -- the same visibility in 8-entry blocks, rounded up to 64 and capped at ``kmax/8``
+      (the prefilter's block count).
+    - ``cmp_blocks{r}`` (R, pages) -- each column's HISTORY page rows: the round's compressed pages live
+      consecutively in the replicated pool, one ``pair_rows`` block an entry page, so page ``i`` is row
+      ``i * pair_rows``; a column sees the pages of the entries below its count and ``-1`` past them.
+    """
+    out: dict[str, list[int]] = {}
+    for ratio in (1, 2):
+        vis_all: list[int] = []
+        blk_all: list[int] = []
+        visb_all: list[int] = []
+        blocks_all: list[int] = []
+        for sl in range(rnd.n_slices):
+            pos0 = rnd.my_start(rank) + sl * R
+            real = min(max(0, rnd.n_real - (rank * rnd.tp + sl * R)), R)
+            vis = [
+                (pos0 + c + 1) // ratio if c < real else 0 for c in range(R)
+            ]
+            vis_all.extend(vis)
+            # each query block: its first position and the entries its last column sees
+            blk = [0] * (2 * R)
+            seen_all = (pos0 + real) // ratio
+            for b0 in range(0, real, qb):
+                q = pos0 + b0
+                seen = min((q + qb) // ratio, seen_all)
+                b = b0 // qb
+                blk[2 * b] = q
+                blk[2 * b + 1] = seen
+            blk_all.extend(blk)
+            visb_all.extend(
+                min(((v + 7) // 8 + 63) // 64 * 64, kmax // 8) for v in vis
+            )
+            for c in range(R):
+                pages_seen = -(-vis[c] // 128)
+                blocks_all.extend(
+                    i * pair_rows if i < pages_seen else -1 for i in range(pages)
+                )
+        out[f"ix_vis{ratio}"] = vis_all
+        out[f"blk{ratio}"] = blk_all
+        out[f"ix_visb{ratio}"] = visb_all
+        out[f"cmp_blocks{ratio}"] = blocks_all
+    return out
+
+
 def window_linear_slots(rnd: Round, rank: int, sl: int, row: int) -> tuple[int, int]:
     """The ``win_lin_slots`` record of a real row: ``(the linear window's row, unused)``. A row's key is
     written at ``128 + row``, i.e. after the 128 previous positions the seam placed at the bottom."""
@@ -1084,7 +1149,17 @@ class Cp4:
     def n_slices(self) -> int:
         return self.tp // R
 
-    def slots(self, rnd: Round, rank: int, heads: int = 64) -> dict[str, list]:
+    def slots(
+        self,
+        rnd: Round,
+        rank: int,
+        heads: int = 64,
+        *,
+        qb: int = 64,
+        pages: int = 0,
+        kmax: int = 0,
+        pair_rows: int = 97,
+    ) -> dict[str, list]:
         """Every host table the round's slices upload, by the name the fill writes: the per-row masks, the
         positions, the linear-window slots, the staging's store rows per slice and the seam copies."""
         out = {
@@ -1101,6 +1176,13 @@ class Cp4:
         }
         for sl in range(rnd.n_slices):
             out[f"stage_rows.{sl}"] = stage_rows(rnd, rank, sl)
+        if pages and kmax:
+            # the round's own INDEX tables (the fill writes these for a plan row; a round is 4*Tp tokens)
+            out.update(
+                index_tables(
+                    rnd, rank, heads=heads, qb=qb, pages=pages, kmax=kmax, pair_rows=pair_rows
+                )
+            )
         return out
 
 

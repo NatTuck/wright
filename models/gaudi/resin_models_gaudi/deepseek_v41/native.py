@@ -343,6 +343,9 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
         if kind == "embed":
             for op in prog["embed"]:
                 launch(op)
+            # the round's index group tables: the device derives each tile's slot records from blk/ix_vis
+            for op in prog.get("ixg") or []:
+                launch(op)
             for src, count, dst in prog.get("embed_capture") or []:
                 native.copy_multi([src], [4 * count], [dst])
         elif kind == "engram":

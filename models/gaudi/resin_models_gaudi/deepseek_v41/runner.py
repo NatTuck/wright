@@ -452,10 +452,19 @@ class DeepSeekV41GaudiRunner:
         """Upload the round's host tables, then run the upload program (one section, no launch)."""
         from resin._resin import GaudiProgram
 
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
         from resin_models_gaudi.deepseek_v41.model import Shape
 
         m = self.model
-        tables = m.cp4.slots(rnd, self.rank, m.cfg.num_attention_heads)
+        tables = m.cp4.slots(
+            rnd,
+            self.rank,
+            m.cfg.num_attention_heads,
+            qb=C4.R // C4.WIN_STAGE_SLOTS,
+            pages=m.pages,
+            kmax=m.kmax,
+            pair_rows=C4.PAIR_ROWS,
+        )
         for name, values in tables.items():
             address = self._cp4_table_address(name, rnd)
             if address is None:
@@ -552,6 +561,10 @@ class DeepSeekV41GaudiRunner:
         if name == "win_slots":
             # a CP4 BUFFER: the staging's per-round slot tables, a slice each
             return m.cp4.buf["win_slots"]
+        if name in ("ix_vis1", "ix_vis2", "blk1", "blk2", "ix_visb1", "ix_visb2",
+                    "cmp_blocks1", "cmp_blocks2"):
+            # the round's own index tables: one buffer, a slice after another
+            return m.cp4.buf["cp4_" + name]
         if name.startswith("stage_rows."):
             sl = int(name.split(".")[1])
             return m.table + tb.off["cp4_rows"] + 4 * 8 * 512 * sl

@@ -1004,6 +1004,18 @@ class DeepSeekV41Gaudi:
         # a section's BASE must be 256-aligned (Synapse validates at 256), so meta takes a 256-byte slot a
         # slice and the head's gather buffers are whole sections, not 4-byte and 96-byte runs
         b["cp4_meta"] = buf(256 * nsl)
+        # the round's own INDEX tables (the fill writes these for a plan row; a round is 4*Tp tokens, so
+        # without them every compressed layer selected its keys out of the previous ordinary step's tables)
+        for r in (1, 2):
+            b[f"cp4_ix_vis{r}"] = buf(4 * C4.R * nsl)
+            b[f"cp4_blk{r}"] = buf(4 * 2 * C4.R * nsl)
+            b[f"cp4_ix_visb{r}"] = buf(4 * C4.R * nsl)
+            b[f"cp4_cmp_blocks{r}"] = buf(4 * self.pages * C4.R * nsl)
+            # the device builds these two from blk/ix_vis (the `ixg` launch): records and per-tile bases
+            b[f"cp4_ix{r}_rec"] = buf(
+                4 * 64 * self.ix_rec_stride(Shape(C4.R, True)) * self.ix_tiles_padded(r)
+            )
+            b[f"cp4_ix{r}_gb"] = buf(4 * 64 * self.ix_tiles_padded(r))
         # the owner's coefficient row (gathered: a (T, 24) table's lanes are strided) and its index
         b["col_c"] = buf(256)
         b["owner_col"] = buf(256)
@@ -1083,6 +1095,27 @@ class DeepSeekV41Gaudi:
 
         def sl_meta(sl: int) -> int:
             return b["cp4_meta"] + 256 * sl
+
+        def sl_ix(name: str, sl: int) -> int:
+            """The round's own index table ``name`` of slice ``sl`` (the fill's step tables are TMAX-wide)."""
+            if name.startswith("ix_vis") and not name.startswith("ix_visb"):
+                per = 4 * C4.R
+            elif name.startswith("ix_visb"):
+                per = 4 * C4.R
+            elif name.startswith("blk"):
+                per = 4 * 2 * C4.R
+            elif name.startswith("cmp_blocks"):
+                per = 4 * self.pages * C4.R
+            elif name.endswith(".rec"):
+                r = int(name[2])
+                per = 4 * 64 * self.ix_rec_stride(Shape(C4.R, True)) * self.ix_tiles_padded(r)
+            elif name.endswith(".gb"):
+                r = int(name[2])
+                per = 4 * 64 * self.ix_tiles_padded(r)
+            else:
+                raise KeyError(f"the round has no index table {name!r}")
+            return b["cp4_" + name.replace(".", "_")] + per * sl
+
         prog: dict = {
             "rnd": rnd,
             "embed": [],
@@ -1120,6 +1153,19 @@ class DeepSeekV41Gaudi:
                 (_ocol, 4 * cfg.hidden_size, b["cap_emb_x"]),
                 (b["pre_mix1"], COEF_LANES, b["cap_emb_c"]),
             ]
+        # 1b. the round's index GROUP tables: the device builds each tile's slot records and first key from
+        # `blk` and `ix_vis` (`ds_ix_gslot`), exactly as the ordinary program's `ixg` launch does -- without it
+        # the chain read the previous ordinary step's records.
+        prog["ixg"] = [
+            self._op(
+                self.r["ixg", s, r], None,
+                {"blk": sl_ix(f"blk{r}", slice_), "ix_rec": sl_ix(f"ix{r}.rec", slice_),
+                 "ix_gbase": sl_ix(f"ix{r}.gb", slice_)},
+            )  # fmt: skip
+            for slice_ in range(rnd.n_slices)
+            for r in (1, 2)
+            if ("ixg", s, r) in self.r
+        ]
         # 2. the layers
         for layer in range(self.n_layers):
             ratio = self._ratio(layer)
@@ -1255,7 +1301,12 @@ class DeepSeekV41Gaudi:
                     )
                 ]  # fmt: skip
                 if source:
-                    ops.extend(self._cp4_ix_ops(s, ratio, layer, cfg.kv_owner(layer), head))
+                    ops.extend(
+                        self._cp4_ix_ops(
+                            s, ratio, layer, cfg.kv_owner(layer), head, slice_,
+                            lambda n, sl=slice_: sl_ix(n, sl),
+                        )
+                    )
                 prog["attn"][(layer, slice_)] = ops
                 prog["route"][(layer, slice_)] = self._op(
                     self.r["cp4/route", R], layer,
@@ -1426,7 +1477,9 @@ class DeepSeekV41Gaudi:
             )
         return out
 
-    def _cp4_ix_ops(self, s: Shape, ratio: int, layer: int, owner: int, head: dict) -> list:
+    def _cp4_ix_ops(
+        self, s: Shape, ratio: int, layer: int, owner: int, head: dict, slice_: int = 0, tbl=None
+    ) -> list:
         """The index chain of one CP4 slice: the ORDINARY rows arm's score launches and its one selection at
         ``T = R``, which the ordinary path already builds and every index gate already covers.
 
@@ -1435,11 +1488,9 @@ class DeepSeekV41Gaudi:
         ``Dims`` or the record would carry the wrong column. So there is no CP4-specific index recipe at all.
         """
         tb, base = self.tables[s], self.table
-        tail = {
-            "cmp_blocks": base + tb.off[f"cmp_blocks{ratio}"],
-            "cmp_loff": self.loff[owner],
-        }
-        ops = self._ix_ops(s, ratio, layer, owner, head, tail, lambda n: base + tb.off[n])
+        addr = tbl if tbl is not None else (lambda n: base + tb.off[n])
+        tail = {"cmp_blocks": addr(f"cmp_blocks{ratio}"), "cmp_loff": self.loff[owner]}
+        ops = self._ix_ops(s, ratio, layer, owner, head, tail, addr, tbl)
         return list(ops.get("ixp") or []) + ([ops["ixsel"]] if ops.get("ixsel") else [])
 
     def _refresh_consts(self) -> None:
@@ -1929,8 +1980,58 @@ class DeepSeekV41Gaudi:
             )
         return names
 
+    def _ix_group_names(
+        self, s: Shape, ratio: int, g: int, head: dict, kind: str
+    ) -> dict:
+        """A merge group's tables: kind "m" the group's merge (its visible rows, the column's visible entries,
+        the group's first key, the running positions and the buffers it reads and writes), "b" its block maxima
+        (at its slice of the published array) with its pin, or "k" its candidate mask."""
+        tb, T, _run = self.tables[s], s.T, L.INDEX_RUN
+        first = g * self.ix_tp(s) * L.BLOCK_TILE
+        names = dict(head)
+        # the group's first key and the column's visible entries: the kernels derive the group's visible rows,
+        # counts and pin from these (the fill writes neither)
+        base = {
+            "ix_vis": self.table + tb.off[f"ix_vis{ratio}"],
+            "ix_gbase": self.table + tb.off[f"ix{ratio}.gb"] + 256 * g,
+        }
+        if kind == "b":
+            names.update(
+                base,
+                ix_tile=self.ix_tile,
+                ix_bmax=self.io["cand_bmax"] + 4 * T * first,
+            )
+        elif kind == "k":  # the mask reads the score launches' tile and writes the group's rows in place
+            names.update(
+                base,
+                ix_tile=self.ix_tile,
+                ix_tile_out=self.ix_tile,
+                ix_bmax=self.io["cand_bmax"] + 4 * T * first,
+                cand_thr=self.io["cand_thr"],
+            )
+        else:
+            names.update(
+                base,
+                ix_merge=self.ix_merge[g % 2],
+                ix_pos=self.ix_pos[g % 2],
+                ix_pos_out=self.ix_pos[1 - g % 2],
+                ix_thr=self.io["ix_thr"] if g == 0 else self.io["ix_thr2"],
+                ix_lslots=self.io["ix_lslots"],
+                ix_list=self.io["ix_list"],
+                ix_sout=self.ix_merge[1 - g % 2],
+            )
+        return names
+
     def _ix_ops(
-        self, s: Shape, ratio: int, layer: int, owner: int, head: dict, tail: dict, t
+        self,
+        s: Shape,
+        ratio: int,
+        layer: int,
+        owner: int,
+        head: dict,
+        tail: dict,
+        t,
+        tbl=None,
     ) -> dict:
         """The tiled index chain's launches of one index source layer: the plain arm (each group's score launches
         and its merge), the candidate arm (with the group's block maxima, or its candidate mask, and the tail that
@@ -1944,13 +2045,19 @@ class DeepSeekV41Gaudi:
         nrec, stride, _T = self.ix_chain_recipes(ratio), self.ix_rec_stride(s), s.T
         tb = self.tables[s]
 
+        def T(name: str) -> int:
+            """A step table's address: the ordinary path's step image, or the CP4 round's own per-slice one."""
+            if tbl is not None:
+                return tbl(name)
+            return self.table + tb.off[name]
+
         def chain_ops(kind: str) -> list:
             out: list = []
             for k in range(nrec):
                 names = {
                     **head,
-                    "ix_vis": self.table + tb.off[f"ix_vis{ratio}"],
-                    "cmp_blocks": self.table + tb.off[f"cmp_blocks{ratio}"],
+                    "ix_vis": T(f"ix_vis{ratio}"),
+                    "cmp_blocks": T(f"cmp_blocks{ratio}"),
                     "cmp_loff": self.loff[owner],
                     "ix_rinit": self.ix_rbuf[k % 2],
                     "ix_pinit": self.ix_pbuf[k % 2],
@@ -1963,7 +2070,7 @@ class DeepSeekV41Gaudi:
                     # running top-INDEX_BLOCKS BLOCK list carried across recipes (ix_brbuf/ix_bpbuf); the last
                     # tile lists cand_list/cand_slots/cand_thr directly — no full (kb, T) cand_bmax published.
                     names.update(
-                        ix_visb=self.table + tb.off[self._visb(ratio)],
+                        ix_visb=T(self._visb(ratio)),
                         cand_list=self.io["cand_list"],
                         cand_slots=self.io["cand_slots"],
                         cand_thr=self.io["cand_thr"],
@@ -1979,9 +2086,9 @@ class DeepSeekV41Gaudi:
                     )
                 for i in range(IX_CHAIN_G):
                     tt = k * IX_CHAIN_G + i
-                    names[f"ix_gb{i}"] = self.table + tb.off[f"ix{ratio}.gb"] + 256 * tt
+                    names[f"ix_gb{i}"] = T(f"ix{ratio}.gb") + 256 * tt
                     names[f"ix_s{i}.p0"] = (
-                        self.table + tb.off[f"ix{ratio}.rec"] + 4 * L.IX_SLOT_STRIDE * stride * tt
+                        T(f"ix{ratio}.rec") + 4 * L.IX_SLOT_STRIDE * stride * tt
                     )
                     if kind == "bmax":
                         names[f"ix_gbb{i}"] = self.ix_bbase + 256 * tt
@@ -1995,7 +2102,7 @@ class DeepSeekV41Gaudi:
             candidate-pruned selection over the slab (prefilter=512, a proven superset of the top-512's
             blocks). No running set, no assemble, no merge, no chunks."""
             stride = self.ix_rec_stride(s)
-            vis_b = self.table + tb.off[f"ix_vis{ratio}"]
+            vis_b = T(f"ix_vis{ratio}")
             cols = self.ix_cols(s)
             nblk = cols // s.qb
             out = []
@@ -2014,14 +2121,14 @@ class DeepSeekV41Gaudi:
                     names = {**head,
                              "ix_score": self.ix_slab,
                              "ix_vis": vis_b,
-                             "cmp_blocks": self.table + tb.off[f"cmp_blocks{ratio}"],
+                             "cmp_blocks": T(f"cmp_blocks{ratio}"),
                              "cmp_loff": self.loff[owner],
                              "ix_q8": self.io["ix_q8"], "ix_qs": self.io["ix_qs"], "ix_w": self.io["ix_w"]}
                     for j in range(g):
                         tt = k * IX_CHAIN_G + j
                         # slot record b0 of this tile's region: its lane-5 qtok0 is the chunk's first column
                         names[f"ix_s{j}.p0"] = (
-                            self.table + tb.off[f"ix{ratio}.rec"]
+                            T(f"ix{ratio}.rec")
                             + 4 * L.IX_SLOT_STRIDE * stride * tt + 4 * L.IX_SLOT_STRIDE * b0
                         )
                         names[f"ix_sink{j}"] = self.io["ix_sink"] + 256 * (2 * tt)
@@ -2035,9 +2142,9 @@ class DeepSeekV41Gaudi:
                        "ix_list": self.io["ix_list"] + 4 * L.INDEX_TOP * co,
                        "ix_lslots": self.io["ix_lslots"] + 4 * 8 * co,
                        "ix_thr_out": self.io["ix_thr"] + 4 * 64 * co,
-                       "ix_cbase": self.table + tb.off[f"ix{ratio}.rec"] + 4 * L.IX_SLOT_STRIDE * b0}
+                       "ix_cbase": T(f"ix{ratio}.rec") + 4 * L.IX_SLOT_STRIDE * b0}
                 plain_sel = self._op(self.r["ixr_sel", s, ratio], layer, sel)
-                pf = {**sel, "ix_visb": self.table + tb.off[self._visb(ratio)] + 4 * co,
+                pf = {**sel, "ix_visb": T(self._visb(ratio)) + 4 * co,
                       "ix_visc": self.ix_visc + 4 * co}
                 pf_sel = self._op(self.r["ixr_selpf", s, ratio], layer, pf)
                 chunks.append((scores, plain_sel, pf_sel))
@@ -2045,10 +2152,10 @@ class DeepSeekV41Gaudi:
             # dense step launches them (the step program selects on the fill's Counts::dense register), so a
             # long-context step pays nothing for them.
             dsc = {**head, "ix_score": self.ix_tile, "ix_vis": vis_b,
-                   "cmp_blocks": self.table + tb.off[f"cmp_blocks{ratio}"],
+                   "cmp_blocks": T(f"cmp_blocks{ratio}"),
                    "cmp_loff": self.loff[owner], "ix_q8": self.io["ix_q8"],
                    "ix_qs": self.io["ix_qs"], "ix_w": self.io["ix_w"],
-                   "ix_s0.p0": self.table + tb.off[f"ix{ratio}.rec"],
+                   "ix_s0.p0": T(f"ix{ratio}.rec"),
                    "ix_sink0": self.io["ix_sink"], "ix_psink0": self.io["ix_sink"] + 256}
             ops_dense = [self._op(self.r["ixr_dscore", s, ratio], layer, dsc),
                          self._op(self.r["ixr_dthr", s, ratio], layer,

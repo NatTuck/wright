@@ -1044,6 +1044,27 @@ def test_the_publication_rows_write_the_owners_last_page_into_the_arena():
     assert short[40 * 8 :] == [-1] * (8 * (cp4.WINDOW - 40))
 
 
+def test_the_rounds_index_tables_are_the_fills_arithmetic_at_its_own_columns():
+    """`ix_vis`, `blk`, `ix_visb` and `cmp_blocks` at the round's own positions: the visible entry count is the
+    fill's `(pos + 1) / ratio`, each query block publishes its first position and the entries its last column
+    sees, and a column's history pages are the pool's consecutive `pair_rows` blocks up to its count."""
+    rnd = round_of()
+    t = cp4.index_tables(rnd, 0, heads=64, qb=64, pages=8, kmax=8192, pair_rows=97)
+    assert t["ix_vis1"][:4] == [1, 2, 3, 4]
+    assert t["ix_vis2"][:4] == [0, 1, 1, 2]
+    # a block's first position and the entries its last column sees (64 columns, ratio 2)
+    assert t["blk2"][:4] == [0, 32, 64, 64]
+    assert t["blk2"][2 * 7 : 2 * 7 + 2] == [448, 256]
+    # the pages: page i is row i * pair_rows, and a column sees ceil(vis / 128) of them
+    c = 300
+    assert t["ix_vis2"][c] == 150
+    assert t["cmp_blocks2"][c * 8 : c * 8 + 8] == [0, 97, -1, -1, -1, -1, -1, -1]
+    assert t["cmp_blocks2"][0:8] == [-1] * 8  # column 0 sees no entry at ratio 2
+    # the prefilter's block count is rounded to 64 and capped at kmax / 8
+    assert t["ix_visb2"][1] == 64
+    assert max(t["ix_visb1"]) <= 8192 // 8
+
+
 def test_the_rounds_uploaded_tables_include_one_store_table_a_slice():
     r = round_of()
     stub = cp4.Cp4(tp=1024, arena=0, layers=40, bytes=0, bindings=cp4.layer_layout(CFG))
@@ -1057,6 +1078,13 @@ def test_the_rounds_uploaded_tables_include_one_store_table_a_slice():
         "win_mask", "comp_mask_r1", "comp_mask_r2", "comp_pos", "rope_pos", "comp_gpos_r2",
         "stage_rows.0", "stage_rows.1",
     }
+    # with the model's page count and kmax the round also carries its own INDEX tables (the fill writes those
+    # for a plan row, and a round is 4*Tp tokens, so without them every compressed layer selected its keys out
+    # of the previous ordinary step's tables)
+    indexed = stub.slots(r, 0, qb=64, pages=64, kmax=8192, pair_rows=cp4.PAIR_ROWS)
+    assert {"ix_vis1", "ix_vis2", "blk1", "blk2", "ix_visb1", "ix_visb2",
+            "cmp_blocks1", "cmp_blocks2"} <= set(indexed)
+    assert len(indexed["cmp_blocks1"]) == 2 * 512 * 64
     # a slice's table: 8 fields x 8 slots, the frame the staging's keys live in
     table = slots["win_slots"]
     assert len(table) == 2 * 64
