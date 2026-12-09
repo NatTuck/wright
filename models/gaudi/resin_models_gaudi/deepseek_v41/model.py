@@ -949,6 +949,11 @@ class DeepSeekV41Gaudi:
         _pool_rows = (rows // 128 + 2) * C4.PAIR_ROWS
         b["comp_pool_blocks"] = -(-_pool_rows // C4.ARENA_BLOCK_ROWS)
         b["comp_pool"] = buf(b["comp_pool_blocks"] * C4.ARENA_BLOCK_ROWS * C4.KV_ROW_BYTES)
+        # ZERO the pool once: a page the round has not written holds allocator garbage, and an e8m0 scale byte
+        # of 255 decodes to NaN -- so an un-written page poisons every column that lists it. Zeroed, such a
+        # page reads as zeros (the manual's "never substitute a value" applies to real scales, not to memory a
+        # gather has not reached).
+        self.device.memset32(b["comp_pool"], 0, b["comp_pool_blocks"] * C4.ARENA_BLOCK_ROWS * C4.KV_ROW_BYTES // 4)
         # the send staging: the arena's own page layout, so the store writes what the gather moves
         stage_rows = C4.comp_seam(C4.Round(tp, 0, 4 * tp, self.nranks), 2, 1).stage_rows(tp)
         b["comp_stage_rows"] = stage_rows
