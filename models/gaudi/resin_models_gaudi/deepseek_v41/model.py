@@ -621,6 +621,9 @@ class DeepSeekV41Gaudi:
             self.geo = self.geo.with_slab_rows(slab_rows)
         device, log = self.device, self.log
         free = device.memory_info()[0]
+        # the ledger exists before anything is compiled, so its four points record in the order they happen
+        self.ledger = C4.Ledger()
+        self.ledger.record(C4.Reading("attach", free))
         if callable(capacity):
             capacity = capacity(free - self.workspace_reserve)
         self.capacity = capacity
@@ -683,10 +686,8 @@ class DeepSeekV41Gaudi:
             f"ds41: cache {capacity} slabs, {self.arena_blocks / 1024 * 0.5:.1f} GiB per card "
             f"({free / 2**30:.1f} GiB free at attach, {left / 2**30:.1f} GiB after the recipes compiled)"
         )
-        # the memory ledger's first two points: the free memory at attach, and what the ordinary recipes left
-        # (their compile is what consumes the difference -- the grown workspace slot plus the step tables)
-        self.ledger = C4.Ledger()
-        self.ledger.record(C4.Reading("attach", free))
+        # the second point: what the ordinary recipes left (their compile is what consumes the difference --
+        # the grown workspace slot plus the step tables)
         self.ledger.record(
             C4.Reading(
                 "recipes",
@@ -737,7 +738,7 @@ class DeepSeekV41Gaudi:
             cfg=cfg,
             layers=self.n_layers,
             tp=self.cp4_tp,
-            workspace=max(0, (self.ledger.by_name("recipes").workspace or 0)),
+            workspace=self._ledger_field("recipes", "workspace"),
             vision_grid=self.vision_grid_reserve() if self.media else 0,
         )
         if not want.fits:
@@ -759,14 +760,16 @@ class DeepSeekV41Gaudi:
             bytes=want.weights,
             bindings=C4.layer_layout(cfg, 0, self.nranks),
         )
+        self.cp4.compiles_at_start = getattr(self, "_cp4_compiles_at_start", 0)
+        self._cp4_buffers()
         self._cp4_replicate()
         self.ledger.record(
             C4.Reading(
                 "cp4 weights",
                 device.memory_info()[0],
-                workspace=max(0, (self.ledger.by_name("recipes").workspace or 0)),
-                arena=self.ledger.by_name("recipes").arena,
-                state=self.ledger.by_name("recipes").state,
+                workspace=self._ledger_field("recipes", "workspace"),
+                arena=self._ledger_field("recipes", "arena"),
+                state=self._ledger_field("recipes", "state"),
                 cp4=want.weights,
             )
         )
@@ -898,11 +901,13 @@ class DeepSeekV41Gaudi:
         b["moe_tile_e"] = buf(64 * 4 * max_tiles)
         b["max_tiles"] = max_tiles
         # the linear window's staging tables: one slot over all 640 keys, five 129-row pages
-        pages = np.zeros((C4.WIN_STAGE_KEYS // 128, 1), np.int32)
-        pages[:, 0] = np.arange(len(pages)) * 129
+        # eight query slots of 64 columns, every one of them over the SAME five staging pages: slot j's keys
+        # are the whole 640-key linear window (the tile's column offset is the graph's, not the table's)
+        npages = C4.WIN_STAGE_KEYS // 128
+        pages = np.tile(np.arange(npages, dtype=np.int32) * 129, (npages, 8))
         b["win_pages"] = self._cp4_const(pages)
-        slots = np.zeros((8, 1), np.int32)
-        slots[7, 0] = C4.WIN_STAGE_KEYS
+        slots = np.zeros((8, 8), np.int32)
+        slots[7, :] = C4.WIN_STAGE_KEYS
         b["win_slots"] = self._cp4_const(slots)
         # the owner's last column, broadcast to every rank for the one-column head
         b["head_x"] = buf(4 * hc * H)
@@ -1085,7 +1090,11 @@ class DeepSeekV41Gaudi:
                 ops = [
                     self._op(
                         self.r[key], layer,
-                        {**common, **io, "rows": rows_base + 4 * 8 * C4.R * slice_},
+                        {**common, **io, "rows": rows_base + 4 * 8 * C4.R * slice_,
+                         "attn_sink": self.w[f"l{layer}.attn_sink"],
+                         "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
+                         "cmp_loff": self.loff[cfg.kv_owner(layer)] if ratio else 0,
+                         "ix_list": self.io["ix_list"], "ix_lslots": self.io["ix_lslots"]},
                     )
                 ]  # fmt: skip
                 if source:
@@ -1147,6 +1156,12 @@ class DeepSeekV41Gaudi:
         ops = self._ix_ops(s, ratio, layer, owner, head, tail, lambda n: base + tb.off[n])
         return list(ops.get("ixp") or []) + ([ops["ixsel"]] if ops.get("ixsel") else [])
 
+    def _ledger_field(self, reading: str, field: str) -> int:
+        """A ledger reading's field, or 0 when that point has not been recorded yet (the CP4 compile records
+        its point before the arena's readings exist)."""
+        found = self.ledger.by_name(reading)
+        return 0 if found is None else int(getattr(found, field) or 0)
+
     def _cp4_const(self, array: np.ndarray) -> int:
         a = np.ascontiguousarray(array)
         address = self._malloc(max(256, -(-a.nbytes // 256) * 256))
@@ -1180,26 +1195,23 @@ class DeepSeekV41Gaudi:
                 dev, attn, R, ratio=ratio, groups=R // ratio,
                 state_rows=self.state_rows, stage_rows=stage_rows,
             )  # fmt: skip
-        graphs["cp4/out_tile", R] = L.attention_out_tile_graph(
-            dev, attn, R, nb, self.pages, win_slots=1, win_keys=C4.WIN_STAGE_KEYS,
-            win_pages=self.pages,
-        )  # fmt: skip
-        graphs["cp4/out_wo", R] = L.attention_out_wo_graph(dev, attn, R)
+        # The CP4 attention is the SLOT-based graph, one launch a slice: `slots` query slots of `qb = 64`
+        # columns over a 640-key window, every slot reading the SAME five staging pages. The tiled stream
+        # (`attention_out_tile_graph`) is not usable here: it gathers its window block from the arena's
+        # positional page table, and a CP4 round's window is the linear staging.
+        slots, qb = R // 64, 64
         for layer in range(self.n_layers):
             ratio = self._ratio(layer)
-            key = self._attention_key(layer, s)
-            residual = key[5]
+            residual = self._attention_key(layer, s)[5]
             if not ratio:
                 graphs["cp4/attn", layer] = L.attention_window_graph(
-                    dev, attn, R, 1, C4.WIN_STAGE_KEYS, nb, residual=residual,
-                    query_block=64,
+                    dev, attn, R, slots, C4.WIN_STAGE_KEYS, nb, residual=residual,
+                    query_block=qb,
                 )  # fmt: skip
                 continue
-            graphs["cp4/attn", layer] = L.attention_pre_graph(
-                dev, attn, R, 1, C4.WIN_STAGE_KEYS, nb, ratio=ratio,
-                owner=layer in cfg.kv_source_layers, source=layer in cfg.index_source_layers,
-                groups=s.groups2 if ratio > 1 else R, state_rows=self.state_rows,
-                residual=residual, query_block=64, window_attn=False,
+            graphs["cp4/attn", layer] = L.attention_graph(
+                dev, attn, R, slots, C4.WIN_STAGE_KEYS, nb, self.pages, ratio=ratio,
+                residual=residual, query_block=qb,
             )  # fmt: skip
         return graphs
 
@@ -1211,22 +1223,23 @@ class DeepSeekV41Gaudi:
         self.r.update(dict(zip(graphs.keys(), recipes, strict=True)))
         for g in graphs.values():
             g.destroy()
-        self.cp4.compiles_at_start = self.device.compile_count
+        # the attached runtime does not exist yet (it is made once the arena is), so the count is kept here
+        # and handed to it
+        self._cp4_compiles_at_start = self.device.compile_count
         self.ledger.record(
             C4.Reading(
                 "cp4 recipes",
                 self.device.memory_info()[0],
-                workspace=max(0, (self.ledger.by_name("recipes").workspace or 0)),
-                arena=self.ledger.by_name("recipes").arena,
-                state=self.ledger.by_name("recipes").state,
-                cp4=self.cp4_bytes,
+                workspace=self._ledger_field("recipes", "workspace"),
+                arena=self._ledger_field("recipes", "arena"),
+                state=self._ledger_field("recipes", "state"),
+                cp4=self.cp4_reserve() - C4.SAFETY_MARGIN,
             )
         )
         for line in self.ledger.lines()[-1:]:
             _evidence(f"ds41 CP4 rank {self.rank}: ledger {line}")
         _evidence(
-            f"ds41 CP4 rank {self.rank}: CP4 recipes compiled ({len(graphs)} graphs), "
-            f"{self.cp4.compiles_after_start} compiles since the ordinary path's"
+            f"ds41 CP4 rank {self.rank}: CP4 recipes compiled ({len(graphs)} graphs)"
         )
 
     def cp4_reserve(self) -> int:
