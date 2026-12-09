@@ -218,6 +218,8 @@ class DeepSeekV41GaudiRunner:
         program, upload = self._cp4_programs(rnd)
         self._cp4_upload_tables(rnd, upload)
         self.executor.cp4_pass(program, upload, list(range(len(program.sections))), "cp4 round")
+        if os.environ.get("RESIN_DS41_CP4_DEBUG"):
+            self._cp4_debug(rnd)
         params = plan_params(plan, m.d.vocab)
         tokens, lp = self.executor.cp4_sample(
             np.asarray(params, np.float32).tolist(), rows
@@ -229,6 +231,42 @@ class DeepSeekV41GaudiRunner:
             token_indptr=np.arange(rows + 1, dtype=np.uint32),
             logprobs=np.asarray(lp, np.float32) if lp else None,
             logprob_indptr=np.arange(rows + 1, dtype=np.uint32) if lp else None,
+        )
+
+    def _cp4_debug(self, rnd) -> None:
+        """Dump the head section's inputs and the compact logits after the round, gated on
+        ``RESIN_DS41_CP4_DEBUG``: the first non-finite one names where a NaN logprob comes from."""
+        m = self.model
+        b = m.cp4.buf
+        dev = m.device
+        H, V = m.d.hidden, m.d.vocab
+        dev.sync()
+        for name, count, shape in (
+            ("head_x", 4 * H, (4, H)),
+            ("head_p", H, (H,)),
+            ("head_c", 24, (24,)),
+            ("logits_all", V, (V,)),
+            ("logits", V, (V,)),
+        ):
+            values = np.asarray(dev.d2h(b[name] if name in b else m.logits, (count,), np.float32))
+            finite = np.isfinite(values)
+            print(
+                f"[cp4dbg] rank {self.rank} {name}: finite {int(finite.sum())}/{count} "
+                f"absmax {float(np.abs(values[finite]).max()) if finite.any() else float('nan'):.4f} "
+                f"norm {float(np.linalg.norm(values[finite])) if finite.any() else float('nan'):.4f}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+        # the owner's column: is the residual there finite at all, and is it the last real token's?
+        owner = rnd.owner
+        row = owner.local % 512
+        base = b["x0"] + 4 * 4 * H * row + 4 * 4 * H * 512 * owner.slice
+        x = np.asarray(dev.d2h(base, (4 * H,), np.float32))
+        print(
+            f"[cp4dbg] rank {self.rank} owner column (rank {owner.rank} slice {owner.slice} row {row}): "
+            f"finite {int(np.isfinite(x).sum())}/{4 * H} norm {float(np.linalg.norm(x[np.isfinite(x)])):.4f}",
+            file=__import__("sys").stderr,
+            flush=True,
         )
 
     def _cp4_programs(self, rnd):
