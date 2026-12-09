@@ -32,6 +32,7 @@ from resin_models_gaudi.deepseek_v41.model import (
     _SAMPLED_BYTES,
     DECODE_BUCKETS,
     DSPARK_ROWS,
+    HEAD_COLS,
     PREFILL_BUCKETS,
     TMAX,
     Shape,
@@ -123,17 +124,33 @@ def build_executor(runner):
             io.section("sample")
             _sampler(io, m, sample, s, s.T)
         io.section("sample_last")
-        # a prefill chunk's last column; with ranks, its head all-gathered that column alone (a one-column step)
-        last = Shape(1, False) if s.prefill and m.nranks > 1 else s
-        _sampler(io, m, sample, last, 1)
+        # a prefill chunk's sampler reads the compact (V_r, HEAD_COLS, ranks) buffer and its first column,
+        # where the selected head (or the prompt-logprob head's last-column gather) put the sampled column
+        compact = Shape(HEAD_COLS, False)
+        _sampler(io, m, sample, compact if s.prefill else s, 1)
         if s.prefill:
-            io.section("sample_at")  # column R of every column's logits (``last`` in the sampler's table)
-            _sampler(io, m, sample, s, 1)
+            io.section("sample_at")  # the same compact buffer's first column
+            _sampler(io, m, sample, compact, 1)
+            io.section("gather_scores")
+            # prompt logprobs: gather one run of at most SCORE_COLUMNS columns from the full per-rank head
+            # scratch into the compact rank-major buffer the download reads
+            if m.nranks > 1:
+                io.allgather(
+                    (m.logits, E.R_SCORE_COL, 4 * V),
+                    m.logits_all,
+                    (0, E.R_SCORE_ELEMS, 1),
+                )
+            else:
+                io.copy(
+                    m.logits_all,
+                    (m.logits, E.R_SCORE_COL, 4 * V),
+                    (0, E.R_SCORE_BYTES, 1),
+                )
             io.section("scores")
             for r in range(m.nranks):
                 io.download(
                     scores.ctypes.data + r * sc_stride,
-                    (m.logits_all + 4 * V * r * s.T, E.R_SCORE_COL, 4 * V),
+                    (m.logits_all, E.R_SCORE_BYTES, r),
                     (0, E.R_SCORE_BYTES, 1),
                 )
             io.record(scoring["event"])

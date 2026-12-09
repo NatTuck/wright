@@ -20,6 +20,7 @@ from resin_models_gaudi.deepseek_v41.cache import (
 )
 from resin_models_gaudi.deepseek_v41.model import (
     _R_CAND,
+    _R_COLUMN,
     _R_DENSE,
     _R_IX,
     _R_IXC,
@@ -27,6 +28,7 @@ from resin_models_gaudi.deepseek_v41.model import (
     _R_PFSEL,
     _R_SPARSE,
     DENSE_KEYS,
+    HEAD_COLS,
     INDEX_KEYS,
     IX_CHAIN_G,
     PREFILTER_MIN_CHUNKS,
@@ -67,7 +69,7 @@ class Reference(_Model):
             self._run_layer(layer, ops, counts, s, ccl)
         if prog.inject is not None:  # the DSpark stages' window keys at the step's positions
             prog.inject.run(lib)
-        self._head(prog, logits, s.T, ccl)
+        self._head(prog, logits, s.T, ccl, s.prefill)
 
     def _run_layer(
         self, layer: int, ops: dict, counts: dict, s: Shape, ccl: bool
@@ -134,21 +136,45 @@ class Reference(_Model):
             self._reduce(ops["p_ffn"], s)
 
     def _head(
-        self, prog: _Program, logits: str | int | None, T: int, ccl: bool
+        self,
+        prog: _Program,
+        logits: str | int | None,
+        T: int,
+        ccl: bool,
+        prefill: bool,
     ) -> None:
         dev, d = self.device, self.d
         self._column = False
         if logits is None:
             return
+        if prefill and logits != "all":
+            assert prog.head_sel is not None
+            prog.head_sel.run(dev.lib)
+            if ccl:
+                dev.allgather(self.logits, self.logits_all, d.vocab * HEAD_COLS)
+            else:
+                dev.copy(self.logits_all, self.logits, 4 * d.vocab * HEAD_COLS)
+            return
         assert prog.head is not None
         prog.head.run(dev.lib)
-        if ccl and logits == "all":
+        if prefill:
+            # prompt logprobs: the full head, and the sampled last column gathered compact
+            column = int(self._registers[_R_COLUMN])
+            if ccl:
+                dev.allgather(
+                    self.logits + 4 * d.vocab * column, self.logits_all, d.vocab
+                )
+            else:
+                dev.copy(
+                    self.logits_all,
+                    self.logits + 4 * d.vocab * column,
+                    4 * d.vocab,
+                )
+            return
+        if ccl:
             dev.allgather(self.logits, self.logits_all, d.vocab * T)
-        elif ccl:  # one column, gathered as a one-column step's logits
-            dev.allgather(
-                self.logits + 4 * d.vocab * int(logits), self.logits_all, d.vocab
-            )
-            self._column = True
+        else:
+            dev.copy(self.logits_all, self.logits, 4 * d.vocab * T)
 
     def _reduce(self, partial: int, s: Shape) -> None:
         """Sum a sub-layer's partial over the ranks, or all-gather it for the next graph to sum."""
@@ -172,6 +198,8 @@ class Reference(_Model):
         prog["head"].run(lib)
         if ccl:
             dev.allgather(self.logits, self.logits_all, self.d.vocab * s.T)
+        else:
+            dev.copy(self.logits_all, self.logits, 4 * self.d.vocab * s.T)
         prog["markov"][B].run(lib)
 
     def _fill_draft(
@@ -240,11 +268,18 @@ class Reference(_Model):
             return cs_table(positions, self.freqs[r])
         return self._cs_all[r][positions]
 
-    def _sections(self, first: int, last: int, logits: str | int | None) -> tuple[int, ...]:
+    def _sections(
+        self, first: int, last: int, logits: str | int | None, prefill: bool = False
+    ) -> tuple[int, ...]:
         """The sections (``_step_program``) of layers ``first`` .. ``last`` - 1, with the embedding before them
         when ``first`` is 0 and the injection and the head for ``logits`` after them when ``last`` is the end."""
         n = self.n_layers
-        head = () if logits is None else (n + 3,) if self._one_column(logits) else (n + 2,)
+        if logits is None:
+            head = ()
+        elif prefill:
+            head = (n + 3,) if logits == "all" else (n + 2,)
+        else:
+            head = (n + 2,)
         embed = (0,) if first == 0 else ()
         after = (n + 1, *head) if last == n else ()
         return (*embed, *range(1 + first, 1 + last), *after)
@@ -302,6 +337,7 @@ class Reference(_Model):
         for a, b in tb.zero:
             self.host[k][a:b] = 0
         v["meta"][:] = (int(positions[0]), n, 0, 0)
+        v["head_cols"][:] = (n - 1) if s.prefill and n else 0
         pos = np.zeros(T, np.int64)
         pos[:n] = positions
         for r in (0, 1):

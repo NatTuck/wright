@@ -758,9 +758,11 @@ def test_the_round_program_follows_the_plans_section_order():
 
 
 def test_the_round_program_makes_exactly_the_plans_collectives_in_its_order():
+    from resin_models_gaudi.deepseek_v41 import native as N
+
     rnd = round_of()
     stub, prog = _program_calls(rnd, CFG, 40)
-    calls = prog.calls([0] * 21, prog.sections)
+    calls = prog.calls([0] * N._REGISTERS, prog.sections)
     got = [kind for kind, _ in calls if kind.startswith(("allgather", "reduce_scatter", "broadcast"))]
     plan = cp4.round_sections(rnd, CFG, 40, engram_layers=CFG.engram_layer_ids)
     # the plan names each collective for what it moves; the stream records the primitive. The ORDER is what
@@ -776,9 +778,11 @@ def test_the_round_program_makes_exactly_the_plans_collectives_in_its_order():
 
 
 def test_the_rounds_one_ownership_exchange_is_after_every_tile_and_before_every_combine():
+    from resin_models_gaudi.deepseek_v41 import native as N
+
     rnd = round_of()
     stub, prog = _program_calls(rnd, CFG, 40)
-    calls = prog.calls([0] * 21, prog.sections)
+    calls = prog.calls([0] * N._REGISTERS, prog.sections)
     names = [kind for kind, _ in calls]
     for layer in range(40):
         moe = names.index("launch") if False else None

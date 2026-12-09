@@ -75,6 +75,10 @@ MAX_T = DECODE_BUCKETS[-1]
 # that moves T x nranks columns); wider steps all-reduce them
 GATHER_T = 16
 TMAX = PREFILL_BUCKETS[-1]
+# A prefill head computes only the columns the sampler/scorer asks for. The compact all-gather and
+# sampler use this window; a prompt-logprob chunk still runs the full head (scoring needs arbitrary
+# columns), while an ordinary prefill chunk runs only the last column of each row.
+HEAD_COLS = 64
 QUERY_BLOCK = 128  # prefill columns per window slot
 INDEX_KEYS = 2048  # index keys per index slot
 # The selection arm: "tiled" is the key-tiled chain with its running set and per-tile merge (today's path);
@@ -160,7 +164,7 @@ _R_MEDIA = 20
 # per index ratio, a prefill step's dense attention and its prefiltered selection
 _R_DENSE = {1: 8, 2: 9}
 _R_PF = {1: 10, 2: 11}
-_REGISTERS = 21
+_REGISTERS = 22
 # Bytes kept out of the arena for the step tables and the recipes' workspaces. A recipe compiles with its own
 # workspace on the card and keeps it: after the 281 graphs of this model compile, 6.3 GiB of a card's free memory
 # is gone (measured: 20.2 GiB free at attach, 13.9 GiB left after the compile), and it stays gone for the process.
@@ -309,6 +313,9 @@ class _Tables:
 
         add("tok", i32, T)
         add("meta", i32, 4)
+        # the columns a compact prefill head computes (all equal to the row's last column for an ordinary
+        # chunk); a prompt-logprob chunk runs the full head instead and does not read this table
+        add("head_cols", i32, HEAD_COLS)
         for k in ("cs0", "cs0_inv", "cs1", "cs1_inv"):
             add(k, f32, T, 128)
         add("cs_g2", f32, shape.groups2, 128)
@@ -443,6 +450,7 @@ class _Program:
         self.ixg: list[_Op] = []
         self.layers: list[dict] = []
         self.head: _Op | None = None
+        self.head_sel: _Op | None = None
         self.inject: _Op | None = None
 
 
@@ -2007,9 +2015,11 @@ class DeepSeekV41Gaudi:
             self.pf_meta = buf(8)  # the last prefill chunk's (pos0, n) from meta
             self.pf_cand = buf(4 * max(1, self.cfg.candidate_topk_blocks) * TMAX)  # L20's candidate block list
         self.logits = buf(4 * d.vocab * TMAX)
-        self.logits_all = (
-            buf(4 * d.vocab * TMAX * self.nranks) if self.nranks > 1 else self.logits
-        )
+        # The compact, all-gathered vocabulary slices: a prefill head writes at most HEAD_COLS columns
+        # (or the full head for prompt logprobs, whose scorer gathers one run at a time from `logits`),
+        # and decode has at most MAX_T <= HEAD_COLS. The full per-rank scratch above is retained for the
+        # arbitrary-column prompt-logprob path; this buffer is what the sampler and score download read.
+        self.logits_all = buf(4 * d.vocab * HEAD_COLS * self.nranks)
         self.sampled_buf = buf(_SAMPLED_BYTES)
         self.sampled = {n: self.sampled_buf + off for n, off in _SAMPLED.items()}
         self.sample_table = buf(_SAMPLE_TABLE)
@@ -2028,6 +2038,8 @@ class DeepSeekV41Gaudi:
                 )
             graphs["ffn", s] = L.ffn_graph(dev, d, T, paged=s.prefill and T >= PAGED_T)
             graphs["head", s] = L.head_graph(dev, d, T)
+            if s.prefill:
+                graphs["head_sel", s] = L.head_columns_graph(dev, d, T, HEAD_COLS)
             if self.stages:
                 taps = len(cfg.dspark_target_layer_ids)
                 graphs["inject", s] = L.inject_graph(dev, d, T, self.stages, nb, taps)
@@ -2169,8 +2181,12 @@ class DeepSeekV41Gaudi:
                     )
             for R_ in (
                 (1,) if s.prefill else (1, T)
-            ):  # a prefill chunk samples its last column
+            ):  # a prefill chunk samples its compact last column
                 graphs["sample", s, R_] = sample_graph(dev, d, T, R_, self.nranks)  # type: ignore[arg-type]
+        # A prefill sampler reads the compact (V_r, HEAD_COLS, ranks) buffer, never the full scratch.
+        compact = Shape(HEAD_COLS, False)
+        if compact not in self.shapes:
+            graphs["sample", compact, 1] = sample_graph(dev, d, HEAD_COLS, 1, self.nranks)
         return graphs
 
     def _ratio(self, layer: int) -> int:
@@ -2520,9 +2536,9 @@ class DeepSeekV41Gaudi:
         # as one contiguous (V_r,) block, which is row 0's first T values and then row 1's -- a layout mistake, not
         # a zero buffer; that is what "logits norm 0.000" was.
         if _os.environ.get("RESIN_DS41_HEAD_DEBUG"):
-            V, T, R = d.vocab, TMAX, max(1, self.nranks)
-            lg = dev.d2h(self.logits, (V * T,), np.float32)
-            la = dev.d2h(self.logits_all, (V * T * R,), np.float32)
+            V, C, R = d.vocab, HEAD_COLS, max(1, self.nranks)
+            lg = dev.d2h(self.logits, (V * TMAX,), np.float32)
+            la = dev.d2h(self.logits_all, (V * C * R,), np.float32)
             print(f"[head {tag}] logits: norm {np.linalg.norm(lg):.4f} nonzero {int((lg != 0).sum())} "
                   f"absmax {np.abs(lg).max():.4f}")
             print(f"[head {tag}] logits_all: norm {np.linalg.norm(la):.4f} nonzero {int((la != 0).sum())} "
@@ -2534,23 +2550,25 @@ class DeepSeekV41Gaudi:
             # THE LAYOUT IS DIM-0-CONTIGUOUS (the card's layout: element (v, t) at t*V_r + v, so a COLUMN is a
             # contiguous V_r block at offset t*V_r). That is what makes the one-column gather's source
             # `(self.logits, R_COLUMN, 4*vocab)` correct: it is the column, not a strided slice of one.
-            blocks = [la[r * V * T: (r + 1) * V * T].reshape(T, V) for r in range(R)]
-            slow = np.stack([np.concatenate([blocks[r][c, :] for r in range(R)]) for c in range(T)])
-            fast = np.stack([la.reshape(T, V * R)[c, :].reshape(R, V).T.reshape(-1) for c in range(T)])
+            # The compact buffer's rank blocks are (V_r, C) column-major. Read them in both orders the two
+            # consumers could use; the sampler's own token decides which is real.
+            blocks = [la[r * V * C: (r + 1) * V * C].reshape(C, V) for r in range(R)]
+            slow = np.stack([np.concatenate([blocks[r][c, :] for r in range(R)]) for c in range(C)])
+            fast = np.stack([la.reshape(C, V * R)[c, :].reshape(R, V).T.reshape(-1) for c in range(C)])
             for name, cols in (("rank-slowest r*V+v", slow), ("rank-fastest v*R+r", fast)):
                 live = np.flatnonzero(np.abs(cols).sum(1) > 0)
                 where = int(live[0]) if len(live) else -1
                 top = np.argsort(cols[where])[::-1][:5] if where >= 0 else np.array([-1])
                 print(f"[head {tag}] {name}: columns with data {live[:4].tolist()}"
-                      f"{'...' if len(live) > 4 else ''} ({len(live)} of {T}); at col {where} "
+                      f"{'...' if len(live) > 4 else ''} ({len(live)} of {C}); at col {where} "
                       f"argmax {int(top[0])} top5 {top.tolist()}")
             cols = slow
             arg = cols.argmax(1)
             hit = np.flatnonzero(arg == 100138)
             print(f"[head {tag}] logits_all rank-major: |col| min {np.linalg.norm(cols, axis=1).min():.4f} "
                   f"max {np.linalg.norm(cols, axis=1).max():.4f}; columns whose argmax is 100138 (PPPP): "
-                  f"{hit[:12].tolist()}{'...' if len(hit) > 12 else ''} ({len(hit)} of {T})")
-            for c in sorted({0, T - 1, int(hit[0]) if len(hit) else T - 1}):
+                  f"{hit[:12].tolist()}{'...' if len(hit) > 12 else ''} ({len(hit)} of {C})")
+            for c in sorted({0, C - 1, int(hit[0]) if len(hit) else C - 1}):
                 col = cols[c]
                 top = np.argsort(col)[::-1][:5]
                 print(f"[head {tag}]   col {c}: argmax {int(top[0])} top5 {top.tolist()} "
@@ -2996,6 +3014,12 @@ class DeepSeekV41Gaudi:
             self.r["head", s], None,
             {"X": x[cur], "c": cin, "p": rd(pin), "X_out": x[next(k for k in (0, 1) if k != cur)], "logits": self.logits},
         )  # fmt: skip
+        if s.prefill:
+            prog.head_sel = self._op(
+                self.r["head_sel", s], None,
+                {"X": x[cur], "c": cin, "p": rd(pin), "X_out": x[next(k for k in (0, 1) if k != cur)],
+                 "logits": self.logits, "cols": t("head_cols")},
+            )  # fmt: skip
         if self.stages:
             prog.inject = self._op(
                 self.r["inject", s], None,
@@ -3040,6 +3064,8 @@ class DeepSeekV41Gaudi:
         launch(prog["head"])
         if ccl:
             native.allgather(self.logits, self.logits_all, self.d.vocab * T)
+        else:
+            native.copy(self.logits_all, self.logits, 4 * self.d.vocab * T)
         rows = sorted(prog["markov"])  # the Markov launch of each row count, the arms in this order
         table = [rows.index(b) if b in prog["markov"] else -1 for b in range(rows[-1] + 1)]
         native.select([(0, rows[-1] + 1)], table)
@@ -3343,16 +3369,29 @@ class DeepSeekV41Gaudi:
         if prog.inject is not None:
             launch(prog.inject)
         # the head (``_head``): every column's logits, or one column's (gathered as a one-column step's)
+        # the head: a prefill chunk's compact selected columns (normal sampling) or the full head
+        # (prompt logprobs, which needs arbitrary columns); decode's full T <= MAX_T columns
         native.section("head")
         if prog.head is not None:
-            launch(prog.head)
+            if s.prefill and getattr(prog, "head_sel", None) is not None:
+                launch(prog.head_sel)
+                count = self.d.vocab * HEAD_COLS
+            else:
+                launch(prog.head)
+                count = self.d.vocab * T
             if ccl:
-                native.allgather(self.logits, self.logits_all, self.d.vocab * T)
+                native.allgather(self.logits, self.logits_all, count)
+            else:
+                native.copy(self.logits_all, self.logits, 4 * count)
+        # A prompt-logprob chunk needs the sampled last column in the compact buffer too. Its full head
+        # has just written every column, so gather only `R_COLUMN`; the scorer then gathers its own runs.
         native.section("head_column")
-        if prog.head is not None:
+        if prog.head is not None and s.prefill:
             launch(prog.head)
             if ccl:
                 native.allgather((self.logits, _R_COLUMN, 4 * self.d.vocab), self.logits_all, self.d.vocab)
+            else:
+                native.copy(self.logits_all, (self.logits, _R_COLUMN, 4 * self.d.vocab), 4 * self.d.vocab)
         native.finish()  # the program holds copies of the ops' bindings
         self._native_programs[s] = native
         return native
@@ -3462,6 +3501,7 @@ class DeepSeekV41Gaudi:
                     "zero": [(int(a), int(b)) for a, b in tb.zero],
                     "tok": off["tok"],
                     "meta": off["meta"],
+                    "head_cols": off["head_cols"],
                     "cs": (off["cs0"], off["cs1"]),
                     "cs_inv": (off["cs0_inv"], off["cs1_inv"]),
                     "cs_g2": off["cs_g2"],

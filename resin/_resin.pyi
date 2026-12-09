@@ -511,6 +511,7 @@ class Ds41Executor:
     R_IMAGE: Final[int]
     R_SCORE_BYTES: Final[int]
     R_SCORE_COL: Final[int]
+    R_SCORE_ELEMS: Final[int]
     R_STAGE: Final[int]
     R_TOKBYTES: Final[int]
     def __new__(cls, /, *, glue: GaudiGlue, fill: Ds41Fill, context: Ds41Context, layout: CacheLayout, shapes: dict[tuple[int, bool], dict], image: tuple[int, Incomplete, int, int], staging: tuple[Incomplete, int, int, tuple[int, int, int, int, int]], sample: tuple[Incomplete, int], geometry: tuple[int, int, int, int], model: dict, draft: dict |None = None, scoring: dict |None = None) -> Ds41Executor:

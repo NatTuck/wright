@@ -54,6 +54,9 @@ class Device:
         self.lib.calls.append(("allgather", [send, recv, count, int(bf16)]))
         self.lib.calls.append(("gate:all_gather", []))
 
+    def copy(self, dst: int, src: int, bytes: int) -> None:
+        self.lib.calls.append(("copy", [dst, src, bytes]))
+
     def check(self, status: int, what: str) -> None:
         assert status >= 0, what
 
@@ -144,6 +147,7 @@ def model(nranks: int):
         # a text step's program: the model's own default (`DeepSeekV41Gaudi.embed_img`), no image embed graph
         embed_img=None,
         head=op("x", "logits"),
+        head_sel=op("x", "logits", "cols"),
         ixg=[],
     )
     m.n_layers = len(prog.layers)
@@ -202,7 +206,7 @@ def test_the_step_program_makes_the_launch_loops_calls(nranks: int, T: int):
     saw_collective = False
     for counts, logits in steps():
         expected = legacy(m, prog, s, counts, logits)
-        got = m._sections(0, m.n_layers, logits)
+        got = m._sections(0, m.n_layers, logits, s.prefill)
         if expected is None:
             with pytest.raises(RuntimeError, match="no arm"):
                 program.calls(registers(M, m, counts, logits), got)
@@ -239,7 +243,7 @@ def test_the_sections_are_the_parts_of_a_step():
         "inject",
         "head",
     ]
-    assert [names[i] for i in m._sections(0, n, 3)][-1] == "head_column"
+    assert [names[i] for i in m._sections(0, n, 3)][-1] == "head"
     assert [names[i] for i in m._sections(0, 2, None)] == [
         "embed",
         "layer 0",

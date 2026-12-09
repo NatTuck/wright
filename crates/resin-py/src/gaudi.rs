@@ -338,6 +338,7 @@ impl Ds41Fill {
             zero: item(layout, "zero")?,
             tok: item(layout, "tok")?,
             meta: item(layout, "meta")?,
+            head_cols: item(layout, "head_cols")?,
             cs: item::<(usize, usize)>(layout, "cs")?.into(),
             cs_inv: item::<(usize, usize)>(layout, "cs_inv")?.into(),
             cs_g2: item(layout, "cs_g2")?,

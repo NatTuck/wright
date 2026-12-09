@@ -796,6 +796,33 @@ def markov_graph(
     return lg.g
 
 
+def head_columns_graph(
+    device: Device, dims: Dims, tokens: int, columns: int
+) -> Graph:
+    """The head at ``columns`` of a step's T columns (``cols`` (columns,) i32): the same
+    residual/collapse/norm/head math as ``head_graph``, on gathered columns only."""
+    d, T, C = dims, tokens, columns
+    lg = LayerGraph(device, f"head_T{T}_C{C}", d, C)
+    H = d.hidden
+    cols = lg.input("cols", (C,), I32)
+
+    def pick(name: str, shape: tuple[int, ...], outs: tuple[int, ...], axis: int) -> Tensor:
+        out = lg.tensor(outs, F32)
+        lg.node("gather_fwd_f32", [lg.input(name, shape, F32), cols], [out], struct.pack("i", axis))
+        return out
+
+    X = pick("X", (NS * H, T), (NS * H, C), 1)
+    p = pick("p", (H, T), (H, C), 1)
+    c = pick("c", (T, 24), (C, 24), 0)
+    Xo = lg.tensor((NS * H, C), F32)
+    # C is at most the head's column window (64), so the site takes the short-T path exactly as
+    # `head_graph`'s T <= LONG_T arm does.
+    lg.node("rg_mhc_res_f32", [X, lg.view(p, (H, C, 1)), c], [Xo])
+    h16, _ = lg.collapse(Xo, c, "norm", mode=0)
+    lg.gemm(h16, "head", d.vocab, out=lg.input("logits", (d.vocab, C), F32))
+    return lg.g
+
+
 def head_graph(device: Device, dims: Dims, tokens: int) -> Graph:
     """The last ffn's update, the collapse with its pre-mix, the final norm and this rank's vocabulary slice ->
     logits (V_r, T)."""

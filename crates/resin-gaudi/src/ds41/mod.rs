@@ -15,6 +15,9 @@ pub const PAGE_ROWS: i64 = 80; // fp4 compressed latent page rows (window pages 
 pub const INDEX_ROWS: i64 = 17; // fp4 index page rows
 pub const PAIR_ROWS: i64 = PAGE_ROWS + INDEX_ROWS;
 pub const INDEX_KEYS: i64 = 2048;
+/// the head's compact column window (Python `HEAD_COLS`): a normal prefill head computes this many lanes,
+/// all carrying the row's last column; prompt logprobs run the full head.
+pub const HEAD_COLS: usize = 64;
 /// the rows of a merge group's running candidates (the top index entries; `INDEX_TOP` of the Python side)
 pub const INDEX_RUN: i64 = 512;
 /// pending-state rows per (WINDOW block, ratio-2 owner): slot (position / 2) % PENDING_SLOTS (cache.PENDING_SLOTS)
@@ -233,6 +236,8 @@ pub struct Tables {
     pub zero: Vec<(usize, usize)>,
     pub tok: usize,
     pub meta: usize,
+    /// the columns a compact prefill head computes (HEAD_COLS; all the row's last column)
+    pub head_cols: usize,
     pub cs: [usize; 2],
     pub cs_inv: [usize; 2],
     pub cs_g2: usize,
@@ -516,6 +521,16 @@ fn prep_tables(
     w.set(tables.meta, 1, n_real as i64);
     w.set(tables.meta, 2, 0);
     w.set(tables.meta, 3, 0);
+    // The compact head computes the row's last column in every lane; a prompt-logprob chunk runs the
+    // full head instead and ignores this table. Decode shapes write zero (they never read it).
+    let head_col = if tables.prefill && n_real > 0 {
+        n_real as i64 - 1
+    } else {
+        0
+    };
+    for j in 0..HEAD_COLS {
+        w.set(tables.head_cols, j, head_col);
+    }
     for r in 0..2 {
         for (column, &position) in pos.iter().enumerate() {
             let cs = rope(cs_all[r], position)?;

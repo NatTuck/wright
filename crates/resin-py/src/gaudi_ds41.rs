@@ -79,10 +79,12 @@ pub(crate) const R_TOKBYTES: usize = 15;
 /// prompt logprobs: the first scored column of a download, and its bytes per rank
 pub(crate) const R_SCORE_COL: usize = 18;
 pub(crate) const R_SCORE_BYTES: usize = 19;
-pub(crate) const REGISTERS: usize = 21;
+/// prompt logprobs: the scored run's elements per rank (the compact gather's count)
+pub(crate) const R_SCORE_ELEMS: usize = 20;
+pub(crate) const REGISTERS: usize = 22;
 
 /// The I/O program's sections.
-const IO_SECTIONS: [&str; 8] = [
+const IO_SECTIONS: [&str; 9] = [
     "upload",
     "tokens",
     "sample",
@@ -91,6 +93,7 @@ const IO_SECTIONS: [&str; 8] = [
     "draft_out",
     "sample_at",
     "scores",
+    "gather_scores",
 ];
 const IO_UPLOAD: usize = 0;
 const IO_TOKENS: usize = 1;
@@ -104,6 +107,9 @@ const IO_SAMPLE_AT: usize = 6;
 /// prompt logprobs: `R_SCORE_BYTES` of each rank's logits from column `R_SCORE_COL` to the pinned score buffer,
 /// then the score event
 const IO_SCORES: usize = 7;
+/// prompt logprobs: gather the current run of scored columns from the full head scratch into the compact
+/// rank-major logits buffer (a copy when one rank)
+const IO_GATHER_SCORES: usize = 8;
 
 /// (pinned staging sets, stride, first event slot, (tok, lp, top_idx, top_lp, bytes) offsets)
 type StagingArgs<'py> = (
@@ -1438,7 +1444,13 @@ impl Ds41Executor {
     /// The step program's sections of layers `first` .. `last` - 1, with the embedding when `first` is 0 and the
     /// injection and head after them when `last` is the end (`_sections`); `logits`: None (no head), Some(None)
     /// (every column), Some(Some(c)) (column c, all-gathered alone with ranks).
-    fn sections(&self, first: usize, last: usize, logits: Option<Option<usize>>) -> Vec<usize> {
+    fn sections(
+        &self,
+        first: usize,
+        last: usize,
+        logits: Option<Option<usize>>,
+        prefill: bool,
+    ) -> Vec<usize> {
         let n = self.n_layers;
         let mut out = Vec::new();
         if first == 0 {
@@ -1449,7 +1461,7 @@ impl Ds41Executor {
             out.push(n + 1);
             match logits {
                 None => {}
-                Some(Some(_)) if self.one_column => out.push(n + 3),
+                Some(None) if prefill => out.push(n + 3),
                 Some(_) => out.push(n + 2),
             }
         }
@@ -1895,7 +1907,7 @@ impl Ds41Executor {
         self.registers[R_MEDIA] = u64::from(self.media_splice);
         let pass = Pass {
             shape: (tv, false),
-            sections: self.sections(0, self.n_layers, Some(None)),
+            sections: self.sections(0, self.n_layers, Some(None), false),
         };
         self.pass(py, k2, &pass, 0, &[], &[], "verify")?;
         // each column samples with its own position's uniform; `params` (column 0 of each row) scores the rows
@@ -2000,7 +2012,11 @@ impl Ds41Executor {
             let n = end - at;
             self.registers[R_SCORE_COL] = first as u64;
             self.registers[R_SCORE_BYTES] = (4 * n * vocab) as u64;
-            let steps = [self.io(shape, IO_SCORES)?];
+            self.registers[R_SCORE_ELEMS] = (n * vocab) as u64;
+            let steps = [
+                self.io(shape, IO_GATHER_SCORES)?,
+                self.io(shape, IO_SCORES)?,
+            ];
             self.submit(py, &steps, "scores")?;
             let glue = self.glue.get();
             let spin = self.spin_ns;
@@ -2132,7 +2148,7 @@ impl Ds41Executor {
         self.registers[R_MEDIA] = u64::from(self.media_splice);
         let pass = Pass {
             shape: (t, false),
-            sections: self.sections(0, self.n_layers, Some(None)),
+            sections: self.sections(0, self.n_layers, Some(None), false),
         };
         let device = if tokens.is_none() { n } else { 0 };
         self.pass(py, k, &pass, device, &[], &[], "decode")?;
@@ -2237,9 +2253,9 @@ impl Ds41Executor {
                     self.one_column
                 );
             }
-            self.registers[R_COLUMN] = if column { (n - 1) as u64 } else { 0 };
+            self.registers[R_COLUMN] = (n - 1) as u64;
             self.registers[R_MEDIA] = u64::from(self.media_splice);
-            let sections = self.sections(0, self.n_layers, logits);
+            let sections = self.sections(0, self.n_layers, logits, true);
             let pass = Pass {
                 shape: (t, true),
                 sections,
@@ -2252,7 +2268,7 @@ impl Ds41Executor {
                 self.score_chunk(py, (t, true), req, &which, s, out)?;
             }
             if last {
-                let out = self.sample_now(py, (t, true), params, Some(n - 1), column)?;
+                let out = self.sample_now(py, (t, true), params, Some(n - 1), true)?;
                 self.check_prefill_sample(&out, r, p + n as i64)?;
                 sampled = Some(out);
             }
@@ -2326,6 +2342,8 @@ impl Ds41Executor {
     const R_SCORE_COL: usize = R_SCORE_COL;
     #[classattr]
     const R_SCORE_BYTES: usize = R_SCORE_BYTES;
+    #[classattr]
+    const R_SCORE_ELEMS: usize = R_SCORE_ELEMS;
 
     /// `shapes`: per (columns, prefill) a dict of `step` and `io` (`GaudiProgram`s). `image`: (device table,
     /// pinned host copies, stride, first event slot); `staging`: (pinned
