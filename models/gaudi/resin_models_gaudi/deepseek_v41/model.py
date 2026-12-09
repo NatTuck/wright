@@ -1381,7 +1381,8 @@ class DeepSeekV41Gaudi:
                     sl("q_all", owner.slice, cfg.num_attention_heads * cfg.head_dim, 2)
                     + 2 * cfg.num_attention_heads * cfg.head_dim * orow
                 )
-                xqcol = sl("cp4_xq", owner.slice, cfg.hidden_size) + cfg.hidden_size * orow
+                # cp4_xq is FP8: a byte a value, so the slice and column strides are 1-byte ones
+                xqcol = sl("cp4_xq", owner.slice, cfg.hidden_size, 1) + cfg.hidden_size * orow
                 probe = 4 * 4 * cfg.hidden_size
                 prog.setdefault("capture", []).append(
                     (
