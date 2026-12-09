@@ -2635,6 +2635,30 @@ def cp4_route_graph(
     return lg.g
 
 
+def cp4_col_graph(device: Device, dims: Dims, tokens: int) -> Graph:
+    """One column of a slice, gathered out of the ``(features, tokens)`` layout.
+
+    A token is a COLUMN of the round's residual, partial and coefficient tensors, and a column of a row-major
+    tensor is strided -- so no contiguous copy can extract one, and an address arithmetic that treats a token
+    as contiguous reads the wrong memory. This graph is the gather the round's head needs: ``X`` (4H, T) ->
+    ``X_out`` (4H, 1), ``p`` (H, T) -> ``p_out`` (H, 1), ``c`` (T, 24) -> ``c_out`` (1, 24), all at the column
+    ``cols`` (1,) names.
+    """
+    d, T = dims, tokens
+    H = d.hidden
+    lg = LayerGraph(device, f"cp4_col_T{T}", d, T)
+    cols = lg.input("cols", (1,), I32)
+    for name, rows, out, axis in (
+        ("X", NS * H, "X_out", 1),
+        ("p", H, "p_out", 1),
+        ("c", 24, "c_out", 0),
+    ):
+        shape = (rows, T) if axis == 1 else (T, rows)
+        target = lg.input(out, (rows, 1) if axis == 1 else (1, rows), F32)
+        lg.node("gather_fwd_f32", [lg.input(name, shape, F32), cols], [target], struct.pack("i", axis))
+    return lg.g
+
+
 def cp4_routed_graph(
     device: Device, dims: Dims, tokens: int, *, min_page: int = 64
 ) -> Graph:

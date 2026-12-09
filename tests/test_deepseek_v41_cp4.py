@@ -636,7 +636,7 @@ def test_only_the_kv_source_layers_gather_compressed_rows_and_only_ratio_two_bro
         assert "broadcast:compressor_state" not in seam.collectives
 
 
-def test_the_reduce_scatter_follows_every_tile_and_precedes_the_combine():
+def test_the_moe_all_reduce_follows_every_tile_and_precedes_the_combine():
     sections = cp4.round_sections(round_of(), CFG, 40)
     for layer in range(40):
         moe = next(s for s in sections if s.layer == layer and s.kind == "moe")
@@ -653,16 +653,19 @@ def test_the_reduce_scatter_follows_every_tile_and_precedes_the_combine():
 def test_the_collective_count_of_a_round_is_the_designs():
     sections = cp4.round_sections(round_of(), CFG, 40)
     collectives = cp4.section_collectives(sections)
-    # Per layer: one 176-row window gather, four global MoE all-gathers and one reduce-scatter. The four KV
+    # Per layer: one 176-row window gather, four global MoE all-gathers and one all-reduce. The four KV
     # sources add one compressed and one index gather each, and the ratio-2 owners add one state broadcast.
     kv = [2, 8, 14, 20]
     ratio2 = [li for li in kv if CFG.compress_ratios[li] == 2]
-    # 40 layers of one window gather + four MoE gathers + one reduce-scatter, the four KV sources' one
+    # 40 layers of one window gather + four MoE gathers + one all-reduce, the four KV sources' one
     # compressed gather each, and the head's three broadcasts and one logits gather
     expected = 40 * (1 + 4 + 1) + len(kv) * 1 + 4
     assert len(collectives) == expected == 248
     assert collectives.count("allgather:window") == 40
-    assert collectives.count("reduce_scatter:moe_out") == 40
+    # an ALL-REDUCE, not a reduce-scatter: the routed MoE is sharded over experts, so the ranks' partial sums
+    # must be summed -- a reduce-scatter would split the (H, G) accumulator's ROWS, and the tokens are columns
+    assert collectives.count("allreduce:moe_out") == 40
+    assert collectives.count("reduce_scatter:moe_out") == 0
     assert collectives.count("allgather:compressed") == 4
     # no state broadcast: a CP4 round's ratio-2 groups never straddle a rank boundary (groups_span_ranks)
     assert collectives.count("broadcast:compressor_state") == 0
@@ -896,7 +899,8 @@ class _Stub:
                 ("allgather:moe_weights", (0, 0, 0)),
             ]
             prog["moe"][layer] = self.op("routed")
-            prog["moe_rs"][layer] = ("reduce_scatter:moe_out", (0, 0, 0))
+            prog["moe_rs"][layer] = ("allreduce:moe_out", (0, 0, 0))
+        prog["head_col"] = self.op("col")
         prog["head_bcast"] = [
             ("broadcast:last_x", (0, 0, 4 * 5120, 3)),
             ("broadcast:last_p", (0, 0, 5120, 3)),
@@ -933,21 +937,21 @@ def test_the_round_program_makes_exactly_the_plans_collectives_in_its_order():
     rnd = round_of()
     stub, prog = _program_calls(rnd, CFG, 40)
     calls = prog.calls([0] * N._REGISTERS, prog.sections)
-    got = [kind for kind, _ in calls if kind.startswith(("allgather", "reduce_scatter", "broadcast"))]
+    got = [kind for kind, _ in calls if kind.startswith(("allgather", "allreduce", "reduce_scatter", "broadcast"))]
     plan = cp4.round_sections(rnd, CFG, 40, engram_layers=CFG.engram_layer_ids)
     # the plan names each collective for what it moves; the stream records the primitive. The ORDER is what
     # this compares, and the plan's own test already pins the detailed counts.
     assert got == [name.split(":")[0] for name in cp4.section_collectives(plan)]
     assert got.count("allgather") == 40 + 4 + 40 * 4 + 1
     assert got.count("broadcast") == 3
-    assert got.count("reduce_scatter") == 40
+    assert got.count("allreduce") == 40
     # and every collective is immediately gated, so a lost completion is named at the collective
     from tests.test_gaudi_step_program import assert_every_collective_is_gated
 
     assert_every_collective_is_gated(calls)
 
 
-def test_the_rounds_one_ownership_exchange_is_after_every_tile_and_before_every_combine():
+def test_the_rounds_one_sum_across_the_ranks_is_after_every_tile_and_before_every_combine():
     from resin_models_gaudi.deepseek_v41 import native as N
 
     rnd = round_of()
@@ -955,17 +959,16 @@ def test_the_rounds_one_ownership_exchange_is_after_every_tile_and_before_every_
     calls = prog.calls([0] * N._REGISTERS, prog.sections)
     names = [kind for kind, _ in calls]
     for layer in range(40):
-        moe = names.index("launch") if False else None
-        # the routed MoE launch, then the reduce-scatter, then both combines
+        # the routed MoE launch, then the all-reduce, then both combines
         rs = next(
             i for i, (kind, args) in enumerate(calls)
-            if kind == "reduce_scatter"
+            if kind == "allreduce"
         )
-        assert names[rs - 1] == "launch", "the reduce-scatter must follow the tiles"
-        assert names[rs + 1] == "gate:reduce_scatter"
+        assert names[rs - 1] == "launch", "the all-reduce must follow the tiles"
+        assert names[rs + 1] == "gate:all_reduce"
         break
-    # 40 reduce-scatters, one a layer, and 80 combines after them
-    assert names.count("reduce_scatter") == 40
+    # 40 all-reduces, one a layer, and 80 combines after them
+    assert names.count("allreduce") == 40
 
 
 def test_a_round_with_a_kv_source_no_longer_refuses_for_the_compressor():
@@ -1045,9 +1048,13 @@ def test_the_rounds_uploaded_tables_include_one_store_table_a_slice():
     stub = cp4.Cp4(tp=1024, arena=0, layers=40, bytes=0, bindings=cp4.layer_layout(CFG))
     slots = stub.slots(r, 0)
     assert set(slots) == {
+        # the head's gather reads the owner's local column (a column of a (features, tokens) tensor is
+        # strided, so it is gathered by a graph, not copied)
+        "owner_col",
         "win_mask", "comp_mask_r1", "comp_mask_r2", "comp_pos", "rope_pos", "comp_gpos_r2",
         "stage_rows.0", "stage_rows.1",
     }
+    assert slots["owner_col"] == [r.owner.local % cp4.R]
     assert slots["stage_rows.0"] == cp4.stage_rows(r, 0, 0)
 
 

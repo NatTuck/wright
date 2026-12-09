@@ -80,6 +80,9 @@ TMAX = PREFILL_BUCKETS[-1]
 # columns), while an ordinary prefill chunk runs only the last column of each row.
 HEAD_COLS = 64
 COEF_LANES = 24
+CP4_PROBE = 256
+"""feature rows the CP4_DEBUG per-layer probe copies: a token is a column of a (features, tokens) tensor, so a
+column is strided and only a row block is contiguous"""
 """lanes of the mHC coefficient table (T, 24): the pre-mix, the post and the comb matrix share them"""
 QUERY_BLOCK = 128  # prefill columns per window slot
 INDEX_KEYS = 2048  # index keys per index slot
@@ -892,9 +895,17 @@ class DeepSeekV41Gaudi:
         # X_out is not written at the owner's column names itself. Nothing is captured without the flag.
         self._cp4_capture = os.environ.get("RESIN_DS41_CP4_DEBUG") not in (None, "", "0")
         if self._cp4_capture:
-            b["cap_x0"] = buf(4 * 4 * H * self.n_layers)
-            b["cap_x1"] = buf(4 * 4 * H * self.n_layers)
-            b["cap_c"] = buf(4 * COEF_LANES * self.n_layers)
+            # A PROBE, not a column: a token is a COLUMN of these (features, tokens) tensors, and a column is
+            # strided -- so a contiguous copy of one is impossible. The probe is the first CP4_PROBE feature
+            # rows of the slice across all its tokens: contiguous, and the same quantity in both arms.
+            probe = 4 * CP4_PROBE * C4.R * self.n_layers
+            b["cap_x0"] = buf(probe)
+            b["cap_x1"] = buf(probe)
+            b["cap_c"] = buf(4 * COEF_LANES * CP4_PROBE * self.n_layers)
+            # the two partials the chain feeds forward: a residual that does not move is a partial that is
+            # zero, and this names which one
+            b["cap_pa"] = buf(probe)
+            b["cap_pf"] = buf(probe)
             # the discriminator: x0 and the coefficient table IMMEDIATELY after the embed launch
             b["cap_emb_x"] = buf(4 * 4 * H)
             b["cap_emb_c"] = buf(4 * COEF_LANES)
@@ -965,10 +976,16 @@ class DeepSeekV41Gaudi:
         slots = np.zeros((8, 8), np.int32)
         slots[7, :] = C4.WIN_STAGE_KEYS
         b["win_slots"] = self._cp4_const(slots)
-        # the owner's last column, broadcast to every rank for the one-column head
+        # the owner's last column: GATHERED on the owner (a column is strided, so this is a graph, not a
+        # copy), broadcast to every rank, then the one-column head runs on every rank
+        b["col_x"] = buf(4 * hc * H)
+        b["col_p"] = buf(4 * H)
+        b["col_c"] = buf(4 * hc)
         b["head_x"] = buf(4 * hc * H)
         b["head_p"] = buf(4 * H)
         b["head_c"] = buf(4 * hc)
+        # the column the gather reads: the owner's local column, uploaded per round
+        b["owner_col"] = buf(4)
         # the combine's trivial route table: route 0 of column t is row t with weight 1
         ident = np.zeros((64, tp), np.int32)
         ident[0] = np.arange(tp, dtype=np.int32)
@@ -1204,21 +1221,29 @@ class DeepSeekV41Gaudi:
             if self._cp4_capture:
                 owner = rnd.owner
                 orow = owner.local % C4.R
-                xcol = 4 * 4 * cfg.hidden_size * orow + 4 * 4 * cfg.hidden_size * C4.R * owner.slice
+                probe = 4 * CP4_PROBE * C4.R
                 prog.setdefault("capture", []).append(
                     (
                         layer,
                         [
-                            ("x0", b["x0"] + xcol, 4 * cfg.hidden_size),
-                            ("x1", b["x1"] + xcol, 4 * cfg.hidden_size),
-                            # a KNOWN-WRITTEN control: pre_mix1 is the route's c_out, so a zero here means the
-                            # capture itself did not run rather than the residual not being written
-                            ("c", b["pre_mix1"] + 4 * COEF_LANES * orow + 4 * COEF_LANES * C4.R * owner.slice,
-                             COEF_LANES),
+                            # the first CP4_PROBE feature rows of the owner's slice, across all its tokens
+                            ("x0", sl("x0", owner.slice, 4 * cfg.hidden_size), CP4_PROBE * C4.R),
+                            ("x1", sl("x1", owner.slice, 4 * cfg.hidden_size), CP4_PROBE * C4.R),
+                            # a KNOWN-WRITTEN control: pre_mix1 is the route's c_out (a (T, 24) tensor, so its
+                            # first CP4_PROBE token rows are contiguous)
+                            ("c", sl("pre_mix1", owner.slice, COEF_LANES), CP4_PROBE * COEF_LANES),
+                            # the attention's partial (what the route applies) and the ffn's (what the NEXT
+                            # layer's attention applies)
+                            ("pa", sl("p_attn0", owner.slice, cfg.hidden_size), CP4_PROBE * C4.R),
+                            ("pf", sl(f"p_ffn{layer % 2}", owner.slice, cfg.hidden_size), CP4_PROBE * C4.R),
                         ],
-                        b["cap_x0"] + 4 * 4 * cfg.hidden_size * layer,
-                        b["cap_x1"] + 4 * 4 * cfg.hidden_size * layer,
-                        b["cap_c"] + 4 * COEF_LANES * layer,
+                        [
+                            b["cap_x0"] + probe * layer,
+                            b["cap_x1"] + probe * layer,
+                            b["cap_c"] + 4 * COEF_LANES * CP4_PROBE * layer,
+                            b["cap_pa"] + probe * layer,
+                            b["cap_pf"] + probe * layer,
+                        ],
                     )
                 )
             # 2c. the global routed MoE: four gathers, the tiles, one reduce-scatter
@@ -1236,11 +1261,17 @@ class DeepSeekV41Gaudi:
                  "cp4_ids": b["moe_ids"], "cp4_wts": b["moe_wts"], "cp4_moe_acc": b["moe_acc"],
                  "cp4_zero_b": b["cp4_zero_b"], "cp4_zero": b["cp4_zero"]},
             )  # fmt: skip
-            prog["moe_rs"][layer] = ("reduce_scatter:moe_out", (b["moe_acc"], b["moe_recv"], tp * cfg.hidden_size))
+            # the routed MoE's partial sums are summed across the ranks (the expert shards are the split), and
+            # every rank keeps the whole accumulator: the combine reads its OWN columns out of it, which is
+            # why this is an all-reduce and not a reduce-scatter (a reduce-scatter splits rows, and the
+            # tokens are columns)
+            prog["moe_rs"][layer] = ("allreduce:moe_out", (b["moe_acc"], b["moe_acc"], G * cfg.hidden_size))
             for slice_ in range(rnd.n_slices):
                 prog["combine"][(layer, slice_)] = self._op(
                 self.r["cp4/add", R], layer,
-                    {"cp4_moe_recv": b["moe_recv"] + 2 * cfg.hidden_size * R * slice_,
+                    # the rank's OWN columns of the reduced accumulator: token (rank*tp + slice*R + r) is
+                    # column rank*tp + slice*R + r of the (H, G) tensor
+                    {"cp4_moe_recv": b["moe_acc"] + 4 * cfg.hidden_size * (self.rank * tp + slice_ * R),
                      "cp4_one_c": b["moe_one_c"], "cp4_one_s": b["moe_one_s"],
                      "cp4_identity": b["moe_identity"], "cp4_one_w": b["moe_one_w"],
                      "cp4_sh": sl("sh", slice_, cfg.hidden_size, 2), "cp4_sh_s": sl("sh_s", slice_, 1),
@@ -1251,17 +1282,18 @@ class DeepSeekV41Gaudi:
         # the sampler reads. The owner's column is a host-computed address: every rank knows which rank, which
         # slice and which row holds the round's last real token.
         owner = rnd.owner
-        row = owner.local % C4.R
-        owner_x = sl("x0", owner.slice, 4 * cfg.hidden_size) + 4 * 4 * cfg.hidden_size * row
-        owner_p = (
-            sl(f"p_ffn{self.n_layers % 2}", owner.slice, cfg.hidden_size)
-            + 4 * cfg.hidden_size * row
-        )
-        owner_c = sl("pre_mix1", owner.slice, COEF_LANES) + 4 * COEF_LANES * row
+        prog["head_col"] = self._op(
+            self.r["cp4/col"], None,
+            {"X": sl("x0", owner.slice, 4 * cfg.hidden_size),
+             "p": sl(f"p_ffn{self.n_layers % 2}", owner.slice, cfg.hidden_size),
+             "c": sl("pre_mix1", owner.slice, COEF_LANES),
+             "cols": b["owner_col"],
+             "X_out": b["col_x"], "p_out": b["col_p"], "c_out": b["col_c"]},
+        )  # fmt: skip
         prog["head_bcast"] = [
-            ("broadcast:last_x", (owner_x, b["head_x"], 4 * cfg.hidden_size, owner.rank)),
-            ("broadcast:last_p", (owner_p, b["head_p"], cfg.hidden_size, owner.rank)),
-            ("broadcast:last_c", (owner_c, b["head_c"], COEF_LANES, owner.rank)),
+            ("broadcast:last_x", (b["col_x"], b["head_x"], 4 * cfg.hidden_size, owner.rank)),
+            ("broadcast:last_p", (b["col_p"], b["head_p"], cfg.hidden_size, owner.rank)),
+            ("broadcast:last_c", (b["col_c"], b["head_c"], COEF_LANES, owner.rank)),
         ]
         prog["head"] = self._op(
             self.r["cp4/head"], None,
@@ -1409,6 +1441,8 @@ class DeepSeekV41Gaudi:
         # (H, 1) instead of (H, 1, ranks), which is what the broadcast fills
         graphs["cp4/head"] = L.head_graph(dev, replace(attn, gather_tokens=0), 1)
         graphs["cp4/route", R] = L.cp4_route_graph(dev, shared, R)
+        # the owner's single column, gathered (a column of a (features, tokens) tensor is strided)
+        graphs["cp4/col"] = L.cp4_col_graph(dev, attn, R)
         graphs["cp4/add", R] = L.cp4_moe_add_graph(dev, attn, R)
         graphs["cp4/routed", G] = L.cp4_routed_graph(dev, routed, G)
         stage_rows = C4.comp_seam(
@@ -2825,7 +2859,9 @@ class DeepSeekV41Gaudi:
             _df = open(_os.environ["RESIN_DS41_DUMP_FILE"], "a")
         _cp4_ran = CP4 not in (None, "", "0") and getattr(self, "_cp4_last", None) is not None
         for s, prog in self._programs.items():
-            if columns is not None and s.T != bucket(columns, True):
+            # a CP4 round's row (4*Tp) is wider than every prefill bucket, so the width is clamped here: the
+            # round's own block below prints that arm's series and the ordinary programs did not run
+            if columns is not None and s.T != bucket(min(columns, TMAX), True):
                 # the bucket that RAN, not the first prefill shape in the dict: the smallest bucket's buffers
                 # are never written by a wider step, so reading them compares stale bytes
                 continue
@@ -2878,7 +2914,8 @@ class DeepSeekV41Gaudi:
             # arm: `dump.L{n} |p_attn|` is this arm's attention partial at column 0 of the round's last slice
             print(f"[dump {tag}] per-layer column 0 (cp4 T={_rnd.tp} slices={_rnd.n_slices}):")
             for _l in range(self.n_layers):
-                _pa = dev.d2h(_b["p_attn1"], (_H,), np.float32)
+                # the round's attention writes p_attn0 (one partial buffer, not the ordinary path's pair)
+                _pa = dev.d2h(_b["p_attn0"], (_H,), np.float32)
                 _pf = dev.d2h(_b["p_ffn0"], (_H,), np.float32)
                 _xf = dev.d2h(_b["x0"], (4 * _H,), np.float32)
                 print(

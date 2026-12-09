@@ -316,14 +316,28 @@ class DeepSeekV41GaudiRunner:
                 flush=True,
             )
         if "cap_x0" in b:
-            owner = rnd.owner
+            # the probe is a ROW BLOCK (a token is a column of these tensors, so a column is strided): the
+            # report is the RMS over the block, which is comparable between arms of different row widths
+            from resin_models_gaudi.deepseek_v41 import cp4 as _cp4
+            from resin_models_gaudi.deepseek_v41.model import CP4_PROBE
+
+            R = _cp4.R
+            rows = CP4_PROBE * R
+
+            def rms(values) -> float:
+                return float(np.sqrt(np.mean(np.square(values)))) if values.size else 0.0
+
             for layer in range(m.n_layers):
-                x0 = np.asarray(dev.d2h(b["cap_x0"] + 4 * 4 * H * layer, (4 * H,), np.float32))
-                x1 = np.asarray(dev.d2h(b["cap_x1"] + 4 * 4 * H * layer, (4 * H,), np.float32))
-                c = np.asarray(dev.d2h(b["cap_c"] + 4 * 24 * layer, (24,), np.float32))
+                x0 = np.asarray(dev.d2h(b["cap_x0"] + 4 * rows * layer, (rows,), np.float32))
+                x1 = np.asarray(dev.d2h(b["cap_x1"] + 4 * rows * layer, (rows,), np.float32))
+                c = np.asarray(
+                    dev.d2h(b["cap_c"] + 4 * 24 * CP4_PROBE * layer, (24 * CP4_PROBE,), np.float32)
+                )
+                pa = np.asarray(dev.d2h(b["cap_pa"] + 4 * rows * layer, (rows,), np.float32))
+                pf = np.asarray(dev.d2h(b["cap_pf"] + 4 * rows * layer, (rows,), np.float32))
                 print(
-                    f"[cap] rank {self.rank} L{layer}: |x0| {float(np.linalg.norm(x0)):.4f} "
-                    f"|x1| {float(np.linalg.norm(x1)):.4f} |c| {float(np.linalg.norm(c)):.4f} "
+                    f"[cap] rank {self.rank} L{layer}: |x0| {rms(x0):.6f} |x1| {rms(x1):.6f} "
+                    f"|c| {rms(c):.6f} |p_attn| {rms(pa):.6f} |p_ffn| {rms(pf):.6f} "
                     f"finite {bool(np.isfinite(x0).all() and np.isfinite(x1).all())}",
                     flush=True,
                 )
@@ -374,6 +388,12 @@ class DeepSeekV41GaudiRunner:
         m = self.model
         tables = m.cp4.slots(rnd, self.rank)
         for name, values in tables.items():
+            if name == "owner_col":
+                # a CP4 BUFFER, not a step table: the gather's column index
+                array = np.ascontiguousarray(values, np.int32)
+                self._cp4_host.append(array)
+                m.device.h2d(m.cp4.buf["owner_col"], array)
+                continue
             address = self._cp4_table_address(name, rnd)
             if address is None:
                 continue

@@ -1044,6 +1044,8 @@ class Cp4:
         """Every host table the round's slices upload, by the name the fill writes: the per-row masks, the
         positions, the linear-window slots, the staging's store rows per slice and the seam copies."""
         out = {
+            # the head's gather reads the owner's local column
+            "owner_col": [rnd.owner.local % R],
             "win_mask": window_mask(rnd, rank),
             "comp_mask_r1": compressed_mask(rnd, rank, 1),
             "comp_mask_r2": compressed_mask(rnd, rank, 2),
@@ -1161,7 +1163,7 @@ def round_sections(rnd: Round, cfg, layers: int, *, engram_layers=(), kv_sources
         )
         out.append(Section(f"layer {li} moe", "moe", li, -1))
         out.append(
-            Section(f"layer {li} moe_rs", "moe_rs", li, -1, ("reduce_scatter:moe_out",))
+            Section(f"layer {li} moe_rs", "moe_rs", li, -1, ("allreduce:moe_out",))
         )
         for sl in range(rnd.n_slices):
             out.append(Section(f"layer {li} combine {sl}", "combine", li, sl))
