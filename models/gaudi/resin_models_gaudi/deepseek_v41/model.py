@@ -1281,7 +1281,7 @@ class DeepSeekV41Gaudi:
                         )
                         raise RuntimeError(
                             f"{recipe.name}: {name} declares {tensor.nbytes} bytes "
-                            f"({tensor.dims} {tensor.dtype}) but is bound {address - start} bytes into the "
+                            f"({tensor.shape} dtype {tensor.dtype}) but is bound {address - start} bytes into the "
                             f"CP4 buffer '{owner}', which is only {stop - start} -- {tensor.nbytes} "
                             "do not fit. A section that runs past its buffer overlaps its neighbour, which "
                             "Synapse reports as two overlapping sections (status 30)."
