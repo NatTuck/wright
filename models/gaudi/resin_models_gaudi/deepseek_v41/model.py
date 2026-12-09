@@ -1188,11 +1188,31 @@ class DeepSeekV41Gaudi:
                      "cp4_sh": sl("sh", slice_, cfg.hidden_size, 2), "cp4_sh_s": sl("sh_s", slice_, 1),
                      "p_out": sl(f"p_ffn{(layer + 1) % 2}", slice_, cfg.hidden_size)},
                 )  # fmt: skip
-        # 3. the head for the owner's last real column, over the one-column step
+        # 3. the head for the OWNER's last real column: the owner's column is broadcast to every rank into a
+        # one-column buffer, the head runs on it, and its logits slice is all-gathered into the compact buffer
+        # the sampler reads. The owner's column is a host-computed address: every rank knows which rank, which
+        # slice and which row holds the round's last real token.
+        owner = rnd.owner
+        row = owner.local % C4.R
+        owner_x = sl("x0", owner.slice, 4 * cfg.hidden_size) + 4 * 4 * cfg.hidden_size * row
+        owner_p = (
+            sl(f"p_ffn{self.n_layers % 2}", owner.slice, cfg.hidden_size)
+            + 4 * cfg.hidden_size * row
+        )
+        owner_c = sl("pre_mix1", owner.slice, COEF_LANES) + 4 * COEF_LANES * row
+        prog["head_bcast"] = [
+            ("broadcast:last_x", (owner_x, b["head_x"], 4 * cfg.hidden_size, owner.rank)),
+            ("broadcast:last_p", (owner_p, b["head_p"], cfg.hidden_size, owner.rank)),
+            ("broadcast:last_c", (owner_c, b["head_c"], COEF_LANES, owner.rank)),
+        ]
         prog["head"] = self._op(
             self.r["head", Shape(1, False)], None,
-            {"X": b["x0"], "c": b["pre_mix1"], "p": b["p_ffn" + str(self.n_layers % 2)],
+            {"X": b["head_x"], "c": b["head_c"], "p": b["head_p"],
              "X_out": b["x1"], "logits": self.logits},
+        )
+        prog["head_gather"] = (
+            "allgather:logits",
+            (self.logits, self.logits_all, self.d.vocab),
         )
         # the last round, for the per-step dump: a divergence between CP4 and the ordinary path has to be
         # localised to a layer, and the ordinary path's own dump walks `_programs`

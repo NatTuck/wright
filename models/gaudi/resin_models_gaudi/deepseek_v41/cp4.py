@@ -1166,7 +1166,23 @@ def round_sections(rnd: Round, cfg, layers: int, *, engram_layers=(), kv_sources
         )
         for sl in range(rnd.n_slices):
             out.append(Section(f"layer {li} combine {sl}", "combine", li, sl))
-    out.append(Section("head", "head", -1, -1))
+    # the head: the owner's last real column is broadcast to every rank (three tensors: the residual's
+    # streams, the ffn partial and the coefficients), the head runs on that one column, and its vocabulary
+    # slice is all-gathered into the compact buffer the sampler reads
+    out.append(
+        Section(
+            "head",
+            "head",
+            -1,
+            -1,
+            (
+                "broadcast:last_x",
+                "broadcast:last_p",
+                "broadcast:last_c",
+                "allgather:logits",
+            ),
+        )
+    )
     return out
 
 

@@ -322,6 +322,12 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                 m.cp4.buf["comp_state"], m.cp4.buf["comp_state"],
                 C4.COMP_STATE_LEN * C4.KV_ROW_BYTES // 4, root=payload.state_root,
             )
+        elif kind.startswith("broadcast:last_"):
+            send, recv, count, root = payload
+            native.broadcast(send, recv, count, root=root)
+        elif kind == "allgather:logits":
+            send, recv, count = payload
+            native.allgather(send, recv, count)
         elif kind == "reduce_scatter:moe_out":
             send, recv, count = payload
             native.reduce_scatter(send, recv, count, bf16=True)
@@ -370,7 +376,11 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
         elif kind == "combine":
             launch(prog["combine"][(section.layer, section.slice)])
         elif kind == "head":
+            for name, payload in prog["head_bcast"]:
+                collective(name, payload)
             launch(prog["head"])
+            name, payload = prog["head_gather"]
+            collective(name, payload)
         else:  # a section the plan does not name is a plan bug, not a silent skip
             raise RuntimeError(f"CP4 section {section.name} has kind {kind!r}, which the program does not know")
     native.finish()

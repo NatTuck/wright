@@ -610,7 +610,7 @@ def test_the_section_order_is_layer_outer_and_slice_inner():
 def test_attention_and_the_shared_expert_issue_no_collective():
     sections = cp4.round_sections(round_of(), CFG, 40)
     for s in sections:
-        if s.kind in ("attn", "route", "combine", "embed", "head", "engram", "moe", "win_copy"):
+        if s.kind in ("attn", "route", "combine", "embed", "engram", "moe", "win_copy"):
             assert s.collectives == (), s.name
 
 
@@ -657,8 +657,10 @@ def test_the_collective_count_of_a_round_is_the_designs():
     # sources add one compressed and one index gather each, and the ratio-2 owners add one state broadcast.
     kv = [2, 8, 14, 20]
     ratio2 = [li for li in kv if CFG.compress_ratios[li] == 2]
-    expected = 40 * (1 + 4 + 1) + len(kv) * 1
-    assert len(collectives) == expected == 244
+    # 40 layers of one window gather + four MoE gathers + one reduce-scatter, the four KV sources' one
+    # compressed gather each, and the head's three broadcasts and one logits gather
+    expected = 40 * (1 + 4 + 1) + len(kv) * 1 + 4
+    assert len(collectives) == expected == 248
     assert collectives.count("allgather:window") == 40
     assert collectives.count("reduce_scatter:moe_out") == 40
     assert collectives.count("allgather:compressed") == 4
@@ -754,6 +756,12 @@ class _Stub:
             ]
             prog["moe"][layer] = self.op("routed")
             prog["moe_rs"][layer] = ("reduce_scatter:moe_out", (0, 0, 0))
+        prog["head_bcast"] = [
+            ("broadcast:last_x", (0, 0, 4 * 5120, 3)),
+            ("broadcast:last_p", (0, 0, 5120, 3)),
+            ("broadcast:last_c", (0, 0, 24, 3)),
+        ]
+        prog["head_gather"] = ("allgather:logits", (0, 0, 32320))
         return prog
 
 
@@ -774,7 +782,7 @@ def test_the_round_program_follows_the_plans_section_order():
     # the sections that must make no collective at all
     for name in prog.sections:
         if name.endswith(("attn 0", "attn 1", "route 0", "route 1", "combine 0", "combine 1",
-                          "win copy 0", "win copy 1")) or name in ("embed", "head"):
+                          "win copy 0", "win copy 1")) or name == "embed":
             assert prog.collective_free(name), name
 
 
@@ -789,8 +797,8 @@ def test_the_round_program_makes_exactly_the_plans_collectives_in_its_order():
     # the plan names each collective for what it moves; the stream records the primitive. The ORDER is what
     # this compares, and the plan's own test already pins the detailed counts.
     assert got == [name.split(":")[0] for name in cp4.section_collectives(plan)]
-    assert got.count("allgather") == 40 + 4 + 40 * 4
-    assert got.count("broadcast") == 0
+    assert got.count("allgather") == 40 + 4 + 40 * 4 + 1
+    assert got.count("broadcast") == 3
     assert got.count("reduce_scatter") == 40
     # and every collective is immediately gated, so a lost completion is named at the collective
     from tests.test_gaudi_step_program import assert_every_collective_is_gated
