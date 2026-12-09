@@ -884,6 +884,12 @@ class DeepSeekV41Gaudi:
         for name in ("win_prev_src", "win_prev_dst", "win_shift_src", "win_shift_dst",
                      "win_ring_src", "win_ring_dst"):  # fmt: skip
             b[name] = buf(4 * 256)
+        # this rank's own token quantization, the routes, and the shared expert's product: the route graph
+        # writes them, the global gathers read them
+        b["cp4_xq"] = buf(tp * H)
+        b["cp4_xs"] = buf(4 * tp)
+        b["cp4_ids"] = buf(4 * top * tp)
+        b["cp4_wts"] = buf(4 * top * tp)
         b["moe_x"] = buf(G * H)
         b["moe_xs"] = buf(4 * G)
         b["moe_ids"] = buf(4 * top * G)
@@ -1104,6 +1110,9 @@ class DeepSeekV41Gaudi:
                 prog["route"][(layer, slice_)] = self._op(
                     self.r["cp4/route", R], layer,
                     {**self._cp4_weights(layer), "meta": t("meta"),
+                     "cp4_xq": b["cp4_xq"], "cp4_xs": b["cp4_xs"],
+                     "cp4_ids": b["cp4_ids"], "cp4_wts": b["cp4_wts"],
+                     "cp4_sh": b["sh"], "cp4_sh_s": b["sh_s"],
                      "X": sl("x1", slice_, 4 * cfg.hidden_size),
                      "c": sl("pre_mix", slice_, cfg.hc_mult), "p": sl("p_attn1", slice_, cfg.hidden_size),
                      "X_out": sl("x0", slice_, 4 * cfg.hidden_size),
