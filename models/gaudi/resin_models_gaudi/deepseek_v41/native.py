@@ -276,7 +276,7 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             native.copy_multi(op.copy[0].tolist(), op.copy[1].tolist(), op.copy[2].tolist())
         native.launch(op.recipe.handle, op.slots.tolist(), op.addresses.tolist())
 
-    _trace = os.environ.get("RESIN_DS41_CP4_TRACE") == "1"
+    _trace = os.environ.get("RESIN_DS41_CP4_TRACE", "") not in ("", "0")
     _ordinal = [0]
 
     def collective(name: str, args) -> None:
@@ -295,11 +295,13 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                 _what = f"count={payload[2]}"
             else:
                 _what = ""
-            print(
-                f"[cp4ccl] rank {m.rank} #{_ordinal[0]} {kind} {_what}",
-                file=_sys.stderr,
-                flush=True,
-            )
+            # a per-rank FILE: the workers' stderr does not reach the driver's log, so a shared stream shows
+            # only rank 0 and a desync between ranks is exactly what has to be visible
+            line = f"rank {m.rank} #{_ordinal[0]} {kind} {_what}\n"
+            with open(
+                os.environ.get("RESIN_DS41_CP4_TRACE", "cp4trace") + f".rank{m.rank}", "a"
+            ) as handle:
+                handle.write(line)
         if kind == "allgather:window":
             seam = payload
             native.allgather(m.cp4.buf["win_tail_send"], m.cp4.buf["win_src"], seam.send_rows * C4.KV_ROW_BYTES // 4)
