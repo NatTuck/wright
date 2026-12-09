@@ -234,9 +234,24 @@ class DeepSeekV41GaudiRunner:
                 file=__import__("sys").stderr,
                 flush=True,
             )
-        tokens, lp = self.executor.cp4_sample(
-            np.asarray(params, np.float32).tolist(), rows
-        )
+        try:
+            tokens, lp = self.executor.cp4_sample(
+                np.asarray(params, np.float32).tolist(), rows
+            )
+        except Exception:
+            # the sampler refused its own output: show what it was given and what it produced
+            m.device.sync()
+            first = np.asarray(m.device.d2h(m.logits_all, (8,), np.float32))
+            staged = np.asarray(
+                m.device.d2h(m.sampled_buf, (16,), np.int32)
+            )
+            print(
+                f"[cp4smp-fail] rank {self.rank} logits_all[0:8] {first.tolist()} "
+                f"staged[0:16] {staged.tolist()}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+            raise
         if len(tokens) != rows:
             raise RuntimeError(f"the CP4 sampler returned {len(tokens)} tokens for {rows} rows")
         return ForwardOutput(
