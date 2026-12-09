@@ -1013,9 +1013,9 @@ class DeepSeekV41Gaudi:
             b[f"cp4_cmp_blocks{r}"] = buf(4 * self.pages * C4.R * nsl)
             # the device builds these two from blk/ix_vis (the `ixg` launch): records and per-tile bases
             b[f"cp4_ix{r}_rec"] = buf(
-                4 * 64 * self.ix_rec_stride(Shape(C4.R, True)) * self.ix_tiles_padded(r)
+                4 * 64 * self.ix_rec_stride(Shape(C4.R, True)) * self.ix_tiles_padded(r) * nsl
             )
-            b[f"cp4_ix{r}_gb"] = buf(4 * 64 * self.ix_tiles_padded(r))
+            b[f"cp4_ix{r}_gb"] = buf(4 * 64 * self.ix_tiles_padded(r) * nsl)
         # the owner's coefficient row (gathered: a (T, 24) table's lanes are strided) and its index
         b["col_c"] = buf(256)
         b["owner_col"] = buf(256)
