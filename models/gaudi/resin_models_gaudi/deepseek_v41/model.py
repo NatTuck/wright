@@ -79,6 +79,8 @@ TMAX = PREFILL_BUCKETS[-1]
 # sampler use this window; a prompt-logprob chunk still runs the full head (scoring needs arbitrary
 # columns), while an ordinary prefill chunk runs only the last column of each row.
 HEAD_COLS = 64
+COEF_LANES = 24
+"""lanes of the mHC coefficient table (T, 24): the pre-mix, the post and the comb matrix share them"""
 QUERY_BLOCK = 128  # prefill columns per window slot
 INDEX_KEYS = 2048  # index keys per index slot
 # The selection arm: "tiled" is the key-tiled chain with its running set and per-tile merge (today's path);
@@ -857,11 +859,13 @@ class DeepSeekV41Gaudi:
         for k in range(3):
             b[f"x{k}"] = buf(4 * tp * hc * H)
         # TWO coefficient buffers a slice: a sub-layer reads one and writes the other, so the attention always
-        # reads pre_mix1 and writes pre_mix0 and the route the other way round (the embed seeds pre_mix1)
+        # reads pre_mix1 and writes pre_mix0 and the route the other way round (the embed seeds pre_mix1).
+        # A coefficient table is (T, 24) -- 24 LANES, not `hc_mult` streams: the pre-mix, the post and the comb
+        # matrix share those 24 lanes (the ordinary path's cbuf is 4*24*T for the same reason).
         for k in range(2):
-            b[f"pre_mix{k}"] = buf(4 * tp * hc)
-        for name, lanes in (("attn_hc_pre", hc), ("attn_hc_post", hc), ("attn_hc_comb", hc * hc)):
-            b[name] = buf(4 * tp * lanes)  # fmt: skip
+            b[f"pre_mix{k}"] = buf(4 * COEF_LANES * tp)
+        for name in ("attn_hc_pre", "attn_hc_post", "attn_hc_comb"):
+            b[name] = buf(4 * COEF_LANES * tp)
         for k in range(2):
             b[f"p_attn{k}"] = buf(4 * H * tp)
             b[f"p_ffn{k}"] = buf(4 * H * tp)
@@ -1018,7 +1022,7 @@ class DeepSeekV41Gaudi:
                 self._op(
                     self.r["embed", s], None,
                     {**head, "X": sl("x1", slice_, 4 * cfg.hidden_size),
-                     "c": sl("pre_mix1", slice_, cfg.hc_mult),
+                     "c": sl("pre_mix1", slice_, COEF_LANES),
                      "X_out": sl("x0", slice_, 4 * cfg.hidden_size)},
                 )
             )  # fmt: skip
@@ -1055,7 +1059,7 @@ class DeepSeekV41Gaudi:
                         self._op(
                             self.r["cp4/cmp", R, ratio], layer,
                             {"X": sl("x0", slice_, 4 * cfg.hidden_size),
-                             "c": sl("pre_mix1", slice_, cfg.hc_mult),
+                             "c": sl("pre_mix1", slice_, COEF_LANES),
                              "attn_norm": self.w[f"l{layer}.attn_norm"],
                              "cmp_wkv": self.w[f"l{layer}.cmp_wkv"],
                              "cmp_wgate": self.w[f"l{layer}.cmp_wgate"] if ratio > 1 else 0,
@@ -1077,7 +1081,7 @@ class DeepSeekV41Gaudi:
             # clobber what the per-slice attention is about to produce.
             attn_io = {
                 "X": sl("x0", tail_sl, 4 * cfg.hidden_size),
-                "c": sl("pre_mix1", tail_sl, cfg.hc_mult),
+                "c": sl("pre_mix1", tail_sl, COEF_LANES),
                 "p": sl("p_ffn0", tail_sl, cfg.hidden_size),
                 "X_out": b["tail_x"],
                 "c_out": b["tail_c"],
@@ -1089,7 +1093,7 @@ class DeepSeekV41Gaudi:
                 seam["engram"] = self._op(
                     self.r["eg", s], layer,
                     {"X": sl("x0", tail_sl, 4 * cfg.hidden_size),
-                     "c": sl("pre_mix1", tail_sl, cfg.hc_mult),
+                     "c": sl("pre_mix1", tail_sl, COEF_LANES),
                      "p": sl("p_ffn0", tail_sl, cfg.hidden_size), "X_out": b["tail_x"],
                      "X_eg": b["x2"], "eg_emb": self.io["eg_emb"] if self.engram == "card" else t(f"eg.{layer}")},
                 )  # fmt: skip
@@ -1121,11 +1125,11 @@ class DeepSeekV41Gaudi:
                 # zero at layer 0
                 io = {
                     "X": sl("x0", slice_, 4 * cfg.hidden_size),
-                    "c": sl("pre_mix1", slice_, cfg.hc_mult),
+                    "c": sl("pre_mix1", slice_, COEF_LANES),
                     "p": sl(f"p_ffn{layer % 2}", slice_, cfg.hidden_size) if layer
                     else sl("p_zero", slice_, cfg.hidden_size),
                     "X_out": sl("x1", slice_, 4 * cfg.hidden_size),
-                    "c_out": sl("pre_mix0", slice_, cfg.hc_mult),
+                    "c_out": sl("pre_mix0", slice_, COEF_LANES),
                     "p_out": sl("p_attn0", slice_, cfg.hidden_size),
                     "rt": sl("rt", slice_, 64),
                     "q_all": sl("q_all", slice_, cfg.num_attention_heads * cfg.head_dim, 2),
@@ -1151,9 +1155,9 @@ class DeepSeekV41Gaudi:
                      "cp4_ids": b["cp4_ids"], "cp4_wts": b["cp4_wts"],
                      "cp4_sh": b["sh"], "cp4_sh_s": b["sh_s"],
                      "X": sl("x1", slice_, 4 * cfg.hidden_size),
-                     "c": sl("pre_mix0", slice_, cfg.hc_mult), "p": sl("p_attn0", slice_, cfg.hidden_size),
+                     "c": sl("pre_mix0", slice_, COEF_LANES), "p": sl("p_attn0", slice_, cfg.hidden_size),
                      "X_out": sl("x0", slice_, 4 * cfg.hidden_size),
-                     "c_out": sl("pre_mix1", slice_, cfg.hc_mult)},
+                     "c_out": sl("pre_mix1", slice_, COEF_LANES)},
                 )  # fmt: skip
             # 2c. the global routed MoE: four gathers, the tiles, one reduce-scatter
             prog["moe_ag"][layer] = [
