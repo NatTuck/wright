@@ -1070,8 +1070,10 @@ class DeepSeekV41Gaudi:
                  "cmp_loff": self.loff[cfg.kv_owner(layer)] if ratio else 0},
             )  # fmt: skip
             if owner:
+                # ONE gather: Wright's history block interleaves the latent page and its index page, so the
+                # compressor's staging already holds both and the same gather moves them (the reference keeps
+                # two pools and two gathers; the rows are the same rows)
                 seam["collectives"].append(("allgather:compressed", C4.comp_seam(rnd, layer, ratio)))
-                seam["collectives"].append(("allgather:index", C4.comp_seam(rnd, layer, ratio)))
                 if ratio == 2:
                     seam["collectives"].append(
                         ("broadcast:compressor_state", C4.comp_seam(rnd, layer, ratio))
