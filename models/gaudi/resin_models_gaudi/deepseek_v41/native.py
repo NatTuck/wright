@@ -276,8 +276,30 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             native.copy_multi(op.copy[0].tolist(), op.copy[1].tolist(), op.copy[2].tolist())
         native.launch(op.recipe.handle, op.slots.tolist(), op.addresses.tolist())
 
+    _trace = os.environ.get("RESIN_DS41_CP4_TRACE") == "1"
+    _ordinal = [0]
+
     def collective(name: str, args) -> None:
         kind, payload = name, args
+        _ordinal[0] += 1
+        if _trace:
+            import sys as _sys
+
+            if kind == "allgather:window":
+                _what = f"rows={payload.send_rows}"
+            elif kind == "allgather:compressed":
+                _what = f"rows={payload.rows_per_rank} ratio={payload.ratio}"
+            elif kind.startswith("allgather:"):
+                _what = f"count={payload[2]}"
+            elif kind == "reduce_scatter:moe_out":
+                _what = f"count={payload[2]}"
+            else:
+                _what = ""
+            print(
+                f"[cp4ccl] rank {m.rank} #{_ordinal[0]} {kind} {_what}",
+                file=_sys.stderr,
+                flush=True,
+            )
         if kind == "allgather:window":
             seam = payload
             native.allgather(m.cp4.buf["win_tail_send"], m.cp4.buf["win_src"], seam.send_rows * C4.KV_ROW_BYTES // 4)
