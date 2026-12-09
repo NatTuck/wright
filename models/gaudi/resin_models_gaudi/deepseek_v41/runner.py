@@ -254,11 +254,21 @@ class DeepSeekV41GaudiRunner:
             raise
         if len(tokens) != rows:
             raise RuntimeError(f"the CP4 sampler returned {len(tokens)} tokens for {rows} rows")
+        # the sampler writes its logprob output only when the row asks for it (parameter lane 6); with the flag
+        # clear the staging slot holds whatever was there, so passing it would hand the Engine a garbage
+        # "logprob" -- NaN on the first step, which is exactly what it refused
+        wants = bool(getattr(plan, "needs_logprobs", False)) and bool(lp)
+        if os.environ.get("RESIN_DS41_CP4_DEBUG"):
+            print(
+                f"[cp4smp] rank {self.rank} tokens {tokens} lp {lp} wants {wants}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
         return ForwardOutput(
             token_ids=np.asarray(tokens, np.uint32),
             token_indptr=np.arange(rows + 1, dtype=np.uint32),
-            logprobs=np.asarray(lp, np.float32) if lp else None,
-            logprob_indptr=np.arange(rows + 1, dtype=np.uint32) if lp else None,
+            logprobs=np.asarray(lp, np.float32) if wants else None,
+            logprob_indptr=np.arange(rows + 1, dtype=np.uint32) if wants else None,
         )
 
     def _cp4_debug(self, rnd) -> None:
