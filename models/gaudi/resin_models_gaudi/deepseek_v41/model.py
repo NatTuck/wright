@@ -1036,7 +1036,7 @@ class DeepSeekV41Gaudi:
                 self._op(
                     self.r["embed", s], None,
                     {**head, "X": sl("x1", slice_, 4 * cfg.hidden_size),
-                     "c": sl("pre_mix1", slice_, COEF_LANES),
+                     "c": self.c_identity[R],
                      "X_out": sl("x0", slice_, 4 * cfg.hidden_size)},
                 )
             )  # fmt: skip
@@ -1146,7 +1146,10 @@ class DeepSeekV41Gaudi:
                 # zero at layer 0
                 io = {
                     "X": sl("x0", slice_, 4 * cfg.hidden_size),
-                    "c": sl("pre_mix1", slice_, COEF_LANES),
+                    # LAYER 0's coefficients are the IDENTITY constant, exactly as the ordinary path binds
+                    # `c_identity[T]` there: the embed graph does not write `c`, so binding pre_mix1 left the
+                    # comb matrix zero and every residual `post(p) + comb^T X` collapsed to exactly zero
+                    "c": sl("pre_mix1", slice_, COEF_LANES) if layer else self.c_identity[R],
                     "p": sl(f"p_ffn{layer % 2}", slice_, cfg.hidden_size) if layer
                     else sl("p_zero", slice_, cfg.hidden_size),
                     "X_out": sl("x1", slice_, 4 * cfg.hidden_size),
