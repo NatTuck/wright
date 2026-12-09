@@ -895,17 +895,24 @@ class DeepSeekV41Gaudi:
         # X_out is not written at the owner's column names itself. Nothing is captured without the flag.
         self._cp4_capture = os.environ.get("RESIN_DS41_CP4_DEBUG") not in (None, "", "0")
         if self._cp4_capture:
-            # A PROBE, not a column: a token is a COLUMN of these (features, tokens) tensors, and a column is
-            # strided -- so a contiguous copy of one is impossible. The probe is the first CP4_PROBE feature
-            # rows of the slice across all its tokens: contiguous, and the same quantity in both arms.
-            probe = 4 * CP4_PROBE * C4.R * self.n_layers
-            b["cap_x0"] = buf(probe)
-            b["cap_x1"] = buf(probe)
-            b["cap_c"] = buf(4 * COEF_LANES * CP4_PROBE * self.n_layers)
+            # the OWNER'S COLUMN of each tensor, a layer: Wright's (features, tokens) tensors are token-major
+            # (dim0 is the contiguous one), so a token's features are one contiguous run.
+            column = 4 * 4 * H * self.n_layers
+            b["cap_x0"] = buf(column)
+            b["cap_x1"] = buf(column)
+            b["cap_c"] = buf(4 * COEF_LANES * self.n_layers)
             # the two partials the chain feeds forward: a residual that does not move is a partial that is
             # zero, and this names which one
-            b["cap_pa"] = buf(probe)
-            b["cap_pf"] = buf(probe)
+            b["cap_pa"] = buf(4 * H * self.n_layers)
+            b["cap_pf"] = buf(4 * H * self.n_layers)
+            # the attention's own output, and slice 0's partial for comparison in the same boot
+            b["cap_o"] = buf(4 * H * self.n_layers)
+            b["cap_p0"] = buf(4 * H * self.n_layers)
+            b["cap_k"] = buf(4 * 128 * 512 * self.n_layers)  # the staging's first page, a layer
+            # the collapse's downstream: the query projection (bf16) and the token quantization (fp8) are both
+            # computed from the collapse's h8, so if all of them are zero the collapse is where it starts
+            b["cap_q"] = buf(2 * cfg.num_attention_heads * cfg.head_dim * self.n_layers)
+            b["cap_xq"] = buf(cfg.hidden_size * self.n_layers)
             # the discriminator: x0 and the coefficient table IMMEDIATELY after the embed launch
             b["cap_emb_x"] = buf(4 * 4 * H)
             b["cap_emb_c"] = buf(4 * COEF_LANES)
@@ -973,19 +980,21 @@ class DeepSeekV41Gaudi:
         npages = C4.WIN_STAGE_KEYS // 128
         pages = np.tile(np.arange(npages, dtype=np.int32) * 129, (npages, 8))
         b["win_pages"] = self._cp4_const(pages)
-        slots = np.zeros((8, 8), np.int32)
-        slots[7, :] = C4.WIN_STAGE_KEYS
-        b["win_slots"] = self._cp4_const(slots)
-        # the owner's last column: GATHERED on the owner (a column is strided, so this is a graph, not a
-        # copy), broadcast to every rank, then the one-column head runs on every rank
-        b["col_x"] = buf(4 * hc * H)
-        b["col_p"] = buf(4 * H)
-        b["col_c"] = buf(4 * hc)
+        # the slot tables are PER ROUND and PER SLICE (qpos0, klen and kmin depend on the round's start and
+        # its real length), so they are a buffer the round uploads, not a constant: 64 i32 a slice
+        b["win_slots"] = buf(4 * 64 * (tp // C4.R))
+        # the round's per-slice STEP tables: the tokens, the rotary tables (both ratios and their inverses) and
+        # meta. The ordinary fill writes these for a plan row and its tables are TMAX wide, while a round is
+        # 4*Tp tokens, so the round carries its own -- one slice each -- and binds them per slice.
+        nsl = tp // C4.R
+        b["cp4_tok"] = buf(4 * C4.R * nsl)
+        for name in ("cs0", "cs1", "cs0_inv", "cs1_inv"):
+            b["cp4_" + name] = buf(4 * 128 * C4.R * nsl)
+        b["cp4_meta"] = buf(4 * 8 * nsl)
+        # the owner's last column, broadcast to every rank for the one-column head
         b["head_x"] = buf(4 * hc * H)
         b["head_p"] = buf(4 * H)
         b["head_c"] = buf(4 * hc)
-        # the column the gather reads: the owner's local column, uploaded per round
-        b["owner_col"] = buf(4)
         # the combine's trivial route table: route 0 of column t is row t with weight 1
         ident = np.zeros((64, tp), np.int32)
         ident[0] = np.arange(tp, dtype=np.int32)
@@ -1049,6 +1058,15 @@ class DeepSeekV41Gaudi:
             return b[name] + width * lanes * R * sl
 
         head = {"tok": t("tok"), "meta": t("meta"), "arena": self.arena, "cmp_state": self.state}
+
+        def sl_tok(sl: int) -> int:
+            return b["cp4_tok"] + 4 * C4.R * sl
+
+        def sl_cs(sl: int, ratio: int, inverse: bool = False) -> int:
+            return b[f"cp4_cs{1 if ratio else 0}" + ("_inv" if inverse else "")] + 4 * 128 * C4.R * sl
+
+        def sl_meta(sl: int) -> int:
+            return b["cp4_meta"] + 4 * 8 * sl
         prog: dict = {
             "rnd": rnd,
             "embed": [],
@@ -1068,7 +1086,8 @@ class DeepSeekV41Gaudi:
             prog["embed"].append(
                 self._op(
                     self.r["embed", s], None,
-                    {**head, "X": sl("x1", slice_, 4 * cfg.hidden_size),
+                    {**head, "tok": sl_tok(slice_),
+                     "X": sl("x1", slice_, 4 * cfg.hidden_size),
                      "c": self.c_identity[R],
                      "X_out": sl("x0", slice_, 4 * cfg.hidden_size)},
                 )
@@ -1154,6 +1173,8 @@ class DeepSeekV41Gaudi:
             seam["tail"] = self._op(
                 self.r[key], layer,
                 {**common, **attn_io, **self._cp4_weights(layer),
+                 "tok": sl_tok(tail_sl), "cs": sl_cs(tail_sl, ratio),
+                 "cs_inv": sl_cs(tail_sl, ratio, True), "meta": sl_meta(tail_sl),
                  "rows": rows_base + 4 * 8 * C4.R * tail_sl,
                  "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
                  "cmp_loff": self.loff[cfg.kv_owner(layer)] if ratio else 0},
@@ -1197,6 +1218,12 @@ class DeepSeekV41Gaudi:
                         self.r[key], layer,
                         {**common, **io, **self._cp4_weights(layer),
                          "rows": rows_base + 4 * 8 * C4.R * slice_,
+                         # the slot table of THIS slice (8 fields x 8 slots, 64 i32)
+                         "slots": b["win_slots"] + 4 * 64 * slice_,
+                         # this slice's step tables: the rotary tables are at its own positions and meta
+                         # names its first position and its real rows
+                         "tok": sl_tok(slice_), "cs": sl_cs(slice_, ratio),
+                         "cs_inv": sl_cs(slice_, ratio, True), "meta": sl_meta(slice_),
                          "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
                          "cmp_loff": self.loff[cfg.kv_owner(layer)] if ratio else 0,
                          "ix_list": self.io["ix_list"], "ix_lslots": self.io["ix_lslots"]},
@@ -1207,7 +1234,7 @@ class DeepSeekV41Gaudi:
                 prog["attn"][(layer, slice_)] = ops
                 prog["route"][(layer, slice_)] = self._op(
                     self.r["cp4/route", R], layer,
-                    {**self._cp4_weights(layer), "meta": t("meta"),
+                    {**self._cp4_weights(layer), "meta": sl_meta(slice_),
                      "cp4_xq": b["cp4_xq"], "cp4_xs": b["cp4_xs"],
                      "cp4_ids": b["cp4_ids"], "cp4_wts": b["cp4_wts"],
                      "cp4_sh": b["sh"], "cp4_sh_s": b["sh_s"],
@@ -1221,28 +1248,61 @@ class DeepSeekV41Gaudi:
             if self._cp4_capture:
                 owner = rnd.owner
                 orow = owner.local % C4.R
-                probe = 4 * CP4_PROBE * C4.R
+                # the owner's column of each tensor (a token's features are contiguous)
+                xcol = sl("x0", owner.slice, 4 * cfg.hidden_size) + 4 * 4 * cfg.hidden_size * orow
+                xcol1 = sl("x1", owner.slice, 4 * cfg.hidden_size) + 4 * 4 * cfg.hidden_size * orow
+                ccol = sl("pre_mix1", owner.slice, COEF_LANES) + 4 * COEF_LANES * orow
+                pcol = sl("p_attn0", owner.slice, cfg.hidden_size) + 4 * cfg.hidden_size * orow
+                pcolf = (
+                    sl(f"p_ffn{layer % 2}", owner.slice, cfg.hidden_size)
+                    + 4 * cfg.hidden_size * orow
+                )
+                ocol = sl("o_out", owner.slice, cfg.num_attention_heads * cfg.head_dim) + 4 * (
+                    cfg.num_attention_heads * cfg.head_dim
+                ) * orow
+                qcol = (
+                    sl("q_all", owner.slice, cfg.num_attention_heads * cfg.head_dim, 2)
+                    + 2 * cfg.num_attention_heads * cfg.head_dim * orow
+                )
+                xqcol = sl("cp4_xq", owner.slice, cfg.hidden_size) + cfg.hidden_size * orow
+                probe = 4 * 4 * cfg.hidden_size
                 prog.setdefault("capture", []).append(
                     (
                         layer,
                         [
-                            # the first CP4_PROBE feature rows of the owner's slice, across all its tokens
-                            ("x0", sl("x0", owner.slice, 4 * cfg.hidden_size), CP4_PROBE * C4.R),
-                            ("x1", sl("x1", owner.slice, 4 * cfg.hidden_size), CP4_PROBE * C4.R),
-                            # a KNOWN-WRITTEN control: pre_mix1 is the route's c_out (a (T, 24) tensor, so its
-                            # first CP4_PROBE token rows are contiguous)
-                            ("c", sl("pre_mix1", owner.slice, COEF_LANES), CP4_PROBE * COEF_LANES),
+                            # the OWNER'S COLUMN of each tensor: a token's features are contiguous (dim0 is
+                            # the contiguous dim), so each of these is one copy
+                            ("x0", xcol, 4 * cfg.hidden_size),
+                            ("x1", xcol1, 4 * cfg.hidden_size),
+                            # a KNOWN-WRITTEN control: pre_mix1 is the route's c_out
+                            ("c", ccol, COEF_LANES),
                             # the attention's partial (what the route applies) and the ffn's (what the NEXT
                             # layer's attention applies)
-                            ("pa", sl("p_attn0", owner.slice, cfg.hidden_size), CP4_PROBE * C4.R),
-                            ("pf", sl(f"p_ffn{layer % 2}", owner.slice, cfg.hidden_size), CP4_PROBE * C4.R),
+                            ("pa", pcol, cfg.hidden_size),
+                            ("pf", pcolf, cfg.hidden_size),
+                            # the attention's raw output at the same column
+                            ("o", ocol, cfg.hidden_size),
+                            # slice 0's attention partial, so the owner's slice has a reference in one boot
+                            ("p0", sl("p_attn0", 0, cfg.hidden_size) + 4 * cfg.hidden_size * orow, cfg.hidden_size),
+                            # the staging's FIRST STORED page (page 1: the store writes pages 1..4, page 0
+                            # holds the seam's 128 positions), so this is the keys the gather reads
+                            ("k", b["win_lin"] + 129 * C4.KV_ROW_BYTES, 128 * 512 // 4),
+                            # the collapse's downstream, at the owner's column: q (bf16, 2 bytes a value) and
+                            # the token quantization (fp8, a byte a value)
+                            ("q", qcol, cfg.num_attention_heads * cfg.head_dim // 2),
+                            ("xq", xqcol, cfg.hidden_size // 4),
                         ],
                         [
                             b["cap_x0"] + probe * layer,
                             b["cap_x1"] + probe * layer,
-                            b["cap_c"] + 4 * COEF_LANES * CP4_PROBE * layer,
+                            b["cap_c"] + 4 * COEF_LANES * layer,
                             b["cap_pa"] + probe * layer,
                             b["cap_pf"] + probe * layer,
+                            b["cap_o"] + probe * layer,
+                            b["cap_p0"] + probe * layer,
+                            b["cap_k"] + 4 * 128 * 512 * layer,
+                            b["cap_q"] + 2 * cfg.num_attention_heads * cfg.head_dim * layer,
+                            b["cap_xq"] + cfg.hidden_size * layer,
                         ],
                     )
                 )
@@ -1261,17 +1321,15 @@ class DeepSeekV41Gaudi:
                  "cp4_ids": b["moe_ids"], "cp4_wts": b["moe_wts"], "cp4_moe_acc": b["moe_acc"],
                  "cp4_zero_b": b["cp4_zero_b"], "cp4_zero": b["cp4_zero"]},
             )  # fmt: skip
-            # the routed MoE's partial sums are summed across the ranks (the expert shards are the split), and
-            # every rank keeps the whole accumulator: the combine reads its OWN columns out of it, which is
-            # why this is an all-reduce and not a reduce-scatter (a reduce-scatter splits rows, and the
-            # tokens are columns)
-            prog["moe_rs"][layer] = ("allreduce:moe_out", (b["moe_acc"], b["moe_acc"], G * cfg.hidden_size))
+            # ONE reduce-scatter of the round's whole accumulator: Wright's (features, tokens) tensors are
+            # TOKEN-major (dim0 is the contiguous one -- `mhc_pre.c` reads 64 consecutive features at {s*H+i, t},
+            # and the reference's own pf_t2(H, R_glob) declares the same layout), so the scatter's chunks ARE
+            # the ranks' token ranges and each rank keeps its own slice of the MoE output
+            prog["moe_rs"][layer] = ("reduce_scatter:moe_out", (b["moe_acc"], b["moe_recv"], tp * cfg.hidden_size))
             for slice_ in range(rnd.n_slices):
                 prog["combine"][(layer, slice_)] = self._op(
                 self.r["cp4/add", R], layer,
-                    # the rank's OWN columns of the reduced accumulator: token (rank*tp + slice*R + r) is
-                    # column rank*tp + slice*R + r of the (H, G) tensor
-                    {"cp4_moe_recv": b["moe_acc"] + 4 * cfg.hidden_size * (self.rank * tp + slice_ * R),
+                    {"cp4_moe_recv": sl("moe_recv", slice_, cfg.hidden_size),
                      "cp4_one_c": b["moe_one_c"], "cp4_one_s": b["moe_one_s"],
                      "cp4_identity": b["moe_identity"], "cp4_one_w": b["moe_one_w"],
                      "cp4_sh": sl("sh", slice_, cfg.hidden_size, 2), "cp4_sh_s": sl("sh_s", slice_, 1),
@@ -1282,18 +1340,18 @@ class DeepSeekV41Gaudi:
         # the sampler reads. The owner's column is a host-computed address: every rank knows which rank, which
         # slice and which row holds the round's last real token.
         owner = rnd.owner
-        prog["head_col"] = self._op(
-            self.r["cp4/col"], None,
-            {"X": sl("x0", owner.slice, 4 * cfg.hidden_size),
-             "p": sl(f"p_ffn{self.n_layers % 2}", owner.slice, cfg.hidden_size),
-             "c": sl("pre_mix1", owner.slice, COEF_LANES),
-             "cols": b["owner_col"],
-             "X_out": b["col_x"], "p_out": b["col_p"], "c_out": b["col_c"]},
-        )  # fmt: skip
+        row = owner.local % C4.R
+        # a token's features ARE contiguous (dim0 is the contiguous dim), so the owner's column is a copy
+        owner_x = sl("x0", owner.slice, 4 * cfg.hidden_size) + 4 * 4 * cfg.hidden_size * row
+        owner_p = (
+            sl(f"p_ffn{self.n_layers % 2}", owner.slice, cfg.hidden_size)
+            + 4 * cfg.hidden_size * row
+        )
+        owner_c = sl("pre_mix1", owner.slice, COEF_LANES) + 4 * COEF_LANES * row
         prog["head_bcast"] = [
-            ("broadcast:last_x", (b["col_x"], b["head_x"], 4 * cfg.hidden_size, owner.rank)),
-            ("broadcast:last_p", (b["col_p"], b["head_p"], cfg.hidden_size, owner.rank)),
-            ("broadcast:last_c", (b["col_c"], b["head_c"], COEF_LANES, owner.rank)),
+            ("broadcast:last_x", (owner_x, b["head_x"], 4 * cfg.hidden_size, owner.rank)),
+            ("broadcast:last_p", (owner_p, b["head_p"], cfg.hidden_size, owner.rank)),
+            ("broadcast:last_c", (owner_c, b["head_c"], COEF_LANES, owner.rank)),
         ]
         prog["head"] = self._op(
             self.r["cp4/head"], None,
@@ -1441,8 +1499,6 @@ class DeepSeekV41Gaudi:
         # (H, 1) instead of (H, 1, ranks), which is what the broadcast fills
         graphs["cp4/head"] = L.head_graph(dev, replace(attn, gather_tokens=0), 1)
         graphs["cp4/route", R] = L.cp4_route_graph(dev, shared, R)
-        # the owner's single column, gathered (a column of a (features, tokens) tensor is strided)
-        graphs["cp4/col"] = L.cp4_col_graph(dev, attn, R)
         graphs["cp4/add", R] = L.cp4_moe_add_graph(dev, attn, R)
         graphs["cp4/routed", G] = L.cp4_routed_graph(dev, routed, G)
         stage_rows = C4.comp_seam(

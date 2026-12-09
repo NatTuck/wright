@@ -226,6 +226,7 @@ class DeepSeekV41GaudiRunner:
             )
         rnd = rounds[0]
         program, upload = self._cp4_programs(rnd)
+        self._cp4_upload_step_tables(rnd, plan)
         self._cp4_upload_tables(rnd, upload)
         self.executor.cp4_pass(program, upload, list(range(len(program.sections))), "cp4 round")
         if os.environ.get("RESIN_DS41_CP4_DEBUG"):
@@ -316,28 +317,42 @@ class DeepSeekV41GaudiRunner:
                 flush=True,
             )
         if "cap_x0" in b:
-            # the probe is a ROW BLOCK (a token is a column of these tensors, so a column is strided): the
-            # report is the RMS over the block, which is comparable between arms of different row widths
-            from resin_models_gaudi.deepseek_v41 import cp4 as _cp4
-            from resin_models_gaudi.deepseek_v41.model import CP4_PROBE
+            # the owner's column of each tensor, a layer, printed as norms: |x0|/|x1| are the residuals, |c|
+            # the coefficients, |p_attn|/|p_ffn| the two partials the chain feeds forward, |o| the attention's
+            # raw output, |stage| the linear staging's first page (the keys the owner's slice gathered), and
+            # |p_attn0| slice 0's partial -- the reference the owner's slice is compared against
+            rows = 4 * H
 
-            R = _cp4.R
-            rows = CP4_PROBE * R
-
-            def rms(values) -> float:
-                return float(np.sqrt(np.mean(np.square(values)))) if values.size else 0.0
+            def norm(values) -> float:
+                return float(np.linalg.norm(values)) if values.size else 0.0
 
             for layer in range(m.n_layers):
-                x0 = np.asarray(dev.d2h(b["cap_x0"] + 4 * rows * layer, (rows,), np.float32))
-                x1 = np.asarray(dev.d2h(b["cap_x1"] + 4 * rows * layer, (rows,), np.float32))
-                c = np.asarray(
-                    dev.d2h(b["cap_c"] + 4 * 24 * CP4_PROBE * layer, (24 * CP4_PROBE,), np.float32)
+                x0 = np.asarray(dev.d2h(b["cap_x0"] + rows * layer, (rows,), np.float32))
+                x1 = np.asarray(dev.d2h(b["cap_x1"] + rows * layer, (rows,), np.float32))
+                c = np.asarray(dev.d2h(b["cap_c"] + 4 * 24 * layer, (24,), np.float32))
+                pa = np.asarray(dev.d2h(b["cap_pa"] + 4 * H * layer, (H,), np.float32))
+                pf = np.asarray(dev.d2h(b["cap_pf"] + 4 * H * layer, (H,), np.float32))
+                o = np.asarray(dev.d2h(b["cap_o"] + 4 * H * layer, (H,), np.float32))
+                p0 = np.asarray(dev.d2h(b["cap_p0"] + 4 * H * layer, (H,), np.float32))
+                # the staging is BYTES: read it as u8, not as floats
+                k = np.asarray(dev.d2h(b["cap_k"] + 4 * 128 * 512 * layer, (128 * 512,), np.uint8))
+                q16 = np.asarray(
+                    dev.d2h(
+                        b["cap_q"] + 2 * m.d.heads * m.d.head_dim * layer,
+                        (m.d.heads * m.d.head_dim,),
+                        np.uint16,
+                    )
                 )
-                pa = np.asarray(dev.d2h(b["cap_pa"] + 4 * rows * layer, (rows,), np.float32))
-                pf = np.asarray(dev.d2h(b["cap_pf"] + 4 * rows * layer, (rows,), np.float32))
+                q = (q16.astype(np.uint32) << 16).view(np.float32)
+                xq = np.asarray(
+                    dev.d2h(b["cap_xq"] + m.d.hidden * layer, (m.d.hidden,), np.uint8)
+                )
                 print(
-                    f"[cap] rank {self.rank} L{layer}: |x0| {rms(x0):.6f} |x1| {rms(x1):.6f} "
-                    f"|c| {rms(c):.6f} |p_attn| {rms(pa):.6f} |p_ffn| {rms(pf):.6f} "
+                    f"[cap] rank {self.rank} L{layer}: |x0| {norm(x0):.4f} |x1| {norm(x1):.4f} "
+                    f"|c| {norm(c):.4f} |p_attn| {norm(pa):.4f} |p_ffn| {norm(pf):.4f} "
+                    f"|o| {norm(o):.4f} |p_attn0| {norm(p0):.4f} "
+                    f"|q| {norm(q):.4f} xq_nz {int((xq != 0).sum())}/{xq.size} "
+                    f"stage_nz {int((k != 0).sum())} stage_head {k[:12].tolist()} "
                     f"finite {bool(np.isfinite(x0).all() and np.isfinite(x1).all())}",
                     flush=True,
                 )
@@ -388,18 +403,65 @@ class DeepSeekV41GaudiRunner:
         m = self.model
         tables = m.cp4.slots(rnd, self.rank)
         for name, values in tables.items():
-            if name == "owner_col":
-                # a CP4 BUFFER, not a step table: the gather's column index
-                array = np.ascontiguousarray(values, np.int32)
-                self._cp4_host.append(array)
-                m.device.h2d(m.cp4.buf["owner_col"], array)
-                continue
             address = self._cp4_table_address(name, rnd)
             if address is None:
                 continue
             array = np.ascontiguousarray(values, np.int32)
             self._cp4_host.append(array)
+            if os.environ.get("RESIN_DS41_CP4_DEBUG") and (
+                name.startswith("stage_rows.") or name == "win_slots"
+            ):
+                print(
+                    f"[cp4tab] rank {self.rank} {name} -> {address:#x} "
+                    f"n={array.size} real={int((array != -1).sum())} "
+                    + (
+                        f"qpos0={array[16:24].tolist()} klen={array[32:40].tolist()} "
+                        f"kmin={array[48:56].tolist()} W={array[56:64].tolist()}"
+                        if name == "win_slots"
+                        else f"head={array[:16].tolist()}"
+                    ),
+                    flush=True,
+                )
             m.device.h2d(address, array)
+
+    def _cp4_upload_step_tables(self, rnd, plan) -> None:
+        """The round's per-slice STEP tables: the tokens, the rotary tables (both ratios, and their inverses)
+        and ``meta``.
+
+        The ordinary path's ``Ds41Fill`` writes these for a plan row, and its step tables are ``TMAX`` wide --
+        a round is ``4 * Tp`` tokens -- so a round cannot use them: without this the embed read the PREVIOUS
+        step's token ids and the rotary tables were at the previous step's positions, which is why every layer
+        of the round produced nothing that depended on the prompt.
+        """
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+        m = self.model
+        b = m.cp4.buf
+        indptr = [int(v) for v in plan.token_indptr]
+        toks = np.asarray(plan.token_ids, np.uint32).astype(np.int32)
+        row_tokens = toks[indptr[0] : indptr[1]]
+        for sl in range(rnd.n_slices):
+            first = self.rank * rnd.tp + sl * C4.R
+            real = min(max(0, rnd.n_real - first), C4.R)
+            piece = np.zeros(C4.R, np.int32)
+            piece[:real] = row_tokens[first : first + real]
+            self._cp4_host.append(piece)
+            m.device.h2d(b["cp4_tok"] + 4 * C4.R * sl, piece)
+            pos0 = rnd.start_pos + first
+            positions = np.arange(pos0, pos0 + C4.R)
+            for r in (0, 1):
+                cs = np.ascontiguousarray(m._cs_all[r][positions], np.float32)
+                self._cp4_host.append(cs)
+                m.device.h2d(b[f"cp4_cs{r}"] + 4 * 128 * C4.R * sl, cs)
+                # the inverse is cs with its last 64 lanes negated (the fill's own rule)
+                inverse = cs.copy()
+                inverse[:, 64:] = -inverse[:, 64:]
+                self._cp4_host.append(inverse)
+                m.device.h2d(b[f"cp4_cs{r}_inv"] + 4 * 128 * C4.R * sl, inverse)
+            meta = np.zeros(8, np.int32)
+            meta[0], meta[1] = pos0, real
+            self._cp4_host.append(meta)
+            m.device.h2d(b["cp4_meta"] + 4 * 8 * sl, meta)
 
     def _cp4_table_address(self, name: str, rnd) -> int | None:
         """Where a round table lives in the step tables (the fill's layout)."""
@@ -417,6 +479,9 @@ class DeepSeekV41GaudiRunner:
             return m.table + tb.off["cp4_rope_pos"]
         if name == "comp_gpos_r2":
             return m.table + tb.off["cp4_comp_gpos_r2"]
+        if name == "win_slots":
+            # a CP4 BUFFER: the staging's per-round slot tables, a slice each
+            return m.cp4.buf["win_slots"]
         if name.startswith("stage_rows."):
             sl = int(name.split(".")[1])
             return m.table + tb.off["cp4_rows"] + 4 * 8 * 512 * sl

@@ -291,8 +291,8 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                 _what = f"rows={payload.rows_per_rank} ratio={payload.ratio}"
             elif kind.startswith("allgather:"):
                 _what = f"count={payload[2]}"
-            elif kind in ("reduce_scatter:moe_out", "allreduce:moe_out"):
-                _what = f"count={payload[-1]}"
+            elif kind == "reduce_scatter:moe_out":
+                _what = f"count={payload[2]}"
             else:
                 _what = ""
             # a per-rank FILE: the workers' stderr does not reach the driver's log, so a shared stream shows
@@ -328,13 +328,9 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
         elif kind == "allgather:logits":
             send, recv, count = payload
             native.allgather(send, recv, count)
-        elif kind == "allreduce:moe_out":
-            # the routed MoE is sharded over EXPERTS (each rank computes its expert shard for the round's whole
-            # token set), so the ranks' partial sums must be SUMMED -- an all-reduce, exactly what the ordinary
-            # path does with its ffn partial. A reduce-scatter cannot do this job: it splits the buffer's ROWS,
-            # and the tokens are its COLUMNS.
+        elif kind == "reduce_scatter:moe_out":
             send, recv, count = payload
-            native.allreduce(send, count, bf16=False)
+            native.reduce_scatter(send, recv, count, bf16=False)
 
     def payload_pool(m, seam):
         return m.cp4.buf["comp_pool"] + seam.dst_row * C4.KV_ROW_BYTES
@@ -389,8 +385,6 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                     for (which, src, count), dst in zip(sources, dsts):
                         native.copy_multi([src], [4 * count], [dst])
         elif kind == "head":
-            # the owner's column, gathered out of the (features, tokens) layout first: a column is strided
-            launch(prog["head_col"])
             for name, payload in prog["head_bcast"]:
                 collective(name, payload)
             launch(prog["head"])

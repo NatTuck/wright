@@ -59,6 +59,9 @@ INDEX_ROW_BYTES = 128
 """one index key row: ``index_head_dim`` FP8 codes"""
 WIN_STAGE_KEYS = 640
 """the linear window a slice's queries read: 128 positions before the slice and its own 512"""
+WIN_STAGE_SLOTS = 8
+"""query slots of the staging's attention: 8 slots of 64 columns cover a slice's R columns"""
+WIN_SLOT_COLS = 64
 WIN_STAGE_PAGES = 5
 """the staging buffer's pages: five 128-position pages (128 rows each plus their scale row)"""
 WIN_STAGE_ROWS = WIN_STAGE_PAGES * 129
@@ -348,6 +351,35 @@ def publish_rows(rnd: Round, arena_row: int, page: int = 0) -> list[int]:
         out[base + 0] = arena_row + k
         out[base + 3] = arena_row + WINDOW
         out[base + 4] = k
+    return out
+
+
+def win_slots(rnd: Round, rank: int) -> list[int]:
+    """The linear staging's slot tables, flat: ``n_slices * 64`` i32, one (8 fields, 8 slots) table a slice.
+
+    A slot record is ``[group, qcol0, qpos0, key0, klen, 0, kmin, W]`` (``attn_slot_p.c``), and the frame is
+    the STAGING's: key ``i`` of the linear window is position ``i`` (page 0 holds the 128 positions before the
+    slice), so the slot's first column -- a token, its 64 heads packed in ``M`` -- sits at position
+    ``WINDOW + 64 * slot``. A column then sees ``[pos - WINDOW + 1, pos]``: its own position and the 127
+    before it, which is the model's sliding window. ``klen`` is ``WINDOW`` plus the slice's REAL rows, so keys
+    past the round's real tokens are stale and read as zeros, and ``kmin`` is ``WINDOW - slice_start`` at the
+    prompt's first slice, where the positions before 0 do not exist (their page was never stored).
+    """
+    out: list[int] = []
+    for sl in range(rnd.n_slices):
+        slice_start = rnd.my_start(rank) + sl * R
+        real = min(max(0, rnd.n_real - (rank * rnd.tp + sl * R)), R)
+        table = [[0] * 8 for _ in range(8)]  # [field][slot]
+        for slot in range(WIN_STAGE_SLOTS):
+            table[0][slot] = 0
+            table[1][slot] = 0
+            table[2][slot] = WINDOW + slot * WIN_SLOT_COLS
+            table[3][slot] = 0
+            table[4][slot] = WINDOW + real
+            table[5][slot] = 0
+            table[6][slot] = max(0, WINDOW - slice_start)
+            table[7][slot] = WINDOW
+        out.extend(v for row in table for v in row)
     return out
 
 
@@ -1044,8 +1076,8 @@ class Cp4:
         """Every host table the round's slices upload, by the name the fill writes: the per-row masks, the
         positions, the linear-window slots, the staging's store rows per slice and the seam copies."""
         out = {
-            # the head's gather reads the owner's local column
-            "owner_col": [rnd.owner.local % R],
+            # the staging's slot tables (the attention's mask and its klen), a slice each
+            "win_slots": win_slots(rnd, rank),
             "win_mask": window_mask(rnd, rank),
             "comp_mask_r1": compressed_mask(rnd, rank, 1),
             "comp_mask_r2": compressed_mask(rnd, rank, 2),
@@ -1163,7 +1195,7 @@ def round_sections(rnd: Round, cfg, layers: int, *, engram_layers=(), kv_sources
         )
         out.append(Section(f"layer {li} moe", "moe", li, -1))
         out.append(
-            Section(f"layer {li} moe_rs", "moe_rs", li, -1, ("allreduce:moe_out",))
+            Section(f"layer {li} moe_rs", "moe_rs", li, -1, ("reduce_scatter:moe_out",))
         )
         for sl in range(rnd.n_slices):
             out.append(Section(f"layer {li} combine {sl}", "combine", li, sl))
