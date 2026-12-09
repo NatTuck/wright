@@ -853,12 +853,22 @@ class DeepSeekV41Gaudi:
 
         for k in range(3):
             b[f"x{k}"] = buf(4 * tp * hc * H)
-        for name, lanes in (("pre_mix", hc), ("attn_hc_pre", hc), ("attn_hc_post", hc),
-                            ("attn_hc_comb", hc * hc)):  # fmt: skip
-            b[name] = buf(4 * tp * lanes)
+        # TWO coefficient buffers a slice: a sub-layer reads one and writes the other, so the attention always
+        # reads pre_mix1 and writes pre_mix0 and the route the other way round (the embed seeds pre_mix1)
+        for k in range(2):
+            b[f"pre_mix{k}"] = buf(4 * tp * hc)
+        for name, lanes in (("attn_hc_pre", hc), ("attn_hc_post", hc), ("attn_hc_comb", hc * hc)):
+            b[name] = buf(4 * tp * lanes)  # fmt: skip
         for k in range(2):
             b[f"p_attn{k}"] = buf(4 * H * tp)
             b[f"p_ffn{k}"] = buf(4 * H * tp)
+        # layer 0's incoming partial is zero, and the window-tail launch's side outputs are scratch: the tail
+        # exists to store the last slice's keys before the gather, not to produce a partial
+        b["p_zero"] = buf(4 * H * tp)
+        b["tail_x"] = buf(4 * hc * H)
+        b["tail_c"] = buf(4 * hc)
+        b["tail_p"] = buf(4 * H)
+        self.device.memset32(b["p_zero"], 0, H * tp)
         b["rt"] = buf(4 * 64 * tp)
         b["q_all"] = buf(2 * tp * heads * D)
         b["o_out"] = buf(4 * tp * heads * D)
@@ -991,7 +1001,8 @@ class DeepSeekV41Gaudi:
             prog["embed"].append(
                 self._op(
                     self.r["embed", s], None,
-                    {**head, "X": sl("x1", slice_, 4 * cfg.hidden_size), "c": sl("pre_mix", slice_, cfg.hc_mult),
+                    {**head, "X": sl("x1", slice_, 4 * cfg.hidden_size),
+                     "c": sl("pre_mix1", slice_, cfg.hc_mult),
                      "X_out": sl("x0", slice_, 4 * cfg.hidden_size)},
                 )
             )  # fmt: skip
@@ -1028,7 +1039,7 @@ class DeepSeekV41Gaudi:
                         self._op(
                             self.r["cp4/cmp", R, ratio], layer,
                             {"X": sl("x0", slice_, 4 * cfg.hidden_size),
-                             "c": sl("pre_mix", slice_, cfg.hc_mult),
+                             "c": sl("pre_mix1", slice_, cfg.hc_mult),
                              "attn_norm": self.w[f"l{layer}.attn_norm"],
                              "cmp_wkv": self.w[f"l{layer}.cmp_wkv"],
                              "cmp_wgate": self.w[f"l{layer}.cmp_wgate"] if ratio > 1 else 0,
@@ -1045,21 +1056,25 @@ class DeepSeekV41Gaudi:
                         )
                     )  # fmt: skip
             tail_sl = max(0, rnd.ring_tail_end(self.rank))
+            # the tail stores the LAST slice's keys before the window gather. It is the same attention graph,
+            # so its side outputs go to scratch: writing them to the real coefficient/partial buffers would
+            # clobber what the per-slice attention is about to produce.
             attn_io = {
                 "X": sl("x0", tail_sl, 4 * cfg.hidden_size),
-                "c": sl("pre_mix", tail_sl, cfg.hc_mult),
-                "p": sl("p_attn0", tail_sl, cfg.hidden_size),
-                "X_out": sl("x1", tail_sl, 4 * cfg.hidden_size),
-                "c_out": sl("pre_mix", tail_sl, cfg.hc_mult),
-                "p_out": sl("p_attn1", tail_sl, cfg.hidden_size),
+                "c": sl("pre_mix1", tail_sl, cfg.hc_mult),
+                "p": sl("p_ffn0", tail_sl, cfg.hidden_size),
+                "X_out": b["tail_x"],
+                "c_out": b["tail_c"],
+                "p_out": b["tail_p"],
                 "rt": sl("rt", tail_sl, 64),
                 "q_all": sl("q_all", tail_sl, cfg.num_attention_heads * cfg.head_dim, 2),
             }
             if layer in self.engram_layers:
                 seam["engram"] = self._op(
                     self.r["eg", s], layer,
-                    {"X": sl("x0", tail_sl, 4 * cfg.hidden_size), "c": sl("pre_mix", tail_sl, cfg.hc_mult),
-                     "p": sl("p_attn0", tail_sl, cfg.hidden_size), "X_out": sl("x1", tail_sl, 4 * cfg.hidden_size),
+                    {"X": sl("x0", tail_sl, 4 * cfg.hidden_size),
+                     "c": sl("pre_mix1", tail_sl, cfg.hc_mult),
+                     "p": sl("p_ffn0", tail_sl, cfg.hidden_size), "X_out": b["tail_x"],
                      "X_eg": b["x2"], "eg_emb": self.io["eg_emb"] if self.engram == "card" else t(f"eg.{layer}")},
                 )  # fmt: skip
             seam["tail"] = self._op(
@@ -1085,13 +1100,17 @@ class DeepSeekV41Gaudi:
                 seam_ = C4.window_seam(rnd, self.rank)
                 copy = seam_.copies[slice_]
                 prog["win_copy"][(layer, slice_)] = copy
+                # the attention reads the coefficients the embed (layer 0) or the previous route (later
+                # layers) wrote and writes the other buffer; its incoming partial is the previous ffn's, or
+                # zero at layer 0
                 io = {
                     "X": sl("x0", slice_, 4 * cfg.hidden_size),
-                    "c": sl("pre_mix", slice_, cfg.hc_mult),
-                    "p": sl("p_attn0", slice_, cfg.hidden_size),
+                    "c": sl("pre_mix1", slice_, cfg.hc_mult),
+                    "p": sl(f"p_ffn{layer % 2}", slice_, cfg.hidden_size) if layer
+                    else sl("p_zero", slice_, cfg.hidden_size),
                     "X_out": sl("x1", slice_, 4 * cfg.hidden_size),
-                    "c_out": sl("pre_mix", slice_, cfg.hc_mult),
-                    "p_out": sl("p_attn1", slice_, cfg.hidden_size),
+                    "c_out": sl("pre_mix0", slice_, cfg.hc_mult),
+                    "p_out": sl("p_attn0", slice_, cfg.hidden_size),
                     "rt": sl("rt", slice_, 64),
                     "q_all": sl("q_all", slice_, cfg.num_attention_heads * cfg.head_dim, 2),
                     "o_out": sl("o_out", slice_, cfg.num_attention_heads * cfg.head_dim),
@@ -1116,9 +1135,9 @@ class DeepSeekV41Gaudi:
                      "cp4_ids": b["cp4_ids"], "cp4_wts": b["cp4_wts"],
                      "cp4_sh": b["sh"], "cp4_sh_s": b["sh_s"],
                      "X": sl("x1", slice_, 4 * cfg.hidden_size),
-                     "c": sl("pre_mix", slice_, cfg.hc_mult), "p": sl("p_attn1", slice_, cfg.hidden_size),
+                     "c": sl("pre_mix0", slice_, cfg.hc_mult), "p": sl("p_attn0", slice_, cfg.hidden_size),
                      "X_out": sl("x0", slice_, 4 * cfg.hidden_size),
-                     "c_out": sl("pre_mix", slice_, cfg.hc_mult)},
+                     "c_out": sl("pre_mix1", slice_, cfg.hc_mult)},
                 )  # fmt: skip
             # 2c. the global routed MoE: four gathers, the tiles, one reduce-scatter
             prog["moe_ag"][layer] = [
@@ -1141,12 +1160,13 @@ class DeepSeekV41Gaudi:
                      "cp4_one_c": b["moe_one_c"], "cp4_one_s": b["moe_one_s"],
                      "cp4_identity": b["moe_identity"], "cp4_one_w": b["moe_one_w"],
                      "cp4_sh": sl("sh", slice_, cfg.hidden_size, 2), "cp4_sh_s": sl("sh_s", slice_, 1),
-                     "p_out": sl("p_ffn0", slice_, cfg.hidden_size)},
+                     "p_out": sl(f"p_ffn{(layer + 1) % 2}", slice_, cfg.hidden_size)},
                 )  # fmt: skip
         # 3. the head for the owner's last real column, over the one-column step
         prog["head"] = self._op(
             self.r["head", Shape(1, False)], None,
-            {"X": b["x0"], "c": b["pre_mix"], "p": b["p_ffn0"], "X_out": b["x1"], "logits": self.logits},
+            {"X": b["x0"], "c": b["pre_mix1"], "p": b["p_ffn" + str(self.n_layers % 2)],
+             "X_out": b["x1"], "logits": self.logits},
         )
         # the last round, for the per-step dump: a divergence between CP4 and the ordinary path has to be
         # localised to a layer, and the ordinary path's own dump walks `_programs`
@@ -3120,6 +3140,19 @@ class DeepSeekV41Gaudi:
             for name, unbound in missing.items():
                 print(f"[unbound] {name}: {sorted(unbound)}", flush=True)
             raise ValueError(f"{len(missing)} recipe(s) with unbound names; see [unbound] above")
+        want = os.environ.get("RESIN_DS41_BIND_DUMP")
+        if want and want in recipe.name:
+            # name -> address, and any address two names share: Synapse refuses two sections at one range
+            seen: dict[int, str] = {}
+            for name, address in sorted(bound.items()):
+                other = seen.get(address)
+                print(
+                    f"[bind] {recipe.name} {name} -> {address:#x}"
+                    + (f"   ALIASES {other}" if other else ""),
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
+                seen.setdefault(address, name)
         return _IxMergeOp(recipe, bound, copy) if copy else _Op(recipe, bound)
 
     def _ix_tile_copy(self, s: Shape, g: int, layer: int = -1) -> tuple[list, list, list]:
