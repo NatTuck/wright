@@ -448,6 +448,12 @@ class _Stepper:
                 for event in events
                 if event.request_id == self.sample_request
             )
+            if os.environ.get("RESIN_DS41_CP4_DEBUG"):
+                # gate 2's headline: the token each arm samples from the same prompt
+                print(
+                    f"[sample] phase {plan.phase} tokens {self.sample_tokens}",
+                    flush=True,
+                )
         # RESIN_DS41_DUMP_STEP=<N>: dump the model's per-step diagnostic tensors for the Nth PREFILL step
         # (every prefill step when N=0), under RESIN_DS41_DUMP_DIR. This is the only synchronous entry point
         # into `model.dump_step` (the HTTP server drives its steps from Rust, so it can only dump after the
