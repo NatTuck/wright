@@ -327,6 +327,7 @@ impl Ds41Fill {
             cmp_lat: item(layout, "cmp_lat")?,
             draft: item(layout, "draft")?,
             ix_slots: item(layout, "ix_slots")?,
+            ix_slot_stride: item(layout, "ix_slot_stride")?,
             ix_tp: item(layout, "ix_tp")?,
             ix_lpg: item(layout, "ix_lpg")?,
             ix_chain_g: item(layout, "ix_chain_g")?,

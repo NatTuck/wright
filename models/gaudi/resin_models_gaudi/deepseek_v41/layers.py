@@ -868,6 +868,15 @@ __all__ = [
 INDEX_HEADS = 32
 INDEX_DIM = 128
 INDEX_TOP = 512
+# The index-key SLOT RECORD: 8 meaningful lanes per slot, stored at a 64-i32 = 256-BYTE stride. A persistent
+# tensor's section base must be 256-byte aligned; with a 32 B record only every 8th slot landed on one, which
+# forced the rows arm's score slab to be 8 query blocks (1024 columns, 1.97 GiB) instead of one block (128
+# columns, 0.246 GiB). At 256 B EVERY slot is 256-aligned, so a chunk can start on any query block.
+# Writers and readers both address the record as {lane, slot} and take the stride from the declared dim0
+# (`ds_ix_gslot.c` stores 8 contiguous lanes at {0, slot}; `ix_slot_q8`/`ix_slot_acc`/`ds_ix_gather_tile`/
+# `ix_tile_place`/`ix_list` read {lane, slot}), so this constant is the ONLY place the stride is stated.
+IX_SLOT_FIELDS = 8  # meaningful lanes a slot record uses
+IX_SLOT_STRIDE = 64  # i32 per slot record = 256 B, so every slot record is 256-byte aligned
 MARKOV_RANK = 256  # DSpark's Markov head width
 INDEX_SCALE = 1.0 / 64  # index_head_dim^-0.5 * index_heads^-0.5
 
@@ -1099,7 +1108,7 @@ def index_score_graph(
         lg.input("ix_w", (INDEX_HEADS, T), F32),
         lg.input("ix_score", (scores, T), F32),
     )
-    tables = [lg.input("ix_slots" + x, (8, Sp), I32) for x in sfx]
+    tables = [lg.input("ix_slots" + x, (IX_SLOT_STRIDE, Sp), I32) for x in sfx]
     inputs = []
     for p in range(P):  # every part's gathers first
         table = tables[p]
@@ -1181,6 +1190,7 @@ def index_score_g_graph(
     tile0: int = 0,
     query_block: int = 0,
     cpages: int = 0,
+    cols: int = 0,
 ) -> Graph:
     """``g`` key tiles scored in ONE recipe for the row-chunked arm: each tile is index_score_graph's prefill
     body (gather -> dequant -> GEMM -> qacc over all T columns, W = NH*T) with its own slot record
@@ -1194,16 +1204,25 @@ def index_score_g_graph(
     one producer and no reader in-graph -- the cross-recipe pattern that compiles.
     """
     d, T, S, C = dims, tokens, slots, keys
+    cols = cols or T
     qb = query_block or T
     prefill = qb % 8 == 0 and C % 1024 == 0
-    lg = LayerGraph(device, f"index_scoreg{g}_t{tile0}_T{T}_S{S}_C{C}_Q{qb}_A{blocks}_v4", d, T)
+    # `_X{cols}` names the slab's column width; omitted when cols == T (the whole-step case), which keeps those
+    # graphs' names -- and so their identities and cached recipes -- exactly as they were
+    lg = LayerGraph(
+        device,
+        f"index_scoreg{g}_t{tile0}_T{T}_S{S}_C{C}_Q{qb}_A{blocks}_v4"
+        + ("" if cols == T else f"_X{cols}"),
+        d,
+        T,
+    )
     M = INDEX_HEADS * qb
     W = INDEX_HEADS * T
     q8, qsc = lg.input("ix_q8", (INDEX_DIM, W), F8), lg.input("ix_qs", (W,), F32)
     w = lg.input("ix_w", (INDEX_HEADS, T), F32)
     pages, loff = lg.input("cmp_blocks", (cpages, T), I32), lg.input("cmp_loff", (64,), I32)
     arena = lg.arena(blocks)
-    slab = lg.input("ix_score", (kvis, T), F32)
+    slab = lg.input("ix_score", (kvis, cols), F32)
     prev = -1
     for i in range(g):
         # per-tile graph-local staging (the chain's pattern): the dep chain makes the previous tile's dead, so
@@ -1218,7 +1237,7 @@ def index_score_g_graph(
         ktab2, ids2 = lg.tensor((C * S,), I32), lg.tensor((C * S,), I32)
         dec = lg.tensor((INDEX_DIM, C * S), F8)
         sc = lg.tensor((C, M, S), BF16 if prefill else F32)
-        table = lg.input(f"ix_s{i}.p0", (8, S), I32)
+        table = lg.input(f"ix_s{i}.p0", (IX_SLOT_STRIDE, S), I32)
         nq = lg.g.node("rg_ix_slot_q8_f32", [q8, qsc, table], [qs, sq])
         ng = lg.g.node(
             "rg_ds_ix_gather_f4_f32",
@@ -1251,7 +1270,7 @@ def index_score_g_graph(
             struct.pack("f", INDEX_SCALE),
         )
         prev = lg.g.node(
-            "rg_ix_tile_place_f32", [tile, slab], [lg.input(f"ix_psink{i}", (64, 1), I32)],
+            "rg_ix_tile_place_f32", [tile, slab, table], [lg.input(f"ix_psink{i}", (64, 1), I32)],
             struct.pack("ii", kvis, tile0 + i),
         )
     return lg.g
@@ -1317,7 +1336,7 @@ def index_select_graph(
             lg.node("rg_ix_bcnt_f32", [bmax, visb, cthr], [cnt, gsum])
             lg.node(
                 "rg_ix_list_f32",
-                [bmax, visb, cthr, cnt, gsum],
+                [bmax, visb, cthr, cnt, gsum, lg.input("ix_cbase", (IX_SLOT_STRIDE, 1), I32)],
                 [lg.input("cand_list", (cand_top, T), I32), lg.input("cand_slots", (8, T), I32)],
                 struct.pack("iii", max(1, 48 // T), cand_top, 0),
             )  # fmt: skip
@@ -1343,7 +1362,9 @@ def index_select_graph(
         lg.node("rg_ix_bcnt_f32", [bm, visb, bthr], [cnt, gsum])
         blist, bslots = lg.tensor((NBL, T), I32), lg.tensor((8, T), I32)
         lg.node(
-            "rg_ix_list_f32", [bm, visb, bthr, cnt, gsum], [blist, bslots],
+            "rg_ix_list_f32",
+            [bm, visb, bthr, cnt, gsum, lg.input("ix_cbase", (IX_SLOT_STRIDE, 1), I32)],
+            [blist, bslots],
             struct.pack("iii", max(1, 48 // T), NBL, d.heads),
         )  # fmt: skip
         cs, cpos = lg.tensor((KC, T), F32), lg.tensor((KC, T), I32)
@@ -1374,7 +1395,9 @@ def index_select_graph(
     lg.node("rg_ix_bcnt_f32", [score, vis, thr], [cnt, gsum])
     lg.node(
         "rg_ix_list_map_f32" if cpos is not None else "rg_ix_list_f32",
-        [score, vis, thr, cnt, gsum] + ([cpos] if cpos is not None else []),
+        [score, vis, thr, cnt, gsum]
+        + ([cpos] if cpos is not None else [])
+        + [lg.input("ix_cbase", (IX_SLOT_STRIDE, 1), I32)],
         [lg.input("ix_list", (INDEX_TOP, T), I32), lg.input("ix_lslots", (8, T), I32)],
         struct.pack("iii", max(1, 48 // T), INDEX_TOP, d.heads),
     )
@@ -1530,7 +1553,7 @@ def index_chain_graph(
         # The prefill branch gathers, dequantizes and scores the tile ONCE for all of its slots; the decode
         # branch keeps the per-slot path (its slots are different rows' columns, so their pages differ).
         for p in range(P):
-            table = lg.input(f"ix_s{i}.p{p}", (8, Sp), I32)
+            table = lg.input(f"ix_s{i}.p{p}", (IX_SLOT_STRIDE, Sp), I32)
             qs, sq = lg.tensor((INDEX_DIM, M, Sp), F8), lg.tensor((M, Sp), F32)
             codes = lg.tensor((INDEX_DIM // 2, C, Sp), U8)
             scales = lg.tensor((INDEX_DIM // 32, C, Sp), U8)
@@ -1756,9 +1779,13 @@ def index_select_plain_graph(device: Device, dims: Dims, tokens: int, scores: in
     groups = -(-scores // 4096)
     cnt, gsum = lg.tensor((64 * groups, T), I32), lg.tensor((groups, T), I32)
     lg.node("rg_ix_bcnt_f32", [score, vis, thr], [cnt, gsum])
+    # `ix_cbase` is the slot record of this launch's FIRST column: lane 5 is that column's absolute index, and
+    # `ix_list.c` adds it to the record's qcol0/qtok0. A whole-step launch binds a table whose slot 0 lane 5 is
+    # 0 (unchanged behaviour); the chunked rows arm binds the CHUNK's first block, so every chunk's record
+    # carries the absolute column its consumer indexes with.
     lg.node(
         "rg_ix_list_f32",
-        [score, vis, thr, cnt, gsum],
+        [score, vis, thr, cnt, gsum, lg.input("ix_cbase", (IX_SLOT_STRIDE, 1), I32)],
         [lg.input("ix_list", (INDEX_TOP, T), I32), lg.input("ix_lslots", (8, T), I32)],
         struct.pack("iii", max(1, 48 // T), INDEX_TOP, d.heads),
     )
@@ -1815,7 +1842,7 @@ def index_sparse_chain_graph(
     rprev, pprev = rinit, pinit
     for i in range(tiles):
         base = lg.input(f"ix_gb{i}", (1,), I32)
-        table = lg.input(f"ix_s{i}", (8, S), I32)
+        table = lg.input(f"ix_s{i}", (IX_SLOT_STRIDE, S), I32)
         tile = lg.tensor((rows, T), F32)
         m = lg.tensor((K, T), F32)
         cpos = lg.tensor((rows, T), I32)
@@ -1895,7 +1922,7 @@ def index_gslot_graph(
     lg.node(
         "rg_ds_ix_gslot_f32",
         [lg.input("blk", (2, T), I32)],
-        [lg.input("ix_rec", (8, groups * S2), I32), lg.input("ix_gbase", (64, groups), I32)],
+        [lg.input("ix_rec", (IX_SLOT_STRIDE, groups * S2), I32), lg.input("ix_gbase", (64, groups), I32)],
         struct.pack("iiiiiiiii", S2, nblk, qb, INDEX_HEADS, ratio, keys, run, tp, page),
     )
     return lg.g

@@ -908,6 +908,18 @@ class Admission:
         )
 
 
+RECLAIM_IX_SLAB = 3_963_617_280
+"""the rows arm's index-score slab: 4*kmax*TMAX -> 4*kmax*128 at a 512k context (ix_slab_cols_for)"""
+RECLAIM_LOGITS = 1_025_966_080
+"""the prefill head's all-gathered logits: 4*V_r*TMAX*nranks -> 4*V_r*HEAD_COLS*nranks"""
+
+
+def reclaimed(cfg, ranks: int = RANKS) -> int:
+    """The bytes this branch actually frees for CP4, from the two reclaims the design names and this branch
+    implements: the bounded index-score slab and the compact selected-column head."""
+    return RECLAIM_IX_SLAB + RECLAIM_LOGITS
+
+
 SAFETY_MARGIN = 256 << 20
 """the margin the admission check keeps free (media/workspace growth, allocator slack)"""
 

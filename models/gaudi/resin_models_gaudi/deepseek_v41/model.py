@@ -119,6 +119,23 @@ def ix_row_chunk(keys: int, budget_mb: int | None = None) -> int:
     r = (r // 64) * 64  # a multiple of 64: the slot records are (8, S) and the column bases must be 256B aligned
     return max(64, min(2048, r))
 
+def ix_slab_cols_for(kmax: int) -> int:
+    """Columns the rows arm's score slab holds: the budgeted row-chunk width in whole query blocks.
+
+    A chunk is an integral number of the fill's per-block slot records (``ds_ix_gslot.c`` writes one per query
+    block, lane 5 = the block's first column, which ``ix_tile_place`` reads), so the width is a multiple of
+    ``QUERY_BLOCK``.
+
+    The score recipe binds that table at ``rec + 4*IX_SLOT_STRIDE*(stride*tt + b0)`` for the chunk's first
+    block ``b0``, and a persistent tensor's section base must be 256-byte aligned. With the old 8-i32 = 32 B
+    slot record that held only when ``b0 % 8 == 0``, which forced 1024-column chunks (1.97 GiB). The record is
+    now ``IX_SLOT_STRIDE`` = 64 i32 = 256 B, so ``256*b0`` is aligned for EVERY block and a chunk is one query
+    block: ``4*kmax*128 = 0.24609375 GiB`` at 512k, against the ``4*kmax*TMAX = 3.9375 GiB`` the slab used to
+    be. The cost is the slot table itself, which grows from 32 B to 256 B a block.
+    """
+    return max(QUERY_BLOCK, -(-ix_row_chunk(kmax) // QUERY_BLOCK) * QUERY_BLOCK)
+
+
 SPARSE_BATCH = 64  # columns per sparse query-block batch: the compact (kc, batch) staging bounds the OOM term
 IX_CHAIN_G = 8  # tiles per bucketed index-chain recipe: ceil(tiles/G) launches carry one device-resident top-512
 PREFILL_IX_SLOTS = 16
@@ -361,7 +378,7 @@ class _Tables:
         add("ix_visc", i32, T)
         # the sparse arm's per-batch slot records (relative columns within each query-block batch), flat:
         # batch b, launch j is at record (b*ixc_launches + j)*ix_slots
-        add("ixsc.rec", i32, model.ixsc_batches(shape) * model.ixc_launches(shape) * shape.ix_slots, 8)
+        add("ixsc.rec", i32, model.ixsc_batches(shape) * model.ixc_launches(shape) * shape.ix_slots, L.IX_SLOT_STRIDE)
         # (T, 2): each query block's first position and the entries its last column sees (the graph tensor is
         # (2, T): lane 0 the position, lane 1 the count). Everything the tiled index chain needs per *group* is
         # derived from this and ix_vis on the device (ds_ix_gslot, ix_gvis, ds_ix_bmax, ix_cmask, ds_ix_merge),
@@ -373,7 +390,8 @@ class _Tables:
             add(f"cmp_blocks{r}", i32, T, model.pages)
             # the bucketed chain's per-TILE slot records (one slot per query block, lane 7: the tile's first
             # index page) and per-tile first keys: ix_tiles_padded tiles so every G-tile recipe binds whole ranges
-            add(f"ix{r}.rec", i32, model.ix_rec_stride(shape) * model.ix_tiles_padded(r), 8)
+            # a slot record is L.IX_SLOT_STRIDE = 64 i32 = 256 B, so every record's byte offset is 256-aligned
+            add(f"ix{r}.rec", i32, model.ix_rec_stride(shape) * model.ix_tiles_padded(r), L.IX_SLOT_STRIDE)
             # per-tile first key, each tile in its own 256-byte (64 i32) slot so the chain's ix_gb{i} section
             # base (base + 256*t) is 256-aligned for every tile (sections validate at 256).
             add(f"ix{r}.gb", i32, model.ix_tiles_padded(r), 64)
@@ -693,7 +711,9 @@ class DeepSeekV41Gaudi:
             )
         want = C4.admission(
             free=left_after_arena,
-            reclaimed=0,
+            # the two reclaims this branch implements are already out of the arena's sizing: the index slab
+            # and the logits are buffers, not the KV pool, so what they free is free at this point
+            reclaimed=C4.reclaimed(cfg, self.nranks),
             cfg=cfg,
             layers=self.n_layers,
             tp=self.cp4_tp,
@@ -1252,7 +1272,7 @@ class DeepSeekV41Gaudi:
         base = (
             self.table
             + self.tables[s].off[f"ix{ratio}.rec"]
-            + 4 * 8 * s.ix_slots * j
+            + 4 * L.IX_SLOT_STRIDE * s.ix_slots * j
         )
         pages = self.table + self.tables[s].off[f"cmp_blocks{ratio}"]
         tile = self.ix_tile
@@ -1264,7 +1284,7 @@ class DeepSeekV41Gaudi:
         P = sum(n.startswith("ix_slots.p") for n in recipe.persistent)
         Sp = s.ix_slots // P
         for p in range(P):
-            names[f"ix_slots.p{p}"] = base + 4 * 8 * Sp * p
+            names[f"ix_slots.p{p}"] = base + 4 * L.IX_SLOT_STRIDE * Sp * p
             names[f"ix_pages.p{p}"] = pages
             names[f"ix_sink.p{p}"] = self.io["ix_sink"] + 256 * p
         return names
@@ -1326,7 +1346,23 @@ class DeepSeekV41Gaudi:
         (blocks=16=stride) and T=32/128 (blocks=1, section 256 B = the stride's own spacing) launched.
         The fill (``ixg``, ``index_gslot_graph``) writes one slot per block too, so the extra declared slots
         also read unwritten padding."""
-        return shape.blocks
+        return self.ix_cols(shape) // shape.qb
+
+    def ix_cols(self, shape: Shape) -> int:
+        """Columns per score/select chunk of the rows arm: a whole number of query blocks, at most the step's T.
+
+        The chunk is what makes ``ix_slab`` a bounded allocation instead of ``4*kmax*TMAX``: the slab holds
+        ``(kvis, ix_slab_cols)`` scores, the step runs ``ix_col_chunks`` chunks, and each chunk scores every key
+        tile once and selects it once. A column's top-k is independent of every other column's (the threshold,
+        the counts and the listing are all per column), so chunking changes no result -- only the launch count
+        and the resident bytes.
+        """
+        nblk = max(1, self.ix_slab_cols // shape.qb)
+        return min(shape.T, nblk * shape.qb)
+
+    def ix_col_chunks(self, shape: Shape) -> int:
+        """score/select chunks a step of ``shape`` runs"""
+        return -(-shape.T // self.ix_cols(shape))
 
     def rows_arm_graphs(self, dev, d, s: Shape, r: int, nb: int, qb: int) -> dict:
         """The rows arm's recipes for shape ``s`` at ratio ``r``, keyed exactly as ``row_ops`` asks for them.
@@ -1334,12 +1370,16 @@ class DeepSeekV41Gaudi:
         ``ratio`` inside the ``for r in (1, 2)`` loop, so its plan (and kvis) disagreed with row_ops' at one
         ratio -- a recipe with g=8 at tile0=120 against row_ops' g=7 (unbound ix_s6.p0, six boots)."""
         T = s.T
+        # the slab is ONE COLUMN CHUNK wide, so the slab-bound recipes are built at `cols` columns; the score
+        # body still runs over all T (its qacc writes the token's ABSOLUTE column and `ix_tile_place` takes the
+        # chunk's first column from the slot table), so `row_ops` can reuse ONE recipe for every chunk.
+        cols = self.ix_cols(s)
         kvis = self.ix_chunks(r) * INDEX_KEYS
         out = {}
         for k, g in self.score_groups(r):
             out["ixr_score", s, r, k] = L.index_score_g_graph(
                 dev, d, T, self.ix_arm_slots(s), INDEX_KEYS, nb, g, kvis=kvis, tile0=k * IX_CHAIN_G,
-                query_block=qb, cpages=self.pages,
+                query_block=qb, cpages=self.pages, cols=cols,
             )  # fmt: skip
         # the PLAIN one-pass selection: the chain's own production code, exact by construction. The
         # prefilter's 4.9x is a later optimisation gated by the tool, not a blocker on the number.
@@ -1485,7 +1525,7 @@ class DeepSeekV41Gaudi:
                     tt = k * IX_CHAIN_G + i
                     names[f"ix_gb{i}"] = self.table + tb.off[f"ix{ratio}.gb"] + 256 * tt
                     names[f"ix_s{i}.p0"] = (
-                        self.table + tb.off[f"ix{ratio}.rec"] + 4 * 8 * stride * tt
+                        self.table + tb.off[f"ix{ratio}.rec"] + 4 * L.IX_SLOT_STRIDE * stride * tt
                     )
                     if kind == "bmax":
                         names[f"ix_gbb{i}"] = self.ix_bbase + 256 * tt
@@ -1500,34 +1540,51 @@ class DeepSeekV41Gaudi:
             blocks). No running set, no assemble, no merge, no chunks."""
             stride = self.ix_rec_stride(s)
             vis_b = self.table + tb.off[f"ix_vis{ratio}"]
+            cols = self.ix_cols(s)
+            nblk = cols // s.qb
             out = []
-            # (1) score: G tiles per launch, each tile's (C, T) placed into its slab row range; one persistent
-            # sink per (tile, node) as the chain does per part
-            for k, g in self.score_groups(ratio):
-                names = {**head,
-                         "ix_score": self.ix_slab,
-                         "ix_vis": vis_b,
-                         "cmp_blocks": self.table + tb.off[f"cmp_blocks{ratio}"],
-                         "cmp_loff": self.loff[owner],
-                         "ix_q8": self.io["ix_q8"], "ix_qs": self.io["ix_qs"], "ix_w": self.io["ix_w"]}
-                for j in range(g):
-                    tt = k * IX_CHAIN_G + j
-                    names[f"ix_s{j}.p0"] = self.table + tb.off[f"ix{ratio}.rec"] + 4 * 8 * stride * tt
-                    names[f"ix_sink{j}"] = self.io["ix_sink"] + 256 * (2 * tt)
-                    names[f"ix_psink{j}"] = self.io["ix_sink"] + 256 * (2 * tt + 1)
-                out.append(self._op(self.r["ixr_score", s, ratio, k], layer, names))
-            # (2) one selection over the whole slab -- plain, or candidate-pruned; the step program picks one by
-            # the fill's `Counts::pfsel` register, so both are bound here and only one launch runs
-            # `ix_thr_out` publishes the selection's own threshold: the dense prefill attention's mask reads it
-            # and nothing wrote it before, which is why the mask was inert
-            sel = {**head, "ix_score": self.ix_slab, "ix_vis": vis_b,
-                   "ix_list": self.io["ix_list"], "ix_lslots": self.io["ix_lslots"],
-                   "ix_thr_out": self.io["ix_thr"]}
-            plain_sel = self._op(self.r["ixr_sel", s, ratio], layer, sel)
-            # ix_visb is the column's BLOCK count (its own table region), NOT the key count `ix_vis` holds:
-            # binding both to one address is two persistent inputs aliasing, which Synapse rejects as status 30
-            pf = {**sel, "ix_visb": self.table + tb.off["ix_visb"], "ix_visc": self.ix_visc}
-            pf_sel = self._op(self.r["ixr_selpf", s, ratio], layer, pf)
+            chunks = []
+            for ci in range(self.ix_col_chunks(s)):
+                co = ci * cols
+                b0 = ci * nblk
+                # EVERYTHING the score body reads by column is read at the ABSOLUTE column, so NONE of it is
+                # column-sliced here: `ds_ix_gather_tile.c` takes the column from the slot record's lane 5, and
+                # the qacc takes it from lane 5 too (`col = qtok0 + t`). Offsetting `cmp_blocks` by
+                # `4*pages*co` as well would read column `co + qtok0` (2*co for a one-block chunk) and, past the
+                # last chunk, out of the region. The selection is the opposite: its slab is per chunk, so its
+                # columns ARE relative and its outputs go to the chunk's absolute column.
+                scores = []
+                for k, g in self.score_groups(ratio):
+                    names = {**head,
+                             "ix_score": self.ix_slab,
+                             "ix_vis": vis_b,
+                             "cmp_blocks": self.table + tb.off[f"cmp_blocks{ratio}"],
+                             "cmp_loff": self.loff[owner],
+                             "ix_q8": self.io["ix_q8"], "ix_qs": self.io["ix_qs"], "ix_w": self.io["ix_w"]}
+                    for j in range(g):
+                        tt = k * IX_CHAIN_G + j
+                        # slot record b0 of this tile's region: its lane-5 qtok0 is the chunk's first column
+                        names[f"ix_s{j}.p0"] = (
+                            self.table + tb.off[f"ix{ratio}.rec"]
+                            + 4 * L.IX_SLOT_STRIDE * stride * tt + 4 * L.IX_SLOT_STRIDE * b0
+                        )
+                        names[f"ix_sink{j}"] = self.io["ix_sink"] + 256 * (2 * tt)
+                        names[f"ix_psink{j}"] = self.io["ix_sink"] + 256 * (2 * tt + 1)
+                    scores.append(self._op(self.r["ixr_score", s, ratio, k], layer, names))
+                out.extend(scores)
+                # the selection over THIS chunk's slab: its columns are relative, its outputs go to the chunk's
+                # absolute column, and `ix_cbase` carries the chunk's first block so the listing's record is
+                # absolute
+                sel = {**head, "ix_score": self.ix_slab, "ix_vis": vis_b + 4 * co,
+                       "ix_list": self.io["ix_list"] + 4 * L.INDEX_TOP * co,
+                       "ix_lslots": self.io["ix_lslots"] + 4 * 8 * co,
+                       "ix_thr_out": self.io["ix_thr"] + 4 * 64 * co,
+                       "ix_cbase": self.table + tb.off[f"ix{ratio}.rec"] + 4 * L.IX_SLOT_STRIDE * b0}
+                plain_sel = self._op(self.r["ixr_sel", s, ratio], layer, sel)
+                pf = {**sel, "ix_visb": self.table + tb.off[self._visb(ratio)] + 4 * co,
+                      "ix_visc": self.ix_visc + 4 * co}
+                pf_sel = self._op(self.r["ixr_selpf", s, ratio], layer, pf)
+                chunks.append((scores, plain_sel, pf_sel))
             # the dense arm's mask inputs: tile 0's scores into ix_tile, their threshold into ix_thr. Only a
             # dense step launches them (the step program selects on the fill's Counts::dense register), so a
             # long-context step pays nothing for them.
@@ -1541,7 +1598,7 @@ class DeepSeekV41Gaudi:
                          self._op(self.r["ixr_dthr", s, ratio], layer,
                                   {"ix_score": self.ix_tile, "ix_vis": vis_b,
                                    "ix_thr": self.io["ix_thr"]})]
-            return out, plain_sel, pf_sel, ops_dense
+            return out, plain_sel, pf_sel, ops_dense, chunks
 
         # the rows arm is PREFILL only: decode keeps the chain (its merge / radix selection is decode-tuned,
         # and the rows arm's record layout is the prefill one -- running it on T=1 lost the needle at 4k while
@@ -1564,14 +1621,17 @@ class DeepSeekV41Gaudi:
         # rows arm consumes `cand_list`: with `ixsp` gone its only consumer is gone too.
         rows_arm = IX_ROWS and s.prefill
         if rows_arm:
-            scores, plain_sel, pf_sel, ops_dense = row_ops()
+            scores, plain_sel, pf_sel, ops_dense, chunks = row_ops()
             # THREE lists, not two: `ixp` is the score launches and ONLY those, because the step program TAKES
             # `counts.ix[ratio]` of them (the step's visible tile groups) and a take is a prefix -- with the
             # selection appended to that list it was truncated away whenever the take was smaller than the
             # score count, which is every step of more than one tile group. `ixsel` is the plain one-pass
             # selection, `ixpf` the candidate-pruned one; the program launches one of them by `Counts::pfsel`.
             ops: dict = {"ixp": scores, "ixsel": plain_sel,
-                         "ixpf": pf_sel if IX_PREFILTER else None, "ixdense": ops_dense}
+                         "ixpf": pf_sel if IX_PREFILTER else None, "ixdense": ops_dense,
+                         # the rows arm's launch order as DATA, one entry a column chunk: the chunks share the
+                         # one slab, so chunk c's selection must run before chunk c+1's first score launch
+                         "ixchunks": chunks}
             return ops
         ixp, ixpf = chain_ops("plain"), []
         ops: dict = {"ixp": ixp, "ixpf": ixpf, "ixc2": chain_ops("mask" if cand == "user" else "bmax")}
@@ -1593,7 +1653,7 @@ class DeepSeekV41Gaudi:
                             layer,
                             {
                                 **head,
-                                "ix_slots": t("ixsc.rec") + 4 * 8 * s.ix_slots * (b * per + j),
+                                "ix_slots": t("ixsc.rec") + 4 * L.IX_SLOT_STRIDE * s.ix_slots * (b * per + j),
                                 "ix_score": self.io["ix_score_sparse"],
                                 "ix_cpos": self.io["ix_cpos"],
                                 "cmp_loff": self.loff[owner],
@@ -1611,6 +1671,7 @@ class DeepSeekV41Gaudi:
                         self.r["sel", s, "user", "sparse"],
                         layer,
                         {
+                            "ix_cbase": self.ix_czero,
                             "ix_score": self.io["ix_score_sparse"],
                             "ix_cpos": self.io["ix_cpos"],
                             "ix_vis": t(f"ix_vis{ratio}") + 4 * co,
@@ -2008,7 +2069,13 @@ class DeepSeekV41Gaudi:
         # ONLY allocated for the rows arm -- on the tiled path it is 268 MB per rank of dead memory, taken out
         # of the KV pool's budget for nothing.
         self.ix_row_R = ix_row_chunk(self.kmax)
-        self.ix_slab = buf(4 * self.kmax * TMAX) if IX_ROWS else 0  # (kvis, T) f32: 3.05 GiB at 400k
+        self.ix_slab_cols = ix_slab_cols_for(self.kmax)
+        # (kvis, ix_slab_cols) f32: one COLUMN CHUNK, so 4*kmax*128 = 0.24609375 GiB at 512k instead of
+        # 4*kmax*TMAX = 3.9375 GiB. The step runs ix_col_chunks chunks over this one allocation.
+        self.ix_slab = buf(4 * self.kmax * self.ix_slab_cols) if IX_ROWS else 0
+        # `ix_cbase` for a launch that covers a WHOLE step (the tiled chain, the sparse arm): a slot record whose
+        # lane 5 is 0, so the listing's columns are unchanged there
+        self.ix_czero = buf(4 * L.IX_SLOT_STRIDE) if IX_ROWS else 0
         # the prefilter selection's packed-entry count per column (8*512 = 4096, constant): a const upload.
         # ix_visb (the block count per column) is the table's own, written by the fill for the bmax arm.
         self.ix_visc = buf(4 * TMAX) if IX_ROWS else 0
@@ -3294,6 +3361,34 @@ class DeepSeekV41Gaudi:
             # one selection over the slab -- the plain one-pass, or the candidate-pruned one, by the step's
             # counts. It is NOT part of the taken list: `take` truncates a prefix, so a selection appended to
             # the score launches is dropped as soon as the step needs fewer groups than the plan has.
+            chunks = ops.get("ixchunks")
+            ixd = ops.get("ixdense") or []
+            if chunks:
+                # the rows arm's column chunks: the chunks share ONE slab, so chunk c's selection must run
+                # before chunk c+1's first score launch. `ix_thr`'s whole-buffer writer (the dense arm) goes
+                # before the FIRST selection, or it would clobber that chunk's thresholds for good.
+                for ci, (scores, psel, pfsel_) in enumerate(chunks):
+                    native.take(_R_IX[ratio])
+                    for op in scores:
+                        launch(op)
+                    native.end()
+                    if ci == 0 and ixd:
+                        native.select([(_R_DENSE[ratio], 2)], [0, 1])
+                        native.arm()
+                        for op in ixd:
+                            launch(op)
+                        native.arm()
+                        native.end()
+                    if pfsel_ is not None and ratio in _R_PFSEL:
+                        native.select([(_R_PFSEL[ratio], 2)], [0, 1])
+                        native.arm()
+                        launch(psel)
+                        native.arm()
+                        launch(pfsel_)
+                        native.end()
+                    else:
+                        launch(psel)
+                return
             if ixsel is not None and ixpf:
                 native.select([(_R_PFSEL[ratio], 2)], [0, 1])
                 native.arm()
@@ -3573,6 +3668,7 @@ class DeepSeekV41Gaudi:
                     "sparse_batch": self.sparse_batch(s),
                     "ixsc_batches": self.ixsc_batches(s),
                     "ixc_per_batch": self.ixc_launches(s),
+                    "ix_slot_stride": L.IX_SLOT_STRIDE,
                     "ix_vis": (off["ix_vis1"], off["ix_vis2"]),
                     "cmp_blocks": (off["cmp_blocks1"], off["cmp_blocks2"]),
                     "engram": [

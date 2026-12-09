@@ -15,6 +15,10 @@ pub const PAGE_ROWS: i64 = 80; // fp4 compressed latent page rows (window pages 
 pub const INDEX_ROWS: i64 = 17; // fp4 index page rows
 pub const PAIR_ROWS: i64 = PAGE_ROWS + INDEX_ROWS;
 pub const INDEX_KEYS: i64 = 2048;
+/// the index-key slot record's stride in i32 (Python `layers.IX_SLOT_STRIDE`): 64 i32 = 256 B, so every slot
+/// record is 256-byte aligned and a chunk of the rows arm can start on any query block. Declared here and
+/// taken from the layout dict, so the writer and every reader move together.
+pub const IX_SLOT_STRIDE: usize = 64;
 /// the head's compact column window (Python `HEAD_COLS`): a normal prefill head computes this many lanes,
 /// all carrying the row's last column; prompt logprobs run the full head.
 pub const HEAD_COLS: usize = 64;
@@ -215,6 +219,9 @@ pub struct Tables {
     /// ratio-2 groups a step can complete (`Shape.groups2`)
     pub groups2: usize,
     pub ix_slots: usize,
+    /// the slot record's stride in i32 (256 B), from the layout dict
+    /// the slot record's stride in i32 (256 B), from the layout dict
+    pub ix_slot_stride: usize,
     /// tiles of `INDEX_KEYS` index keys per merge group, launches per group, the group's score rows, and the
     /// groups a step may need per ratio
     pub ix_tp: usize,
@@ -1005,7 +1012,11 @@ fn fill_impl(
                 counts.ixc = batches * (per + 1);
                 for (i, row) in table.iter().enumerate() {
                     for (lane, &value) in row.iter().enumerate() {
-                        w.set(tables.ixsc_rec, i * 8 + lane, value);
+                        w.set(
+                            tables.ixsc_rec,
+                            i * tables.ix_slot_stride + lane,
+                            value,
+                        );
                     }
                 }
             }
@@ -1793,6 +1804,7 @@ mod tests {
         let tables = Tables {
             t: 1,
             ix_slots: 16,
+            ix_slot_stride: IX_SLOT_STRIDE,
             nbytes: 1024,
             ..Tables::default()
         };
@@ -1861,6 +1873,7 @@ mod tests {
             win_pages: 3,
             groups2: 17,
             ix_slots: 8,
+            ix_slot_stride: IX_SLOT_STRIDE,
             ix_tp: 1,
             ix_lpg: 1,
             ix_chain_g: 8,
@@ -1943,6 +1956,7 @@ mod tests {
             win_pages: 3,
             groups2: 17,
             ix_slots: 8,
+            ix_slot_stride: IX_SLOT_STRIDE,
             ix_tp: 1,
             ix_lpg: 1,
             ix_chain_g: 8,
@@ -2037,6 +2051,7 @@ mod tests {
             win_pages: 3,
             groups2: 17,
             ix_slots: 8,
+            ix_slot_stride: IX_SLOT_STRIDE,
             ix_tp: 1,
             ix_lpg: 1,
             ix_chain_g: 8,
