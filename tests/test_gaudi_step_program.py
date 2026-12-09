@@ -86,6 +86,32 @@ def assert_every_collective_is_gated(calls) -> None:
             )
 
 
+def test_the_two_new_collectives_obey_the_same_take_rule():
+    """`reduce_scatter` and `broadcast` are collectives like the first two: a rank may not skip one, so
+    neither may appear inside a take (whose length a fill decides). RED on the base commit, where neither
+    method exists at all."""
+    for call in ("reduce_scatter", "broadcast"):
+        q = native.GaudiProgram(1)
+        q.section("step")
+        q.take(0)
+        with pytest.raises(ValueError, match="collective inside a take"):
+            getattr(q, call)(1, 2, 3)
+    # and both are gated, so a lost network completion is named at the collective
+    p2 = native.GaudiProgram(1)
+    p2.section("round")
+    p2.reduce_scatter(1, 2, 3, True)
+    p2.broadcast(4, 4, 5, False, 3)
+    p2.finish()
+    calls = p2.calls([0], ["round"])
+    assert calls == [
+        ("reduce_scatter", [1, 2, 3, 1]),
+        ("gate:reduce_scatter", []),
+        ("broadcast", [4, 4, 5, 0, 3]),
+        ("gate:broadcast", []),
+    ]
+    assert_every_collective_is_gated(calls)
+
+
 def test_collectives_are_refused_where_ranks_could_disagree():
     p = example()
     assert not p.collective_free("layers")

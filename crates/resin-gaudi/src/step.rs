@@ -183,7 +183,13 @@ pub enum Op {
 
 impl Op {
     fn is_collective(&self) -> bool {
-        matches!(self, Self::AllGather { .. } | Self::AllReduce { .. })
+        matches!(
+            self,
+            Self::AllGather { .. }
+                | Self::AllReduce { .. }
+                | Self::ReduceScatter { .. }
+                | Self::Broadcast { .. }
+        )
     }
 
     /// Whether this op, or any op inside it, is a collective.

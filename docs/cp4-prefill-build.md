@@ -109,7 +109,9 @@ importing.
 than a round is padded, and a tail shorter than the window ring goes back to the ordinary path. The
 existing full-layer TP4 path is untouched and remains the oracle.
 
-**Rust.** `reduce_scatter` and `broadcast` are now first-class step-program ops: `step.rs` (Op, Call,
+**Rust.** `reduce_scatter` and `broadcast` are now first-class step-program ops — including
+`Op::is_collective`, so a `take` may not contain one (a fill decides a take's length, so a rank could skip a
+collective another rank makes) and `collective_free` sees them: `step.rs` (Op, Call,
 Stream, Recorder, CardStream, Walk, `check`, `is_collective`, `collectives`), `glue.rs`, `gaudi.rs`
 (`GaudiProgram.reduce_scatter` / `.broadcast`, `step_call`, the gate names), `runtime.cpp`
 (`rg_ccl_reduce_scatter` = `hcclReduceScatter`, `rg_ccl_broadcast` = `hcclBroadcast`), `runtime.py`
@@ -119,7 +121,10 @@ upload, then the round program's sections.
 
 ## 3. Host test counts
 
-`tests/test_deepseek_v41_cp4.py` — **54 tests, all passing.** They cover: the round's geometry and owner;
+`tests/test_deepseek_v41_cp4.py` — **54 tests, all passing** — plus one RED-on-base test in
+`tests/test_gaudi_step_program.py` (`test_the_two_new_collectives_obey_the_same_take_rule`: on the base
+commit neither method exists, so it fails with an AttributeError; on this branch a `take` containing either
+is refused and both are gated). They cover: the round's geometry and owner;
 the window seam's four copies at the 127/128/129 boundary, the 512-slice edge, the rank edge and the
 2048/4096 macro edges; the window mask checked in *position space* (a row's visible set is exactly
 `[max(0, p-127), p]`) and the compressed masks at ratios 1 and 2; the padded tail and a tail that splits a
@@ -131,9 +136,9 @@ layout; the ledger and the admission (including that the refusal names CP4 and t
 order and the collective sequence against `cp4.round_sections`; and the round program built with stub
 recipes, its collectives compared in order with the plan's and every one of them gated.
 
-The whole suite: **1719 passed, 32 skipped, 6 failed.** The base tree at `235074b` fails the SAME six in
-a full-suite run (**1665 passed, 32 skipped, 6 failed**), and 1665 + 54 is exactly 1719 -- so this change
-adds 54 passing tests and no failure. The six are full-suite interference: each passes alone, and the
+The whole suite: **1720 passed, 32 skipped, 6 failed.** The base tree at `235074b` fails the SAME six in a
+full-suite run (**1665 passed, 32 skipped, 6 failed**), and 1665 + 55 is exactly 1720 -- so this change
+adds 55 passing tests and no failure. The six are full-suite interference: each passes alone, and the
 three `test_wright_cli.py` layout tests pass 62/62 when that file runs by itself.
 
 ## 4. The device gate sequence proposed
