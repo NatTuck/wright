@@ -106,8 +106,8 @@ inline void expire_message(char* out, size_t size, int slot, int64_t deadline_ns
 // produce the same event. So the message names the collective and hedges the cause; what tells the
 // cases apart AFTER the fact is the diag capture's device state (idle/busy engine mask, utilisation,
 // first-free sync indices, drop and reset counters) read against the step ring's tail -- an earlier
-// wedged op shows as unretired work queued BEHIND the collective, a lost completion as nothing
-// retiring at all. (The per-queue outstanding counts that decided this in the first place live in
+// wedged op leaves its engine busy with the collective not yet issued; a lost completion leaves
+// every compute engine idle with the collective outstanding. (The per-queue outstanding counts that
 // the DFA, and the gate's default path exits before the TDR that writes it: a recurrence that needs
 // them must set RESIN_COLLECTIVE_DFA_WAIT_S >= 660 so the window outlasts the 600 s TDR.)
 // And the peers do not name this rank: each rank waits on its own collectives, so the others

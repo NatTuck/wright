@@ -32,9 +32,10 @@ The gate observes one fact: this rank's collective N did not complete in time. I
 *why*. A lost network completion, an operation wedged earlier on the same stream, and a slow or
 late peer all read the same at the wait. What separates them after the fact is the diag capture's
 device state — the idle/busy engine mask, utilisation, first-free sync-object indices, drop and
-reset counters — read against the step ring's tail: an earlier wedged op shows unretired work
-queued *behind* the collective; a lost completion shows nothing retiring at all. The capture is
-written before the failure is published, exactly as for a step wait.
+reset counters — read against the step ring's tail: an earlier wedged op leaves its engine busy
+with the collective not yet issued; a lost completion leaves every compute engine idle with the
+collective outstanding. The capture is written before the failure is published, exactly as for a
+step wait.
 
 ## The knobs
 

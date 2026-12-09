@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 import resin._resin as native
-from tests.test_gaudi_step_program import assert_every_collective_is_gated
+from tests.test_gaudi_step_program import COLLECTIVES, assert_every_collective_is_gated
 
 pytestmark = pytest.mark.skipif(
     not hasattr(native, "GaudiProgram"), reason="resin built without the gaudi feature"
@@ -199,6 +199,7 @@ def test_the_step_program_makes_the_launch_loops_calls(nranks: int, T: int):
     program = m._step_program(s, prog)
     assert m._step_program(s, prog) is program
     compared = failed = 0
+    saw_collective = False
     for counts, logits in steps():
         expected = legacy(m, prog, s, counts, logits)
         got = m._sections(0, m.n_layers, logits)
@@ -214,9 +215,14 @@ def test_the_step_program_makes_the_launch_loops_calls(nranks: int, T: int):
             # The new contract as a property, not just a sequence: the fake Device appends the gate
             # after each collective (as the Rust Recorder does), so `expected` carries it; this holds
             # the real program's recording to the pairing, across every arm of every select.
-            assert_every_collective_is_gated(program.calls(registers(M, m, counts, logits), got))
+            calls = program.calls(registers(M, m, counts, logits), got)
+            assert_every_collective_is_gated(calls)
+            saw_collective |= any(k in COLLECTIVES for k, _ in calls)
         compared += 1
     assert compared == 2 ** len(FLAGS)
+    assert saw_collective == (nranks > 1), (
+        "the multi-rank fixture must exercise a collective; the one-rank fixture must not"
+    )
     # `_R_PFSEL` picks between a layer's plain and its prefiltered selection, and the plain one is the
     # fallback, so every combination of the flags runs
     assert failed == 0
