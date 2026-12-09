@@ -240,6 +240,13 @@ class DeepSeekV41GaudiRunner:
         b = m.cp4.buf
         dev = m.device
         H, V = m.d.hidden, m.d.vocab
+        print(
+            f"[cp4dbg] rank {self.rank} round: tp={rnd.tp} start={rnd.start_pos} n_real={rnd.n_real} "
+            f"slices={rnd.n_slices} owner=rank{rnd.owner.rank} local={rnd.owner.local} "
+            f"slice={rnd.owner.slice}",
+            file=__import__("sys").stderr,
+            flush=True,
+        )
         dev.sync()
         for name, count, shape in (
             ("head_x", 4 * H, (4, H)),
