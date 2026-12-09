@@ -920,7 +920,8 @@ class DeepSeekV41Gaudi:
             # computed from the collapse's h8, so if all of them are zero the collapse is where it starts
             b["cap_q"] = buf(2 * cfg.num_attention_heads * cfg.head_dim * self.n_layers)
             b["cap_xq"] = buf(cfg.hidden_size * self.n_layers)
-            # the discriminator: x0 and the coefficient table IMMEDIATELY after the embed launch
+            # the discriminator: x0 and the coefficient table IMMEDIATELY after the embed launch, at the
+            # OWNER's column (the column the ordinary arm's capture reads, so the two embeds compare)
             b["cap_emb_x"] = buf(4 * 4 * H)
             b["cap_emb_c"] = buf(4 * COEF_LANES)
         # the window-tail launch's side outputs, sized as the graph declares them: X_out is (4H, T) f32 and
@@ -1107,8 +1108,13 @@ class DeepSeekV41Gaudi:
         # the embed capture: the first thing that should write the residual stream, and the coefficient
         # table it seeds (lanes 8..23 are the comb matrix's diagonal)
         if self._cp4_capture:
+            _own = rnd.owner
+            _ocol = (
+                sl("x0", _own.slice, 4 * cfg.hidden_size)
+                + 4 * 4 * cfg.hidden_size * (_own.local % C4.R)
+            )
             prog["embed_capture"] = [
-                (b["x0"], 4 * cfg.hidden_size, b["cap_emb_x"]),
+                (_ocol, 4 * cfg.hidden_size, b["cap_emb_x"]),
                 (b["pre_mix1"], COEF_LANES, b["cap_emb_c"]),
             ]
         # 2. the layers

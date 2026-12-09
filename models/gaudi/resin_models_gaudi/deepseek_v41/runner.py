@@ -310,7 +310,8 @@ class DeepSeekV41GaudiRunner:
             ex = np.asarray(dev.d2h(b["cap_emb_x"], (4 * H,), np.float32))
             ec = np.asarray(dev.d2h(b["cap_emb_c"], (24,), np.float32))
             print(
-                f"[cp4emb] rank {self.rank} after embed: |x0| {float(np.linalg.norm(ex)):.4f} "
+                f"[cp4emb] rank {self.rank} after embed (owner's column): "
+                f"|x0| {float(np.linalg.norm(ex)):.4f} "
                 f"nonzero {int((ex != 0).sum())}/{4 * H} finite {bool(np.isfinite(ex).all())} | "
                 f"comb lanes 8..23 {np.round(ec[8:24], 4).tolist()}",
                 file=__import__("sys").stderr,
@@ -483,6 +484,16 @@ class DeepSeekV41GaudiRunner:
             piece[:real] = row_tokens[first : first + real]
             self._cp4_host.append(piece)
             m.device.h2d(b["cp4_tok"] + 4 * C4.R * sl, piece)
+            if os.environ.get("RESIN_DS41_CP4_DEBUG"):
+                back = np.asarray(
+                    m.device.d2h(b["cp4_tok"] + 4 * C4.R * sl, (8,), np.int32)
+                )
+                print(
+                    f"[cp4tok] rank {self.rank} slice {sl} first={int(first)} real={real} "
+                    f"host head={piece[:8].tolist()} tail={piece[-4:].tolist()} "
+                    f"device head={back.tolist()}",
+                    flush=True,
+                )
             pos0 = rnd.start_pos + first
             positions = np.arange(pos0, pos0 + C4.R)
             for r in (0, 1):
