@@ -876,7 +876,7 @@ class DeepSeekV41Gaudi:
         # p_out (H, T) f32 at T = R, c_out (T, 24) -- not one column. A short buffer here overruns its
         # neighbour and Synapse refuses the launch as two overlapping sections (status 30).
         b["tail_x"] = buf(4 * hc * H * C4.R)
-        b["tail_c"] = buf(4 * hc * C4.R)
+        b["tail_c"] = buf(4 * COEF_LANES * C4.R)
         b["tail_p"] = buf(4 * H * C4.R)
         self.device.memset32(b["p_zero"], 0, H * tp)
         b["rt"] = buf(4 * 64 * tp)
