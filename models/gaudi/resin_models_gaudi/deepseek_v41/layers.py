@@ -380,6 +380,7 @@ def attention_window_graph(
     blocks: int,
     residual: bool = True,
     query_block: int = 0,
+    dbg: str = "",
 ) -> Graph:
     """A window-only attention sub-layer (compress ratio 0): one slot launch over the step's window keys, each
     slot ``query_block`` columns (0: all T) against ``keys`` keys.
@@ -440,6 +441,11 @@ def attention_window_graph(
         [P, mx, ls],
         struct.pack("fi", d.scale, nh),
     )
+    if dbg:
+        # RESIN_DS41_CP4_DEBUG: the softmax's per-column max and sum, so "the attention produced nothing"
+        # splits into "no visible keys" (sum 0) and "the output stage is dead" (sum nonzero)
+        lg.keep(mx, dbg + "_mx")
+        lg.keep(ls, dbg + "_ls")
     pv = lg.tensor((D, M, S), F32)
     lg.node("batch_gemm", [P, ks], [pv], GEMM_NN)
     o = lg.tensor((D, W, 1), F32)
@@ -2636,26 +2642,17 @@ def cp4_route_graph(
 
 
 def cp4_col_graph(device: Device, dims: Dims, tokens: int) -> Graph:
-    """One column of a slice, gathered out of the ``(features, tokens)`` layout.
+    """The owner's coefficient row, gathered out of a ``(T, 24)`` coefficient table.
 
-    A token is a COLUMN of the round's residual, partial and coefficient tensors, and a column of a row-major
-    tensor is strided -- so no contiguous copy can extract one, and an address arithmetic that treats a token
-    as contiguous reads the wrong memory. This graph is the gather the round's head needs: ``X`` (4H, T) ->
-    ``X_out`` (4H, 1), ``p`` (H, T) -> ``p_out`` (H, 1), ``c`` (T, 24) -> ``c_out`` (1, 24), all at the column
-    ``cols`` (1,) names.
+    A coefficient table is lane-major (dim0, the tokens, is the contiguous one), so one token's 24 lanes are
+    STRIDED by T and no copy can extract them: this is the gather the round's head needs, ``c`` (T, 24) ->
+    ``c_out`` (1, 24) at the column ``cols`` (1,) names.
     """
     d, T = dims, tokens
-    H = d.hidden
     lg = LayerGraph(device, f"cp4_col_T{T}", d, T)
     cols = lg.input("cols", (1,), I32)
-    for name, rows, out, axis in (
-        ("X", NS * H, "X_out", 1),
-        ("p", H, "p_out", 1),
-        ("c", 24, "c_out", 0),
-    ):
-        shape = (rows, T) if axis == 1 else (T, rows)
-        target = lg.input(out, (rows, 1) if axis == 1 else (1, rows), F32)
-        lg.node("gather_fwd_f32", [lg.input(name, shape, F32), cols], [target], struct.pack("i", axis))
+    target = lg.input("c_out", (1, 24), F32)
+    lg.node("gather_fwd_f32", [lg.input("c", (T, 24), F32), cols], [target], struct.pack("i", 0))
     return lg.g
 
 

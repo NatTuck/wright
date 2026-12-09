@@ -899,6 +899,7 @@ class _Stub:
             ]
             prog["moe"][layer] = self.op("routed")
             prog["moe_rs"][layer] = ("reduce_scatter:moe_out", (0, 0, 0))
+        prog["head_col"] = self.op("col")
         prog["head_bcast"] = [
             ("broadcast:last_x", (0, 0, 4 * 5120, 3)),
             ("broadcast:last_p", (0, 0, 5120, 3)),
@@ -1049,22 +1050,35 @@ def test_the_rounds_uploaded_tables_include_one_store_table_a_slice():
         # the staging's slot tables: per round and per slice, because qpos0/klen/kmin depend on the round's
         # start position and its real length (a constant table left klen 0 and the attention saw no keys)
         "win_slots",
+        # the head's gather reads the owner's local column (a (T, 24) coefficient table's lanes are strided)
+        "owner_col",
         "win_mask", "comp_mask_r1", "comp_mask_r2", "comp_pos", "rope_pos", "comp_gpos_r2",
         "stage_rows.0", "stage_rows.1",
     }
     # a slice's table: 8 fields x 8 slots, the frame the staging's keys live in
     table = slots["win_slots"]
     assert len(table) == 2 * 64
-    fields = {name: table[f * 8 : (f + 1) * 8] for f, name in enumerate(
-        ("group", "qcol0", "qpos0", "key0", "klen", "pad", "kmin", "W"))}
+
+    def slice_fields(offset: int) -> dict[str, list[int]]:
+        # SLOT-major: the runtime's dim0 (the field) is contiguous, so (field f, slot s) is s * 8 + f
+        return {
+            name: [table[offset + s * 8 + f] for s in range(8)]
+            for f, name in enumerate(
+                ("group", "qcol0", "qpos0", "key0", "klen", "pad", "kmin", "W")
+            )
+        }
+
+    fields = slice_fields(0)
     assert fields["qpos0"] == [cp4.WINDOW + 64 * s for s in range(8)]
+    # field 1 is the slot's first OUTPUT column: the output is (head_dim, heads * T), so slot s starts at
+    # s * heads * 64 -- leaving it 0 made every slot claim the first block (the out kernel zeroed 7/8)
+    assert fields["qcol0"] == [s * 64 * 64 for s in range(8)]
     assert fields["key0"] == [0] * 8 and fields["klen"] == [cp4.WIN_STAGE_KEYS] * 8
     assert fields["W"] == [cp4.WINDOW] * 8
     # rank 0's slice 0 starts the prompt: the 128 positions before it do not exist, so its kmin is WINDOW and
     # its page 0 (never stored) is excluded; slice 1's prefix is real
     assert fields["kmin"] == [cp4.WINDOW] * 8
-    second = {name: table[64 + f * 8 : 64 + (f + 1) * 8] for f, name in enumerate(
-        ("group", "qcol0", "qpos0", "key0", "klen", "pad", "kmin", "W"))}
+    second = slice_fields(64)
     assert second["kmin"] == [0] * 8
     assert slots["stage_rows.0"] == cp4.stage_rows(r, 0, 0)
 

@@ -385,6 +385,8 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                     for (which, src, count), dst in zip(sources, dsts):
                         native.copy_multi([src], [4 * count], [dst])
         elif kind == "head":
+            # the owner's coefficient row first: a (T, 24) table's lanes are strided, so it is a gather
+            launch(prog["head_col"])
             for name, payload in prog["head_bcast"]:
                 collective(name, payload)
             launch(prog["head"])

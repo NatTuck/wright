@@ -356,6 +356,36 @@ class DeepSeekV41GaudiRunner:
                     f"finite {bool(np.isfinite(x0).all() and np.isfinite(x1).all())}",
                     flush=True,
                 )
+        # the softmax's max and sum: a zero sum is "no visible keys", a nonzero one moves the fault to the
+        # output stage
+        _soft = m.d.heads * (512 // 8) * 8
+        for name, count, dtype in (
+            ("cap_ls", _soft, np.float32),
+            ("cap_mx", _soft, np.float32),
+        ):
+            values = np.asarray(dev.d2h(b[name], (count,), dtype))
+            print(
+                f"[cp4dbg] rank {self.rank} {name}: nonzero {int((values != 0).sum())}/{count} "
+                f"norm {float(np.linalg.norm(values)):.4f} "
+                f"max {float(values.max()):.4f} min {float(values.min()):.4f}",
+                flush=True,
+            )
+        # the partials and the shared expert, WHOLE buffers: if these are zero everywhere, no column is special
+        # and the graph that writes them is dead
+        for name, count, dtype in (
+            ("p_attn0", 5120 * m.cp4.tp, np.float32),
+            ("p_ffn0", 5120 * m.cp4.tp, np.float32),
+            ("p_ffn1", 5120 * m.cp4.tp, np.float32),
+            ("q_all", m.d.heads * m.d.head_dim * m.cp4.tp, np.uint16),
+            ("sh", 5120 * m.cp4.tp, np.uint16),
+        ):
+            raw = np.asarray(dev.d2h(b[name], (count,), dtype))
+            values = (raw.astype(np.uint32) << 16).view(np.float32) if dtype is np.uint16 else raw
+            print(
+                f"[cp4buf] rank {self.rank} {name}: nonzero {int((values != 0).sum())}/{count} "
+                f"norm {float(np.linalg.norm(values)):.4f}",
+                flush=True,
+            )
         # is x0/x1 zero EVERYWHERE, or only at the owner's column? The whole buffer's norm answers it
         for name in ("x0", "x1", "x2"):
             whole = np.asarray(dev.d2h(b[name], (4 * H * 1024,), np.float32))
@@ -401,13 +431,19 @@ class DeepSeekV41GaudiRunner:
         from resin_models_gaudi.deepseek_v41.model import Shape
 
         m = self.model
-        tables = m.cp4.slots(rnd, self.rank)
+        tables = m.cp4.slots(rnd, self.rank, m.cfg.num_attention_heads)
         for name, values in tables.items():
             address = self._cp4_table_address(name, rnd)
             if address is None:
                 continue
             array = np.ascontiguousarray(values, np.int32)
             self._cp4_host.append(array)
+            if name == "owner_col":
+                # a CP4 BUFFER: the head's gather column index
+                array = np.ascontiguousarray(values, np.int32)
+                self._cp4_host.append(array)
+                m.device.h2d(m.cp4.buf["owner_col"], array)
+                continue
             if os.environ.get("RESIN_DS41_CP4_DEBUG") and (
                 name.startswith("stage_rows.") or name == "win_slots"
             ):
@@ -461,7 +497,7 @@ class DeepSeekV41GaudiRunner:
             meta = np.zeros(8, np.int32)
             meta[0], meta[1] = pos0, real
             self._cp4_host.append(meta)
-            m.device.h2d(b["cp4_meta"] + 4 * 8 * sl, meta)
+            m.device.h2d(b["cp4_meta"] + 256 * sl, meta)
 
     def _cp4_table_address(self, name: str, rnd) -> int | None:
         """Where a round table lives in the step tables (the fill's layout)."""

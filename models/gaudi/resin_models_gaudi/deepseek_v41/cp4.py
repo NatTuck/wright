@@ -354,7 +354,7 @@ def publish_rows(rnd: Round, arena_row: int, page: int = 0) -> list[int]:
     return out
 
 
-def win_slots(rnd: Round, rank: int) -> list[int]:
+def win_slots(rnd: Round, rank: int, heads: int = 64) -> list[int]:
     """The linear staging's slot tables, flat: ``n_slices * 64`` i32, one (8 fields, 8 slots) table a slice.
 
     A slot record is ``[group, qcol0, qpos0, key0, klen, 0, kmin, W]`` (``attn_slot_p.c``), and the frame is
@@ -372,14 +372,20 @@ def win_slots(rnd: Round, rank: int) -> list[int]:
         table = [[0] * 8 for _ in range(8)]  # [field][slot]
         for slot in range(WIN_STAGE_SLOTS):
             table[0][slot] = 0
-            table[1][slot] = 0
+            # field 1 is the slot's FIRST OUTPUT COLUMN, and the output is (head_dim, heads * T): a slot's
+            # columns are heads * its query columns, so slot s starts at s * heads * WIN_SLOT_COLS. Leaving it
+            # 0 made every slot claim the first block and the out kernel zero the other seven eighths.
+            table[1][slot] = slot * heads * WIN_SLOT_COLS
             table[2][slot] = WINDOW + slot * WIN_SLOT_COLS
             table[3][slot] = 0
             table[4][slot] = WINDOW + real
             table[5][slot] = 0
             table[6][slot] = max(0, WINDOW - slice_start)
             table[7][slot] = WINDOW
-        out.extend(v for row in table for v in row)
+        # SLOT-major: the runtime's dim0 (the field) is the contiguous one, so the flat index of (field f,
+        # slot s) is s * 8 + f. Field-major read every field one slot off -- klen came out 0 and the softmax
+        # saw no visible keys at all.
+        out.extend(table[f][slot] for slot in range(WIN_STAGE_SLOTS) for f in range(8))
     return out
 
 
@@ -1072,12 +1078,14 @@ class Cp4:
     def n_slices(self) -> int:
         return self.tp // R
 
-    def slots(self, rnd: Round, rank: int) -> dict[str, list]:
+    def slots(self, rnd: Round, rank: int, heads: int = 64) -> dict[str, list]:
         """Every host table the round's slices upload, by the name the fill writes: the per-row masks, the
         positions, the linear-window slots, the staging's store rows per slice and the seam copies."""
         out = {
             # the staging's slot tables (the attention's mask and its klen), a slice each
-            "win_slots": win_slots(rnd, rank),
+            "win_slots": win_slots(rnd, rank, heads),
+            # the head's gather reads the owner's local column
+            "owner_col": [rnd.owner.local % R],
             "win_mask": window_mask(rnd, rank),
             "comp_mask_r1": compressed_mask(rnd, rank, 1),
             "comp_mask_r2": compressed_mask(rnd, rank, 2),

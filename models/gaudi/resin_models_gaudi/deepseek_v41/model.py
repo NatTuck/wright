@@ -576,6 +576,9 @@ class DeepSeekV41Gaudi:
         # captures at its owner column. None unless the flag is set: with it unset the step program gains no
         # call and no buffer (see ``_pf_capture``).
         self._pfcap = None
+        # RESIN_DS41_CP4_DEBUG: the CP4 round's per-layer capture (and the graph-side debug outputs). Read here
+        # because the CP4 GRAPHS are built before the arena (and its buffers) exist.
+        self._cp4_capture = os.environ.get("RESIN_DS41_CP4_DEBUG") not in (None, "", "0")
         self.ledger = None
         self.recipes = recipes or RecipeCache(device)
         self.src = reader(checkpoint)
@@ -893,7 +896,6 @@ class DeepSeekV41Gaudi:
         b["p_zero"] = buf(4 * H * tp)
         # RESIN_DS41_CP4_DEBUG: the owner column of x0 and x1 after every layer, so the first layer whose
         # X_out is not written at the owner's column names itself. Nothing is captured without the flag.
-        self._cp4_capture = os.environ.get("RESIN_DS41_CP4_DEBUG") not in (None, "", "0")
         if self._cp4_capture:
             # the OWNER'S COLUMN of each tensor, a layer: Wright's (features, tokens) tensors are token-major
             # (dim0 is the contiguous one), so a token's features are one contiguous run.
@@ -908,6 +910,11 @@ class DeepSeekV41Gaudi:
             # the attention's own output, and slice 0's partial for comparison in the same boot
             b["cap_o"] = buf(4 * H * self.n_layers)
             b["cap_p0"] = buf(4 * H * self.n_layers)
+            # the softmax's max and sum, one slice's block: the instrument that splits "no visible keys" from
+            # "the output stage is dead"
+            # mx/ls are (M, S) with M = heads * query_block = 4096 and S = 8 slots
+            b["cap_ls"] = buf(4 * cfg.num_attention_heads * (C4.R // C4.WIN_STAGE_SLOTS) * C4.WIN_STAGE_SLOTS)
+            b["cap_mx"] = buf(4 * cfg.num_attention_heads * (C4.R // C4.WIN_STAGE_SLOTS) * C4.WIN_STAGE_SLOTS)
             b["cap_k"] = buf(4 * 128 * 512 * self.n_layers)  # the staging's first page, a layer
             # the collapse's downstream: the query projection (bf16) and the token quantization (fp8) are both
             # computed from the collapse's h8, so if all of them are zero the collapse is where it starts
@@ -990,7 +997,12 @@ class DeepSeekV41Gaudi:
         b["cp4_tok"] = buf(4 * C4.R * nsl)
         for name in ("cs0", "cs1", "cs0_inv", "cs1_inv"):
             b["cp4_" + name] = buf(4 * 128 * C4.R * nsl)
-        b["cp4_meta"] = buf(4 * 8 * nsl)
+        # a section's BASE must be 256-aligned (Synapse validates at 256), so meta takes a 256-byte slot a
+        # slice and the head's gather buffers are whole sections, not 4-byte and 96-byte runs
+        b["cp4_meta"] = buf(256 * nsl)
+        # the owner's coefficient row (gathered: a (T, 24) table's lanes are strided) and its index
+        b["col_c"] = buf(256)
+        b["owner_col"] = buf(256)
         # the owner's last column, broadcast to every rank for the one-column head
         b["head_x"] = buf(4 * hc * H)
         b["head_p"] = buf(4 * H)
@@ -1066,7 +1078,7 @@ class DeepSeekV41Gaudi:
             return b[f"cp4_cs{1 if ratio else 0}" + ("_inv" if inverse else "")] + 4 * 128 * C4.R * sl
 
         def sl_meta(sl: int) -> int:
-            return b["cp4_meta"] + 4 * 8 * sl
+            return b["cp4_meta"] + 256 * sl
         prog: dict = {
             "rnd": rnd,
             "embed": [],
@@ -1175,6 +1187,8 @@ class DeepSeekV41Gaudi:
                 {**common, **attn_io, **self._cp4_weights(layer),
                  "tok": sl_tok(tail_sl), "cs": sl_cs(tail_sl, ratio),
                  "cs_inv": sl_cs(tail_sl, ratio, True), "meta": sl_meta(tail_sl),
+                 **({"cp4_dbg_mx": b["cap_mx"], "cp4_dbg_ls": b["cap_ls"]}
+                    if self._cp4_capture else {}),
                  "rows": rows_base + 4 * 8 * C4.R * tail_sl,
                  "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
                  "cmp_loff": self.loff[cfg.kv_owner(layer)] if ratio else 0},
@@ -1224,6 +1238,8 @@ class DeepSeekV41Gaudi:
                          # names its first position and its real rows
                          "tok": sl_tok(slice_), "cs": sl_cs(slice_, ratio),
                          "cs_inv": sl_cs(slice_, ratio, True), "meta": sl_meta(slice_),
+                         **({"cp4_dbg_mx": b["cap_mx"], "cp4_dbg_ls": b["cap_ls"]}
+                            if self._cp4_capture else {}),
                          "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
                          "cmp_loff": self.loff[cfg.kv_owner(layer)] if ratio else 0,
                          "ix_list": self.io["ix_list"], "ix_lslots": self.io["ix_lslots"]},
@@ -1347,11 +1363,16 @@ class DeepSeekV41Gaudi:
             sl(f"p_ffn{self.n_layers % 2}", owner.slice, cfg.hidden_size)
             + 4 * cfg.hidden_size * row
         )
-        owner_c = sl("pre_mix1", owner.slice, COEF_LANES) + 4 * COEF_LANES * row
+        # a coefficient table is lane-major, so the owner's 24 lanes are strided: gather the row
+        prog["head_col"] = self._op(
+            self.r["cp4/col"], None,
+            {"c": sl("pre_mix1", owner.slice, COEF_LANES), "cols": b["owner_col"],
+             "c_out": b["col_c"]},
+        )  # fmt: skip
         prog["head_bcast"] = [
             ("broadcast:last_x", (owner_x, b["head_x"], 4 * cfg.hidden_size, owner.rank)),
             ("broadcast:last_p", (owner_p, b["head_p"], cfg.hidden_size, owner.rank)),
-            ("broadcast:last_c", (owner_c, b["head_c"], COEF_LANES, owner.rank)),
+            ("broadcast:last_c", (b["col_c"], b["head_c"], COEF_LANES, owner.rank)),
         ]
         prog["head"] = self._op(
             self.r["cp4/head"], None,
@@ -1499,6 +1520,8 @@ class DeepSeekV41Gaudi:
         # (H, 1) instead of (H, 1, ranks), which is what the broadcast fills
         graphs["cp4/head"] = L.head_graph(dev, replace(attn, gather_tokens=0), 1)
         graphs["cp4/route", R] = L.cp4_route_graph(dev, shared, R)
+        # the owner's coefficient row, gathered (a (T, 24) table's lanes are strided)
+        graphs["cp4/col"] = L.cp4_col_graph(dev, attn, R)
         graphs["cp4/add", R] = L.cp4_moe_add_graph(dev, attn, R)
         graphs["cp4/routed", G] = L.cp4_routed_graph(dev, routed, G)
         stage_rows = C4.comp_seam(
@@ -1524,7 +1547,7 @@ class DeepSeekV41Gaudi:
             if not ratio:
                 graphs["cp4/attn", layer] = L.attention_window_graph(
                     dev, attn, R, slots, C4.WIN_STAGE_KEYS, stage_blocks, residual=residual,
-                    query_block=qb,
+                    query_block=qb, dbg="cp4_dbg" if self._cp4_capture else "",
                 )  # fmt: skip
                 continue
             graphs["cp4/attn", layer] = L.attention_graph(
@@ -2943,7 +2966,10 @@ class DeepSeekV41Gaudi:
         # each layer's attention and ffn, captured inside the step because the ping-pong buffers keep only the
         # last layer's. The CP4 arm prints the same line from its own capture at the round's owner column, so a
         # paired run reads one series from either arm.
-        if self._pfcap is not None:
+        # not when the CP4 round served this prompt: the ordinary prefill programs never ran, so the capture
+        # buffers hold zeros, and printing them would compare this arm's CP4 series against the other arm's
+        # ordinary one under the same field names (last-wins would even pick them)
+        if self._pfcap is not None and not _cp4_ran:
             H = d.hidden
             for layer in range(self.n_layers):
                 x0 = np.asarray(dev.d2h(self._pfcap[0] + 4 * H * layer, (4 * H,), np.float32))
