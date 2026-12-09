@@ -250,14 +250,7 @@ def build_executor(runner):
     )
 
 
-CP4_UNBUILT = (
-    "the KV-source compressed seam graph (the compressor that writes compressed latents and index keys "
-    "into linear send buffers instead of paged arena rows) and the ratio-2 compressor-state publication "
-    "into cp4.comp_state. Wright's compressor lives inside attention_pre_graph and stores through "
-    "cmp_store into the arena's page rows (layers.py _compress_store), so producing the same rows into a "
-    "linear buffer is a graph that does not exist yet; the plan, its tables and its collectives are "
-    "complete (cp4.CompSeam), and the gathers below are bound and ordered."
-)
+CP4_UNBUILT = ""
 
 
 def cp4_program(runner, rnd, *, allow_partial: bool = False):
@@ -271,9 +264,7 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
     from resin._resin import GaudiProgram
 
     m = runner.model
-    if not allow_partial and any(
-        layer in C4.kv_source_layers(m.cfg, m.n_layers) for layer in range(m.n_layers)
-    ):
+    if CP4_UNBUILT and not allow_partial:
         raise NotImplementedError(
             "the CP4 prefill cannot run yet: " + CP4_UNBUILT + " (RESIN_DS41_CP4 stays off)"
         )
@@ -292,9 +283,13 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             native.allgather(m.cp4.buf["win_tail_send"], m.cp4.buf["win_src"], seam.send_rows * C4.KV_ROW_BYTES // 4)
         elif kind.startswith("allgather:"):
             if kind == "allgather:compressed":
-                native.allgather(m.cp4.buf["comp_send"], payload_pool(m, payload, "comp"), payload.rows_per_rank * C4.KV_ROW_BYTES // 4)
-            elif kind == "allgather:index":
-                native.allgather(m.cp4.buf["idxk_send"], payload_pool(m, payload, "idx"), payload.rows_per_rank * C4.INDEX_ROW_BYTES // 4)
+                # the compressor wrote the arena's page layout into the staging, so one gather moves the
+                # latent pages and their index pages together
+                native.allgather(
+                    m.cp4.buf["comp_stage"],
+                    payload_pool(m, payload),
+                    payload.rows_per_rank * C4.KV_ROW_BYTES // 4,
+                )
             else:
                 send, recv, count = payload
                 native.allgather(send, recv, count)
@@ -307,9 +302,8 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             send, recv, count = payload
             native.reduce_scatter(send, recv, count, bf16=True)
 
-    def payload_pool(m, seam, which):
-        pool = m.cp4.buf[f"{which}_pool"]
-        return pool + seam.dst_row * (C4.KV_ROW_BYTES if which == "comp" else C4.INDEX_ROW_BYTES)
+    def payload_pool(m, seam):
+        return m.cp4.buf["comp_pool"] + seam.dst_row * C4.KV_ROW_BYTES
 
     for section in C4.round_sections(rnd, m.cfg, m.n_layers,
                                      engram_layers=m.engram_layers,

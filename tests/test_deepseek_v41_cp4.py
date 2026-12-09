@@ -108,11 +108,30 @@ def test_a_tail_that_splits_a_ratio_two_group_is_the_owners_tail_not_the_ranks()
         owner = r.owner
         # the last real token's position is start + n_real - 1, and it is the group's first token
         assert owner.rank * r.tp + owner.local == n_real - 1
-        # the ratio-2 state is broadcast from that rank, not from rank 3
+        # the state's root would be that rank, not rank 3 -- and no broadcast is made at all, because the
+        # geometry proves no group straddles a rank (groups_span_ranks)
         assert cp4.comp_seam(r, 2, 2).state_root == owner.rank
-    # an even tail completes its group, so the state still comes from the tail's owner
+        assert not cp4.groups_span_ranks(r, 2)
     r = round_of(n_real=4094)
     assert cp4.comp_seam(r, 2, 2).state_root == r.owner.rank == 3
+
+
+def test_no_ratio_two_group_ever_straddles_a_rank_boundary():
+    """The proof the dropped broadcast rests on, checked over every admitted geometry: each rank's range
+    starts on a group boundary and holds whole groups, so the pending state one rank leaves is its own."""
+    for tp in cp4.TP_CHOICES:
+        for start in (0, 2, 4096, 8192, 131072):
+            for n_real in (cp4.MIN_ROUND_TOKENS, 4 * tp - 1, 4 * tp, 3 * tp + 40, 1500):
+                if n_real > 4 * tp:
+                    continue
+                r = cp4.Round(tp, start, n_real)
+                for ratio in (1, 2):
+                    assert not cp4.groups_span_ranks(r, ratio)
+                    # each rank's first position is a group boundary
+                    for rank in range(4):
+                        first = r.my_start(rank)
+                        assert first % ratio == 0
+                        assert first % 2 == 0
 
 
 # ------------------------------------------------------------------ the window seam
@@ -271,13 +290,17 @@ def test_only_the_four_kv_source_layers_pay_a_compressed_seam():
     assert cp4.kv_source_layers(CFG) == (2, 8, 14, 20)
     r = round_of()
     seam = cp4.comp_seam(r, 2, 2)
-    assert seam.rows_per_rank == 512 and seam.dst_row == 0 and seam.broadcast_state
-    assert seam.state_root == 3
+    # 1024 tokens at ratio 2 = 512 entries = four 128-entry pages of 97 rows each
+    assert seam.entries_per_rank == 512 and seam.pages_per_rank == 4
+    assert seam.rows_per_rank == 4 * cp4.PAIR_ROWS == 388 and seam.dst_page == 0
+    assert not seam.broadcast_state and seam.state_root == 3
     seam = cp4.comp_seam(r, 20, 1)
-    assert seam.rows_per_rank == 1024 and not seam.broadcast_state
-    # a later round starts where the previous one stopped, in compressed rows
+    assert seam.entries_per_rank == 1024 and seam.pages_per_rank == 8
+    assert not seam.broadcast_state
+    # a later round starts where the previous one stopped, in whole pool pages
     seam = cp4.comp_seam(round_of(start_pos=4096), 8, 2)
-    assert seam.dst_row == 2048
+    assert seam.dst_page == 4096 // 2 // 128 == 16
+    assert seam.dst_row == 16 * cp4.PAIR_ROWS
     with pytest.raises(cp4.Cp4GeometryError):
         cp4.comp_seam(r, 0, 0)
 
@@ -609,9 +632,8 @@ def test_only_the_kv_source_layers_gather_compressed_rows_and_only_ratio_two_bro
         seam = next(s for s in sections if s.layer == layer and s.kind == "seam")
         compressed = "allgather:compressed" in seam.collectives
         assert compressed == (layer in (2, 8, 14, 20))
-        assert ("broadcast:compressor_state" in seam.collectives) == (
-            layer in (2, 8, 14, 20) and CFG.compress_ratios[layer] == 2
-        )
+        assert "allgather:index" not in seam.collectives
+        assert "broadcast:compressor_state" not in seam.collectives
 
 
 def test_the_reduce_scatter_follows_every_tile_and_precedes_the_combine():
@@ -635,12 +657,16 @@ def test_the_collective_count_of_a_round_is_the_designs():
     # sources add one compressed and one index gather each, and the ratio-2 owners add one state broadcast.
     kv = [2, 8, 14, 20]
     ratio2 = [li for li in kv if CFG.compress_ratios[li] == 2]
-    expected = 40 * (1 + 4 + 1) + len(kv) * 2 + len(ratio2)
-    assert len(collectives) == expected == 251
+    expected = 40 * (1 + 4 + 1) + len(kv) * 1
+    assert len(collectives) == expected == 244
     assert collectives.count("allgather:window") == 40
     assert collectives.count("reduce_scatter:moe_out") == 40
     assert collectives.count("allgather:compressed") == 4
-    assert collectives.count("broadcast:compressor_state") == 3
+    # no state broadcast: a CP4 round's ratio-2 groups never straddle a rank boundary (groups_span_ranks)
+    assert collectives.count("broadcast:compressor_state") == 0
+    # one compressed gather a KV-source layer: Wright's history block interleaves the latent page and its
+    # index page, so the same gather moves both (the reference keeps two pools and two gathers)
+    assert "allgather:index" not in collectives
 
 
 # ------------------------------------------------------------------ selection
@@ -685,7 +711,7 @@ class _Stub:
         self._N = N
         buf = {name: 0x10000 + 0x1000 * i for i, name in enumerate(
             ("win_tail_send", "win_src", "comp_send", "idxk_send", "comp_pool", "idx_pool",
-             "comp_state", "win_lin", "moe_x", "moe_xs", "moe_ids", "moe_wts", "moe_acc",
+             "comp_state", "comp_stage", "win_lin", "moe_x", "moe_xs", "moe_ids", "moe_wts", "moe_acc",
              "moe_send", "moe_recv", "cp4_xq", "cp4_xs", "cp4_ids", "cp4_wts", "cp4_zero_b",
              "cp4_zero", "cp4_one_c", "cp4_one_s", "cp4_identity", "cp4_one_w", "sh", "sh_s",
              "x0", "x1", "x2", "pre_mix", "p_attn0", "p_attn1", "p_ffn0", "rt", "q_all",
@@ -710,11 +736,6 @@ class _Stub:
             if layer in cp4.kv_source_layers(self.cfg, self.n_layers):
                 ratio = self.cfg.compress_ratios[layer]
                 seam["collectives"].append(("allgather:compressed", cp4.comp_seam(rnd, layer, ratio)))
-                seam["collectives"].append(("allgather:index", cp4.comp_seam(rnd, layer, ratio)))
-                if ratio == 2:
-                    seam["collectives"].append(
-                        ("broadcast:compressor_state", cp4.comp_seam(rnd, layer, ratio))
-                    )
             seam["collectives"].append(("allgather:window", cp4.window_seam(rnd, 0)))
             if layer in self.engram_layers:
                 seam["engram"] = self.op("engram")
@@ -768,8 +789,8 @@ def test_the_round_program_makes_exactly_the_plans_collectives_in_its_order():
     # the plan names each collective for what it moves; the stream records the primitive. The ORDER is what
     # this compares, and the plan's own test already pins the detailed counts.
     assert got == [name.split(":")[0] for name in cp4.section_collectives(plan)]
-    assert got.count("allgather") == 40 + 4 * 2 + 40 * 4
-    assert got.count("broadcast") == 3
+    assert got.count("allgather") == 40 + 4 + 40 * 4
+    assert got.count("broadcast") == 0
     assert got.count("reduce_scatter") == 40
     # and every collective is immediately gated, so a lost completion is named at the collective
     from tests.test_gaudi_step_program import assert_every_collective_is_gated
@@ -798,10 +819,25 @@ def test_the_rounds_one_ownership_exchange_is_after_every_tile_and_before_every_
     assert names.count("reduce_scatter") == 40
 
 
-def test_a_round_with_a_kv_source_refuses_by_name_without_the_compressor():
+def test_a_round_with_a_kv_source_no_longer_refuses_for_the_compressor():
+    """The compressor seam graph exists now, so the round program builds for every layer, and the
+    KV-source layers are the only ones with a compressed gather."""
     rnd = round_of()
-    with pytest.raises(NotImplementedError, match="compressed seam graph"):
-        _program_calls(rnd, CFG, 40, allow_partial=False)
+    stub, prog = _program_calls(rnd, CFG, 40, allow_partial=False)
+    plan = cp4.round_sections(rnd, CFG, 40, engram_layers=CFG.engram_layer_ids)
+    assert prog.sections == [s.name for s in plan]
+    calls = prog.calls([0] * 22, prog.sections)
+    # the four KV-source layers, one compressed gather each, at their own ratio's page count
+    wants = {
+        cp4.comp_seam(rnd, li, CFG.compress_ratios[li]).rows_per_rank * cp4.KV_ROW_BYTES // 4
+        for li in (2, 8, 14, 20)
+    }
+    compressed = [c for c in calls if c[0] == "allgather" and c[1][2] in wants]
+    assert len(compressed) == 4
+    # 2/8/14 are ratio 2 (four pages), 20 is ratio 1 (eight pages)
+    assert len(wants) == 2
+    assert cp4.comp_seam(rnd, 2, 2).pages_per_rank == 4
+    assert cp4.comp_seam(rnd, 20, 1).pages_per_rank == 8
 
 
 # ------------------------------------------------------------------ the staging tables

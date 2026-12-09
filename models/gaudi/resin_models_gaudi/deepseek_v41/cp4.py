@@ -43,9 +43,17 @@ COMP_TILE_W = 512
 WIN_BUF_CAP = 256
 """the window mask's physical stride (the reference's ``kWindowBufCap``)"""
 COMP_STATE_LEN = 64
+CMP_PAGE_ROWS = 80
+"""rows of a compressed latent page: 64 code rows (two entries a row) and 16 scale rows (eight a row)"""
+INDEX_PAGE_ROWS = 17
+"""rows of an index-key page: 16 code rows (eight keys a row) and one e8m0 scale row"""
+PAIR_ROWS = CMP_PAGE_ROWS + INDEX_PAGE_ROWS
+"""rows one 128-entry page pair takes in the arena's history block, latent page then index page"""
 """rows of the ratio-2 compressor state the seam broadcasts (the reference's ``kCompStateLen``)"""
 IDX_HEAD_DIM = 128
 KV_ROW_BYTES = 512
+ARENA_BLOCK_ROWS = 1024
+"""rows an arena block holds (the store's and the gather's addressing unit)"""
 """one window or compressed latent key row: ``head_dim`` FP8 codes"""
 INDEX_ROW_BYTES = 128
 """one index key row: ``index_head_dim`` FP8 codes"""
@@ -422,18 +430,39 @@ def ratio2_group_positions(rnd: Round, rank: int) -> list[int]:
 # ------------------------------------------------------------------ the compressed/index seams
 @dataclass(frozen=True, slots=True)
 class CompSeam:
-    """One KV-source layer's compressed/index seam."""
+    """One KV-source layer's compressed seam.
+
+    Wright's history block interleaves a latent page and its index page (``cache.PAIR_ROWS`` a 128-entry
+    page pair), so one gather moves both and the pool holds the same interleaving the arena does. The
+    reference keeps two separate pools and two gathers; the rows are the same rows.
+    """
 
     layer: int
     ratio: int
-    rows_per_rank: int
-    """compressed rows this rank produces"""
-    dst_row: int
-    """the pool row the gather starts at (``start_pos // ratio``)"""
+    entries_per_rank: int
+    """compressed entries this rank produces"""
+    pages_per_rank: int
+    """128-entry pages this rank produces (whole: the round's token range is a multiple of 128 * ratio)"""
+    dst_page: int
+    """the pool page the gather starts at (``start_pos / ratio / 128``)"""
     state_root: int
-    """the rank the ratio-2 compressor state is broadcast from (the round's tail owner)"""
+    """the rank a ratio-2 compressor state would be broadcast from (the round's tail owner); see
+    ``groups_span_ranks`` for why a CP4 round never needs it"""
     broadcast_state: bool
-    """whether this layer's state is broadcast at all (ratio 2 only)"""
+    """whether this layer's state is broadcast: never, and provably -- see ``groups_span_ranks``"""
+
+    @property
+    def rows_per_rank(self) -> int:
+        return self.pages_per_rank * PAIR_ROWS
+
+    @property
+    def dst_row(self) -> int:
+        return self.dst_page * PAIR_ROWS
+
+    def stage_rows(self, tp: int) -> int:
+        """rows of this rank's send staging at ``tp``: the widest ratio's page count, so one buffer serves both
+        (ratio 1 produces twice the entries of ratio 2, so it is the widest)"""
+        return (tp // 128) * PAIR_ROWS
 
 
 def comp_seam(rnd: Round, layer: int, ratio: int) -> CompSeam:
@@ -443,14 +472,63 @@ def comp_seam(rnd: Round, layer: int, ratio: int) -> CompSeam:
         raise Cp4GeometryError(
             f"CP4 tp={rnd.tp} is not a whole number of ratio-{ratio} groups"
         )
+    entries = rnd.tp // ratio
+    if entries % 128:
+        raise Cp4GeometryError(
+            f"CP4 tp={rnd.tp} at ratio {ratio} is {entries} entries, not whole 128-entry pages"
+        )
+    start = rnd.start_pos // ratio
+    if start % 128:
+        raise Cp4GeometryError(
+            f"a CP4 round at {rnd.start_pos} at ratio {ratio} starts at entry {start}, not a page boundary"
+        )
     return CompSeam(
         layer=layer,
         ratio=ratio,
-        rows_per_rank=rnd.tp // ratio,
-        dst_row=rnd.start_pos // ratio,
+        entries_per_rank=entries,
+        pages_per_rank=entries // 128,
+        dst_page=start // 128,
         state_root=rnd.owner.rank,
-        broadcast_state=ratio == 2,
+        broadcast_state=False,
     )
+
+
+def groups_span_ranks(rnd: Round, ratio: int = 2) -> bool:
+    """Whether any ratio-``ratio`` group of this round straddles a rank boundary — never, for a CP4 round.
+
+    A group is ``ratio`` consecutive global positions starting on a multiple of ``ratio``, and a rank owns
+    ``[r * tp, (r + 1) * tp)`` with ``tp`` a multiple of ``ratio`` and the round starting on an even position.
+    So every rank's range begins on a group boundary and holds whole groups, and the pending state one rank
+    leaves behind is its own group's first token, which the *same* rank completes. The reference broadcasts
+    that state from the tail owner anyway; here the geometry excludes the case, so the round makes no such
+    broadcast and a test proves it for every admitted geometry.
+
+    The one dangling case is a round whose real length is odd: its last group is half-done and its state is
+    left pending. Such a round is terminal — the next round would have to start on an odd position, which
+    ``Round`` refuses — so nothing ever reads it.
+    """
+    if rnd.start_pos % ratio or rnd.tp % ratio:
+        return True
+    return False
+
+
+def comp_store_rows(rnd: Round, sl: int, ratio: int) -> list[int]:
+    """The compressor store's ``rows`` table for one slice: ``8 * (R // ratio)`` i32 in the store's own lanes
+    (``ds_store_f4.c``): lane 0 the latent page's first row, lane 1 the entry's index within its page.
+
+    The staging holds the round's pages in order, page ``p`` at row ``p * PAIR_ROWS`` (97: the 80-row latent
+    page then the 17-row index page), so the slice's first page is ``sl * R / ratio / 128``. The index page's
+    first row is ``lat0 + CMP_PAGE_ROWS`` and the store derives it, so lane 0 is the pair's first row.
+    """
+    entries = R // ratio
+    first_page = sl * entries // 128
+    out = [-1] * (8 * entries)
+    for e in range(entries):
+        page, within = divmod(e, 128)
+        base = 8 * e
+        out[base + 0] = (first_page + page) * PAIR_ROWS
+        out[base + 1] = within
+    return out
 
 
 def kv_source_layers(cfg, layers: int | None = None) -> tuple[int, ...]:
@@ -1046,10 +1124,8 @@ def round_sections(rnd: Round, cfg, layers: int, *, engram_layers=(), kv_sources
             out.append(Section(f"layer {li} engram", "engram", li, -1))
         seam: list[str] = []
         if li in kv:
+            # one gather: Wright's history block interleaves the latent page and its index page
             seam.append("allgather:compressed")
-            seam.append("allgather:index")
-            if ratio == 2:
-                seam.append("broadcast:compressor_state")
         seam.append("allgather:window")
         out.append(Section(f"layer {li} seam", "seam", li, -1, tuple(seam)))
         for sl in range(rnd.n_slices):

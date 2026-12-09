@@ -2543,6 +2543,31 @@ def attention_graph(
 # because every rank computes every head over its own tokens. The routed MoE is the round's only exchange.
 
 
+def cp4_compress_graph(
+    device: Device, dims: Dims, tokens: int, *, ratio: int, groups: int, state_rows: int,
+    stage_rows: int,
+) -> Graph:
+    """A KV-source layer's compressor for one CP4 slice, writing into the **send staging** instead of the
+    arena.
+
+    The node sequence is ``_compress_store``'s, unchanged -- the same ``cmp_wkv``/``cmp_wgate`` pooling, the
+    same pending-state read and write, the same norm, index-key projection and rotation, and the same
+    ``rg_ds_store_f4_f32``. Only the destination differs: ``cp4_comp_stage`` is a buffer with the arena's own
+    page layout (``PAIR_ROWS`` = 80 latent rows + 17 index rows per 128 entries), so what the store writes is
+    what the all-gather moves, byte for byte, into the replicated owner pool. ``stage_rows`` is the buffer's
+    row count (a whole number of 1024-row arena blocks).
+    """
+    d, T, G = dims, tokens, groups
+    lg = LayerGraph(device, f"cp4_cmp_T{T}_r{ratio}_G{G}_R{state_rows}", d, T)
+    H = d.hidden
+    X = lg.input("X", (NS * H, T), F32)
+    _, h32, _, _ = lg.collapse8(X, lg.input("c", (T, 24), F32), "attn_norm")
+    blocks = -(-stage_rows // ARENA_BLOCK_ROWS)
+    stage = lg.input("cp4_comp_stage", (ROW_BYTES, ARENA_BLOCK_ROWS, blocks), U8)
+    _compress_store(lg, stage, h32, ratio=ratio, groups=G, state_rows=state_rows)
+    return lg.g
+
+
 def cp4_route_graph(
     device: Device, dims: Dims, tokens: int, *, residual: bool = True
 ) -> Graph:

@@ -351,9 +351,11 @@ class _Tables:
             for o in geo.owners:
                 add(f"cmp_lat.{o}", i32, shape.win_slots, DENSE_KEYS // PAGE_TOKENS)
         if model.cp4_requested:
-            # the CP4 round's linear-window store rows: one slice's (8, R) table after another. Only when CP4
-            # is asked for, so the ordinary path's tables are byte-identical to what they were.
+            # the CP4 round's linear-window store rows and its compressor store rows: one slice's (8, R)
+            # table after another. Only when CP4 is asked for, so the ordinary path's tables are
+            # byte-identical to what they were.
             add("cp4_rows", i32, 8, 512 * 8)
+            add("cp4_comp_store", i32, 8, 512 * 8)
         add("ix_visb", i32, T)
         add("ix_visb2", i32, T)
         add("ix_visc", i32, T)
@@ -811,9 +813,16 @@ class DeepSeekV41Gaudi:
         b["win_tail_send"] = b["win_lin"] + (C4.WIN_STAGE_PAGES - C4.SEAM_PAGES) * 129 * C4.KV_ROW_BYTES
         # the replicated compressed/index owner pools: the whole context, at ratio 1 and 2, per KV source
         rows = self.kmax
-        b["comp_pool"] = buf(rows * C4.KV_ROW_BYTES)
-        b["idx_pool"] = buf(rows * C4.INDEX_ROW_BYTES)
-        b["comp_state"] = buf(C4.COMP_STATE_LEN * C4.KV_ROW_BYTES)
+        # the replicated owner pool: the arena's history-block interleaving (PAIR_ROWS a 128-entry page)
+        b["comp_pool"] = buf((rows // 128 + 2) * C4.PAIR_ROWS * C4.KV_ROW_BYTES)
+        # the send staging: the arena's own page layout, so the store writes what the gather moves
+        stage_rows = C4.comp_seam(C4.Round(tp, 0, 4 * tp, self.nranks), 2, 1).stage_rows(tp)
+        b["comp_stage_rows"] = stage_rows
+        b["comp_stage_blocks"] = -(-stage_rows // C4.ARENA_BLOCK_ROWS)
+        b["comp_stage"] = buf(
+            C4.ARENA_BLOCK_ROWS * b["comp_stage_blocks"] * C4.KV_ROW_BYTES
+        )
+        b["comp_state"] = self.state
         b["comp_send"] = buf(tp * C4.KV_ROW_BYTES)
         b["idxk_send"] = buf(tp * C4.INDEX_ROW_BYTES)
         b["comp_slots"] = buf(4 * tp * 2 * 2)
@@ -942,6 +951,30 @@ class DeepSeekV41Gaudi:
             #     gathers. The tail must be stored before the gather reads it, which is why it runs here and
             #     not only inside the per-slice attention.
             seam: dict = {"kv": [], "tail": None, "collectives": []}
+            if owner:
+                # one compressor launch a slice, writing the arena's page layout into the send staging
+                for slice_ in range(rnd.n_slices):
+                    cs_g = t("cs_g2" if ratio > 1 else "cs_g1")
+                    seam["kv"].append(
+                        self._op(
+                            self.r["cp4_cmp", R, ratio], layer,
+                            {"X": sl("x0", slice_, 4 * cfg.hidden_size),
+                             "c": sl("pre_mix", slice_, cfg.hc_mult),
+                             "attn_norm": self.w[f"l{layer}.attn_norm"],
+                             "cmp_wkv": self.w[f"l{layer}.cmp_wkv"],
+                             "cmp_wgate": self.w[f"l{layer}.cmp_wgate"] if ratio > 1 else 0,
+                             "cmp_norm": self.w[f"l{layer}.cmp_norm"],
+                             "ix_wk": self.w[f"l{layer}.ix_wk"],
+                             "ix_knorm": self.w[f"l{layer}.ix_k_norm"],
+                             "cs_g": cs_g,
+                             "cp4_comp_stage": b["comp_stage"],
+                             "cmp_store": t("cp4_comp_store") + 4 * 8 * R * slice_,
+                             "cmp_sink": self.io["cmp_sink"], "cmp_stored": self.io["cmp_stored"],
+                             **({"cmp_groups": t(f"cmp_groups.{layer}"),
+                                 "cmp_rows": t(f"cmp_rows.{layer}"),
+                                 "cmp_state": self.state} if ratio > 1 else {})},
+                        )
+                    )  # fmt: skip
             tail_sl = max(0, rnd.ring_tail_end(self.rank))
             attn_io = {
                 "X": sl("x0", tail_sl, 4 * cfg.hidden_size),
@@ -1067,6 +1100,12 @@ class DeepSeekV41Gaudi:
         graphs["cp4_route", R] = L.cp4_route_graph(dev, shared, R)
         graphs["cp4_add", R] = L.cp4_moe_add_graph(dev, attn, R)
         graphs["cp4_routed", G] = L.cp4_routed_graph(dev, routed, G)
+        stage_rows = C4.comp_seam(C4.Round(self.cp4_tp, 0, self.nranks * self.cp4_tp, self.nranks), 2, 1).stage_rows(self.cp4_tp)
+        for ratio in (1, 2):
+            graphs["cp4_cmp", R, ratio] = L.cp4_compress_graph(
+                dev, attn, R, ratio=ratio, groups=R // ratio,
+                state_rows=self.state_rows, stage_rows=stage_rows,
+            )  # fmt: skip
         graphs["cp4_out_tile", R] = L.attention_out_tile_graph(
             dev, attn, R, nb, self.pages, win_slots=1, win_keys=C4.WIN_STAGE_KEYS,
             win_pages=self.pages,
