@@ -251,6 +251,8 @@ class DeepSeekV41GaudiRunner:
         """Upload the round's host tables, then run the upload program (one section, no launch)."""
         from resin._resin import GaudiProgram
 
+        from resin_models_gaudi.deepseek_v41.model import Shape
+
         m = self.model
         tables = m.cp4.slots(rnd, self.rank)
         for name, values in tables.items():
@@ -263,8 +265,10 @@ class DeepSeekV41GaudiRunner:
 
     def _cp4_table_address(self, name: str, rnd) -> int | None:
         """Where a round table lives in the step tables (the fill's layout)."""
+        from resin_models_gaudi.deepseek_v41.model import Shape
+
         m = self.model
-        tb = m.tables[m.Shape(512, True)]
+        tb = m.tables[Shape(512, True)]
         if name == "win_mask":
             return m.table + tb.off["cp4_win_mask"]
         if name in ("comp_mask_r1", "comp_mask_r2"):
