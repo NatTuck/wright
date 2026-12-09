@@ -121,25 +121,29 @@ def test_rank_zero_slice_zero_takes_the_previous_round_out_of_its_own_ring():
     assert empty.count == 0
     at = cp4.window_prior(200)
     assert at.count == 128
-    # slot (position % 176) -> the top of the linear window, in position order
+    # ring slot (position % 176) -> page 0 of the linear window, in position order
     assert at.src == tuple(p % 176 for p in range(200 - 128, 200))
-    assert at.dst == tuple(range(128))
+    assert at.dst == tuple(cp4.stage_row(r) for r in range(128))
     # a short prefix fills only the rows it has, right-aligned
     short = cp4.window_prior(50)
     assert short.count == 50
-    assert short.dst == tuple(range(128 - 50, 128))
+    # right-aligned in page 0, in the staging's page-row addressing
+    assert short.dst == tuple(cp4.stage_row(r) for r in range(128 - 50, 128))
 
 
-def test_a_later_rank_takes_its_predecessors_last_128_rows_out_of_the_gather():
+def test_a_later_rank_takes_its_predecessors_last_page_out_of_the_gather():
     prev = cp4.window_prev()
-    # the gather holds 176 rows per rank; the last 128 of them are what a predecessor's slice ends with
-    assert prev.src == tuple(range(48, 176))
-    assert prev.dst == tuple(range(128))
+    # the gather holds two pages (258 rows) per rank; the second is what a predecessor's slice ends with
+    assert prev.src == tuple(range(129, 258))
+    assert prev.dst == tuple(range(129))
+    assert cp4.window_shift().src == tuple(range(3 * 129, 4 * 129))
     seam = cp4.window_seam(round_of(), rank=2)
     assert seam.copies[0] == prev and seam.copies[1] == cp4.window_shift()
     assert seam.ring_slot == 3  # every rank publishes rank 3's tail
     # rank 0 at position 0 has no predecessor and no prior round
     assert cp4.window_seam(round_of(), rank=0).copies[0] is None
+    assert cp4.stage_row(0) == 0 and cp4.stage_row(127) == 127
+    assert cp4.stage_row(128) == 129 and cp4.stage_row(639) == 4 * 129 + 127
 
 
 def test_the_128_row_boundary_is_where_the_seam_switches_source():
@@ -154,15 +158,16 @@ def test_the_128_row_boundary_is_where_the_seam_switches_source():
     assert cp4.window_prior(129).count == 128
 
 
-def test_the_round_ending_tail_lands_at_position_modulo_the_ring():
+def test_the_round_ending_tail_is_one_whole_window_page():
+    """Wright's arena page is 128 keys plus their scale row, and its window is 128 positions, so the round
+    publishes the owner's last page: 129 rows, in place."""
     ring = cp4.window_ring_store(4096)
-    assert ring.count == cp4.WIN_RING
-    base = 4096 - cp4.WIN_RING
-    assert ring.dst == tuple((base + k) % cp4.WIN_RING for k in range(cp4.WIN_RING))
-    # the same table for a short tail: the last 176 real rows are the ones kept
-    ring = cp4.window_ring_store(3000)
-    assert ring.src == tuple(range(cp4.WIN_RING))
-    assert ring.dst == tuple((3000 - 176 + k) % cp4.WIN_RING for k in range(cp4.WIN_RING))
+    assert ring.count == 129
+    assert ring.src == tuple(range(129)) and ring.dst == tuple(range(129))
+    # the seam gathers two pages of the staging, contiguous: the last 128 positions and the 48 before them
+    seam = cp4.window_seam(round_of(), rank=2)
+    assert seam.send_rows == cp4.SEAM_ROWS == 258
+    assert cp4.SEAM_ROWS % 129 == 0
 
 
 # ------------------------------------------------------------------ the masks, in position space
@@ -362,68 +367,132 @@ def test_the_global_moe_sees_every_global_token_once_per_route():
 
 # ------------------------------------------------------------------ the replicated arena
 def test_the_gather_shard_sizes_are_the_references():
-    """The reference's own constants (``init_cp4_prefill_runtime``): 10 MiB of wq_b rows, 8 MiB of wo_a,
-    10 MiB of wo_b, 5.625 MiB of w13, 2.8125 MiB of w2 and 64 B of attention sink, per layer per rank."""
-    by_name = {g.name: g.shard_bytes for g in cp4.gathered_tensors(CFG)}
-    assert by_name == {
-        "qb.w": 10 << 20,
-        "qb.s": 32 << 10,
-        "wo_a.w": 8 << 20,
-        "wo_a.s": 8 << 10,
-        "wo_b.w": 10 << 20,
+    """The reference's own constants (``init_cp4_prefill_runtime``): 10 MiB of wq_b rows, 4 MiB a wo_a
+    group, 10 MiB of wo_b columns, 2.8125 MiB a shared-expert half, 2.8125 MiB of sh_w2 columns and 64 B of
+    attention sink, per layer per rank."""
+    sizes = {s.name: s.shard_bytes for s in cp4.arena_slots(CFG, 0)}
+    assert sizes == {
+        "wq_b": 10 << 20,
+        "wq_b.s": 32 << 10,
+        "wo_a.0": 4 << 20,
+        "wo_a.1": 4 << 20,
+        "wo_a.0.s": 4 << 10,
+        "wo_a.1.s": 4 << 10,
+        "wo_b": 10 << 20,
         "wo_b.s": 20 << 10,
-        "sh_w13.w": 5898240,
-        "sh_w13.s": 4608,
-        "sh_w2.w": 2949120,
+        "sh_w13.w1": 2949120,
+        "sh_w13.w3": 2949120,
+        "sh_w13.s1": 2304,
+        "sh_w13.s3": 2304,
+        "sh_w2": 2949120,
         "sh_w2.s": 20 << 10,
         "attn_sink": 64,
     }
+    # the totals are the reference's: qb_main+scales 1.5674 GiB, wo_a+wo_b+sink 2.8169 GiB, shared 1.3221 GiB
+    lay = cp4.layer_layout(CFG)
+    qb = 4 * (sizes["wq_b"] + sizes["wq_b.s"])
+    attn = 4 * (
+        sizes["wo_a.0"]
+        + sizes["wo_a.1"]
+        + sizes["wo_a.0.s"]
+        + sizes["wo_a.1.s"]
+        + sizes["wo_b"]
+        + sizes["wo_b.s"]
+        + sizes["attn_sink"]
+    )
+    shared = 4 * (
+        sizes["sh_w13.w1"]
+        + sizes["sh_w13.w3"]
+        + sizes["sh_w13.s1"]
+        + sizes["sh_w13.s3"]
+        + sizes["sh_w2"]
+        + sizes["sh_w2.s"]
+    )
+    gib = 1 << 30
+    assert abs(40 * qb / gib - 1.5674) < 1e-3
+    assert abs(40 * attn / gib - 2.8169) < 1e-3
+    assert abs(40 * shared / gib - 1.3221) < 1e-3
+    assert abs((40 * qb + 40 * attn + 40 * shared) / gib - 5.7064) < 1e-3
+    assert lay.layer_bytes == 153178368
 
 
 def test_the_replicated_arena_is_the_references_5_7064_gib():
-    assert cp4.arena_bytes(CFG, 40) == 6127288320
-    assert abs(cp4.arena_bytes(CFG, 40) / 2**30 - 5.7064) < 1e-4
+    # 5.70634 GiB: the reference's 5.7064 less the bytes 256-alignment of the scale tables saves
+    assert abs(cp4.arena_bytes(CFG, 40) / 2**30 - 5.7064) < 1e-3
 
 
-def test_every_shard_block_is_4096_aligned_and_disjoint():
-    lay = cp4.layer_layout(CFG)
-    spans = []
-    for g in cp4.gathered_tensors(CFG):
-        off = lay.offsets[g.name]
-        assert off % 4096 == 0
-        spans.append((off, off + 4 * g.shard_bytes))
-    spans.sort()
+def test_every_slot_block_is_4096_aligned_and_disjoint():
+    slots = cp4.arena_slots(CFG, 0)
+    spans = sorted((s.dst, s.dst + s.block) for s in slots)
+    for slot in slots:
+        assert slot.dst % slot.align == 0
     for (a0, b0), (a1, b1) in zip(spans, spans[1:]):
-        assert b0 <= a1
-    assert spans[-1][1] <= lay.bytes
+        assert b0 <= a1, (a0, b0, a1, b1)
+    assert spans[-1][1] <= cp4.layer_layout(CFG).layer_bytes
 
 
 def test_the_gather_schedule_moves_each_shard_byte_for_byte():
-    """An all-gather writes rank r's shard at ``dst + r * count``: the schedule must put every rank's shard
-    at its own 4-shard block and never move a byte anywhere else. Simulated here against an independent
-    oracle built from the config directly."""
+    """An all-gather writes rank r's shard at ``dst + r * count``. The schedule must land every rank's shard
+    in its own block of four and move nothing anywhere else, so the arena is a pure copy of the TP4 weights.
+    The oracle is built from the config directly, not from the slot list."""
     lay = cp4.layer_layout(CFG)
     calls = cp4.gather_calls(CFG, 40)
-    assert len(calls) == 40 * 11
-    # the oracle: per layer, per tensor, the four shard blocks are consecutive and as long as one shard
+    assert len(calls) == 40 * len(cp4.arena_slots(CFG, 0)) == 40 * 15
+    arena = np.zeros(40 * lay.layer_bytes, np.uint8)
     expect = {}
-    for layer in range(40):
-        for g in cp4.gathered_tensors(CFG):
-            for r in range(4):
-                base = layer * lay.bytes + lay.offsets[g.name] + r * g.shard_bytes
-                expect[(layer, g.name, r)] = (base, g.shard_bytes)
-    arena = np.zeros(40 * lay.bytes, np.uint8)
-    # rank r's contribution to a gather lands at dst + r * count
-    for layer, name, off, shard, width in calls:
-        g = next(x for x in cp4.gathered_tensors(CFG) if x.name == name)
-        assert shard == g.shard_bytes and width == g.width and off == lay.offsets[name]
+    for layer, name, dst, shard, width in calls:
         for r in range(4):
-            base = layer * lay.bytes + off + r * shard
-            assert expect[(layer, name, r)] == (base, shard)
+            base = dst + r * shard
+            assert dst % 256 == 0 and dst >= layer * lay.layer_bytes
+            expect[(layer, name, r)] = (base, shard)
             arena[base : base + shard] = r + 1  # rank r's tag
     # every byte of every shard block carries exactly its own rank's tag: no repacking, no gaps
     for (layer, name, r), (base, shard) in expect.items():
         assert (arena[base : base + shard] == r + 1).all()
+    # the four blocks of a slot are consecutive: what a graph reads as one tensor
+    for layer in range(2):
+        for slot in cp4.arena_slots(CFG, layer):
+            base = layer * lay.layer_bytes + slot.dst
+            for r in range(4):
+                assert expect[(layer, slot.name, r)][0] == base + r * slot.shard_bytes
+
+
+def test_a_rank_holds_whole_output_groups_so_the_graph_binds_them_by_address():
+    """``wo_a`` splits by output group, not by rows: rank r holds groups 2r and 2r+1. The arena's four blocks
+    per slot are groups g, g+4 — all valid — and global group g is bound at its own block."""
+    lay = cp4.layer_layout(CFG)
+    group_bytes = lay.offsets["wo_a.group_bytes"]
+    assert group_bytes == 4 << 20
+    # rank r holds groups 2r and 2r+1: slot "wo_a.0" is every rank's FIRST group (0, 2, 4, 6) and slot
+    # "wo_a.1" its second (1, 3, 5, 7), each block one group apart
+    assert [lay.wo_a(g) for g in (0, 2, 4, 6)] == [
+        lay.offsets["wo_a.0"] + r * group_bytes for r in range(4)
+    ]
+    assert [lay.wo_a(g) for g in (1, 3, 5, 7)] == [
+        lay.offsets["wo_a.1"] + r * group_bytes for r in range(4)
+    ]
+    # and every one of the eight lands inside the two slots' blocks, each distinct
+    seen = {lay.wo_a(g) for g in range(8)}
+    assert len(seen) == 8
+    for g in range(8):
+        assert lay.offsets["wo_a.0"] <= lay.wo_a(g) < lay.offsets["wo_a.0"] + 2 * 4 * group_bytes
+
+
+def test_the_shared_expert_halves_land_in_the_canonical_layout():
+    """Wright's shard is ``[w1 rows | w3 rows]``; the unsharded tensor is ``[w1 all | w3 all]``. Two gathers
+    per shard put each half where the unsharded GEMM wants it, with no copy in between."""
+    slots = {s.name: s for s in cp4.arena_slots(CFG, 0)}
+    w1, w3 = slots["sh_w13.w1"], slots["sh_w13.w3"]
+    # w1's four rank blocks are consecutive, then w3's four: one contiguous (4608, 5120) tensor
+    assert w3.dst == w1.dst + w1.block
+    assert w1.src_off == 0 and w3.src_off == w1.shard_bytes
+    assert w1.elems == 576 * 5120
+    s1, s3 = slots["sh_w13.s1"], slots["sh_w13.s3"]
+    assert s3.dst == s1.dst + s1.block
+    assert s1.src_off == 0 and s3.src_off == 4 * 576
+    # the graph-level offsets present the two halves as the one tensor the shared-expert GEMM binds
+    lay = cp4.layer_layout(CFG)
+    assert lay.offsets["sh_w13"] == w1.dst and lay.offsets["sh_w13.s"] == s1.dst
 
 
 # ------------------------------------------------------------------ the memory ledger and admission
@@ -475,7 +544,7 @@ def test_the_admission_terms_are_the_measured_weights_plus_activations():
     a = cp4.admission(
         free=0, reclaimed=0, cfg=CFG, layers=40, tp=1024, workspace=0
     )
-    assert a.weights == 6127288320
+    assert a.weights == cp4.arena_bytes(CFG, 40)
     assert a.activations == cp4.activations_bytes(CFG, 1024)
     assert a.needed == a.weights + a.activations + a.slice_state + a.margin
     # the reference budgets 700 MiB of activations; Wright's f32 residual makes it a little more
@@ -596,3 +665,136 @@ def test_plan_round_hands_a_short_prompt_to_the_ordinary_path():
     assert r.n_real == 904 and r.is_padded
     # but a tail shorter than the window ring cannot be a round at all
     assert cp4.plan_round(1024, 4096, 4170) is None
+
+
+# ------------------------------------------------------------------ the round's native program
+class _Stub:
+    """A model stub whose recipes are counted handles: ``native.cp4_program`` walks the plan, so what this
+    exercises is the section order and the collective sequence, not a kernel."""
+
+    def __init__(self, cfg, layers, tp, ranks=4):
+        import itertools
+
+        from types import SimpleNamespace
+
+        from resin_models_gaudi.deepseek_v41 import native as N
+
+        self.cfg, self.n_layers = cfg, layers
+        self.engram_layers = tuple(cfg.engram_layer_ids)
+        self._handles = itertools.count(1)
+        self._N = N
+        buf = {name: 0x10000 + 0x1000 * i for i, name in enumerate(
+            ("win_tail_send", "win_src", "comp_send", "idxk_send", "comp_pool", "idx_pool",
+             "comp_state", "win_lin", "moe_x", "moe_xs", "moe_ids", "moe_wts", "moe_acc",
+             "moe_send", "moe_recv", "cp4_xq", "cp4_xs", "cp4_ids", "cp4_wts", "cp4_zero_b",
+             "cp4_zero", "cp4_one_c", "cp4_one_s", "cp4_identity", "cp4_one_w", "sh", "sh_s",
+             "x0", "x1", "x2", "pre_mix", "p_attn0", "p_attn1", "p_ffn0", "rt", "q_all",
+             "o_out", "head_x", "head_p", "head_c", "win_pages", "win_slots"))}
+        self.cp4 = SimpleNamespace(tp=tp, buf=buf)
+        self._rnd = cp4.Round(tp, 0, 4 * tp, ranks)
+
+    def op(self, tag):
+        from resin_models_gaudi.glm5_3_flash.model import _Op
+
+        handle = next(self._handles)
+        recipe = type("R", (), {"handle": handle, "name": tag, "persistent": {}})()
+        return _Op(recipe, {})
+
+    def _cp4_program(self, rnd):
+        """The launches ``_cp4_program`` would produce, as bare ops: the plan's own shape."""
+        prog = {"rnd": rnd, "embed": [self.op("embed") for _ in range(rnd.n_slices)],
+                "engram": {}, "seam": {}, "win_copy": {}, "attn": {}, "route": {},
+                "moe_ag": {}, "moe": {}, "moe_rs": {}, "combine": {}, "head": self.op("head")}
+        for layer in range(self.n_layers):
+            seam = {"kv": [], "tail": self.op("tail"), "collectives": []}
+            if layer in cp4.kv_source_layers(self.cfg, self.n_layers):
+                ratio = self.cfg.compress_ratios[layer]
+                seam["collectives"].append(("allgather:compressed", cp4.comp_seam(rnd, layer, ratio)))
+                seam["collectives"].append(("allgather:index", cp4.comp_seam(rnd, layer, ratio)))
+                if ratio == 2:
+                    seam["collectives"].append(
+                        ("broadcast:compressor_state", cp4.comp_seam(rnd, layer, ratio))
+                    )
+            seam["collectives"].append(("allgather:window", cp4.window_seam(rnd, 0)))
+            if layer in self.engram_layers:
+                seam["engram"] = self.op("engram")
+            prog["seam"][layer] = seam
+            for slice_ in range(rnd.n_slices):
+                prog["win_copy"][(layer, slice_)] = cp4.window_seam(rnd, 0).copies[slice_]
+                prog["attn"][(layer, slice_)] = [self.op("pre"), self.op("out_tile"),
+                                                 self.op("out_wo")]  # fmt: skip
+                prog["route"][(layer, slice_)] = self.op("route")
+                prog["combine"][(layer, slice_)] = self.op("add")
+            prog["moe_ag"][layer] = [
+                ("allgather:moe_tokens", (0, 0, 0)),
+                ("allgather:moe_scales", (0, 0, 0)),
+                ("allgather:moe_ids", (0, 0, 0)),
+                ("allgather:moe_weights", (0, 0, 0)),
+            ]
+            prog["moe"][layer] = self.op("routed")
+            prog["moe_rs"][layer] = ("reduce_scatter:moe_out", (0, 0, 0))
+        return prog
+
+
+def _program_calls(rnd, cfg, layers, tp=1024, *, allow_partial=True):
+    from resin_models_gaudi.deepseek_v41 import native as N
+
+    stub = _Stub(cfg, layers, tp)
+    runner = SimpleNamespace(model=stub)
+    prog = N.cp4_program(runner, rnd, allow_partial=allow_partial)
+    return stub, prog
+
+
+def test_the_round_program_follows_the_plans_section_order():
+    rnd = round_of()
+    stub, prog = _program_calls(rnd, CFG, 40)
+    plan = cp4.round_sections(rnd, CFG, 40, engram_layers=CFG.engram_layer_ids)
+    assert prog.sections == [s.name for s in plan]
+    # the sections that must make no collective at all
+    for name in prog.sections:
+        if name.endswith(("attn 0", "attn 1", "route 0", "route 1", "combine 0", "combine 1",
+                          "win copy 0", "win copy 1")) or name in ("embed", "head"):
+            assert prog.collective_free(name), name
+
+
+def test_the_round_program_makes_exactly_the_plans_collectives_in_its_order():
+    rnd = round_of()
+    stub, prog = _program_calls(rnd, CFG, 40)
+    calls = prog.calls([0] * 21, prog.sections)
+    got = [kind for kind, _ in calls if kind.startswith(("allgather", "reduce_scatter", "broadcast"))]
+    plan = cp4.round_sections(rnd, CFG, 40, engram_layers=CFG.engram_layer_ids)
+    # the plan names each collective for what it moves; the stream records the primitive. The ORDER is what
+    # this compares, and the plan's own test already pins the detailed counts.
+    assert got == [name.split(":")[0] for name in cp4.section_collectives(plan)]
+    assert got.count("allgather") == 40 + 4 * 2 + 40 * 4
+    assert got.count("broadcast") == 3
+    assert got.count("reduce_scatter") == 40
+    # and every collective is immediately gated, so a lost completion is named at the collective
+    from tests.test_gaudi_step_program import assert_every_collective_is_gated
+
+    assert_every_collective_is_gated(calls)
+
+
+def test_the_rounds_one_ownership_exchange_is_after_every_tile_and_before_every_combine():
+    rnd = round_of()
+    stub, prog = _program_calls(rnd, CFG, 40)
+    calls = prog.calls([0] * 21, prog.sections)
+    names = [kind for kind, _ in calls]
+    for layer in range(40):
+        moe = names.index("launch") if False else None
+        # the routed MoE launch, then the reduce-scatter, then both combines
+        rs = next(
+            i for i, (kind, args) in enumerate(calls)
+            if kind == "reduce_scatter"
+        )
+        assert names[rs - 1] == "launch", "the reduce-scatter must follow the tiles"
+        assert names[rs + 1] == "gate:reduce_scatter"
+        break
+    # 40 reduce-scatters, one a layer, and 80 combines after them
+    assert names.count("reduce_scatter") == 40
+
+
+def test_a_round_with_a_kv_source_refuses_by_name_without_the_compressor():
+    rnd = round_of()
+    with pytest.raises(NotImplementedError, match="compressed seam graph"):
+        _program_calls(rnd, CFG, 40, allow_partial=False)

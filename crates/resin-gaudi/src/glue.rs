@@ -7,6 +7,8 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 pub(crate) type BindSlots = unsafe extern "C" fn(c_int, *const c_int, *const u64, c_int) -> c_int;
 pub(crate) type LaunchFn = unsafe extern "C" fn(c_int) -> c_int;
 pub(crate) type Collective = unsafe extern "C" fn(u64, u64, u64, c_int) -> c_int;
+/// (send, recv, count, dtype, root): a collective that names a root rank
+pub(crate) type RootedCollective = unsafe extern "C" fn(u64, u64, u64, c_int, c_int) -> c_int;
 /// (device, host, bytes) or (host, device, bytes); the host side is a pointer
 pub(crate) type HostCopy = unsafe extern "C" fn(u64, *const c_void, u64) -> c_int;
 pub(crate) type HostRead = unsafe extern "C" fn(*mut c_void, u64, u64) -> c_int;
@@ -39,6 +41,10 @@ pub struct Glue {
     pub(crate) launch: LaunchFn,
     pub(crate) allgather: Collective,
     pub(crate) allreduce: Collective,
+    /// `rg_ccl_reduce_scatter`: `4 * count` values in, `count` summed values out
+    pub(crate) reduce_scatter: Collective,
+    /// `rg_ccl_broadcast`: rank `root`'s values to every rank
+    pub(crate) broadcast: RootedCollective,
     /// `rg_h2d_async`: from pinned host memory
     pub(crate) upload: HostCopy,
     /// `rg_h2d_nb`: through the library's ring of pinned slots
@@ -117,6 +123,12 @@ impl Glue {
                 launch: transmute::<*mut c_void, LaunchFn>(symbol(c"rg_launch")?),
                 allgather: transmute::<*mut c_void, Collective>(symbol(c"rg_ccl_allgather")?),
                 allreduce: transmute::<*mut c_void, Collective>(symbol(c"rg_ccl_allreduce")?),
+                reduce_scatter: transmute::<*mut c_void, Collective>(symbol(
+                    c"rg_ccl_reduce_scatter",
+                )?),
+                broadcast: transmute::<*mut c_void, RootedCollective>(symbol(
+                    c"rg_ccl_broadcast",
+                )?),
                 upload: transmute::<*mut c_void, HostCopy>(symbol(c"rg_h2d_async")?),
                 upload_ring: transmute::<*mut c_void, HostCopy>(symbol(c"rg_h2d_nb")?),
                 download: transmute::<*mut c_void, HostRead>(symbol(c"rg_d2h_async")?),

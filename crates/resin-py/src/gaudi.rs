@@ -1480,12 +1480,12 @@ impl From<OperandArg> for step::Operand {
 
 /// A section by its number or its name.
 #[derive(FromPyObject)]
-enum SectionArg {
+pub(crate) enum SectionArg {
     Index(usize),
     Name(String),
 }
 
-fn section_of(program: &step::Program, section: &SectionArg) -> PyResult<usize> {
+pub(crate) fn section_of(program: &step::Program, section: &SectionArg) -> PyResult<usize> {
     match section {
         SectionArg::Index(index) if *index < program.sections().len() => Ok(*index),
         SectionArg::Index(index) => Err(PyValueError::new_err(format!(
@@ -1526,6 +1526,19 @@ fn step_call(call: step::Call) -> StepCall {
             count,
             bf16,
         } => ("allreduce", vec![address, count, u64::from(bf16)]),
+        Call::ReduceScatter {
+            send,
+            recv,
+            count,
+            bf16,
+        } => ("reduce_scatter", vec![send, recv, count, u64::from(bf16)]),
+        Call::Broadcast {
+            send,
+            recv,
+            count,
+            bf16,
+            root,
+        } => ("broadcast", vec![send, recv, count, u64::from(bf16), u64::from(root)]),
         // The collective gate (wait.h): recorded right after the collective it waits for. Exposed with
         // the collective's kind in its name -- ("gate:all_gather", []) -- so the native-only tests hold
         // every collective in a program to its gate without reading a pointer.
@@ -1533,6 +1546,8 @@ fn step_call(call: step::Call) -> StepCall {
             match kind {
                 "all_gather" => "gate:all_gather",
                 "all_reduce" => "gate:all_reduce",
+                "reduce_scatter" => "gate:reduce_scatter",
+                "broadcast" => "gate:broadcast",
                 _ => "gate",
             },
             Vec::new(),
@@ -1585,7 +1600,7 @@ impl GaudiProgram {
         }
     }
 
-    fn built(&self) -> PyResult<Arc<step::Program>> {
+    pub(crate) fn built(&self) -> PyResult<Arc<step::Program>> {
         match &self.stage {
             Stage::Built(program) => Ok(Arc::clone(program)),
             Stage::Building(_) => Err(PyValueError::new_err("the program is not finished")),
@@ -1671,6 +1686,44 @@ impl GaudiProgram {
             address: address.into(),
             count: count.into(),
             bf16,
+        })
+    }
+
+    /// `4 * count` values in `send`, `count` summed values out in `recv`: rank r's `count`-value block of the
+    /// sum lands in `recv`. The CP4 prefill's one ownership exchange after the global routed MoE.
+    #[pyo3(signature = (send, recv, count, bf16=false))]
+    fn reduce_scatter(
+        &mut self,
+        send: OperandArg,
+        recv: OperandArg,
+        count: OperandArg,
+        bf16: bool,
+    ) -> PyResult<()> {
+        self.push(step::Op::ReduceScatter {
+            send: send.into(),
+            recv: recv.into(),
+            count: count.into(),
+            bf16,
+        })
+    }
+
+    /// Rank `root`'s `count` values to every rank's `recv` (in place when `send == recv`). The CP4 prefill's
+    /// ratio-2 compressor state comes from the rank that owns the round's tail.
+    #[pyo3(signature = (send, recv, count, bf16=false, root=0))]
+    fn broadcast(
+        &mut self,
+        send: OperandArg,
+        recv: OperandArg,
+        count: OperandArg,
+        bf16: bool,
+        root: u32,
+    ) -> PyResult<()> {
+        self.push(step::Op::Broadcast {
+            send: send.into(),
+            recv: recv.into(),
+            count: count.into(),
+            bf16,
+            root,
         })
     }
 

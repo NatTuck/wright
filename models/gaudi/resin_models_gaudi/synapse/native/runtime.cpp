@@ -1155,6 +1155,31 @@ RG_API int rg_ccl_allgather(uint64_t send, uint64_t recv, uint64_t count, int dt
     return 0;
 }
 
+// 4 * count values in, count summed values out: rank r's count-value block of the sum lands in recv. The CP4
+// prefill's single ownership exchange (the global routed MoE's output back to the sequence owners).
+RG_API int rg_ccl_reduce_scatter(uint64_t send, uint64_t recv, uint64_t count, int dtype) {
+    CTX(c);
+    hcclComm_t comm = comm_of(c);
+    if (!comm) return -1;
+    hcclResult_t r = hcclReduceScatter((const void*)send, (void*)recv, count, dtype ? hcclBfloat16 : hcclFloat32,
+                                       hcclSum, comm, c->stream);
+    if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclReduceScatter failed: %d", int(r)); return -1; }
+    g_ccl_count.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+
+// rank `root`'s count values to every rank's recv. The CP4 prefill's ratio-2 compressor state.
+RG_API int rg_ccl_broadcast(uint64_t send, uint64_t recv, uint64_t count, int dtype, int root) {
+    CTX(c);
+    hcclComm_t comm = comm_of(c);
+    if (!comm) return -1;
+    hcclResult_t r = hcclBroadcast((const void*)send, (void*)recv, count, dtype ? hcclBfloat16 : hcclFloat32,
+                                   root, comm, c->stream);
+    if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclBroadcast failed: %d", int(r)); return -1; }
+    g_ccl_count.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+
 RG_API int rg_ccl_gate(const char* kind) {
     // The acquire's flag, never the device id's truthiness: the id is a uint32_t and an acquired card can be 0
     // (repro9: the first per-context gate refused every collective on module 4 with "no device").

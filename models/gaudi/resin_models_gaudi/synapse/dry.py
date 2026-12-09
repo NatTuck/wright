@@ -310,8 +310,23 @@ class DryLib:
         self._call(("allgather", send, recv, count, bf16))
         return 0
 
+    def rg_ccl_reduce_scatter(self, send: int, recv: int, count: int, bf16: int) -> int:
+        self._call(("reduce_scatter", send, recv, count, bf16))
+        return 0
+
+    def rg_ccl_broadcast(self, send: int, recv: int, count: int, bf16: int, root: int) -> int:
+        self._call(("broadcast", send, recv, count, bf16, root))
+        return 0
+
+    def rg_ccl_gate(self, kind) -> int:
+        return 0
+
     def rg_ccl_count(self) -> int:
-        return sum(1 for e in self.calls if e[0] in ("allreduce", "allgather"))
+        return sum(
+            1
+            for e in self.calls
+            if e[0] in ("allreduce", "allgather", "reduce_scatter", "broadcast")
+        )
 
     def rg_wait_context(self, recipe, step: int) -> int:
         return 0

@@ -109,6 +109,24 @@ pub enum Op {
         count: Operand,
         bf16: bool,
     },
+    /// `4 * count` values in `send` -> `count` summed values in `recv`, rank r's block of the sum landing in
+    /// recv. The CP4 prefill's one ownership exchange: the global routed MoE's output for `4 * Tp` tokens comes
+    /// back to the rank that owns each `Tp`-token slice of the sequence.
+    ReduceScatter {
+        send: Operand,
+        recv: Operand,
+        count: Operand,
+        bf16: bool,
+    },
+    /// rank `root`'s `count` values to every rank's `recv` (in place when `send == recv`). The CP4 prefill's
+    /// ratio-2 compressor state comes from the rank that owns the round's tail, so no rank invents a boundary.
+    Broadcast {
+        send: Operand,
+        recv: Operand,
+        count: Operand,
+        bf16: bool,
+        root: u32,
+    },
     /// device to device (`rg_d2d_async`)
     Copy {
         dst: Operand,
@@ -196,6 +214,19 @@ pub enum Call {
         count: u64,
         bf16: bool,
     },
+    ReduceScatter {
+        send: u64,
+        recv: u64,
+        count: u64,
+        bf16: bool,
+    },
+    Broadcast {
+        send: u64,
+        recv: u64,
+        count: u64,
+        bf16: bool,
+        root: u32,
+    },
     Copy {
         dst: u64,
         src: u64,
@@ -244,6 +275,9 @@ pub trait Stream {
     fn launch(&mut self, recipe: i32, slots: &[c_int], addresses: &[u64]) -> Result<(), String>;
     fn all_gather(&mut self, send: u64, recv: u64, count: u64, bf16: bool) -> Result<(), String>;
     fn all_reduce(&mut self, address: u64, count: u64, bf16: bool) -> Result<(), String>;
+    fn reduce_scatter(&mut self, send: u64, recv: u64, count: u64, bf16: bool) -> Result<(), String>;
+    fn broadcast(&mut self, send: u64, recv: u64, count: u64, bf16: bool, root: u32)
+    -> Result<(), String>;
     /// The collective gate: wait, through the bounded poll, for the collective just issued. The device
     /// stream records COLLECTIVE_SLOT and polls it (wait.h); the recorder records the pairing.
     fn gate(&mut self, kind: &'static str) -> Result<(), String>;
@@ -279,7 +313,15 @@ impl Recorder {
     pub fn collectives(&self) -> usize {
         self.calls
             .iter()
-            .filter(|call| matches!(call, Call::AllGather { .. } | Call::AllReduce { .. }))
+            .filter(|call| {
+                matches!(
+                    call,
+                    Call::AllGather { .. }
+                        | Call::AllReduce { .. }
+                        | Call::ReduceScatter { .. }
+                        | Call::Broadcast { .. }
+                )
+            })
             .count()
     }
 }
@@ -311,6 +353,27 @@ impl Stream for Recorder {
             bf16,
         })?;
         self.gate("all_reduce")
+    }
+
+    fn reduce_scatter(&mut self, send: u64, recv: u64, count: u64, bf16: bool) -> Result<(), String> {
+        self.keep(Call::ReduceScatter {
+            send,
+            recv,
+            count,
+            bf16,
+        })?;
+        self.gate("reduce_scatter")
+    }
+
+    fn broadcast(&mut self, send: u64, recv: u64, count: u64, bf16: bool, root: u32) -> Result<(), String> {
+        self.keep(Call::Broadcast {
+            send,
+            recv,
+            count,
+            bf16,
+            root,
+        })?;
+        self.gate("broadcast")
     }
 
     fn gate(&mut self, kind: &'static str) -> Result<(), String> {
@@ -581,6 +644,28 @@ impl Stream for CardStream<'_> {
         self.gate("all_reduce")
     }
 
+    fn reduce_scatter(&mut self, send: u64, recv: u64, count: u64, bf16: bool) -> Result<(), String> {
+        self.fence(1)?;
+        // SAFETY: device addresses, valid by `CardStream::new`.
+        let status = unsafe { (self.glue.reduce_scatter)(send, recv, count, c_int::from(bf16)) };
+        self.check(status, || "reduce_scatter".to_owned())?;
+        self.fence(2)?;
+        self.done(0, Ok(()))?;
+        self.gate("reduce_scatter")
+    }
+
+    fn broadcast(&mut self, send: u64, recv: u64, count: u64, bf16: bool, root: u32) -> Result<(), String> {
+        self.fence(1)?;
+        // SAFETY: device addresses, valid by `CardStream::new`.
+        let status = unsafe {
+            (self.glue.broadcast)(send, recv, count, c_int::from(bf16), c_int::try_from(root).unwrap_or(0))
+        };
+        self.check(status, || "broadcast".to_owned())?;
+        self.fence(2)?;
+        self.done(0, Ok(()))?;
+        self.gate("broadcast")
+    }
+
     /// The collective gate (wait.h): after a collective is issued on this context's stream, record
     /// the context's gate event there and wait for it through the bounded poll. On the deadline the
     /// error names the collective (ordinal, kind), the recipe and the run; the cause is hedged (the
@@ -812,6 +897,23 @@ impl<S: Stream> Walk<'_, S> {
             } => self
                 .stream
                 .all_reduce(value(address)?, value(count)?, *bf16)?,
+            Op::ReduceScatter {
+                send,
+                recv,
+                count,
+                bf16,
+            } => self
+                .stream
+                .reduce_scatter(value(send)?, value(recv)?, value(count)?, *bf16)?,
+            Op::Broadcast {
+                send,
+                recv,
+                count,
+                bf16,
+                root,
+            } => self
+                .stream
+                .broadcast(value(send)?, value(recv)?, value(count)?, *bf16, *root)?,
             Op::Copy { dst, src, bytes } => {
                 self.stream.copy(value(dst)?, value(src)?, value(bytes)?)?
             }
@@ -1060,6 +1162,12 @@ impl Builder {
                 send, recv, count, ..
             } => vec![*send, *recv, *count],
             Op::AllReduce { address, count, .. } => vec![*address, *count],
+            Op::ReduceScatter {
+                send, recv, count, ..
+            } => vec![*send, *recv, *count],
+            Op::Broadcast {
+                send, recv, count, ..
+            } => vec![*send, *recv, *count],
             Op::Copy { dst, src, bytes } => vec![*dst, *src, *bytes],
             Op::CopyMulti { src, bytes, dst } => {
                 if src.len() != bytes.len() || src.len() != dst.len() {

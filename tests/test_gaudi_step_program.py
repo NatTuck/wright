@@ -64,7 +64,12 @@ def test_a_step_makes_the_calls_its_registers_choose():
     assert [c[1][0] for c in p.calls([0, 0, 1], [0]) if c[0] == "launch"] == [7, 20]
 
 
-COLLECTIVES = {"allreduce": "gate:all_reduce", "allgather": "gate:all_gather"}
+COLLECTIVES = {
+    "allreduce": "gate:all_reduce",
+    "allgather": "gate:all_gather",
+    "reduce_scatter": "gate:reduce_scatter",
+    "broadcast": "gate:broadcast",
+}
 
 
 def assert_every_collective_is_gated(calls) -> None:

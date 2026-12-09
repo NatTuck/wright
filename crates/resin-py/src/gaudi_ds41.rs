@@ -29,7 +29,8 @@ use resin_gaudi::{ds41, speculative, step};
 
 use crate::cache::CacheLayout;
 use crate::gaudi::{
-    Ds41Context, Ds41Fill, GaudiGlue, GaudiProgram, engram_host_guards, engram_host_slices, item,
+    Ds41Context, Ds41Fill, GaudiGlue, GaudiProgram, SectionArg, engram_host_guards, engram_host_slices,
+    item, section_of,
 };
 use crate::gaudi_exec::{
     Images, Pinned, ScoreRequest, Scored, Timings, bounded_wait, check_paged_plan, post_accept,
@@ -2290,6 +2291,27 @@ impl Drop for Ds41Executor {
 
 #[pymethods]
 impl Ds41Executor {
+    /// Queue one CP4 prefill round: its table upload, then the round program's sections in the order the
+    /// plan gives them (``deepseek_v41/cp4.py::round_sections``). The round's collectives are inside the
+    /// program, so their order is the program's -- one submission, no host round trips between the seam and
+    /// the attention that reads it.
+    fn cp4_pass(
+        &mut self,
+        py: Python<'_>,
+        program: Bound<'_, GaudiProgram>,
+        upload: Bound<'_, GaudiProgram>,
+        sections: Vec<SectionArg>,
+        name: &str,
+    ) -> PyResult<()> {
+        let program = program.borrow().built()?;
+        let upload = upload.borrow().built()?;
+        let mut steps = vec![(Arc::clone(&upload), 0usize)];
+        for section in &sections {
+            steps.push((Arc::clone(&program), section_of(&program, section)?));
+        }
+        self.submit(py, &steps, name)
+    }
+
     #[classattr]
     const REGISTERS: usize = REGISTERS;
     #[classattr]

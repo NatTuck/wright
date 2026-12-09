@@ -2497,3 +2497,188 @@ def attention_graph(
         win_dep=wstored[0] if wstored else None,
     )
     return lg.g
+
+
+# ================================================================== CP4 prefill
+# The chunk-parallel prefill's graphs (``deepseek_v41/cp4.py`` has the plan). Three of the four families are
+# the *existing* builders with a full-width ``Dims``, because a sub-layer's arithmetic does not depend on how
+# many ranks hold its weights -- only on how wide the tensors are:
+#
+# - the attention of one slice is ``attention_pre_graph(window_attn=False)`` + ``attention_out_tile_graph`` +
+#   ``attention_out_wo_graph`` with ``heads = num_attention_heads`` and ``groups = o_groups`` (all 64 heads
+#   local, no collective), reading its window out of the linear staging buffer that ``cp4_win_stage`` keeps;
+# - the ffn sub-layer splits in two: ``cp4_route_graph`` (the residual, the norm, the router, the shared
+#   expert at its full width) and ``cp4_routed_graph`` (the routed experts over the round's whole global token
+#   set, on the device-side fixed-capacity pages the existing paged path already builds);
+# - ``cp4_moe_add_graph`` puts the reduce-scattered routed product back together with the shared expert.
+#
+# The shared expert needs no collective because its weights are replicated, and the attention needs none
+# because every rank computes every head over its own tokens. The routed MoE is the round's only exchange.
+
+
+def cp4_route_graph(
+    device: Device, dims: Dims, tokens: int, *, residual: bool = True
+) -> Graph:
+    """The CP4 ffn sub-layer's front half: the residual, ``ffn_norm``, the router and its routes, the token
+    quantization the global MoE gathers, and the shared expert at its **full** width (so it makes no
+    collective). ``dims.expert`` is the unsharded shared width here.
+
+    Outputs, all persistent so the executor binds them by name: ``cp4_xq`` (hidden, T) FP8 and ``cp4_xs``
+    (1, T) of the token quantization, ``cp4_ids`` (64, T) and ``cp4_wts`` (64, T) of the routes, and the
+    shared expert's ``cp4_sh`` (hidden, T) BF16 and ``cp4_sh_s`` (1, T).
+    """
+    d, T = dims, tokens
+    lg = LayerGraph(device, f"cp4_route_T{T}", d, T)
+    H, K, E, w = d.hidden, d.top, d.experts, d.expert
+    X = lg.residual() if residual else lg.input("X", (NS * H, T), F32)
+    h16, h32, h8, hs = lg.collapse8(X, lg.input("c", (T, 24), F32), "ffn_norm")
+    logits = lg.gemm(h16, "router", E)
+    # the shared expert at the full width: w13's canonical layout is [w1 all rows | w3 all rows]
+    g13 = lg.gemm8(h8, "sh_w13", 2 * w)
+    # the token quantization the global gather carries (one row a token, not one a route)
+    q1 = lg.input("cp4_xq", (H, T), F8)
+    s1 = lg.input("cp4_xs", (1, T), F32)
+    lg.node("rg_ds_xq1_lin_f32", [h32], [q1, s1])
+    ids = lg.input("cp4_ids", (64, T), I32)
+    wts = lg.input("cp4_wts", (64, T), F32)
+    lg.node(
+        "rg_moe_route_ssp_f32",
+        [logits, lg.input("router_bias", (E,), F32), lg.meta()],
+        [ids, wts],
+        struct.pack("iif", K, E, d.route_scale),
+    )
+    a8, shs = lg.q8p(g13, sin=hs, swiglu=True)
+    sh = lg.input("cp4_sh", (H, T), BF16)
+    lg.gemm8(a8, "sh_w2", H, s=shs, dt=BF16, out=sh)
+    lg.keep(shs, "cp4_sh_s")
+    if T > 1:  # the next sub-layer's coefficients, created last
+        lg.site(X, "hcf")
+    return lg.g
+
+
+def cp4_routed_graph(
+    device: Device, dims: Dims, tokens: int, *, min_page: int = 64
+) -> Graph:
+    """The CP4 routed MoE over the round's **whole global token set** (``tokens = 4 * Tp``), with the expert
+    shards and the device-side fixed-capacity pages the paged prefill path already builds.
+
+    The inputs are the round's all-gathered tables -- ``cp4_xq`` (hidden, T) FP8 and ``cp4_xs`` (1, T) of the
+    token quantization, ``cp4_ids`` / ``cp4_wts`` (64, T) of the routes -- and the output is ``cp4_moe_acc``
+    (hidden, T) f32, the weighted expert sum with **no** shared-expert term: the shared expert is complete on
+    the rank that owns the token, and adding it here would multiply it by the reduce-scatter. ``cp4_moe_add``
+    adds it afterwards, on the owned tokens only.
+
+    ``dims.expert`` is the **sharded** width, so this is the one sub-layer of CP4 that carries the routed
+    experts' TP4 split.
+    """
+    from resin_models_gaudi.glm5_3_flash.layers import paged_shape
+
+    d, T = dims, tokens
+    lg = LayerGraph(device, f"cp4_routed_T{T}", d, T)
+    H, K, E, w = d.hidden, d.top, d.experts, d.expert
+    w0 = w // 128 * 128
+    q1 = lg.input("cp4_xq", (H, T), F8)
+    s1 = lg.input("cp4_xs", (1, T), F32)
+    ids = lg.input("cp4_ids", (64, T), I32)
+    wts = lg.input("cp4_wts", (64, T), F32)
+    psh, P, S = paged_shape(T, K, E, min_ps=min_page)
+    PS = 1 << psh
+    cntm = lg.tensor((E, 24), I32)
+    lg.node("rg_moe_cnt_f32", [ids, lg.meta()], [cntm], struct.pack("ii", 0, K))
+    po, pe = lg.tensor((E,), I32), lg.tensor((P,), I32)
+    lg.node("rg_moe_pages_f32", [cntm], [po, pe], struct.pack("i", psh))
+    gidx, bm = lg.tensor((S,), I32), lg.tensor((64, T), I32)
+    lg.node(
+        "rg_moe_asg_f32",
+        [ids, lg.meta(), cntm, po, pe],
+        [gidx, bm],
+        struct.pack("iii", 0, K, psh),
+    )
+    # each page's rows, gathered from the round's global token quantization
+    xq = lg.tensor((H, S), F8)
+    sxr = lg.tensor((1, S), F32)
+    lg.node("rg_ds_xg_f32", [q1, s1, gidx], [xq, sxr])
+    dt = expert_out_dtype(lg)
+    y13 = _w13(lg, lg.view(xq, (H, PS, P)), pe, 0, dt)
+    yf = lg.view(y13, (2 * w, 1, S))
+    hq, hsl = lg.tensor((w, 1, S), F8), lg.tensor((1, S), F32)
+    if w == 288:  # one member per page
+        lg.node(
+            "rg_ds_xact_pg_f32",
+            [yf, lg.input("x13.c", (2 * w, E), F32), sxr, pe],
+            [hq, hsl],
+            struct.pack("fi", d.limit, psh),
+        )
+    else:
+        lg.node(
+            _xact_lin(dt),
+            [yf, yf, lg.input("x13.c", (2 * w, E), F32), sxr, pe],
+            [hq, hsl],
+            struct.pack("ifii", 0, d.limit, w - w0, psh),
+        )
+    d2 = lg.tensor((H * w, P), F8)
+    lg.node(
+        "rg_mx4_decs_f32",
+        [
+            lg.input("x2", (H * w // 2, E), U8),
+            lg.input("x2.s", (H * w // 32, E), U8),
+            pe,
+            lg.input("x2.k", (E,), I32),
+        ],
+        [d2],
+        struct.pack("ii", 0, 0),
+    )
+    y2 = lg.tensor((H, PS, P), BF16)
+    lg.node(
+        "batch_gemm", [lg.view(hq, (w, PS, P)), lg.view(d2, (w, H, P))], [y2], GEMM_NT
+    )
+    # the weighted scatter-add over the pages, with NO shared-expert term: `zero_b` and `zero` are bound to a
+    # zero bf16 row buffer and a zero f32 row buffer, so `sh * shs` contributes nothing and the reduce-scatter
+    # afterwards is the identity on the shared expert
+    acc = lg.input("cp4_moe_acc", (H, T), F32)
+    lg.node(
+        "rg_ds_xcomb_b16_f32",
+        [
+            lg.view(y2, (H, S)),
+            lg.input("x2.c", (H, E), F32),
+            hsl,
+            ids,
+            bm,
+            wts,
+            lg.input("cp4_zero_b", (H, T), BF16),
+            lg.input("cp4_zero", (1, T), F32),
+        ],
+        [acc],
+        struct.pack("i", K),
+    )
+    return lg.g
+
+
+def cp4_moe_add_graph(device: Device, dims: Dims, tokens: int) -> Graph:
+    """The CP4 combine: ``p_out = reduce_scattered routed product + shared expert``, on the owned tokens only.
+
+    The routed product comes back from the reduce-scatter as BF16 (hidden, T); the shared expert is this
+    rank's own (hidden, T) BF16 product and its scale. The kernel is the one ``ffn_graph`` already uses for
+    exactly this sum (``rg_ds_xsum_b16_f32``): its route table is bound to an identity (route ``0`` of column
+    ``t`` is row ``t``, weight 1) and its row factor and activation scale to ones, which leaves
+    ``routed[t] + sh[t] * shs[t]``. Nothing about the accumulation changes -- only how many routes the table
+    names.
+    """
+    d, T = dims, tokens
+    lg = LayerGraph(device, f"cp4_moe_add_T{T}", d, T)
+    H = d.hidden
+    lg.node(
+        "rg_ds_xsum_b16_f32",
+        [
+            lg.input("cp4_moe_recv", (H, T), BF16),
+            lg.input("cp4_one_c", (H, d.experts), F32),
+            lg.input("cp4_one_s", (1, T), F32),
+            lg.input("cp4_identity", (64, T), I32),
+            lg.input("cp4_one_w", (64, T), F32),
+            lg.input("cp4_sh", (H, T), BF16),
+            lg.input("cp4_sh_s", (1, T), F32),
+        ],
+        [lg.p_out()],
+        struct.pack("i", 1),
+    )
+    return lg.g

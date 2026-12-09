@@ -45,6 +45,25 @@ WIN_BUF_CAP = 256
 COMP_STATE_LEN = 64
 """rows of the ratio-2 compressor state the seam broadcasts (the reference's ``kCompStateLen``)"""
 IDX_HEAD_DIM = 128
+KV_ROW_BYTES = 512
+"""one window or compressed latent key row: ``head_dim`` FP8 codes"""
+INDEX_ROW_BYTES = 128
+"""one index key row: ``index_head_dim`` FP8 codes"""
+WIN_STAGE_KEYS = 640
+"""the linear window a slice's queries read: 128 positions before the slice and its own 512"""
+WIN_STAGE_PAGES = 5
+"""the staging buffer's pages: five 128-position pages (128 rows each plus their scale row)"""
+WIN_STAGE_ROWS = WIN_STAGE_PAGES * 129
+SEAM_PAGES = 2
+"""pages of the staging the window seam gathers: the last 128 positions and the 48 before them"""
+SEAM_ROWS = SEAM_PAGES * 129
+
+
+def stage_row(position_offset: int) -> int:
+    """The staging row holding the key of the position ``position_offset`` positions after the slice's start
+    minus 128: page ``off // 128``, row ``off % 128``, each page 129 rows (128 keys and their scales)."""
+    page, row = divmod(position_offset, 128)
+    return page * 129 + row
 RANKS = 4
 TP_CHOICES = (1024, 2048, 4096)
 MAX_TP = TP_CHOICES[-1]
@@ -213,32 +232,31 @@ def window_prior(start_pos: int, ring: int = WIN_RING) -> IndexCopy:
     for k in range(n):
         position = start_pos - n + k
         src.append(position % ring)
-        dst.append(WINDOW - n + k)
+        dst.append(stage_row(WINDOW - n + k))
     return IndexCopy(tuple(src), tuple(dst))
 
 
-def window_prev(ring: int = WIN_RING) -> IndexCopy:
-    """Rank ``r > 0``'s slice 0: rank ``r-1``'s last 128 rows out of the 176-row gather, into the linear
-    window's bottom. The gather slot is ``(r-1) * 176 + (176 - 128) + k``."""
-    off = ring - WINDOW
-    return IndexCopy(tuple(range(off, ring)), tuple(range(WINDOW)))
-
-
-def window_shift(slice_tokens: int = R) -> IndexCopy:
-    """Slice ``sl > 0``: the previous local slice's last 128 rows, which the linear window already holds at
-    ``[slice_tokens, slice_tokens + 128)``, shifted down into the window's bottom."""
+def window_prev() -> IndexCopy:
+    """Rank ``r > 0``'s slice 0: rank ``r-1``'s **last page** out of the two-page gather, into the linear
+    window's first page. A page is 129 rows (128 keys and their scale row), so the copy is whole pages and
+    the staging stays contiguous."""
     return IndexCopy(
-        tuple(range(slice_tokens, slice_tokens + WINDOW)), tuple(range(WINDOW))
+        tuple(range(129, 258)), tuple(range(129))
     )
 
 
-def window_ring_store(real_end: int, ring: int = WIN_RING) -> IndexCopy:
-    """The round-ending window tail, published by every rank: the owner's last 176 real rows into the
-    per-layer ring at ``position % 176``."""
-    base = real_end - ring
-    return IndexCopy(
-        tuple(range(ring)), tuple((base + k) % ring for k in range(ring))
-    )
+def window_shift() -> IndexCopy:
+    """Slice ``sl > 0``: the previous local slice's last page, which the linear window already holds at page
+    3 (positions 384..511 of the slice's window), shifted into page 0."""
+    return IndexCopy(tuple(range(3 * 129, 4 * 129)), tuple(range(129)))
+
+
+def window_ring_store(real_end: int) -> IndexCopy:
+    """The round-ending window tail, published by every rank: the owner's last 128 real positions — one whole
+    arena page — into the per-layer window page for ``[real_end - 128, real_end)``. Wright's arena page is
+    128 rows plus its scale row, and its window is 128 positions, so the published page is exactly the
+    suffix a decode step or a later round reads."""
+    return IndexCopy(tuple(range(129)), tuple(range(129)))
 
 
 def window_tail_rows(rnd: Round) -> tuple[int, int]:
@@ -253,11 +271,11 @@ class WindowSeam:
     every slice makes before attention."""
 
     send_rows: int
-    """rows this rank sends to the gather"""
+    """rows this rank sends to the gather (the last two pages of its linear window)"""
     recv_slot: int
     """the gather slot this rank reads back (its predecessor's block)"""
     ring_slot: int
-    """the gather slot whose 176 rows the round publishes to every rank's ring"""
+    """the gather slot whose last page the round publishes to every rank's window page"""
     copies: tuple[IndexCopy | None, ...]
     """per local slice: the copy into the linear window's bottom 128 rows, or None when the slice needs
     none (only rank 0's slice 0 of a round at position 0)"""
@@ -270,14 +288,14 @@ def window_seam(rnd: Round, rank: int, ring: int = WIN_RING) -> WindowSeam:
         if sl > 0:
             copies.append(window_shift())
         elif rank > 0:
-            copies.append(window_prev(ring))
+            copies.append(window_prev())
         elif rnd.start_pos > 0:
-            copies.append(window_prior(rnd.start_pos, ring))
+            copies.append(window_prior(rnd.start_pos))
         else:
             copies.append(None)
     owner = rnd.owner
     return WindowSeam(
-        send_rows=ring,
+        send_rows=SEAM_ROWS,
         recv_slot=max(0, rank - 1),
         ring_slot=owner.rank,
         copies=tuple(copies),
@@ -535,100 +553,150 @@ def moe_tile_rows(tiles: list[MoeTile], flat_tokens, flat_weights, cap_pad: int 
 
 
 # ------------------------------------------------------------------ the replicated weight arena
-@dataclass(frozen=True, slots=True)
-class Gathered:
-    """One tensor the CP4 arena replicates: the TP4 shard stays for decode, so this is additive."""
-
-    name: str
-    """the graph's input name (``qb.w``, ``wo_a.w``, ...)"""
-    elems: int
-    """elements per rank's shard"""
-    width: int
-    """bytes per element"""
-
-    @property
-    def shard_bytes(self) -> int:
-        return self.elems * self.width
-
-
-def gathered_tensors(cfg, ranks: int = RANKS) -> tuple[Gathered, ...]:
-    """The reference's gather list (``init_cp4_prefill_runtime``): unsharded qb_main (+scales), wo_a
-    (+scales), wo_b (+scales), attn_sink, and the shared expert's w13/w2 (+scales). The *shard* sizes are
-    Wright's own TP4 layout, so the gather is a bitwise move of what the load already produced.
-
-    Per layer, per rank:
-      ``qb.w``        (heads/ranks * head_dim, q_lora)          FP8
-      ``qb.s``        (heads/ranks * head_dim,)                 F32 row scales
-      ``wo_a.w``      (groups/ranks * o_lora, heads/groups*d)   FP8, groups/ranks of them
-      ``wo_a.s``      (groups/ranks * o_lora,)                  F32
-      ``wo_b.w``      (hidden, groups/ranks * o_lora)           FP8 columns
-      ``wo_b.s``      (hidden,)                                 F32
-      ``sh_w13.w``    (2 * shared_I / ranks, hidden)            FP8
-      ``sh_w13.s``    (2 * shared_I / ranks,)                   F32
-      ``sh_w2.w``     (hidden, shared_I / ranks)                FP8 columns
-      ``sh_w2.s``     (hidden,)                                 F32
-      ``attn_sink``   (heads/ranks,)                            F32
-    """
-    d, groups = cfg.head_dim, cfg.o_groups
-    head_rows = cfg.num_attention_heads // ranks * d
-    per_group_in = cfg.num_attention_heads // groups * d
-    wo_a_rows = groups // ranks * cfg.o_lora_rank
-    wo_b_cols = groups // ranks * cfg.o_lora_rank
-    shared = cfg.n_shared_experts * cfg.moe_intermediate_size // ranks
-    shared2 = 2 * shared
-    return (
-        Gathered("qb.w", head_rows * cfg.q_lora_rank, 1),
-        Gathered("qb.s", head_rows, 4),
-        Gathered("wo_a.w", wo_a_rows * per_group_in, 1),
-        Gathered("wo_a.s", wo_a_rows, 4),
-        Gathered("wo_b.w", cfg.hidden_size * wo_b_cols, 1),
-        Gathered("wo_b.s", cfg.hidden_size, 4),
-        Gathered("sh_w13.w", shared2 * cfg.hidden_size, 1),
-        Gathered("sh_w13.s", shared2, 4),
-        Gathered("sh_w2.w", cfg.hidden_size * shared, 1),
-        Gathered("sh_w2.s", cfg.hidden_size, 4),
-        Gathered("attn_sink", cfg.num_attention_heads // ranks, 4),
-    )
-
-
 def align_up(n: int, unit: int = 4096) -> int:
     return -(-n // unit) * unit
 
 
 @dataclass(frozen=True, slots=True)
-class LayerLayout:
-    """One layer's block of the replicated arena: a byte offset per (tensor, shard)."""
+class Slot:
+    """One ``all_gather`` of the CP4 startup replication.
+
+    ``dst`` is where the gather writes, relative to the layer's block: ``hcclAllGather`` puts rank ``r``'s
+    ``elems`` values at ``dst + r * elems * width``, so a slot's destination is four consecutive blocks and
+    every one of them is a copy of a real shard. The source is ``src``'s bytes at ``src_off`` in the TP4
+    weight the load already produced, so nothing is dequantized, requantized or repacked: the gather is a
+    bitwise move.
+
+    The shared expert needs two slots rather than one because Wright's shard is ``[w1 rows | w3 rows]`` and
+    the unsharded layout is ``[w1 all rows | w3 all rows]``; gathering each half into its own place gets the
+    canonical layout with no copy in between. The output projection's groups likewise: two slots, one per
+    group the rank holds, each landing four group-blocks that the graphs bind by address.
+    """
+
+    name: str
+    """the tensor the graph binds (``wq_b``, ``wo_a.0``, ``sh_w13``, ...)"""
+    dst: int
+    src: str
+    """the TP4 tensor name in the loaded weights (``l7.wq_b``)"""
+    src_off: int
+    """byte offset into that tensor"""
+    elems: int
+    width: int
+    align: int = 4096
+    """the destination's alignment: 4096 for a weight block, 256 for a scale table, so the shared expert's two
+    scale halves stay adjacent and a graph reads them as the one (2 * shared,) tensor it binds"""
+
+    @property
+    def shard_bytes(self) -> int:
+        return self.elems * self.width
+
+    @property
+    def block(self) -> int:
+        """the slot's four shard blocks together"""
+        return 4 * self.shard_bytes
+
+
+def arena_slots(cfg, layer: int, ranks: int = RANKS) -> tuple[Slot, ...]:
+    """One layer's replication schedule, in the order the gathers are issued.
+
+    Every size here is the reference's own per-shard constant, because it is Wright's TP4 shard:
+    ``wq_b`` 10 MiB of rows, ``wo_a`` 4 MiB a group, ``wo_b`` 10 MiB of columns, ``sh_w13`` 5.625 MiB
+    (2 x 2.8125 MiB halves), ``sh_w2`` 2.8125 MiB of columns, ``attn_sink`` 64 B.
+    """
+    p = f"l{layer}."
+    d, hidden, q_lora, o_lora = (
+        cfg.head_dim,
+        cfg.hidden_size,
+        cfg.q_lora_rank,
+        cfg.o_lora_rank,
+    )
+    head_rows = cfg.num_attention_heads // ranks * d
+    per_group_in = cfg.num_attention_heads // cfg.o_groups * d
+    group_rows = o_lora * per_group_in
+    groups_here = cfg.o_groups // ranks
+    wo_b_cols = groups_here * o_lora
+    shared = cfg.n_shared_experts * cfg.moe_intermediate_size // ranks
+    out: list[Slot] = []
+    cursor = 0
+
+    def put(name: str, src: str, elems: int, width: int, src_off: int = 0, align: int = 4096) -> None:
+        nonlocal cursor
+        cursor = align_up(cursor, align)
+        out.append(Slot(name, cursor, p + src, src_off, elems, width, align))
+        cursor += 4 * elems * width
+
+    put("wq_b", "wq_b", head_rows * q_lora, 1)
+    put("wq_b.s", "wq_b.s", head_rows, 4, align=256)
+    for g in range(groups_here):
+        put(f"wo_a.{g}", f"wo_a.{g}", group_rows, 1)
+    for g in range(groups_here):
+        put(f"wo_a.{g}.s", f"wo_a.{g}.s", o_lora, 4, align=256)
+    put("wo_b", "wo_b", hidden * wo_b_cols, 1)
+    put("wo_b.s", "wo_b.s", hidden, 4, align=256)
+    put("sh_w13.w1", "sh_w13", shared * hidden, 1, 0)
+    put("sh_w13.w3", "sh_w13", shared * hidden, 1, shared * hidden)
+    put("sh_w13.s1", "sh_w13.s", shared, 4, 0, align=256)
+    put("sh_w13.s3", "sh_w13.s", shared, 4, 4 * shared, align=256)
+    put("sh_w2", "sh_w2", hidden * shared, 1)
+    put("sh_w2.s", "sh_w2.s", hidden, 4, align=256)
+    put("attn_sink", "attn_sink", cfg.num_attention_heads // ranks, 4)
+    return tuple(out)
+
+
+@dataclass(frozen=True, slots=True)
+class Bindings:
+    """Where the CP4 graphs bind each tensor, relative to the layer's block.
+
+    ``wq_b``, ``wo_b``, ``sh_w13`` (w1 then w3), ``sh_w2`` and ``attn_sink`` are the gathered blocks read as
+    one contiguous tensor: each rank's shard is the next slice of rows (or columns) of the unsharded one, so
+    four rank-major blocks ARE the full tensor. ``wo_a`` is the exception: a rank holds whole *groups*, so
+    the arena's four blocks per slot are groups ``g, g+ranks, ...`` — every one of them valid, and the graph
+    binds global group ``g`` at ``wo_a(g // ranks) + (g % ranks) * group_bytes``.
+    """
 
     offsets: dict[str, int]
-    """tensor name -> the byte offset of its first shard's block (``4 * shard_bytes`` long)"""
-    bytes: int
+    layer_bytes: int
+
+    def at(self, name: str, base: int = 0) -> int:
+        return base + self.offsets[name]
+
+    def wo_a(self, group: int, base: int = 0) -> int:
+        """global output group ``group``'s weight block: rank ``group // groups_here`` holds it, in its local
+        slot ``group % groups_here``"""
+        here = self.offsets["wo_a.groups_here"]
+        return (
+            base
+            + self.offsets[f"wo_a.{group % here}"]
+            + (group // here) * self.offsets["wo_a.group_bytes"]
+        )
 
 
-def layer_layout(cfg, ranks: int = RANKS) -> LayerLayout:
-    """The per-layer arena layout: each tensor's four shard blocks contiguous, each tensor 4096-aligned.
-    A gather writes rank ``r``'s shard at ``offsets[name] + r * shard_bytes``, which is what
-    ``hcclAllGather`` does natively, so no repacking happens anywhere."""
-    offsets: dict[str, int] = {}
-    cursor = 0
-    for g in gathered_tensors(cfg, ranks):
-        offsets[g.name] = cursor
-        cursor = align_up(cursor + ranks * g.shard_bytes)
-    return LayerLayout(offsets, cursor)
+def layer_layout(cfg, layer: int = 0, ranks: int = RANKS) -> Bindings:
+    """The layer's block size and the graph-level offsets inside it."""
+    slots = arena_slots(cfg, layer, ranks)
+    offsets = {s.name: s.dst for s in slots}
+    # the shared expert's canonical halves are two adjacent slots: present them as one tensor
+    offsets["sh_w13"] = offsets["sh_w13.w1"]
+    offsets["sh_w13.s"] = offsets["sh_w13.s1"]
+    offsets["wo_a.group_bytes"] = next(s.shard_bytes for s in slots if s.name == "wo_a.0")
+    offsets["wo_a.groups_here"] = cfg.o_groups // ranks
+    total = max(s.dst + s.block for s in slots)
+    return Bindings(offsets, total)
 
 
 def arena_bytes(cfg, layers: int, ranks: int = RANKS) -> int:
-    return layers * layer_layout(cfg, ranks).bytes
+    return layers * layer_layout(cfg, 0, ranks).layer_bytes
 
 
 def gather_calls(cfg, layers: int, ranks: int = RANKS):
-    """The gather schedule: ``[(layer, tensor name, offset in the layer block, shard bytes, width)]``, in
-    the order the reference issues them. One ``all_gather`` per entry, writing into
-    ``arena + layer * layer_bytes + offset``."""
-    lay = layer_layout(cfg, ranks)
+    """The replication schedule: ``[(layer, slot name, destination in the arena, shard bytes, width)]``, one
+    ``all_gather`` each, in issue order."""
     out = []
     for layer in range(layers):
-        for g in gathered_tensors(cfg, ranks):
-            out.append((layer, g.name, lay.offsets[g.name], g.shard_bytes, g.width))
+        lay = layer_layout(cfg, layer, ranks)
+        base = layer * lay.layer_bytes
+        for slot in arena_slots(cfg, layer, ranks):
+            out.append((layer, slot.name, base + slot.dst, slot.shard_bytes, slot.width))
     return out
 
 
@@ -806,6 +874,86 @@ def admission(
         vision_over=vision_over(workspace, vision_grid),
         margin=SAFETY_MARGIN,
     )
+
+
+# ------------------------------------------------------------------ the attached runtime
+@dataclass
+class Cp4:
+    """The CP4 prefill's attached state: the replicated arena, its per-layer layout, and the activation and
+    seam buffers the round's sections bind.
+
+    ``buf`` is filled by ``DeepSeekV41Gaudi._cp4_buffers`` with the device addresses of the round's
+    buffers, by the names ``cp4.activations`` lists; nothing here allocates.
+    """
+
+    tp: int
+    arena: int
+    layers: int
+    bytes: int
+    bindings: Bindings
+    buf: dict[str, int] = field(default_factory=dict)
+
+    def layer(self, index: int) -> int:
+        """the address of layer ``index``'s block of the replicated arena"""
+        return self.arena + index * self.bindings.layer_bytes
+
+    def weight(self, index: int, name: str) -> int:
+        return self.layer(index) + self.bindings.offsets[name]
+
+    def wo_a(self, index: int, group: int) -> int:
+        return self.bindings.wo_a(group, self.layer(index))
+
+    @property
+    def n_slices(self) -> int:
+        return self.tp // R
+
+    def slots(self, rnd: Round, rank: int) -> dict[str, list]:
+        """Every host table the round's slices upload, by the name the fill writes: the per-row masks, the
+        positions, the linear-window slots and the seam copies."""
+        return {
+            "win_mask": window_mask(rnd, rank),
+            "comp_mask_r1": compressed_mask(rnd, rank, 1),
+            "comp_mask_r2": compressed_mask(rnd, rank, 2),
+            "comp_pos": compressed_positions(rnd, rank),
+            "rope_pos": rope_positions(rnd, rank),
+            "comp_gpos_r2": ratio2_group_positions(rnd, rank),
+        }
+
+
+ACTIVATIONS = (
+    "x",            # 3 x (tp, hc * hidden) f32, per-slice addressable
+    "pre_mix",      # (tp, hc) f32 per slice
+    "attn_hc_pre",  # (tp, hc) f32 per slice
+    "attn_hc_post", # (tp, hc) f32 per slice
+    "attn_hc_comb", # (tp, hc * hc) f32 per slice
+    "p_attn",       # 2 x (hidden, tp) f32
+    "p_ffn",        # 2 x (hidden, tp) f32
+    "rt",           # (64, tp) f32
+    "q_all",        # (tp, heads, head_dim) bf16 per slice
+    "o_out",        # (tp, heads, head_dim) f32 per slice
+    "win_src",      # 4 x WIN_RING rows of the window gather
+    "win_lin",      # the linear window staging of one layer
+    "comp_send",    # (tp, kv) bf16
+    "idxk_send",    # (tp, index_head_dim) bf16
+    "comp_slots",   # 2 x (tp, 2) i32
+    "win_prev_src", "win_prev_dst", "win_shift_src", "win_shift_dst",
+    "win_ring_src", "win_ring_dst",
+    "moe_x",        # (4 * tp, hidden) f8
+    "moe_xs",       # (4 * tp,) f32
+    "moe_ids",      # (4 * tp, top) i32
+    "moe_wts",      # (4 * tp, top) f32
+    "moe_acc",      # (4 * tp, hidden) f32
+    "moe_send",     # (4 * tp, hidden) bf16
+    "moe_recv",     # (tp, hidden) bf16
+    "sh",           # (tp, hidden) bf16 per slice, the shared expert's product
+    "sh_s",         # (tp,) f32
+    "moe_tile_idx", # per tile: (cap,) i32
+    "moe_tile_wt",  # per tile: (cap,) f32
+    "moe_tile_e",   # per tile: (64,) i32
+    "moe_identity", # (top, tp) i32, the combine's trivial route table
+    "moe_one",      # (hidden, experts) f32 ones, the combine's row factor
+    "moe_one_s",    # (tp,) f32 ones, the combine's activation scale
+)
 
 
 # ------------------------------------------------------------------ the round's section plan

@@ -21,8 +21,11 @@ import os
 
 import numpy as np
 
+from resin_models_gaudi.deepseek_v41 import cp4 as C4
 from resin_models_gaudi.deepseek_v41.cache import WINDOW_GROUP
 from resin_models_gaudi.deepseek_v41.model import (
+    _REGISTERS,
+    _IxMergeOp,
     _SAMPLE_LAST,
     _SAMPLE_TABLE,
     _SAMPLED,
@@ -228,6 +231,115 @@ def build_executor(runner):
         scoring=scoring,
         debug_x_ffn=debug_x_ffn,
     )
+
+
+CP4_UNBUILT = (
+    "the KV-source compressed seam graph (the compressor that writes compressed latents and index keys "
+    "into linear send buffers instead of paged arena rows) and the ratio-2 compressor-state publication "
+    "into cp4.comp_state. Wright's compressor lives inside attention_pre_graph and stores through "
+    "cmp_store into the arena's page rows (layers.py _compress_store), so producing the same rows into a "
+    "linear buffer is a graph that does not exist yet; the plan, its tables and its collectives are "
+    "complete (cp4.CompSeam), and the gathers below are bound and ordered."
+)
+
+
+def cp4_program(runner, rnd, *, allow_partial: bool = False):
+    """The CP4 round of ``rnd`` as one native program: the section order is ``cp4.round_sections``'s, and
+    every collective in it is one the plan names.
+
+    The round is fully static -- the collective shapes are ``tp`` and ``R`` whatever the real length, and the
+    routed MoE's fixed-capacity pages are bucketed on the device (``rg_moe_cnt`` / ``rg_moe_pages`` /
+    ``rg_moe_asg``), so no launch list varies with the routing and the program holds no tile registers.
+    """
+    from resin._resin import GaudiProgram
+
+    m = runner.model
+    if not allow_partial and any(
+        layer in C4.kv_source_layers(m.cfg, m.n_layers) for layer in range(m.n_layers)
+    ):
+        raise NotImplementedError(
+            "the CP4 prefill cannot run yet: " + CP4_UNBUILT + " (RESIN_DS41_CP4 stays off)"
+        )
+    prog = m._cp4_program(rnd)
+    native = GaudiProgram(_REGISTERS)
+
+    def launch(op) -> None:
+        if isinstance(op, _IxMergeOp):
+            native.copy_multi(op.copy[0].tolist(), op.copy[1].tolist(), op.copy[2].tolist())
+        native.launch(op.recipe.handle, op.slots.tolist(), op.addresses.tolist())
+
+    def collective(name: str, args) -> None:
+        kind, payload = name, args
+        if kind == "allgather:window":
+            seam = payload
+            native.allgather(m.cp4.buf["win_tail_send"], m.cp4.buf["win_src"], seam.send_rows * C4.KV_ROW_BYTES // 4)
+        elif kind.startswith("allgather:"):
+            if kind == "allgather:compressed":
+                native.allgather(m.cp4.buf["comp_send"], payload_pool(m, payload, "comp"), payload.rows_per_rank * C4.KV_ROW_BYTES // 4)
+            elif kind == "allgather:index":
+                native.allgather(m.cp4.buf["idxk_send"], payload_pool(m, payload, "idx"), payload.rows_per_rank * C4.INDEX_ROW_BYTES // 4)
+            else:
+                send, recv, count = payload
+                native.allgather(send, recv, count)
+        elif kind == "broadcast:compressor_state":
+            native.broadcast(
+                m.cp4.buf["comp_state"], m.cp4.buf["comp_state"],
+                C4.COMP_STATE_LEN * C4.KV_ROW_BYTES // 4, root=payload.state_root,
+            )
+        elif kind == "reduce_scatter:moe_out":
+            send, recv, count = payload
+            native.reduce_scatter(send, recv, count, bf16=True)
+
+    def payload_pool(m, seam, which):
+        pool = m.cp4.buf[f"{which}_pool"]
+        return pool + seam.dst_row * (C4.KV_ROW_BYTES if which == "comp" else C4.INDEX_ROW_BYTES)
+
+    for section in C4.round_sections(rnd, m.cfg, m.n_layers,
+                                     engram_layers=m.engram_layers,
+                                     kv_sources=C4.kv_source_layers(m.cfg, m.n_layers)):  # fmt: skip
+        native.section(section.name)
+        kind = section.kind
+        if kind == "embed":
+            for op in prog["embed"]:
+                launch(op)
+        elif kind == "engram":
+            launch(prog["seam"][section.layer]["engram"])
+        elif kind == "seam":
+            seam = prog["seam"][section.layer]
+            for op in seam["kv"]:
+                launch(op)
+            launch(seam["tail"])
+            for name, payload in seam["collectives"]:
+                collective(name, payload)
+        elif kind == "win_copy":
+            copy = prog["win_copy"][(section.layer, section.slice)]
+            if copy is not None:
+                native.copy_multi(
+                    [m.cp4.buf["win_lin"] + C4.KV_ROW_BYTES * r for r in copy.src],
+                    [C4.KV_ROW_BYTES] * len(copy.src),
+                    [m.cp4.buf["win_lin"] + C4.KV_ROW_BYTES * r for r in copy.dst],
+                )
+        elif kind == "attn":
+            for op in prog["attn"][(section.layer, section.slice)]:
+                launch(op)
+        elif kind == "route":
+            launch(prog["route"][(section.layer, section.slice)])
+        elif kind == "moe_ag":
+            for name, payload in prog["moe_ag"][section.layer]:
+                collective(name, payload)
+        elif kind == "moe":
+            launch(prog["moe"][section.layer])
+        elif kind == "moe_rs":
+            name, payload = prog["moe_rs"][section.layer]
+            collective(name, payload)
+        elif kind == "combine":
+            launch(prog["combine"][(section.layer, section.slice)])
+        elif kind == "head":
+            launch(prog["head"])
+        else:  # a section the plan does not name is a plan bug, not a silent skip
+            raise RuntimeError(f"CP4 section {section.name} has kind {kind!r}, which the program does not know")
+    native.finish()
+    return native
 
 
 def _sampler(io, m, sample, s: Shape, R: int) -> None:

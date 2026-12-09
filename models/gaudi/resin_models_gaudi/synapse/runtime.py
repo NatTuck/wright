@@ -118,6 +118,8 @@ _SIGNATURES: dict[str, tuple[object, list[object]]] = {
     "rg_ccl_init": (C.c_int, [C.c_void_p, C.c_int, C.c_int]),
     "rg_ccl_allreduce": (C.c_int, [C.c_uint64, C.c_uint64, C.c_uint64, C.c_int]),
     "rg_ccl_allgather": (C.c_int, [C.c_uint64, C.c_uint64, C.c_uint64, C.c_int]),
+    "rg_ccl_reduce_scatter": (C.c_int, [C.c_uint64, C.c_uint64, C.c_uint64, C.c_int]),
+    "rg_ccl_broadcast": (C.c_int, [C.c_uint64, C.c_uint64, C.c_uint64, C.c_int, C.c_int]),
     "rg_ccl_destroy": (C.c_int, []),
     "rg_ccl_count": (C.c_int64, []),
     "rg_wait_context": (C.c_int, [C.c_char_p, C.c_int64]),
@@ -434,6 +436,22 @@ class Device:
     ) -> None:
         """``recv`` <- every rank's ``count`` values, rank-major."""
         self.check(self.lib.rg_ccl_allgather(send, recv, count, int(bf16)), "allgather")
+
+    def reduce_scatter(
+        self, send: int, recv: int, count: int, *, bf16: bool = False
+    ) -> None:
+        """``recv`` <- the sum over the ranks, rank ``r``'s ``count``-value block of it."""
+        self.check(
+            self.lib.rg_ccl_reduce_scatter(send, recv, count, int(bf16)), "reduce_scatter"
+        )
+
+    def broadcast(
+        self, send: int, recv: int, count: int, *, bf16: bool = False, root: int = 0
+    ) -> None:
+        """``recv`` <- rank ``root``'s ``count`` values, on every rank."""
+        self.check(
+            self.lib.rg_ccl_broadcast(send, recv, count, int(bf16), root), "broadcast"
+        )
 
     def close(self) -> None:
         global _DEVICE
