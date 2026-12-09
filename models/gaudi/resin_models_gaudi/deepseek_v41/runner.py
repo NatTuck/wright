@@ -19,7 +19,9 @@ import json
 import os
 from pathlib import Path
 
-from resin import ForwardOutput, RunnerConfig, RunnerMetrics
+import numpy as np
+
+from resin import BatchPhase, ForwardOutput, RunnerConfig, RunnerMetrics
 from resin.backend.resources import CachePoolBinding
 from resin.backend.speculative import SpeculativeStats
 from resin.backend.topology import ParallelismCapabilities
@@ -182,6 +184,102 @@ class DeepSeekV41GaudiRunner:
         if not defer_cache:
             self.attach()
 
+    # ------------------------------------------------------------------ the CP4 prefill
+    def _forward_cp4(self, plan):
+        """One CP4 round when the plan is exactly one round; the ordinary path otherwise.
+
+        A round is ``4 * Tp`` global tokens split into rank-owned slices, run by ONE native program
+        (``native.cp4_program``). The host's part is the round's tables -- the window and compressed masks, the
+        positions, the linear-window store rows and the compressor store rows -- which are plain numpy arrays
+        uploaded once, and the sampler over the round's compact logits.
+        """
+        from resin._resin import ForwardOutput, GaudiProgram
+
+        from resin_models_gaudi.common.sampling import plan_params
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+        from resin_models_gaudi.deepseek_v41 import native as N
+
+        m = self.model
+        if plan.phase != BatchPhase.PREFILL:
+            return self.executor.forward(plan)
+        rows = len(plan.sequence_ids)
+        indptr = [int(v) for v in plan.token_indptr]
+        starts = [int(v) for v in plan.context_lengths]
+        lengths = [indptr[r + 1] - indptr[r] for r in range(rows)]
+        rounds = [m.cp4_round(starts[r] + lengths[r], starts[r]) for r in range(rows)]
+        if any(r is None or r.n_real != lengths[i] for i, r in enumerate(rounds)):
+            # not a round: the ordinary full-layer path serves it, unchanged
+            return self.executor.forward(plan)
+        if len({(r.tp, r.start_pos) for r in rounds}) != 1:
+            raise RuntimeError(
+                "the CP4 prefill runs one round a step: this plan's rows start at different positions"
+            )
+        rnd = rounds[0]
+        program, upload = self._cp4_programs(rnd)
+        self._cp4_upload_tables(rnd, upload)
+        self.executor.cp4_pass(program, upload, list(range(len(program.sections))), "cp4 round")
+        params = plan_params(plan, m.d.vocab)
+        tokens, lp = self.executor.cp4_sample(
+            np.asarray(params, np.float32).tolist(), rows
+        )
+        if len(tokens) != rows:
+            raise RuntimeError(f"the CP4 sampler returned {len(tokens)} tokens for {rows} rows")
+        return ForwardOutput(
+            token_ids=np.asarray(tokens, np.uint32),
+            token_indptr=np.arange(rows + 1, dtype=np.uint32),
+            logprobs=np.asarray(lp, np.float32) if lp else None,
+            logprob_indptr=np.arange(rows + 1, dtype=np.uint32) if lp else None,
+        )
+
+    def _cp4_programs(self, rnd):
+        """The round's program and its upload program, built once a round geometry."""
+        from resin._resin import GaudiProgram
+
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+        from resin_models_gaudi.deepseek_v41 import native as N
+
+        key = (rnd.tp, rnd.start_pos, rnd.n_real)
+        if key not in self._cp4_upload_programs:
+            program = N.cp4_program(self, rnd)
+            upload = GaudiProgram(1)
+            upload.section("cp4 tables")
+            upload.finish()
+            self._cp4_upload_programs[key] = (program, upload)
+        return self._cp4_upload_programs[key]
+
+    def _cp4_upload_tables(self, rnd, upload) -> None:
+        """Upload the round's host tables, then run the upload program (one section, no launch)."""
+        from resin._resin import GaudiProgram
+
+        m = self.model
+        tables = m.cp4.slots(rnd, self.rank)
+        for name, values in tables.items():
+            address = self._cp4_table_address(name, rnd)
+            if address is None:
+                continue
+            array = np.ascontiguousarray(values, np.int32)
+            self._cp4_host.append(array)
+            m.device.h2d(address, array)
+
+    def _cp4_table_address(self, name: str, rnd) -> int | None:
+        """Where a round table lives in the step tables (the fill's layout)."""
+        m = self.model
+        tb = m.tables[m.Shape(512, True)]
+        if name == "win_mask":
+            return m.table + tb.off["cp4_win_mask"]
+        if name in ("comp_mask_r1", "comp_mask_r2"):
+            return m.table + tb.off["cp4_" + name]
+        if name == "comp_pos":
+            return m.table + tb.off["cp4_comp_pos"]
+        if name == "rope_pos":
+            return m.table + tb.off["cp4_rope_pos"]
+        if name == "comp_gpos_r2":
+            return m.table + tb.off["cp4_comp_gpos_r2"]
+        if name.startswith("stage_rows."):
+            sl = int(name.split(".")[1])
+            return m.table + tb.off["cp4_rows"] + 4 * 8 * 512 * sl
+        return None
+
     @property
     def own_slab_rows(self) -> int:
         """This model's slab, for planning an arena that other models share."""
@@ -262,6 +360,17 @@ class DeepSeekV41GaudiRunner:
         # release
         self.executor = build_executor(self)
         self.forward = self.executor.forward
+        if self.model.cp4_requested:
+            # The CP4 prefill takes a whole round a step, so one Engine prefill step must be one round.
+            if self.prefill_chunk_size != 4 * self.model.cp4_tp:
+                raise ValueError(
+                    f"the CP4 prefill runs one round a step: prefill_chunk_size is {self.prefill_chunk_size}, "
+                    f"but a round is 4 * Tp = {4 * self.model.cp4_tp} tokens (RESIN_DS41_CP4_TP="
+                    f"{self.model.cp4_tp})"
+                )
+            self._cp4_upload_programs: dict = {}
+            self._cp4_host: list = []  # the uploaded tables must outlive their copies
+            self.forward = self._forward_cp4
         if self.media:
             # innermost, so the diagnostic wrappers below still see one call
             self.forward = self._forward_media

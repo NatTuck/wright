@@ -1501,6 +1501,37 @@ impl Ds41Executor {
         self.submit(py, &steps, name)
     }
 
+    /// The sampler over a CP4 round's compact logits: one column a row, read from the buffer the round's
+    /// selected head filled (`HEAD_COLS` columns a rank, the sampled column in every lane). Returns the rows'
+    /// sampled tokens and their logprobs, in row order.
+    fn cp4_sample(
+        &mut self,
+        py: Python<'_>,
+        params: Vec<Vec<f32>>,
+        rows: usize,
+    ) -> PyResult<(Vec<i32>, Vec<f32>)> {
+        let mut table = Vec::with_capacity(params.len());
+        for row in &params {
+            if row.len() != PARAMS {
+                return Err(PyValueError::new_err(format!(
+                    "a sampler row of {} parameters, not {PARAMS}",
+                    row.len()
+                )));
+            }
+            let mut fixed = [0.0f32; PARAMS];
+            fixed.copy_from_slice(row);
+            table.push(fixed);
+        }
+        if table.len() != rows {
+            return Err(PyValueError::new_err(format!(
+                "{} sampler rows for {rows} rows",
+                table.len()
+            )));
+        }
+        let out = self.sample_now(py, (ds41::HEAD_COLS, false), &table, Some(0), true)?;
+        Ok((out.tokens, out.lp))
+    }
+
     /// The next staging set, once the completion that holds its samples has read them.
     fn take_stage(&mut self, py: Python<'_>) -> PyResult<usize> {
         let k = self.stage_next;

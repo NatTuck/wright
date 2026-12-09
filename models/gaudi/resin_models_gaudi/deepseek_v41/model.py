@@ -382,6 +382,13 @@ class _Tables:
             # byte-identical to what they were.
             add("cp4_rows", i32, 8, 512 * 8)
             add("cp4_comp_store", i32, 8, 512 * 8)
+            # the round's host tables: the window and compressed masks, the positions, the compressor state
+            add("cp4_win_mask", i32, 1024 * 256 // 2)
+            add("cp4_comp_mask_r1", i32, 1024 * 512 // 2)
+            add("cp4_comp_mask_r2", i32, 1024 * 512 // 2)
+            add("cp4_comp_pos", i32, 1024)
+            add("cp4_rope_pos", i32, 1024)
+            add("cp4_comp_gpos_r2", i32, 1024)
         add("ix_visb", i32, T)
         add("ix_visb2", i32, T)
         add("ix_visc", i32, T)
@@ -652,6 +659,10 @@ class DeepSeekV41Gaudi:
         # device event slots: the sampler's staging copies, and the pinned tables' uploads
         self._stage_event, self._host_event = device.event_slots(2), device.event_slots(2)
         self._compile()
+        if self.cp4_requested:
+            # the CP4 family compiles BEFORE the arena is allocated, like the ordinary recipes: a compile
+            # grows the one workspace slot and needs the card's free memory to do it
+            self._cp4_compile()
         # the arena and its pending state, from the memory the compiles left
         arena_bytes = self.arena_blocks * 1024 * 512
         left = device.memory_info()[0]
@@ -968,7 +979,7 @@ class DeepSeekV41Gaudi:
         for slice_ in range(rnd.n_slices):
             prog["embed"].append(
                 self._op(
-                    self.r["cp4_embed", R], None,
+                    self.r["embed", s], None,
                     {**head, "X": sl("x1", slice_, 4 * cfg.hidden_size), "c": sl("pre_mix", slice_, cfg.hc_mult),
                      "X_out": sl("x0", slice_, 4 * cfg.hidden_size)},
                 )
@@ -993,7 +1004,7 @@ class DeepSeekV41Gaudi:
             common["arena"] = b["win_lin"]
             common["slots"] = b["win_slots"]
             common["lat_pages"] = b["win_pages"]
-            key = self._attention_key(layer, s)
+            key = ("cp4/attn", layer)
             # 2a. the seam: the compressed rows of every slice, the window tail of the last one, then the
             #     gathers. The tail must be stored before the gather reads it, which is why it runs here and
             #     not only inside the per-slice attention.
@@ -1004,7 +1015,7 @@ class DeepSeekV41Gaudi:
                     cs_g = t("cs_g2" if ratio > 1 else "cs_g1")
                     seam["kv"].append(
                         self._op(
-                            self.r["cp4_cmp", R, ratio], layer,
+                            self.r["cp4/cmp", R, ratio], layer,
                             {"X": sl("x0", slice_, 4 * cfg.hidden_size),
                              "c": sl("pre_mix", slice_, cfg.hc_mult),
                              "attn_norm": self.w[f"l{layer}.attn_norm"],
@@ -1035,7 +1046,7 @@ class DeepSeekV41Gaudi:
             }
             if layer in self.engram_layers:
                 seam["engram"] = self._op(
-                    self.r["cp4_eg", R, layer], layer,
+                    self.r["eg", s], layer,
                     {"X": sl("x0", tail_sl, 4 * cfg.hidden_size), "c": sl("pre_mix", tail_sl, cfg.hc_mult),
                      "p": sl("p_attn0", tail_sl, cfg.hidden_size), "X_out": sl("x1", tail_sl, 4 * cfg.hidden_size),
                      "X_eg": b["x2"], "eg_emb": self.io["eg_emb"] if self.engram == "card" else t(f"eg.{layer}")},
@@ -1081,7 +1092,7 @@ class DeepSeekV41Gaudi:
                     ops.extend(self._cp4_ix_ops(s, ratio, layer, cfg.kv_owner(layer), head))
                 prog["attn"][(layer, slice_)] = ops
                 prog["route"][(layer, slice_)] = self._op(
-                    self.r["cp4_route", R], layer,
+                    self.r["cp4/route", R], layer,
                     {"meta": t("meta"), "X": sl("x1", slice_, 4 * cfg.hidden_size),
                      "c": sl("pre_mix", slice_, cfg.hc_mult), "p": sl("p_attn1", slice_, cfg.hidden_size),
                      "X_out": sl("x0", slice_, 4 * cfg.hidden_size),
@@ -1095,7 +1106,7 @@ class DeepSeekV41Gaudi:
                 ("allgather:moe_weights", (b["cp4_wts"], b["moe_wts"], G * cfg.num_experts_per_token)),
             ]
             prog["moe"][layer] = self._op(
-                self.r["cp4_routed", G], layer,
+                self.r["cp4/routed", G], layer,
                 {"meta": t("meta"), "cp4_xq": b["moe_x"], "cp4_xs": b["moe_xs"],
                  "cp4_ids": b["moe_ids"], "cp4_wts": b["moe_wts"], "cp4_moe_acc": b["moe_acc"],
                  "cp4_zero_b": b["cp4_zero_b"], "cp4_zero": b["cp4_zero"]},
@@ -1103,7 +1114,7 @@ class DeepSeekV41Gaudi:
             prog["moe_rs"][layer] = ("reduce_scatter:moe_out", (b["moe_send"], b["moe_recv"], tp * cfg.hidden_size))
             for slice_ in range(rnd.n_slices):
                 prog["combine"][(layer, slice_)] = self._op(
-                    self.r["cp4_add", R], layer,
+                self.r["cp4/add", R], layer,
                     {"cp4_moe_recv": b["moe_recv"] + 2 * cfg.hidden_size * R * slice_,
                      "cp4_one_c": b["moe_one_c"], "cp4_one_s": b["moe_one_s"],
                      "cp4_identity": b["moe_identity"], "cp4_one_w": b["moe_one_w"],
@@ -1121,8 +1132,13 @@ class DeepSeekV41Gaudi:
         return prog
 
     def _cp4_ix_ops(self, s: Shape, ratio: int, layer: int, owner: int, head: dict) -> list:
-        """The index chain of one CP4 slice: the rows arm's score launches and its one selection, with the
-        slice's column slice of the index tables."""
+        """The index chain of one CP4 slice: the ORDINARY rows arm's score launches and its one selection at
+        ``T = R``, which the ordinary path already builds and every index gate already covers.
+
+        The index math does not depend on how many heads this rank holds, and its listing record carries
+        ``d.heads``; the CP4 attention runs 64 heads locally but the index chain must keep the ordinary
+        ``Dims`` or the record would carry the wrong column. So there is no CP4-specific index recipe at all.
+        """
         tb, base = self.tables[s], self.table
         tail = {
             "cmp_blocks": base + tb.off[f"cmp_blocks{ratio}"],
@@ -1138,58 +1154,80 @@ class DeepSeekV41Gaudi:
         return address
 
     def _cp4_graphs(self) -> dict[tuple, object]:
-        """The CP4 prefill's recipes. The attention of a slice, the index chain of a slice and the engram are
-        the ordinary prefill builders at ``T = R`` with a full-width ``Dims``; the three new families are
-        ``cp4_route``, ``cp4_routed`` and ``cp4_add``."""
+        """The CP4 prefill's OWN recipes, keyed with a ``cp4/`` prefix so nothing collides with the ordinary
+        prefill's.
+
+        Only four families are new: the full-64-head attention of a slice, the per-slice compressor into the
+        send staging, the ffn sub-layer's route half and its combine, and the routed MoE over the round's
+        global tokens. Everything else is REUSED from the ordinary path at ``T = R``: the embed, the engram,
+        the head, and the whole index chain -- the index math does not depend on how many heads this rank
+        holds, and its listing record carries ``d.heads``, so it must keep the ordinary ``Dims`` or the
+        consumer would index the wrong column.
+        """
         dev, cfg, nb = self.device, self.cfg, self.arena_blocks
         attn, shared, routed = self._cp4_dims()
         R, G = C4.R, self.nranks * self.cp4_tp
         s = Shape(R, True)
         graphs: dict[tuple, object] = {}
-        graphs["cp4_embed", R] = L.embed_graph(dev, attn, R, cfg.vocab_size)
-        graphs["cp4_route", R] = L.cp4_route_graph(dev, shared, R)
-        graphs["cp4_add", R] = L.cp4_moe_add_graph(dev, attn, R)
-        graphs["cp4_routed", G] = L.cp4_routed_graph(dev, routed, G)
-        stage_rows = C4.comp_seam(C4.Round(self.cp4_tp, 0, self.nranks * self.cp4_tp, self.nranks), 2, 1).stage_rows(self.cp4_tp)
+        graphs["cp4/route", R] = L.cp4_route_graph(dev, shared, R)
+        graphs["cp4/add", R] = L.cp4_moe_add_graph(dev, attn, R)
+        graphs["cp4/routed", G] = L.cp4_routed_graph(dev, routed, G)
+        stage_rows = C4.comp_seam(
+            C4.Round(self.cp4_tp, 0, self.nranks * self.cp4_tp, self.nranks), 2, 1
+        ).stage_rows(self.cp4_tp)
         for ratio in (1, 2):
-            graphs["cp4_cmp", R, ratio] = L.cp4_compress_graph(
+            graphs["cp4/cmp", R, ratio] = L.cp4_compress_graph(
                 dev, attn, R, ratio=ratio, groups=R // ratio,
                 state_rows=self.state_rows, stage_rows=stage_rows,
             )  # fmt: skip
-        graphs["cp4_out_tile", R] = L.attention_out_tile_graph(
+        graphs["cp4/out_tile", R] = L.attention_out_tile_graph(
             dev, attn, R, nb, self.pages, win_slots=1, win_keys=C4.WIN_STAGE_KEYS,
             win_pages=self.pages,
         )  # fmt: skip
-        graphs["cp4_out_wo", R] = L.attention_out_wo_graph(dev, attn, R)
+        graphs["cp4/out_wo", R] = L.attention_out_wo_graph(dev, attn, R)
         for layer in range(self.n_layers):
+            ratio = self._ratio(layer)
             key = self._attention_key(layer, s)
-            if key in graphs:
-                continue
-            ratio = key[2]
-            if key[0] == "win":
-                graphs[key] = L.attention_window_graph(
-                    dev, attn, R, 1, C4.WIN_STAGE_KEYS, nb, residual=key[5],
+            residual = key[5]
+            if not ratio:
+                graphs["cp4/attn", layer] = L.attention_window_graph(
+                    dev, attn, R, 1, C4.WIN_STAGE_KEYS, nb, residual=residual,
                     query_block=64,
                 )  # fmt: skip
                 continue
-            graphs[key] = L.attention_pre_graph(
+            graphs["cp4/attn", layer] = L.attention_pre_graph(
                 dev, attn, R, 1, C4.WIN_STAGE_KEYS, nb, ratio=ratio,
-                owner=key[3], source=key[4], groups=s.groups2 if ratio > 1 else R,
-                state_rows=self.state_rows, residual=key[5], query_block=64,
-                window_attn=False,
+                owner=layer in cfg.kv_source_layers, source=layer in cfg.index_source_layers,
+                groups=s.groups2 if ratio > 1 else R, state_rows=self.state_rows,
+                residual=residual, query_block=64, window_attn=False,
             )  # fmt: skip
-            if key[4]:  # an index source: the rows arm at the slice's width
-                graphs.update(self.rows_arm_graphs(dev, attn, s, ratio, nb, 64))
-            if ("ixg", s, 1) in graphs:
-                continue
-            for r in (1, 2):
-                graphs["ixg", s, r] = L.index_gslot_graph(
-                    dev, attn, R, self.ix_rec_stride(s), 1, 1, s.blocks, s.qb, r,
-                    self.ix_tiles_padded(r), INDEX_KEYS, L.INDEX_RUN, PAGE_TOKENS,
-                )  # fmt: skip
-        for layer in self.engram_layers:
-            graphs["cp4_eg", R, layer] = L.engram_graph(dev, attn, R)
         return graphs
+
+    def _cp4_compile(self) -> None:
+        """Compile the CP4 graph family and record the ledger's fourth point."""
+        progress.building_graphs()
+        graphs = self._cp4_graphs()
+        recipes = self.recipes.compile_many(list(graphs.values()), workers=1)
+        self.r.update(dict(zip(graphs.keys(), recipes, strict=True)))
+        for g in graphs.values():
+            g.destroy()
+        self.cp4.compiles_at_start = self.device.compile_count
+        self.ledger.record(
+            C4.Reading(
+                "cp4 recipes",
+                self.device.memory_info()[0],
+                workspace=max(0, (self.ledger.by_name("recipes").workspace or 0)),
+                arena=self.ledger.by_name("recipes").arena,
+                state=self.ledger.by_name("recipes").state,
+                cp4=self.cp4_bytes,
+            )
+        )
+        for line in self.ledger.lines()[-1:]:
+            _evidence(f"ds41 CP4 rank {self.rank}: ledger {line}")
+        _evidence(
+            f"ds41 CP4 rank {self.rank}: CP4 recipes compiled ({len(graphs)} graphs), "
+            f"{self.cp4.compiles_after_start} compiles since the ordinary path's"
+        )
 
     def cp4_reserve(self) -> int:
         """The bytes the CP4 prefill's persistent arena and its round's buffers need, kept OUT of the KV pool.
@@ -2526,7 +2564,7 @@ class DeepSeekV41Gaudi:
         _json.dump(man, open(f"{D}/manifest_{tag}_r{self.rank}.json", "w"), indent=0)
         print(f"[dump_full {tag}] {len(man['tensors'])} tensors, {len(man['errors'])} errors", flush=True)
 
-    def dump_step(self, tag: str = "") -> None:
+    def dump_step(self, tag: str = "", columns: int | None = None) -> None:
         """RESIN_DS41_DUMP: after a step, print what the residual stream and the head actually hold.
 
         The end-to-end symptom is one token repeated, which is what a hidden state dominated by the current
@@ -2545,6 +2583,10 @@ class DeepSeekV41Gaudi:
             _df = open(_os.environ["RESIN_DS41_DUMP_FILE"], "a")
         _cp4_ran = CP4 not in (None, "", "0") and getattr(self, "_cp4_last", None) is not None
         for s, prog in self._programs.items():
+            if columns is not None and s.T != bucket(columns, True):
+                # the bucket that RAN, not the first prefill shape in the dict: the smallest bucket's buffers
+                # are never written by a wider step, so reading them compares stale bytes
+                continue
             if _cp4_ran:
                 # CP4 handled this prompt, so the ordinary prefill programs did NOT run: their partials are
                 # stale, and printing them would compare this arm's CP4 numbers against the other arm's

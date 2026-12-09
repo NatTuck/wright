@@ -464,7 +464,12 @@ class _Stepper:
                 _model = getattr(_r, "model", None) or getattr(_r, "_model", None)
                 if _model is not None:
                     synchronize()
-                    _model.dump_step(f"step{self._prefill_steps}")
+                    # the widest row's column count, so the dump reads the bucket that RAN
+                    _cols = max(
+                        b - a
+                        for a, b in zip(plan.token_indptr[:-1], plan.token_indptr[1:])
+                    )
+                    _model.dump_step(f"step{self._prefill_steps}", columns=_cols)
         drafts, accepted = runner.speculation()
         graph_counts = runner.graph_counts()
         after_overlap = getattr(local, "overlap_stats", (0, 0))

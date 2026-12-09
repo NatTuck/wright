@@ -370,7 +370,10 @@ MODEL_SPECS = {
         context_length=512_000,
         max_batch_size=8,
         draft_tokens=0,
-        prefill_chunk_size=2048,
+        # One CP4 round a step: a round is 4 * Tp = 4096 tokens, so the Engine hands the runner 4096 tokens and
+        # the ORDINARY arm splits them into its own 2048-token chunks internally. Both arms therefore see the
+        # same prompt in one Engine step, which is what makes the paired comparison a paired one.
+        prefill_chunk_size=4096,
         media=False,
         engram="host",
         engram_gather="mmap",
