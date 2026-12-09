@@ -2498,7 +2498,13 @@ class DeepSeekV41Gaudi:
         _df = None
         if _os.environ.get("RESIN_DS41_DUMP_FILE"):
             _df = open(_os.environ["RESIN_DS41_DUMP_FILE"], "a")
+        _cp4_ran = CP4 not in (None, "", "0") and getattr(self, "_cp4_last", None) is not None
         for s, prog in self._programs.items():
+            if _cp4_ran:
+                # CP4 handled this prompt, so the ordinary prefill programs did NOT run: their partials are
+                # stale, and printing them would compare this arm's CP4 numbers against the other arm's
+                # ordinary ones under the same field names. The CP4 block below prints the same series.
+                break
             if s.prefill and getattr(prog, "layers", None):
                 print(f"[dump {tag}] per-layer column 0 (T={s.T}):")
                 for i, ops in enumerate(prog.layers):
@@ -2524,12 +2530,15 @@ class DeepSeekV41Gaudi:
                 f"[cp4 {tag}] round tp={_rnd.tp} start={_rnd.start_pos} real={_rnd.n_real} "
                 f"owner=rank{_rnd.owner.rank} slices={_rnd.n_slices}"
             )
+            # the SAME field names and line shape the ordinary block prints, so one comparison reads either
+            # arm: `dump.L{n} |p_attn|` is this arm's attention partial at column 0 of the round's last slice
+            print(f"[dump {tag}] per-layer column 0 (cp4 T={_rnd.tp} slices={_rnd.n_slices}):")
             for _l in range(self.n_layers):
                 _pa = dev.d2h(_b["p_attn1"], (_H,), np.float32)
                 _pf = dev.d2h(_b["p_ffn0"], (_H,), np.float32)
                 _xf = dev.d2h(_b["x0"], (4 * _H,), np.float32)
                 print(
-                    f"[cp4 {tag}]   L{_l}: |p_attn| {np.linalg.norm(_pa):.4f} "
+                    f"[dump {tag}]   L{_l}: |p_attn| {np.linalg.norm(_pa):.4f} "
                     f"|p_ffn| {np.linalg.norm(_pf):.4f} |x_ffn| {np.linalg.norm(_xf):.4f} "
                     f"finite {np.isfinite(_xf).all()}"
                 )

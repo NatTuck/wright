@@ -344,6 +344,38 @@ MODEL_SPECS = {
         engram_gather="mmap",
         engram_prewarm=True,
     ),
+    # The same 4-card 512k box as `-tp4` WITHOUT the vision tower. This is the CP4 prefill's admission
+    # configuration: the chunk-parallel prefill's replicated arena (5.71 GiB) plus its round's activations
+    # fits in the headroom the bounded index slab and the compact selected head free, but the tower's grid
+    # beyond the shared recipe-workspace slot (2.59 GiB) does not -- the admission check refuses CP4 by name
+    # with media on and admits it with 1.54 GiB to spare text only. Everything else is identical, so a
+    # paired A/B on this preset differs in the CP4 switch and nothing else.
+    "deepseek_v41-gaudi2-tp4-text": ModelSpec(
+        name="deepseek_v41-gaudi2-tp4-text",
+        family="deepseek_v41",
+        accelerator="gaudi2",
+        checkpoint=Checkpoint(
+            repo_id="deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            revision="1bae0e1088993b9b82de08f59de5be5a34e42170",
+            directory="",
+            required_files=("config.json", "tokenizer.json", "tokenizer_config.json"),
+            patterns=("*.json", "model*.safetensors"),
+        ),
+        model_mount="/models/deepseek-v41-flash-1017",
+        model_volume="resin-deepseek-v41-flash-1017-models-v1",
+        gpu="HL-225",
+        label="deepseek_v41-gaudi2-tp4-text",
+        world_size=4,
+        attn_tp=4,
+        context_length=512_000,
+        max_batch_size=8,
+        draft_tokens=0,
+        prefill_chunk_size=2048,
+        media=False,
+        engram="host",
+        engram_gather="mmap",
+        engram_prewarm=True,
+    ),
     # Text only: the GGUF has no Pixtral tower; the tokenizer and chat template come from
     # the official release (its vocabulary equals the GGUF's, id for id).
     "mistral_large4-gaudi2": ModelSpec(

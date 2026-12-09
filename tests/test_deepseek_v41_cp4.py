@@ -996,3 +996,22 @@ def test_the_slab_dump_never_reads_past_the_bounded_slab():
     assert "for _c in (0, 1, 700, 1000, 1441, 1746, 2047):" in src
     # and the list counts ride along: a list that matches with different counts is the emit, not the threshold
     assert "ixlslots_" in src
+
+
+def test_the_dump_prints_one_series_per_arm_under_the_same_field_names():
+    """A paired CP4-vs-oracle comparison needs both arms to print the SAME fields: the ordinary arm's per-layer
+    block and the CP4 round's must be `dump.L{n} |p_attn| ...`, or a diff finds nothing to compare. And the
+    ordinary block must not print at all when CP4 ran, or it would report stale partials from programs that
+    did not execute."""
+    import inspect
+
+    import resin_models_gaudi.deepseek_v41.model as M
+
+    src = inspect.getsource(M.DeepSeekV41Gaudi.dump_step)
+    assert "_cp4_ran" in src
+    assert "if _cp4_ran:" in src, "the ordinary per-layer block must be skipped when CP4 ran"
+    # both blocks use the same line shape
+    assert src.count('|p_attn| {np.linalg.norm(_pa):.4f} ') == 1
+    assert src.count('"[dump {tag}]   L{') == 2, (
+        "the ordinary block (L{i}) and the CP4 block (L{_l}) must both print `[dump {tag}]   L{n}: ...`"
+    )
