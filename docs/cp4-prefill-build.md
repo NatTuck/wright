@@ -39,12 +39,24 @@ rather than bf16, which the design starts on) and `cp4.slice_state_bytes` is 0.0
 terms, and states that the KV pool, the context and the batch are not reduced. It is called from
 `DeepSeekV41Gaudi._cp4_attach` against `memory_info` bytes, never rounded log lines.
 
-**Neither reclaim is implemented**, so the check currently refuses at the target configuration. With the
-measured 3.7 GiB of headroom (`cache/wright-test.log:11591-11603`) the deficit is
-`5.7063 + 0.771 + 0.078 + margin - 3.7` GiB, and the design's own arithmetic says the bounded index slab
-(3.6914 GiB) and the selected-column head (up to 0.96 GiB) are what fund it. Those two are the next piece
-of work and they are not built; `RESIN_DS41_CP4=1` therefore fails the admission by name today rather than
-OOMing, which is the behaviour the design asked for.
+**Both reclaims are implemented in this branch**, and they are what funds CP4:
+
+| term | bytes | GiB |
+|---|---:|---:|
+| replicated weights (40 layers) | 6,127,133,440 | 5.7063 |
+| round activations at Tp=1024 | 827,393,024 | 0.7705 |
+| slice state | 84,213,760 | 0.0784 |
+| margin | 268,435,456 | 0.2500 |
+| **needed** | | **6.8052** |
+| measured headroom after the KV arena | 3,972,844,748 | 3.7000 |
+| index-slab bound (`ix_slab_cols_for`) | 3,963,617,280 | 3.6914 |
+| compact selected head (`HEAD_COLS`) | 1,025,966,080 | 0.9555 |
+| **available** | | **8.3469** |
+
+**Text only: CP4 ADMITS, with 1.5417 GiB to spare.** With media on, the tower's grid beyond the
+recipe-workspace slot is another 2.59 GiB (6.69 - 4.1), which is more than that slack: **media-on is 1.0483
+GiB short** and the check refuses CP4 by name, exactly as the design's admission formula says it should.
+Without the two reclaims the deficit would be 3.1052 GiB text-only.
 
 ## 2. What is built (A-F)
 
@@ -77,18 +89,27 @@ previous round's ring), `cp4.window_prev` (rank r>0's slice 0 from its predecess
 `cp4.window_shift` (a later slice from the previous local slice's last page), `cp4.window_ring_store` (the
 round's suffix into every rank's window page), `cp4.window_mask` (the reference's own arithmetic), and
 `cp4.window_linear_slots`. The staging is a 5-page linear window (640 positions, page-addressed) so the
-seam moves whole pages and the staging stays contiguous. **Not built:** the per-slice staging-row table
-the store binds and the ring publication copies; the plan's tables exist but the graph bindings for them
-do not.
+seam moves whole pages and the staging stays contiguous. `cp4.stage_rows` is the store's own lane table per
+slice (page `1 + r//128`, row `r%128`, the page's scale row and its byte, `-1` for padding) and the round
+program binds each slice's own; `cp4.publish_rows` is the same store into the arena's window page for the
+round's last page, whose first row the engine decides at run time. Both ride `cp4.Cp4.slots` with the round's
+other tables.
 
-**D. Compressed / index seams — the plan, the tables and the collectives are built.** `cp4.comp_seam`
-gives the rows a rank produces, the pool row, the broadcast root and whether the state is broadcast at all
-(ratio 2 only); `round_sections` places the two gathers and the broadcast at layers 2/8/14/20 only. **Not
-built:** the compressor graph that writes compressed latents and index keys into the linear send buffers
-(Wright's compressor lives inside `attention_pre_graph` and stores through `cmp_store` into the arena's
-page rows — `layers.py::_compress_store`), and the ratio-2 state publication into `cp4.comp_state`.
-`native.cp4_program` raises `NotImplementedError` naming both, so nothing silently computes a wrong answer;
-`RESIN_DS41_CP4` cannot run on a device until they exist.
+**D. Compressed / index seams — built.** `cp4.comp_seam` gives the entries and whole 128-entry pages a rank
+produces, the pool page the gather starts at and the state root. `cp4_compress_graph` is
+`_compress_store`'s own node sequence (the same `cmp_wkv`/`cmp_wgate` pooling, the same pending-state read
+and write, the same norm, index-key projection, rotation and `rg_ds_store_f4_f32`) with the arena replaced by
+a send staging that has the arena's page layout (`PAIR_ROWS` = 80 latent rows + 17 index rows per 128-entry
+page), so what the store writes is what one all-gather moves into the replicated owner pool -- no repack, and
+the latent pages and their index pages travel together because Wright's history block interleaves them. The
+reference keeps two pools and two gathers; the rows are the same rows. `cp4.comp_store_rows` is the store's
+own lane table per slice.
+
+**The ratio-2 compressor-state broadcast is dropped, with a proof.** A CP4 round starts on an even position
+and `tp` is a multiple of the ratio, so every rank's token range begins on a group boundary and holds whole
+groups: no pending state ever crosses a rank, and an odd tail is terminal (the next round would need an odd
+position, which `Round` refuses). `cp4.groups_span_ranks` states it and a test checks every admitted
+geometry. `native.cp4_program` therefore builds for every layer and no longer refuses.
 
 **E. Local 64-head attention, shared expert, global routed MoE — the graph builders are written.**
 `attention_pre_graph` / `attention_out_tile_graph` / `attention_out_wo_graph` at `T = R` with `heads = 64`
@@ -119,12 +140,33 @@ signatures and `Device` methods, `dry.py`. Every one is gated like the two exist
 completion is named at the collective. `Ds41Executor.cp4_pass` queues a round as one submission: the table
 upload, then the round program's sections.
 
+
+### What is still not built, precisely
+
+1. **Nothing in A-F is now unbuilt**, but three things are device-gated rather than host-verified: the CP4
+   graph family (a graph needs an acquired card to construct — `rg_graph_new` returns -1 without one), the two
+   kernel changes the slab bound needs (`ix_tile_place` reading lane 5, `ix_list` taking the chunk's
+   first-column record), and the whole round on a card. Geometry, tables, byte arithmetic, the collective
+   order and the reclaims are all pinned host-side.
+2. **Media-on does not admit** at 512k/8: 1.0483 GiB short, stated by the check by name.
+3. No device run, no profile, no boot.
+
 ## 3. Host test counts
 
-`tests/test_deepseek_v41_cp4.py` — **54 tests, all passing** — plus one RED-on-base test in
-`tests/test_gaudi_step_program.py` (`test_the_two_new_collectives_obey_the_same_take_rule`: on the base
-commit neither method exists, so it fails with an AttributeError; on this branch a `take` containing either
-is refused and both are gated). They cover: the round's geometry and owner;
+- `tests/test_deepseek_v41_cp4.py` — **62 tests**: the plan and its geometry, the seams and the masks, the
+  staging and publication tables, the tiling, the arena layout and its byte-for-byte gather, the round
+  program's section and collective order, and the ledger at the serving config (both reclaims, text-only and
+  media-on verdicts).
+- `tests/test_ds41_ix_slab_bounded.py` — **6 tests**: the slab is one query block (0.24609375 GiB, reclaiming
+  3.69140625 GiB), the chunks tile every column once, every chunk's record binding is 256-aligned at every
+  stride, the stride is stated once and the window/`cslots`/`ix_lslots` records were not over-matched.
+- One RED-on-base test in `tests/test_gaudi_step_program.py`
+  (`test_the_two_new_collectives_obey_the_same_take_rule`: on the base commit neither method exists, so it
+  fails with an AttributeError; here a `take` containing either is refused and both are gated).
+- The selected-head port brings the branch's own tests along
+  (`test_compact_logits_buffer_reclaims_the_tmax_allocation`,
+  `test_prefill_uses_the_compact_head_and_a_scoring_chunk_gathers_only_its_last_column`,
+  `test_decode_gathers_its_full_short_step_into_the_compact_buffer`). They cover: the round's geometry and owner;
 the window seam's four copies at the 127/128/129 boundary, the 512-slice edge, the rank edge and the
 2048/4096 macro edges; the window mask checked in *position space* (a row's visible set is exactly
 `[max(0, p-127), p]`) and the compressed masks at ratios 1 and 2; the padded tail and a tail that splits a
@@ -136,9 +178,9 @@ layout; the ledger and the admission (including that the refusal names CP4 and t
 order and the collective sequence against `cp4.round_sections`; and the round program built with stub
 recipes, its collectives compared in order with the plan's and every one of them gated.
 
-The whole suite: **1720 passed, 32 skipped, 6 failed.** The base tree at `235074b` fails the SAME six in a
-full-suite run (**1665 passed, 32 skipped, 6 failed**), and 1665 + 55 is exactly 1720 -- so this change
-adds 55 passing tests and no failure. The six are full-suite interference: each passes alone, and the
+The whole suite: **1731 passed, 32 skipped, 6 failed.** The base tree at `235074b` fails the SAME six in a
+full-suite run (**1665 passed, 32 skipped, 6 failed**), and 1665 + 66 is exactly 1731 -- so this branch adds
+66 passing tests and no failure. The six are full-suite interference: each passes alone, and the
 three `test_wright_cli.py` layout tests pass 62/62 when that file runs by itself.
 
 ## 4. The device gate sequence proposed

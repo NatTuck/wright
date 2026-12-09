@@ -900,3 +900,62 @@ def test_the_rounds_uploaded_tables_include_one_store_table_a_slice():
         "stage_rows.0", "stage_rows.1",
     }
     assert slots["stage_rows.0"] == cp4.stage_rows(r, 0, 0)
+
+
+# ------------------------------------------------------------------ the ledger at the serving config
+def _serving_admission(media: bool):
+    gib = 1 << 30
+    return cp4.admission(
+        # the measured boot's own subtraction: 10.3 GiB after the recipes less the 6.6 GiB KV arena
+        free=int(3.70 * gib),
+        reclaimed=cp4.reclaimed(CFG),
+        cfg=CFG,
+        layers=40,
+        tp=1024,
+        workspace=int(4.1 * gib),
+        vision_grid=int(6.69 * gib) if media else 0,
+    )
+
+
+def test_the_two_reclaims_are_the_bytes_this_branch_actually_frees():
+    gib = 1 << 30
+    # the index slab: 4*kmax*TMAX -> 4*kmax*128 at a 512k context
+    assert cp4.RECLAIM_IX_SLAB == 4 * 516_096 * (2048 - 128)
+    assert abs(cp4.RECLAIM_IX_SLAB / gib - 3.69140625) < 1e-9
+    # the head: 4*V_r*TMAX*nranks -> 4*V_r*HEAD_COLS*nranks at 129280 vocabulary and four ranks
+    assert cp4.RECLAIM_LOGITS == 4 * (129_280 // 4) * (2048 - 64) * 4
+    assert abs(cp4.RECLAIM_LOGITS / gib - 0.9555) < 1e-3
+    assert cp4.reclaimed(CFG) == cp4.RECLAIM_IX_SLAB + cp4.RECLAIM_LOGITS
+    assert abs(cp4.reclaimed(CFG) / gib - 4.6469) < 1e-3
+
+
+def test_cp4_admits_at_512k_eight_sequences_text_only():
+    """The ledger at the target configuration, in bytes: the replicated weights, the round's activations, the
+    slice state and the margin, against the measured headroom plus both reclaims."""
+    a = _serving_admission(media=False)
+    gib = 1 << 30
+    assert a.weights == cp4.arena_bytes(CFG, 40)
+    assert abs(a.weights / gib - 5.7063) < 1e-3
+    assert abs(a.activations / gib - 0.7705) < 1e-3
+    assert abs(a.slice_state / gib - 0.0784) < 1e-3
+    assert abs(a.available / gib - 8.3469) < 1e-3  # 3.70 measured + 4.6469 reclaimed
+    assert abs(a.needed / gib - 6.8052) < 1e-3
+    assert a.fits, a.refusal()
+    assert abs((a.available - a.needed) / gib - 1.5417) < 1e-3
+
+
+def test_cp4_is_short_with_media_on_by_the_number_the_formula_gives():
+    """Media adds the tower's grid beyond the recipe-workspace slot (6.69 - 4.1 GiB = 2.59 GiB). That is more
+    than the text-only slack, so CP4 does not admit with media at this configuration -- and the check says so
+    by name rather than OOMing."""
+    a = _serving_admission(media=True)
+    gib = 1 << 30
+    assert abs(a.vision_over / gib - 2.59) < 1e-2
+    assert not a.fits
+    assert abs((a.needed - a.available) / gib - 1.0483) < 1e-2
+    assert "refused by name" in a.refusal()
+    # and without the reclaims it is far worse, which is why they were the funding
+    b = cp4.admission(
+        free=int(3.70 * gib), reclaimed=0, cfg=CFG, layers=40, tp=1024, workspace=int(4.1 * gib)
+    )
+    assert not b.fits and abs((b.needed - b.available) / gib - 3.1052) < 1e-2
