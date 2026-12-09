@@ -1034,7 +1034,7 @@ class DeepSeekV41Gaudi:
                              "cmp_wgate": self.w[f"l{layer}.cmp_wgate"] if ratio > 1 else 0,
                              "cmp_norm": self.w[f"l{layer}.cmp_norm"],
                              "ix_wk": self.w[f"l{layer}.ix_wk"],
-                             "ix_knorm": self.w[f"l{layer}.ix_k_norm"],
+                             "ix_knorm": self.w[f"l{layer}.ix_knorm"],
                              "cs_g": cs_g,
                              "cp4_comp_stage": b["comp_stage"],
                              "cmp_store": t("cp4_comp_store") + 4 * 8 * R * slice_,
