@@ -1058,7 +1058,8 @@ class DeepSeekV41Gaudi:
                 )  # fmt: skip
             seam["tail"] = self._op(
                 self.r[key], layer,
-                {**common, **attn_io, "rows": rows_base + 4 * 8 * C4.R * tail_sl,
+                {**common, **attn_io, **self._cp4_weights(layer),
+                 "rows": rows_base + 4 * 8 * C4.R * tail_sl,
                  "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
                  "cmp_loff": self.loff[cfg.kv_owner(layer)] if ratio else 0},
             )  # fmt: skip
@@ -1090,8 +1091,8 @@ class DeepSeekV41Gaudi:
                 ops = [
                     self._op(
                         self.r[key], layer,
-                        {**common, **io, "rows": rows_base + 4 * 8 * C4.R * slice_,
-                         "attn_sink": self.w[f"l{layer}.attn_sink"],
+                        {**common, **io, **self._cp4_weights(layer),
+                         "rows": rows_base + 4 * 8 * C4.R * slice_,
                          "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
                          "cmp_loff": self.loff[cfg.kv_owner(layer)] if ratio else 0,
                          "ix_list": self.io["ix_list"], "ix_lslots": self.io["ix_lslots"]},
@@ -1102,7 +1103,8 @@ class DeepSeekV41Gaudi:
                 prog["attn"][(layer, slice_)] = ops
                 prog["route"][(layer, slice_)] = self._op(
                     self.r["cp4/route", R], layer,
-                    {"meta": t("meta"), "X": sl("x1", slice_, 4 * cfg.hidden_size),
+                    {**self._cp4_weights(layer), "meta": t("meta"),
+                     "X": sl("x1", slice_, 4 * cfg.hidden_size),
                      "c": sl("pre_mix", slice_, cfg.hc_mult), "p": sl("p_attn1", slice_, cfg.hidden_size),
                      "X_out": sl("x0", slice_, 4 * cfg.hidden_size),
                      "c_out": sl("pre_mix", slice_, cfg.hc_mult)},
@@ -1139,6 +1141,35 @@ class DeepSeekV41Gaudi:
         # localised to a layer, and the ordinary path's own dump walks `_programs`
         self._cp4_last = (rnd, prog)
         return prog
+
+    def _cp4_weights(self, layer: int) -> dict[str, int]:
+        """The CP4 graphs' weight bindings: the REPLICATED arena, not this rank's TP4 shards.
+
+        Every full-width graph binds these by address, because `_op` would otherwise find this rank's
+        `l{layer}.wo_a.{g}` (its own two groups) and leave the other six unbound -- the full-width
+        attention wants all eight.
+        """
+        cp4 = self.cp4
+        here = cp4.bindings.offsets["wo_a.groups_here"]
+        out = {
+            "wq_b": cp4.weight(layer, "wq_b"),
+            "wq_b.s": cp4.weight(layer, "wq_b.s"),
+            "wo_b": cp4.weight(layer, "wo_b"),
+            "wo_b.s": cp4.weight(layer, "wo_b.s"),
+            "attn_sink": cp4.weight(layer, "attn_sink"),
+            "sh_w13": cp4.weight(layer, "sh_w13"),
+            "sh_w13.s": cp4.weight(layer, "sh_w13.s"),
+            "sh_w2": cp4.weight(layer, "sh_w2"),
+            "sh_w2.s": cp4.weight(layer, "sh_w2.s"),
+        }
+        for g in range(self.cfg.o_groups):
+            out[f"wo_a.{g}"] = cp4.wo_a(layer, g)
+            out[f"wo_a.{g}.s"] = (
+                cp4.layer(layer)
+                + cp4.bindings.offsets[f"wo_a.{g % here}.s"]
+                + (g // here) * self.cfg.o_lora_rank * 4
+            )
+        return out
 
     def _cp4_ix_ops(self, s: Shape, ratio: int, layer: int, owner: int, head: dict) -> list:
         """The index chain of one CP4 slice: the ORDINARY rows arm's score launches and its one selection at
