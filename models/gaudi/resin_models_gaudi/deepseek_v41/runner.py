@@ -276,9 +276,10 @@ class DeepSeekV41GaudiRunner:
             for layer in range(m.n_layers):
                 x0 = np.asarray(dev.d2h(b["cap_x0"] + 4 * 4 * H * layer, (4 * H,), np.float32))
                 x1 = np.asarray(dev.d2h(b["cap_x1"] + 4 * 4 * H * layer, (4 * H,), np.float32))
+                c = np.asarray(dev.d2h(b["cap_c"] + 4 * 24 * layer, (24,), np.float32))
                 print(
                     f"[cp4cap] rank {self.rank} L{layer}: |x0| {float(np.linalg.norm(x0)):.4f} "
-                    f"|x1| {float(np.linalg.norm(x1)):.4f} "
+                    f"|x1| {float(np.linalg.norm(x1)):.4f} |c| {float(np.linalg.norm(c)):.4f} "
                     f"finite {bool(np.isfinite(x0).all() and np.isfinite(x1).all())}",
                     file=__import__("sys").stderr,
                     flush=True,

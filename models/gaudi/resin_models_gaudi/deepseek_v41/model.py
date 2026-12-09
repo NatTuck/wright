@@ -878,6 +878,7 @@ class DeepSeekV41Gaudi:
         if self._cp4_capture:
             b["cap_x0"] = buf(4 * 4 * H * self.n_layers)
             b["cap_x1"] = buf(4 * 4 * H * self.n_layers)
+            b["cap_c"] = buf(4 * COEF_LANES * self.n_layers)
         # the window-tail launch's side outputs, sized as the graph declares them: X_out is (4H, T) f32 and
         # p_out (H, T) f32 at T = R, c_out (T, 24) -- not one column. A short buffer here overruns its
         # neighbour and Synapse refuses the launch as two overlapping sections (status 30).
@@ -1181,9 +1182,14 @@ class DeepSeekV41Gaudi:
                         [
                             ("x0", b["x0"] + xcol, 4 * cfg.hidden_size),
                             ("x1", b["x1"] + xcol, 4 * cfg.hidden_size),
+                            # a KNOWN-WRITTEN control: pre_mix1 is the route's c_out, so a zero here means the
+                            # capture itself did not run rather than the residual not being written
+                            ("c", b["pre_mix1"] + 4 * COEF_LANES * orow + 4 * COEF_LANES * C4.R * owner.slice,
+                             COEF_LANES),
                         ],
                         b["cap_x0"] + 4 * 4 * cfg.hidden_size * layer,
                         b["cap_x1"] + 4 * 4 * cfg.hidden_size * layer,
+                        b["cap_c"] + 4 * COEF_LANES * layer,
                     )
                 )
             # 2c. the global routed MoE: four gathers, the tiles, one reduce-scatter
