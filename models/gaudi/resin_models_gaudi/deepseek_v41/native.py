@@ -375,6 +375,13 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             collective(name, payload)
         elif kind == "combine":
             launch(prog["combine"][(section.layer, section.slice)])
+            # the debug capture rides the last slice's combine, so x0/x1 hold that layer's final X_out
+            if section.slice == rnd.last_slice:
+                for layer, sources, dst0, dst1 in prog.get("capture") or []:
+                    if layer != section.layer:
+                        continue
+                    for (which, src, count), dst in zip(sources, (dst0, dst1)):
+                        native.copy_multi([src], [4 * count], [dst])
         elif kind == "head":
             for name, payload in prog["head_bcast"]:
                 collective(name, payload)

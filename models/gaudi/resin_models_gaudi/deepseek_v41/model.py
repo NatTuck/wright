@@ -872,6 +872,12 @@ class DeepSeekV41Gaudi:
         # layer 0's incoming partial is zero, and the window-tail launch's side outputs are scratch: the tail
         # exists to store the last slice's keys before the gather, not to produce a partial
         b["p_zero"] = buf(4 * H * tp)
+        # RESIN_DS41_CP4_DEBUG: the owner column of x0 and x1 after every layer, so the first layer whose
+        # X_out is not written at the owner's column names itself. Nothing is captured without the flag.
+        self._cp4_capture = os.environ.get("RESIN_DS41_CP4_DEBUG") not in (None, "", "0")
+        if self._cp4_capture:
+            b["cap_x0"] = buf(4 * 4 * H * self.n_layers)
+            b["cap_x1"] = buf(4 * 4 * H * self.n_layers)
         # the window-tail launch's side outputs, sized as the graph declares them: X_out is (4H, T) f32 and
         # p_out (H, T) f32 at T = R, c_out (T, 24) -- not one column. A short buffer here overruns its
         # neighbour and Synapse refuses the launch as two overlapping sections (status 30).
@@ -1163,6 +1169,23 @@ class DeepSeekV41Gaudi:
                      "X_out": sl("x0", slice_, 4 * cfg.hidden_size),
                      "c_out": sl("pre_mix1", slice_, COEF_LANES)},
                 )  # fmt: skip
+            # the per-layer capture: the owner's column of x0 (this layer's route's X_out) and of x1 (its
+            # attention's), one 4H-float copy a layer
+            if self._cp4_capture:
+                owner = rnd.owner
+                orow = owner.local % C4.R
+                xcol = 4 * 4 * cfg.hidden_size * orow + 4 * 4 * cfg.hidden_size * C4.R * owner.slice
+                prog.setdefault("capture", []).append(
+                    (
+                        layer,
+                        [
+                            ("x0", b["x0"] + xcol, 4 * cfg.hidden_size),
+                            ("x1", b["x1"] + xcol, 4 * cfg.hidden_size),
+                        ],
+                        b["cap_x0"] + 4 * 4 * cfg.hidden_size * layer,
+                        b["cap_x1"] + 4 * 4 * cfg.hidden_size * layer,
+                    )
+                )
             # 2c. the global routed MoE: four gathers, the tiles, one reduce-scatter
             # the gather's count is in f32 ELEMENTS (the runtime's allgather is f32), so a byte buffer's count
             # is its bytes / 4: the token table is fp8, the route tables are i32

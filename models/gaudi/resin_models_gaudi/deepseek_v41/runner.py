@@ -206,6 +206,13 @@ class DeepSeekV41GaudiRunner:
         indptr = [int(v) for v in plan.token_indptr]
         starts = [int(v) for v in plan.context_lengths]
         lengths = [indptr[r + 1] - indptr[r] for r in range(rows)]
+        if os.environ.get("RESIN_DS41_CP4_DEBUG"):
+            print(
+                f"[cp4plan] rank {self.rank} rows={rows} "
+                + " ".join(f"(pos0={starts[r]}, n={lengths[r]})" for r in range(rows)),
+                file=__import__("sys").stderr,
+                flush=True,
+            )
         rounds = [m.cp4_round(starts[r] + lengths[r], starts[r]) for r in range(rows)]
         if any(r is None or r.n_real != lengths[i] for i, r in enumerate(rounds)):
             # not a round: the ordinary full-layer path serves it, unchanged
@@ -264,6 +271,18 @@ class DeepSeekV41GaudiRunner:
                 file=__import__("sys").stderr,
                 flush=True,
             )
+        if "cap_x0" in b:
+            owner = rnd.owner
+            for layer in range(m.n_layers):
+                x0 = np.asarray(dev.d2h(b["cap_x0"] + 4 * 4 * H * layer, (4 * H,), np.float32))
+                x1 = np.asarray(dev.d2h(b["cap_x1"] + 4 * 4 * H * layer, (4 * H,), np.float32))
+                print(
+                    f"[cp4cap] rank {self.rank} L{layer}: |x0| {float(np.linalg.norm(x0)):.4f} "
+                    f"|x1| {float(np.linalg.norm(x1)):.4f} "
+                    f"finite {bool(np.isfinite(x0).all() and np.isfinite(x1).all())}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
         # the owner's column: is the residual there finite at all, and is it the last real token's?
         owner = rnd.owner
         row = owner.local % 512
