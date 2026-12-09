@@ -174,6 +174,15 @@ inline int64_t dfa_cap_ns_from_env(const char* env) {
     return int64_t(seconds * 1e9);
 }
 
+// The collective gate's entry guard. The device id is a uint32_t handle (synapse_api_types.h:85) and a
+// correctly acquired card can have id 0: the first per-context gate (ee6bd38) tested `!g_dev` and
+// refused every collective on module 4 with "no device" at the first warm-up step (repro9). The
+// runtime's other entry points guard on `g_init`, the acquire's own flag; so does the gate.
+inline bool gate_device_open(bool init, uint32_t dev) {
+    (void)dev;  // the id's VALUE says nothing: 0 is a valid, acquired device
+    return init;
+}
+
 // The collective gate's own DFA window, from RESIN_COLLECTIVE_DFA_WAIT_S (seconds). The step wait's
 // window (above) exists so the TDR's dump lands before the process goes; for a COLLECTIVE deadline the
 // gate's own capture already holds the discriminator (the device probe's queue counters, the ring's

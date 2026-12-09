@@ -126,6 +126,19 @@ def test_the_capture_is_written_before_the_failure_is_published():
     assert r'snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s"' in runtime
 
 
+def test_the_collective_gate_guards_on_the_acquire_flag_not_the_device_id():
+    """`synDeviceId` is a uint32_t and an acquired card can be id 0 (module 4 on this box is). The
+    first per-context gate tested `!g_dev` and refused every collective at the first warm-up step
+    (repro9, ee6bd38): "collective gate: no device" on a healthy device. The gate must guard on the
+    acquire's flag, through wait.h's predicate, like every other entry point."""
+    runtime = (NATIVE / "runtime.cpp").read_text()
+    gate = runtime[runtime.index("RG_API int rg_ccl_gate"):]
+    gate = gate[: gate.index("\n}")]
+    assert "!g_dev" not in gate, "the gate must not test the device id's value"
+    assert "wait::gate_device_open(g_init, g_dev)" in gate
+    assert (NATIVE / "wait.h").read_text().count("inline bool gate_device_open(bool init, uint32_t dev)") == 1
+
+
 def test_the_dfa_window_outlasts_the_no_progress_tdr():
     """The DFA is written by SCAL's 600 s no-progress TDR, not by the 30 s per-ENGINE timeout, and a
     hold shorter than the TDR exits before the dump exists -- the same evidence loss it is there to

@@ -222,6 +222,16 @@ static void the_collective_gate_has_no_dfa_window_by_default() {
     CHECK(wait::collective_dfa_cap_ns_from_env(" 660 ") == 660'000'000'000ll);
 }
 
+// The gate's device guard. synDeviceId is a uint32_t and an acquired card can be id 0 (module 4 on
+// this box is), so `!g_dev` is NOT "no device": the first per-context gate refused every collective
+// at the first warm-up step (repro9, ee6bd38). The runtime's entry points guard on the acquire flag.
+static void the_gate_guard_reads_the_acquire_flag_not_the_device_id() {
+    CHECK(wait::gate_device_open(true, 0) == true);    // acquired, id 0: open
+    CHECK(wait::gate_device_open(true, 7) == true);
+    CHECK(wait::gate_device_open(false, 0) == false);  // never acquired: closed, whatever the id
+    CHECK(wait::gate_device_open(false, 7) == false);
+}
+
 int main() {
     the_real_busy_status_is_pending_not_a_failure();
     a_pending_event_within_the_deadline_completes();
@@ -235,6 +245,7 @@ int main() {
     the_collective_gate_poll_is_the_bounded_poll();
     the_dfa_window_cap_outlasts_a_large_dump();
     the_collective_gate_has_no_dfa_window_by_default();
+    the_gate_guard_reads_the_acquire_flag_not_the_device_id();
     if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
     printf("wait_test: ok\n");
     return 0;

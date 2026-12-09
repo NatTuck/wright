@@ -1152,7 +1152,9 @@ RG_API int rg_ccl_allgather(uint64_t send, uint64_t recv, uint64_t count, int dt
 }
 
 RG_API int rg_ccl_gate(const char* kind) {
-    if (!g_dev) { snprintf(g_err, sizeof(g_err), "collective gate: no device"); return -1; }
+    // The acquire's flag, never the device id's truthiness: the id is a uint32_t and an acquired card can be 0
+    // (repro9: the first per-context gate refused every collective on module 4 with "no device").
+    if (!wait::gate_device_open(g_init, g_dev)) { snprintf(g_err, sizeof(g_err), "collective gate: no Gaudi device is open"); return -1; }
     CTX(c);
     // PER CONTEXT, like h2d_ev and ring_ev, not a process-global g_ev slot: two models on one card
     // (two contexts) would otherwise record over each other's event and one could read the other's
