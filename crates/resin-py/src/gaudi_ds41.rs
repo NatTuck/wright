@@ -2338,7 +2338,9 @@ impl Ds41Executor {
                 table.len()
             )));
         }
-        let out = self.sample_now(py, (ds41::HEAD_COLS, false), &table, Some(0), true)?;
+        // the PREFILL shape's io program, exactly as an ordinary prefill chunk samples its last column: its
+        // `sample_last` section runs the compact (HEAD_COLS) sampler over logits_all
+        let out = self.sample_now(py, (512, true), &table, Some(0), true)?;
         Ok((out.tokens, out.lp))
     }
 

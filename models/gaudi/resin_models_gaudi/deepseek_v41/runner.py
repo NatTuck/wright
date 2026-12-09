@@ -228,6 +228,12 @@ class DeepSeekV41GaudiRunner:
         if os.environ.get("RESIN_DS41_CP4_DEBUG"):
             self._cp4_debug(rnd)
         params = plan_params(plan, m.d.vocab)
+        if os.environ.get("RESIN_DS41_CP4_DEBUG"):
+            print(
+                f"[cp4smp] rank {self.rank} params row0 {np.asarray(params, np.float32)[0].tolist()}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
         tokens, lp = self.executor.cp4_sample(
             np.asarray(params, np.float32).tolist(), rows
         )
