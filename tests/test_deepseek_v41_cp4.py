@@ -672,27 +672,168 @@ def test_the_collective_count_of_a_round_is_the_designs():
 
 
 # ------------------------------------------------------------------ selection
-def test_cp4_is_selected_only_by_its_switch_and_only_for_a_whole_round():
+def test_cp4_is_selected_only_by_its_switch_and_only_above_one_ordinary_row():
     assert not cp4.selected(None, 1024, 100000)
     assert not cp4.selected("0", 1024, 100000)
+    # without the ordinary path's width the rule is one whole round
     assert cp4.selected("1", 1024, 4096)
     assert not cp4.selected("1", 1024, 4095)
     assert cp4.selected("1", 1024, 4097)
     with pytest.raises(cp4.Cp4GeometryError, match="not a switch"):
         cp4.selected("2", 1024, 100000)
+    # with it, a prompt the ordinary path can carry in ONE row keeps the ordinary path, and every longer
+    # prompt is a round -- so the Engine never plans a row wider than either path has a graph for
+    assert not cp4.selected("1", 1024, 2048, 4, 2048)
+    assert cp4.selected("1", 1024, 2049, 4, 2048)
+    assert cp4.selected("1", 1024, 4095, 4, 2048)
+    assert cp4.min_prompt(None, 1024, 4, 2048) == 2049
+    # a round is ranks * tp tokens, which is also the write span the cache layout must declare
+    assert cp4.row_tokens(1024, 4) == 4096
+    assert cp4.row_tokens(2048, 4) == 8192
 
 
-def test_plan_round_hands_a_short_prompt_to_the_ordinary_path():
-    assert cp4.plan_round(1024, 0, 4095) is None
+def test_the_cp4_write_span_is_the_layout_s_window_group_max_write():
+    """The Engine caps a prefill row at the window group's ``max_write_tokens`` (``planning_config``), so a
+    layout that declares the ordinary bucket splits every CP4 round into two rows -- the two-2048-rows
+    blocker. The geometry's ``max_write`` is the whole knob, and it must not grow the arena."""
+    from resin_models_gaudi.deepseek_v41.cache import CacheGeometry
+
+    geo = CacheGeometry(4, (0, 1), (1, 1), 128, cp4.row_tokens(1024))
+    layout = geo.layout(64)
+    window, history = layout.groups
+    assert window.window_tokens - window.read_window_tokens + 1 == 4096
+    # the arena's slab and its per-slab state are the geometry's, not the write span's: the round's span
+    # costs pool retention (window blocks resident per sequence), never bytes
+    plain = CacheGeometry(4, (0, 1), (1, 1), 128, 2048)
+    assert (geo.slab_rows, geo.slab_bytes, geo.state_bytes(64)) == (
+        plain.slab_rows,
+        plain.slab_bytes,
+        plain.state_bytes(64),
+    )
+    assert geo.arena_blocks(64) == plain.arena_blocks(64)
+    # the retention it buys: a round's 4096 written tokens plus the 128-token read window
+    assert -(-(window.window_tokens) // window.block_tokens) == 33
+    assert -(-(plain.layout(64).groups[0].window_tokens) // plain.layout(64).groups[0].block_tokens) == 17
+
+
+def _planner_rows(window_tokens: int, prompt: int, *, chunk: int = 4096, alignment: int = 1):
+    """The Engine's own plan rows for one prompt of ``prompt`` tokens, with a cache layout whose window group
+    retains ``window_tokens``. The harness is ``tests/test_plan_metadata.py``'s: a runner that records plans."""
+    from output_helpers import forward_output
+
+    from resin import (
+        BatchPhase,
+        CacheGroupLayout,
+        CacheLayout,
+        CacheRetention,
+        Engine,
+        RunnerConfig,
+        SamplingParams,
+        SchedulerConfig,
+    )
+
+    layout = CacheLayout(
+        parent_capacity=4096,
+        groups=[
+            CacheGroupLayout(
+                128,
+                retention=CacheRetention.WINDOW,
+                read_window_tokens=128,
+                window_tokens=window_tokens,
+            ),
+            CacheGroupLayout(256),
+        ],
+    )
+
+    class Runner:
+        runner_config = RunnerConfig(
+            max_batch_tokens=chunk,
+            prefill_chunk_size=chunk,
+            continuation_prefill=True,
+            cache_layout=layout,
+        )
+
+        def __init__(self):
+            self.plans = []
+
+        def bind_resources(self, binding):
+            pass
+
+        def forward(self, plan):
+            self.plans.append(plan)
+            return forward_output([9] * plan.num_sequences)
+
+    runner = Runner()
+    rows = []
+    with Engine(
+        runner,
+        context_length=prompt + 64,
+        prefix_cache=alignment > 1,
+        scheduler_config=SchedulerConfig(max_batch_tokens=chunk, prefill_chunk_size=chunk),
+    ) as engine:
+        engine.submit(
+            list(range(prompt)), sampling_params=SamplingParams(max_output_tokens=1)
+        )
+        while engine.has_work():
+            engine.step()
+    for plan in runner.plans:
+        if plan.phase == BatchPhase.PREFILL:
+            indptr = plan.token_indptr.tolist()
+            rows.append(
+                (
+                    plan.context_lengths.tolist(),
+                    [end - start for start, end in zip(indptr, indptr[1:])],
+                )
+            )
+    return rows
+
+
+def test_a_4096_token_prompt_is_one_plan_row_with_the_round_s_write_span():
+    """Gate 2's blocker, as a host test: with the ordinary write span the planner splits a 4096-token prompt
+    into two 2048-token rows (so the CP4 arm ran a continuation round instead of the single round), and with
+    the round's span it is ONE row. The first case is RED on the pre-fix geometry."""
+    ordinary = _planner_rows(128 + 2048 - 1, 4096)
+    assert ordinary == [([0], [2048]), ([2048], [2048])]
+    # the same prompt with the round's span: ONE row of 4096, which is exactly one round
+    cp4_rows = _planner_rows(128 + cp4.row_tokens(1024) - 1, 4096)
+    assert cp4_rows == [([0], [4096])]
+    # and the row is a round: the CP4 path carries it rather than the ordinary one
+    assert cp4.selected("1", 1024, 4096, 4, 2048)
+    assert cp4.plan_round(1024, 0, 4096).n_real == 4096
+
+
+def test_a_prefix_cached_prompt_s_tail_rows_are_still_rounds():
+    """With the prefix cache on, the planner rounds the last row down to a checkpoint (a later request can
+    restore it), so a 4096-token prompt is 3840 + 256. Both are rounds -- neither is wider than the ordinary
+    path's buckets, and neither is shorter than the window ring -- so no row falls to the ordinary path."""
+    rows = _planner_rows(128 + cp4.row_tokens(1024) - 1, 4096, alignment=256)
+    starts = [start for _, row in rows for start in _]
+    lengths = [length for _, row in rows for length in row]
+    assert lengths == [3840, 256]
+    # the runner plans a row's round from the row's END (``cp4_round(starts[r] + lengths[r], starts[r])``),
+    # which is what makes a checkpoint-rounded row a padded round rather than a full one
+    for start, length in zip(starts, lengths):
+        rnd = cp4.plan_round(1024, start, start + length)
+        assert rnd is not None and rnd.n_real == length and rnd.is_padded == (length < 4096)
+
+
+def test_plan_round_hands_a_short_row_to_the_ordinary_path():
+    """``plan_round`` decides per Engine ROW, and ``selected`` decides per prompt. So a row shorter than a
+    round is padded, not refused (a checkpoint-rounded row of a 4096-token prompt is exactly that case), and
+    only a row shorter than the window ring falls back."""
     r = cp4.plan_round(1024, 0, 4096)
     assert r.n_real == 4096 and not r.is_padded
     r = cp4.plan_round(1024, 0, 5000)
     assert r.n_real == 4096
-    # a continuation round shorter than a whole round is padded, not refused
+    # a row shorter than a whole round is padded, not refused
     r = cp4.plan_round(1024, 4096, 5000)
     assert r.n_real == 904 and r.is_padded
+    # the checkpoint-rounded last row of a 4096-token prompt is still a round
+    r = cp4.plan_round(1024, 0, 3840)
+    assert r.n_real == 3840 and r.is_padded
     # but a tail shorter than the window ring cannot be a round at all
     assert cp4.plan_round(1024, 4096, 4170) is None
+    assert cp4.plan_round(1024, 0, 175) is None
 
 
 # ------------------------------------------------------------------ the round's native program

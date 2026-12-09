@@ -186,3 +186,38 @@ def test_several_programs_run_as_one_step():
 def test_the_glue_needs_the_loaded_runtime():
     with pytest.raises(ValueError, match="is not loaded"):
         native.GaudiGlue("/nonexistent/libresin_gaudi_rt.so")
+
+
+# ---------------------------------------------------------------- RESIN_DS41_CP4_DEBUG's prefill capture
+def test_the_prefill_per_layer_capture_adds_no_call_when_its_flag_is_unset():
+    """The ordinary prefill's per-layer capture (``RESIN_DS41_CP4_DEBUG``): the unset path must add NO node to
+    the step program -- the capture's buffers do not exist and ``_pf_capture`` calls nothing -- and the set path
+    adds exactly the two copies a layer, at the step's last column. The residual is a two-buffer ping-pong, so
+    without this capture a post-step dump prints the last layer forty times."""
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41.model import DeepSeekV41Gaudi
+
+    H, T, layer = 8, 4, 2  # the arithmetic is the model's; the numbers are a stand-in
+    model = SimpleNamespace(_pfcap=None, d=SimpleNamespace(hidden=H))
+    ops = {"x_attn": 0x20000, "x_ffn": 0x30000}
+
+    off = native.GaudiProgram(1)
+    off.section("layer 0")
+    DeepSeekV41Gaudi._pf_capture(model, off, ops, T, 0)
+    off.finish()
+    # the same program as a build without the flag: one section, no calls at all
+    assert off.sections == ["layer 0"]
+    assert off.calls([0], ["layer 0"]) == []
+
+    model._pfcap = [0x100000, 0x200000]
+    on = native.GaudiProgram(1)
+    on.section(f"layer {layer}")
+    DeepSeekV41Gaudi._pf_capture(model, on, ops, T, layer)
+    on.finish()
+    column = 4 * H  # one column: four streams of H f32
+    last = column * 4 * (T - 1)
+    assert on.calls([0], [f"layer {layer}"]) == [
+        ("copy", [0x100000 + column * layer, 0x30000 + last, 4 * column]),
+        ("copy", [0x200000 + column * layer, 0x20000 + last, 4 * column]),
+    ]

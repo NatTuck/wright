@@ -31,6 +31,7 @@ from resin_models_gaudi.deepseek_v41.cache import (
     CacheGeometry,
 )
 from resin_models_gaudi.deepseek_v41.model import (
+    CP4_WRITE,
     DSPARK_ROWS,
     MAX_T,
     TMAX,
@@ -39,7 +40,9 @@ from resin_models_gaudi.deepseek_v41.model import (
 from resin_models_gaudi.deepseek_v41.native import build_executor
 from resin_models_gaudi.loading.progress import info
 
-PREFILL_CHUNK_SIZE = TMAX
+# one Engine prefill row: the largest ordinary prefill bucket, or a whole CP4 round when CP4 is on (the Engine
+# caps a row at the cache layout's window-group max_write_tokens, which the geometry below declares)
+PREFILL_CHUNK_SIZE = CP4_WRITE
 MAX_BATCH = 64
 # decode continuations cross cache blocks; a chain ends every this many tokens of a row so that the prefix cache
 # can publish (it publishes between chains)
@@ -148,7 +151,7 @@ class DeepSeekV41GaudiRunner:
         geometry = CacheGeometry.from_config(
             cfg,
             layers=num_layers,
-            max_write=TMAX,
+            max_write=CP4_WRITE,
             draft_layers=cfg.num_nextn_predict_layers if speculative else 0,
         )
 
@@ -319,10 +322,9 @@ class DeepSeekV41GaudiRunner:
                 x1 = np.asarray(dev.d2h(b["cap_x1"] + 4 * 4 * H * layer, (4 * H,), np.float32))
                 c = np.asarray(dev.d2h(b["cap_c"] + 4 * 24 * layer, (24,), np.float32))
                 print(
-                    f"[cp4cap] rank {self.rank} L{layer}: |x0| {float(np.linalg.norm(x0)):.4f} "
+                    f"[cap] rank {self.rank} L{layer}: |x0| {float(np.linalg.norm(x0)):.4f} "
                     f"|x1| {float(np.linalg.norm(x1)):.4f} |c| {float(np.linalg.norm(c)):.4f} "
                     f"finite {bool(np.isfinite(x0).all() and np.isfinite(x1).all())}",
-                    file=__import__("sys").stderr,
                     flush=True,
                 )
         # is x0/x1 zero EVERYWHERE, or only at the owner's column? The whole buffer's norm answers it

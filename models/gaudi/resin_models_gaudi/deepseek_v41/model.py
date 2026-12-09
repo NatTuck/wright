@@ -198,6 +198,11 @@ VISION_MAX_IMAGE_TOKENS = 1024
 # RESIN_DS41_CP4_TP is the round's tokens per rank (1024, 2048 or 4096).
 CP4 = os.environ.get("RESIN_DS41_CP4")
 CP4_TP = int(os.environ.get("RESIN_DS41_CP4_TP", "1024"))
+# The tokens one Engine prefill row may write: a CP4 round is ranks * Tp tokens and the Engine caps a row at
+# the cache layout's window-group max_write_tokens, so a CP4 build declares the round's whole span (otherwise
+# the planner splits every round into 2048-token rows that are not rounds). Off, it stays the largest ordinary
+# prefill bucket.
+CP4_WRITE = C4.row_tokens(CP4_TP) if C4.requested(CP4) else TMAX
 # RESIN_DS41_CP4_VERIFY=0 skips the startup byte-for-byte gate on the replicated arena (it reads every
 # replicated shard back and compares it with the TP4 weight it came from, ~2.8 GiB of device reads a rank)
 CP4_VERIFY = os.environ.get("RESIN_DS41_CP4_VERIFY", "1") != "0"
@@ -545,7 +550,7 @@ class DeepSeekV41Gaudi:
         )
         self.block = cfg.dspark_block_size
         self.geo = CacheGeometry.from_config(
-            cfg, layers=self.n_layers, max_write=TMAX, draft_layers=self.stages
+            cfg, layers=self.n_layers, max_write=CP4_WRITE, draft_layers=self.stages
         )
         # narrow decode steps all-gather the ranks' partials and sum them in the next graph
         self.d = replace(
@@ -562,6 +567,12 @@ class DeepSeekV41Gaudi:
         self.cp4_tp = CP4_TP
         self.cp4_arena = 0
         self.cp4_bytes = 0
+        # RESIN_DS41_CP4_DEBUG: the ordinary prefill's per-layer capture (two buffers, or None). The residual
+        # stream is a two-buffer ping-pong, so a post-step dump reads the LAST layer's numbers forty times; the
+        # capture copies each layer's column out inside the step instead, which is the series the CP4 round
+        # captures at its owner column. None unless the flag is set: with it unset the step program gains no
+        # call and no buffer (see ``_pf_capture``).
+        self._pfcap = None
         self.ledger = None
         self.recipes = recipes or RecipeCache(device)
         self.src = reader(checkpoint)
@@ -707,11 +718,16 @@ class DeepSeekV41Gaudi:
     @property
     def cp4_requested(self) -> bool:
         """Whether this process asked for the CP4 prefill at all (the switch, not the prompt)."""
-        return CP4 not in (None, "", "0")
+        return C4.requested(CP4)
 
     def cp4_round(self, prompt_tokens: int, start_pos: int = 0) -> C4.Round | None:
-        """The CP4 round this prefill takes, or None when the ordinary full-layer path serves it."""
-        if not C4.selected(CP4, self.cp4_tp, prompt_tokens, self.nranks):
+        """The CP4 round this prefill takes, or None when the ordinary full-layer path serves it.
+
+        ``TMAX`` is the widest ordinary prefill row, so a prompt of up to ``TMAX`` tokens keeps the ordinary
+        path (it has a graph for it and CP4 would pad the round), and every longer prompt is a round -- which
+        is what keeps the Engine from planning a row wider than either path can carry.
+        """
+        if not C4.selected(CP4, self.cp4_tp, prompt_tokens, self.nranks, TMAX):
             return None
         return C4.plan_round(self.cp4_tp, start_pos, prompt_tokens, self.nranks)
 
@@ -2831,6 +2847,21 @@ class DeepSeekV41Gaudi:
                     if _df:
                         _df.write(line + "\n")
                 break
+        # the ordinary prefill's per-layer capture (RESIN_DS41_CP4_DEBUG): the residual's LAST column after
+        # each layer's attention and ffn, captured inside the step because the ping-pong buffers keep only the
+        # last layer's. The CP4 arm prints the same line from its own capture at the round's owner column, so a
+        # paired run reads one series from either arm.
+        if self._pfcap is not None:
+            H = d.hidden
+            for layer in range(self.n_layers):
+                x0 = np.asarray(dev.d2h(self._pfcap[0] + 4 * H * layer, (4 * H,), np.float32))
+                x1 = np.asarray(dev.d2h(self._pfcap[1] + 4 * H * layer, (4 * H,), np.float32))
+                print(
+                    f"[cap] rank {self.rank} L{layer}: |x0| {float(np.linalg.norm(x0)):.4f} "
+                    f"|x1| {float(np.linalg.norm(x1)):.4f} "
+                    f"finite {bool(np.isfinite(x0).all() and np.isfinite(x1).all())}",
+                    flush=True,
+                )
         # the CP4 round's per-layer partials, at the same column the ordinary dump uses, so the two paths'
         # layer-by-layer numbers line up: |p_attn|, |p_ffn| and the ffn residual's norm of the round's first
         # column of the last slice
@@ -3308,6 +3339,30 @@ class DeepSeekV41Gaudi:
             sizes += [4 * run, 4 * run]
         return src, sizes, dst
 
+    # ------------------------------------------------------------------ the ordinary prefill's per-layer capture
+    def _pf_capture(self, native, ops: dict, T: int, layer: int) -> None:
+        """RESIN_DS41_CP4_DEBUG: copy layer ``layer``'s two residuals out of the ping-pong buffers.
+
+        The residual stream is two buffers that every layer writes in turn, so a post-step dump reads the last
+        layer's numbers forty times -- a vacuous "every layer agrees". This copies each layer's column out
+        *inside* the step, into a per-layer slot: the attention's X_out and the ffn's, the same two series the
+        CP4 round captures at its owner column, so a paired run localises a divergence to a layer on both paths.
+
+        The column is the step's LAST one. A prefill row whose token count is the shape's bucket fills it, which
+        is the case the gate compares (2048-token rows at a 4096-token prompt); a padded row's last column is
+        padding, so the reader must check the row length. Nothing is called and no buffer exists unless the
+        flag is set (``self._pfcap`` is None), so the unset path adds no node to the program.
+        """
+        cap = self._pfcap
+        if cap is None:
+            return
+        column = 4 * self.d.hidden
+        last = column * 4 * (T - 1)  # a token is four streams of H, so a column is four of them
+        # the CP4 round's own names: x0 is the layer's output residual (the route's X_out, after the ffn's
+        # counterpart) and x1 the attention's. A copy's count is BYTES, and a column is `column` f32s.
+        native.copy(cap[0] + column * layer, ops["x_ffn"] + last, 4 * column)
+        native.copy(cap[1] + column * layer, ops["x_attn"] + last, 4 * column)
+
     def _program(self, s: Shape) -> _Program:
         if (prog := self._programs.get(s)) is not None:
             return prog
@@ -3502,6 +3557,9 @@ class DeepSeekV41Gaudi:
                                 "ix_thr": self.io["ix_thr"],
                             },
                         )
+            # the buffer the attention wrote its residual into: it is where the ffn reads X, so the per-layer
+            # capture can name it without repeating the ping-pong's own arithmetic
+            ops["x_attn"] = x[cur]
             cin, pin = c[cnext], p[pnext]
             cnext, pnext = 1 - cnext, 1 - pnext
             other = next(k for k in (0, 1) if k != cur)
@@ -3665,6 +3723,14 @@ class DeepSeekV41Gaudi:
 
         native = GaudiProgram(_REGISTERS)
         T, ccl = s.T, self.nranks > 1
+        if s.prefill and os.environ.get("RESIN_DS41_CP4_DEBUG") not in (None, "", "0"):
+            # the per-layer capture's two buffers, once per model: 40 columns of 4H floats apiece
+            if self._pfcap is None:
+                H = self.d.hidden
+                self._pfcap = [
+                    self._malloc(4 * H * self.n_layers),
+                    self._malloc(4 * H * self.n_layers),
+                ]
 
         def launch(op) -> None:
             if isinstance(op, _IxMergeOp):  # the group's own scores, at their rows of the merge buffer
@@ -3898,6 +3964,10 @@ class DeepSeekV41Gaudi:
             launch(ops["ffn"])
             if ccl:
                 reduce(ops["p_ffn"])
+            if s.prefill:
+                # RESIN_DS41_CP4_DEBUG: this layer's two residuals, out of the ping-pong while it is still
+                # this layer's (nothing happens with the flag unset)
+                self._pf_capture(native, ops, T, layer)
         native.section("inject")
         if prog.inject is not None:
             launch(prog.inject)

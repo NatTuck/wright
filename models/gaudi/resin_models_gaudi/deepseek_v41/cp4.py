@@ -203,20 +203,19 @@ class Round:
 
 
 def plan_round(tp: int, start_pos: int, prompt_tokens: int, ranks: int = RANKS) -> Round | None:
-    """The round of ``prompt_tokens`` left at ``start_pos``, or None when CP4 cannot carry it.
+    """The round of ``prompt_tokens`` left at ``start_pos``, or None when this row cannot be a round.
 
-    A round is always a whole ``4 * tp`` global token range: the ranks' collective shapes are fixed, so the
-    last round of a prompt is *padded* and only its real rows produce state. A tail shorter than the window
-    ring cannot be padded (the round-ending ring would reach before the round), so it goes back to the
-    ordinary full-layer path -- which is also what serves every prompt below one round.
+    ``prompt_tokens`` is the row's end, not the prompt's: the runner asks per Engine row, and a row of a
+    prompt is a round whenever it is at least the window ring long. A round is always a whole
+    ``4 * tp`` global token range: the ranks' collective shapes are fixed, so a shorter row is *padded* and
+    only its real rows produce state. A tail shorter than the window ring cannot be padded (the round-ending
+    ring would reach before the round), so it goes back to the ordinary full-layer path -- which is also what
+    serves a prompt shorter than one round, decided per prompt by ``selected``.
     """
-    round_tokens = ranks * tp
-    if prompt_tokens < round_tokens:
-        return None  # CP4 is selected per prompt, not per round: a short prompt is the ordinary path
     remaining = prompt_tokens - start_pos
     if remaining < MIN_ROUND_TOKENS:
         return None
-    return Round(tp, start_pos, min(remaining, round_tokens), ranks)
+    return Round(tp, start_pos, min(remaining, ranks * tp), ranks)
 
 
 # ------------------------------------------------------------------ the window seam
@@ -1191,21 +1190,56 @@ def section_collectives(sections: list[Section]) -> list[str]:
 
 
 # ------------------------------------------------------------------ the CP4 selection
-def min_prompt(cfg, tp: int, ranks: int = RANKS) -> int:
-    """The shortest prompt CP4 serves: one whole round."""
-    return ranks * tp
+def requested(env: str | None) -> bool:
+    """Whether this process asked for the CP4 prefill at all (the switch, not the prompt).
 
-
-def selected(env: str | None, tp: int, prompt_tokens: int, ranks: int = RANKS) -> bool:
-    """Whether a prefill of ``prompt_tokens`` takes CP4. ``RESIN_DS41_CP4`` is the switch (unset: off, the
-    ordinary full-layer TP4 path); a prompt shorter than one round takes the ordinary path regardless, and
-    so does a value the design does not implement."""
+    ``RESIN_DS41_CP4`` is the switch: unset, empty or ``0`` is off (the ordinary full-layer TP4 path);
+    ``1``/``on``/``yes``/``true`` is on; any other value is refused rather than guessed at.
+    """
     if env in (None, "", "0"):
         return False
     if env not in ("1", "on", "yes", "true"):
         raise Cp4GeometryError(
             f"RESIN_DS41_CP4={env!r} is not a switch: unset it for the ordinary path, or set 1 for CP4"
         )
+    return True
+
+
+def row_tokens(tp: int, ranks: int = RANKS) -> int:
+    """The tokens one round -- one Engine prefill row -- covers: ``ranks * tp``.
+
+    This is also the write span the cache layout must allow: the Engine caps a prefill row at the window
+    group's ``max_write_tokens``, so a layout built with a shorter span splits every round into rows the CP4
+    path cannot carry as rounds (and the ordinary path carries instead, at its own bucket width).
+    """
+    return ranks * tp
+
+
+def min_prompt(cfg, tp: int, ranks: int = RANKS, ordinary_max: int | None = None) -> int:
+    """The shortest prompt CP4 serves.
+
+    ``ordinary_max`` is the longest row the ordinary full-layer path has a graph for. With it the rule is:
+    a prompt the ordinary path can still carry in ONE row keeps it, and every longer prompt is a round --
+    so no Engine row is ever longer than ``ordinary_max`` unless CP4 carries it, and a prompt between the
+    two widths is one padded round. Without it, the shortest prompt is one whole round.
+    """
+    if ordinary_max is None:
+        return row_tokens(tp, ranks)
+    return max(ordinary_max + 1, MIN_ROUND_TOKENS)
+
+
+def selected(
+    env: str | None,
+    tp: int,
+    prompt_tokens: int,
+    ranks: int = RANKS,
+    ordinary_max: int | None = None,
+) -> bool:
+    """Whether a prefill of ``prompt_tokens`` takes CP4. ``RESIN_DS41_CP4`` is the switch (unset: off, the
+    ordinary full-layer TP4 path); a prompt the ordinary path can carry in one row takes the ordinary path
+    regardless, and so does a value the design does not implement."""
+    if not requested(env):
+        return False
     if tp not in TP_CHOICES:
         raise Cp4GeometryError(f"RESIN_DS41_CP4_TP={tp} is not one of {TP_CHOICES}")
-    return prompt_tokens >= min_prompt(None, tp, ranks)
+    return prompt_tokens >= min_prompt(None, tp, ranks, ordinary_max)
