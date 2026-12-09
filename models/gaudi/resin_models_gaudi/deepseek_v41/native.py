@@ -349,7 +349,10 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             for src, count, dst in prog.get("embed_capture") or []:
                 native.copy_multi([src], [4 * count], [dst])
         elif kind == "engram":
-            launch(prog["seam"][section.layer]["engram"])
+            # one launch a SLICE: each slice's engram reads its own residual band and writes x2 for its own
+            # attention (one a layer left slice 1 without an engram)
+            for op in prog["seam"][section.layer]["engram_slices"].values():
+                launch(op)
         elif kind == "seam":
             seam = prog["seam"][section.layer]
             for op in seam["kv"]:
@@ -358,10 +361,19 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             for name, payload in seam["collectives"]:
                 collective(name, payload)
         elif kind == "win_copy":
-            copy = prog["win_copy"][(section.layer, section.slice)]
+            copy, src_name = prog["win_copy"][(section.layer, section.slice)]
             if copy is not None:
+                if src_name == "win_src":
+                    # the predecessor's block of the window gather (SEAM_ROWS rows a rank), so its last page
+                    # is the 128 positions before this rank's slice 0
+                    source = (
+                        m.cp4.buf["win_src"]
+                        + (m.rank - 1) * C4.SEAM_ROWS * C4.KV_ROW_BYTES
+                    )
+                else:
+                    source = m.cp4.buf["win_lin"]
                 native.copy_multi(
-                    [m.cp4.buf["win_lin"] + C4.KV_ROW_BYTES * r for r in copy.src],
+                    [source + C4.KV_ROW_BYTES * r for r in copy.src],
                     [C4.KV_ROW_BYTES] * len(copy.src),
                     [m.cp4.buf["win_lin"] + C4.KV_ROW_BYTES * r for r in copy.dst],
                 )

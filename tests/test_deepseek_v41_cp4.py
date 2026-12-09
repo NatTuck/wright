@@ -885,10 +885,18 @@ class _Stub:
                 seam["collectives"].append(("allgather:compressed", cp4.comp_seam(rnd, layer, ratio)))
             seam["collectives"].append(("allgather:window", cp4.window_seam(rnd, 0)))
             if layer in self.engram_layers:
-                seam["engram"] = self.op("engram")
+                # one launch a SLICE (each slice's engram reads its own residual band and writes x2)
+                seam["engram_slices"] = {
+                    sl: self.op("engram") for sl in range(rnd.n_slices)
+                }
             prog["seam"][layer] = seam
             for slice_ in range(rnd.n_slices):
-                prog["win_copy"][(layer, slice_)] = cp4.window_seam(rnd, 0).copies[slice_]
+                # the copy and its SOURCE: rank r>0's slice 0 reads the predecessor's page out of the window
+                # gather's receive block, every other slice shifts the local staging
+                prog["win_copy"][(layer, slice_)] = (
+                    cp4.window_seam(rnd, 0).copies[slice_],
+                    "win_src" if (slice_ == 0 and 0 > 0) else "win_lin",
+                )
                 prog["attn"][(layer, slice_)] = [self.op("pre"), self.op("out_tile"),
                                                  self.op("out_wo")]  # fmt: skip
                 prog["route"][(layer, slice_)] = self.op("route")

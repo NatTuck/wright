@@ -946,7 +946,9 @@ class DeepSeekV41Gaudi:
         # the replicated compressed/index owner pools: the whole context, at ratio 1 and 2, per KV source
         rows = self.kmax
         # the replicated owner pool: the arena's history-block interleaving (PAIR_ROWS a 128-entry page)
-        b["comp_pool"] = buf((rows // 128 + 2) * C4.PAIR_ROWS * C4.KV_ROW_BYTES)
+        _pool_rows = (rows // 128 + 2) * C4.PAIR_ROWS
+        b["comp_pool_blocks"] = -(-_pool_rows // C4.ARENA_BLOCK_ROWS)
+        b["comp_pool"] = buf(b["comp_pool_blocks"] * C4.ARENA_BLOCK_ROWS * C4.KV_ROW_BYTES)
         # the send staging: the arena's own page layout, so the store writes what the gather moves
         stage_rows = C4.comp_seam(C4.Round(tp, 0, 4 * tp, self.nranks), 2, 1).stage_rows(tp)
         b["comp_stage_rows"] = stage_rows
@@ -1004,6 +1006,12 @@ class DeepSeekV41Gaudi:
         # a section's BASE must be 256-aligned (Synapse validates at 256), so meta takes a 256-byte slot a
         # slice and the head's gather buffers are whole sections, not 4-byte and 96-byte runs
         b["cp4_meta"] = buf(256 * nsl)
+        # the routed MoE's meta: one round-global entry (pos0 0, the round's G tokens). The fill's TMAX-wide
+        # `meta` is never written for a round, and moe_cnt/moe_asg read meta[1] as the token count -- so the
+        # MoE routed ZERO tokens and only the shared expert survived the combine.
+        b["moe_meta"] = self._cp4_const(
+            np.array([0, self.nranks * tp, 0, 0, 0, 0, 0, 0], np.int32)
+        )
         # the round's own INDEX tables (the fill writes these for a plan row; a round is 4*Tp tokens, so
         # without them every compressed layer selected its keys out of the previous ordinary step's tables)
         for r in (1, 2):
@@ -1085,7 +1093,13 @@ class DeepSeekV41Gaudi:
             """slice ``sl``'s part of a (lanes, tp) buffer"""
             return b[name] + width * lanes * R * sl
 
-        head = {"tok": t("tok"), "meta": t("meta"), "arena": self.arena, "cmp_state": self.state}
+        head = {
+            "tok": t("tok"),
+            "meta": t("meta"),
+            "arena": self.arena,
+            "cmp_arena": b["comp_pool"],
+            "cmp_state": self.state,
+        }
 
         def sl_tok(sl: int) -> int:
             return b["cp4_tok"] + 4 * C4.R * sl
@@ -1230,13 +1244,20 @@ class DeepSeekV41Gaudi:
                 "q_all": sl("q_all", tail_sl, cfg.num_attention_heads * cfg.head_dim, 2),
             }
             if layer in self.engram_layers:
-                seam["engram"] = self._op(
-                    self.r["eg", s], layer,
-                    {"X": sl("x0", tail_sl, 4 * cfg.hidden_size),
-                     "c": sl("pre_mix1", tail_sl, COEF_LANES),
-                     "p": sl("p_ffn0", tail_sl, cfg.hidden_size), "X_out": b["tail_x"],
-                     "X_eg": b["x2"], "eg_emb": self.io["eg_emb"] if self.engram == "card" else t(f"eg.{layer}")},
-                )  # fmt: skip
+                # PER SLICE, and the slice's own band: the engram sub-layer reads this slice's residual and
+                # writes its output into x2, which is what the layer's attention reads (the ordinary path's
+                # `_attention_key` marks an engram layer `residual=False`, so its graph starts from X as it
+                # is). One launch a layer left slice 1 with no engram at all and dropped slice 0's output.
+                for slice_ in range(rnd.n_slices):
+                    seam.setdefault("engram_slices", {})[slice_] = self._op(
+                        self.r["eg", s], layer,
+                        {"X": sl("x0", slice_, 4 * cfg.hidden_size),
+                         "c": sl("pre_mix1", slice_, COEF_LANES),
+                         "p": sl("p_ffn0", slice_, cfg.hidden_size),
+                         "X_out": sl("x2", slice_, 4 * cfg.hidden_size),
+                         "X_eg": sl("x2", slice_, 4 * cfg.hidden_size),
+                         "eg_emb": self.io["eg_emb"] if self.engram == "card" else t(f"eg.{layer}")},
+                    )  # fmt: skip
             seam["tail"] = self._op(
                 self.r[key], layer,
                 {**common, **attn_io, **self._cp4_weights(layer),
@@ -1253,22 +1274,29 @@ class DeepSeekV41Gaudi:
                 # compressor's staging already holds both and the same gather moves them (the reference keeps
                 # two pools and two gathers; the rows are the same rows)
                 seam["collectives"].append(("allgather:compressed", C4.comp_seam(rnd, layer, ratio)))
-                if ratio == 2:
-                    seam["collectives"].append(
-                        ("broadcast:compressor_state", C4.comp_seam(rnd, layer, ratio))
-                    )
+                # NO compressor-state broadcast: `cp4.groups_span_ranks` proves no ratio-2 group straddles a
+                # rank boundary (a round starts on an even position and Tp is a multiple of the ratio), and a
+                # broadcast in place from the owner would overwrite the other ranks' pending state that decode
+                # reads. The reference's own root-3 broadcast is for a geometry this round cannot have.
             seam["collectives"].append(("allgather:window", C4.window_seam(rnd, self.rank)))
             prog["seam"][layer] = seam
             # 2b. per slice: the pre-slice window copy, the attention, the route
             for slice_ in range(rnd.n_slices):
                 seam_ = C4.window_seam(rnd, self.rank)
                 copy = seam_.copies[slice_]
-                prog["win_copy"][(layer, slice_)] = copy
+                # the copy's SOURCE: slice > 0 shifts the local previous slice's last page (the staging), but
+                # rank r > 0's slice 0 takes its predecessor's page out of the window gather's receive block
+                # (`win_src`). Reading the staging there gave rank 1 the wrong 128 keys -- this rank's own
+                # positions 1536..1663 -- unmasked.
+                src_name = "win_src" if (slice_ == 0 and self.rank > 0) else "win_lin"
+                prog["win_copy"][(layer, slice_)] = (copy, src_name)
                 # the attention reads the coefficients the embed (layer 0) or the previous route (later
                 # layers) wrote and writes the other buffer; its incoming partial is the previous ffn's, or
                 # zero at layer 0
                 io = {
-                    "X": sl("x0", slice_, 4 * cfg.hidden_size),
+                    # an engram layer's graph starts from the post-engram residual (x2), exactly as the
+                    # ordinary path binds x[2] there
+                    "X": sl("x2" if layer in self.engram_layers else "x0", slice_, 4 * cfg.hidden_size),
                     # LAYER 0's coefficients are the IDENTITY constant, exactly as the ordinary path binds
                     # `c_identity[T]` there: the embed graph does not write `c`, so binding pre_mix1 left the
                     # comb matrix zero and every residual `post(p) + comb^T X` collapsed to exactly zero
@@ -1297,7 +1325,9 @@ class DeepSeekV41Gaudi:
                             if self._cp4_capture else {}),
                          "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
                          "cmp_loff": self.loff[cfg.kv_owner(layer)] if ratio else 0,
-                         "ix_list": self.io["ix_list"], "ix_lslots": self.io["ix_lslots"]},
+                         # this slice's band of the listing (the chain writes relative columns)
+                         "ix_list": self.io["ix_list"] + 4 * L.INDEX_TOP * C4.R * slice_,
+                         "ix_lslots": self.io["ix_lslots"] + 4 * 8 * C4.R * slice_},
                     )
                 ]  # fmt: skip
                 if source:
@@ -1315,9 +1345,14 @@ class DeepSeekV41Gaudi:
                 prog["route"][(layer, slice_)] = self._op(
                     self.r["cp4/route", R], layer,
                     {**self._cp4_weights(layer), "meta": sl_meta(slice_),
-                     "cp4_xq": b["cp4_xq"], "cp4_xs": b["cp4_xs"],
-                     "cp4_ids": b["cp4_ids"], "cp4_wts": b["cp4_wts"],
-                     "cp4_sh": b["sh"], "cp4_sh_s": b["sh_s"],
+                     # EVERY output is this slice's band: bound without the offset, each slice overwrote band 0
+                     # and the combine read bands that were never written (widths: 1, 4, 4, 4, 2, 1 bytes)
+                     "cp4_xq": sl("cp4_xq", slice_, cfg.hidden_size, 1),
+                     "cp4_xs": sl("cp4_xs", slice_, 1),
+                     "cp4_ids": sl("cp4_ids", slice_, 64),
+                     "cp4_wts": sl("cp4_wts", slice_, 64),
+                     "cp4_sh": sl("sh", slice_, cfg.hidden_size, 2),
+                     "cp4_sh_s": sl("sh_s", slice_, 1),
                      "X": sl("x1", slice_, 4 * cfg.hidden_size),
                      "c": sl("pre_mix0", slice_, COEF_LANES), "p": sl("p_attn0", slice_, cfg.hidden_size),
                      "X_out": sl("x0", slice_, 4 * cfg.hidden_size),
@@ -1331,7 +1366,6 @@ class DeepSeekV41Gaudi:
                 # the owner's column of each tensor (a token's features are contiguous)
                 xcol = sl("x0", owner.slice, 4 * cfg.hidden_size) + 4 * 4 * cfg.hidden_size * orow
                 xcol1 = sl("x1", owner.slice, 4 * cfg.hidden_size) + 4 * 4 * cfg.hidden_size * orow
-                ccol = sl("pre_mix1", owner.slice, COEF_LANES) + 4 * COEF_LANES * orow
                 pcol = sl("p_attn0", owner.slice, cfg.hidden_size) + 4 * cfg.hidden_size * orow
                 pcolf = (
                     sl(f"p_ffn{layer % 2}", owner.slice, cfg.hidden_size)
@@ -1354,8 +1388,9 @@ class DeepSeekV41Gaudi:
                             # the contiguous dim), so each of these is one copy
                             ("x0", xcol, 4 * cfg.hidden_size),
                             ("x1", xcol1, 4 * cfg.hidden_size),
-                            # a KNOWN-WRITTEN control: pre_mix1 is the route's c_out
-                            ("c", ccol, COEF_LANES),
+                            # NO coefficient probe: a (T, 24) table's lanes are strided by T, so a 24-float
+                            # copy reads lane 0's tokens and can report live-looking values from a dead path.
+                            # The head's `cp4_col_graph` gather is the only honest reader of one token's lanes.
                             # the attention's partial (what the route applies) and the ffn's (what the NEXT
                             # layer's attention applies)
                             ("pa", pcol, cfg.hidden_size),
@@ -1397,7 +1432,7 @@ class DeepSeekV41Gaudi:
             ]
             prog["moe"][layer] = self._op(
                 self.r["cp4/routed", G], layer,
-                {"meta": t("meta"), "cp4_xq": b["moe_x"], "cp4_xs": b["moe_xs"],
+                {"meta": b["moe_meta"], "cp4_xq": b["moe_x"], "cp4_xs": b["moe_xs"],
                  "cp4_ids": b["moe_ids"], "cp4_wts": b["moe_wts"], "cp4_moe_acc": b["moe_acc"],
                  "cp4_zero_b": b["cp4_zero_b"], "cp4_zero": b["cp4_zero"]},
             )  # fmt: skip
@@ -1494,7 +1529,7 @@ class DeepSeekV41Gaudi:
         tb, base = self.tables[s], self.table
         addr = tbl if tbl is not None else (lambda n: base + tb.off[n])
         tail = {"cmp_blocks": addr(f"cmp_blocks{ratio}"), "cmp_loff": self.loff[owner]}
-        ops = self._ix_ops(s, ratio, layer, owner, head, tail, addr, tbl)
+        ops = self._ix_ops(s, ratio, layer, owner, head, tail, addr, tbl, slice_)
         return list(ops.get("ixp") or []) + ([ops["ixsel"]] if ops.get("ixsel") else [])
 
     def _refresh_consts(self) -> None:
@@ -1617,6 +1652,9 @@ class DeepSeekV41Gaudi:
             graphs["cp4/attn", layer] = L.attention_graph(
                 dev, attn, R, slots, C4.WIN_STAGE_KEYS, stage_blocks, self.pages,
                 ratio=ratio, residual=residual, query_block=qb,
+                # the LISTED gathers read the replicated compressed pool, not the window staging: one arena
+                # input cannot serve both (the listed gather read staging rows as keys, silently)
+                cmp_arena_blocks=-(-((self.kmax // 128 + 2) * C4.PAIR_ROWS) // C4.ARENA_BLOCK_ROWS),
             )  # fmt: skip
         return graphs
 
@@ -2036,6 +2074,7 @@ class DeepSeekV41Gaudi:
         tail: dict,
         t,
         tbl=None,
+        slice_: int = 0,
     ) -> dict:
         """The tiled index chain's launches of one index source layer: the plain arm (each group's score launches
         and its merge), the candidate arm (with the group's block maxima, or its candidate mask, and the tail that
@@ -2048,6 +2087,23 @@ class DeepSeekV41Gaudi:
         # candidate arm adds the source's per-tile block maxima ("bmax") or the consumer's candidate mask ("mask").
         nrec, stride, _T = self.ix_chain_recipes(ratio), self.ix_rec_stride(s), s.T
         tb = self.tables[s]
+
+        # The chain writes each slice's RELATIVE columns (0 .. R-1), so a round's listing lives in this
+        # slice's band of the shared io buffers -- otherwise slice 1's attention reads slice 0's listing.
+        off_list = 4 * L.INDEX_TOP * s.T * slice_
+        off_lslots = 4 * 8 * s.T * slice_
+        off_thr = 4 * 64 * s.T * slice_
+
+        def io(name: str) -> int:
+            base = self.io[name]
+            if slice_ == 0:
+                return base
+            return base + {
+                "ix_list": off_list,
+                "ix_lslots": off_lslots,
+                "ix_thr": off_thr,
+                "ix_thr2": off_thr,
+            }.get(name, 0)
 
         def T(name: str) -> int:
             """A step table's address: the ordinary path's step image, or the CP4 round's own per-slice one."""
@@ -2067,8 +2123,8 @@ class DeepSeekV41Gaudi:
                     "ix_pinit": self.ix_pbuf[k % 2],
                     "ix_rout": self.ix_rbuf[(k + 1) % 2],
                     "ix_pout": self.ix_pbuf[(k + 1) % 2],
-                    "ix_list": self.io["ix_list"],
-                    "ix_lslots": self.io["ix_lslots"],
+                    "ix_list": io("ix_list"),
+                    "ix_lslots": io("ix_lslots"),
                 }
                 if kind == "bmax":
                     # running top-INDEX_BLOCKS BLOCK list carried across recipes (ix_brbuf/ix_bpbuf); the last
@@ -2143,9 +2199,9 @@ class DeepSeekV41Gaudi:
                 # absolute column, and `ix_cbase` carries the chunk's first block so the listing's record is
                 # absolute
                 sel = {**head, "ix_score": self.ix_slab, "ix_vis": vis_b + 4 * co,
-                       "ix_list": self.io["ix_list"] + 4 * L.INDEX_TOP * co,
-                       "ix_lslots": self.io["ix_lslots"] + 4 * 8 * co,
-                       "ix_thr_out": self.io["ix_thr"] + 4 * 64 * co,
+                       "ix_list": io("ix_list") + 4 * L.INDEX_TOP * co,
+                       "ix_lslots": io("ix_lslots") + 4 * 8 * co,
+                       "ix_thr_out": io("ix_thr") + 4 * 64 * co,
                        "ix_cbase": T(f"ix{ratio}.rec") + 4 * L.IX_SLOT_STRIDE * b0}
                 plain_sel = self._op(self.r["ixr_sel", s, ratio], layer, sel)
                 pf = {**sel, "ix_visb": T(self._visb(ratio)) + 4 * co,
@@ -2164,7 +2220,7 @@ class DeepSeekV41Gaudi:
             ops_dense = [self._op(self.r["ixr_dscore", s, ratio], layer, dsc),
                          self._op(self.r["ixr_dthr", s, ratio], layer,
                                   {"ix_score": self.ix_tile, "ix_vis": vis_b,
-                                   "ix_thr": self.io["ix_thr"]})]
+                                   "ix_thr": io("ix_thr")})]
             return out, plain_sel, pf_sel, ops_dense, chunks
 
         # the rows arm is PREFILL only: decode keeps the chain (its merge / radix selection is decode-tuned,
@@ -2243,8 +2299,8 @@ class DeepSeekV41Gaudi:
                             "ix_cpos": self.io["ix_cpos"],
                             "ix_vis": t(f"ix_vis{ratio}") + 4 * co,
                             "ix_visc": t("ix_visc") + 4 * co,
-                            "ix_list": self.io["ix_list"] + 4 * L.INDEX_RUN * co,
-                            "ix_lslots": self.io["ix_lslots"] + 4 * 8 * co,
+                            "ix_list": io("ix_list") + 4 * L.INDEX_RUN * co,
+                            "ix_lslots": io("ix_lslots") + 4 * 8 * co,
                         },
                     )
                 )
@@ -3637,6 +3693,9 @@ class DeepSeekV41Gaudi:
             "tok": t("tok"),
             "meta": t("meta"),
             "arena": self.arena,
+            # the LISTED (compressed) gathers read their own arena: the same pool on this path, a separate
+            # replicated pool for a CP4 round (whose window keys live in the linear staging)
+            "cmp_arena": self.arena,
             "cmp_state": self.state,
         }
         prog.embed = self._op(
@@ -3912,6 +3971,9 @@ class DeepSeekV41Gaudi:
             "tok": t("tok"),
             "meta": t("meta"),
             "arena": self.arena,
+            # the LISTED (compressed) gathers read their own arena: the same pool on this path, a separate
+            # replicated pool for a CP4 round (whose window keys live in the linear staging)
+            "cmp_arena": self.arena,
             "cmp_state": self.state,
         }
         prog: dict = {
