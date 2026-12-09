@@ -1206,7 +1206,7 @@ class DeepSeekV41Gaudi:
             ("broadcast:last_c", (owner_c, b["head_c"], COEF_LANES, owner.rank)),
         ]
         prog["head"] = self._op(
-            self.r["head", Shape(1, False)], None,
+            self.r["cp4/head"], None,
             {"X": b["head_x"], "c": b["head_c"], "p": b["head_p"],
              "X_out": b["x1"], "logits": self.logits},
         )
@@ -1346,6 +1346,10 @@ class DeepSeekV41Gaudi:
         R, G = C4.R, self.nranks * self.cp4_tp
         s = Shape(R, True)
         graphs: dict[tuple, object] = {}
+        # the round's head runs on ONE column, and that column's ffn partial is COMPLETE on the owner (CP4 does
+        # not shard the residual), so the head must not take the gathered arm -- `gather_tokens=0` makes its `p`
+        # (H, 1) instead of (H, 1, ranks), which is what the broadcast fills
+        graphs["cp4/head"] = L.head_graph(dev, replace(attn, gather_tokens=0), 1)
         graphs["cp4/route", R] = L.cp4_route_graph(dev, shared, R)
         graphs["cp4/add", R] = L.cp4_moe_add_graph(dev, attn, R)
         graphs["cp4/routed", G] = L.cp4_routed_graph(dev, routed, G)
