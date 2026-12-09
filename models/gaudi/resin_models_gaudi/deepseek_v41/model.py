@@ -1304,7 +1304,11 @@ class DeepSeekV41Gaudi:
                     ops.extend(
                         self._cp4_ix_ops(
                             s, ratio, layer, cfg.kv_owner(layer), head, slice_,
-                            lambda n, sl=slice_: sl_ix(n, sl),
+                            # `_visb` names the prefilter's block-count table after the CANDIDATE's ratio,
+                            # not after this layer's, so normalize it to this round's own table
+                            lambda n, sl=slice_, r=ratio: sl_ix(
+                                f"ix_visb{r}" if n.startswith("ix_visb") else n, sl
+                            ),
                         )
                     )
                 prog["attn"][(layer, slice_)] = ops
