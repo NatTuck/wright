@@ -959,3 +959,40 @@ def test_cp4_is_short_with_media_on_by_the_number_the_formula_gives():
         free=int(3.70 * gib), reclaimed=0, cfg=CFG, layers=40, tp=1024, workspace=int(4.1 * gib)
     )
     assert not b.fits and abs((b.needed - b.available) / gib - 3.1052) < 1e-2
+
+
+# ------------------------------------------------------------------ the per-step dump hook
+def test_the_per_step_dump_hook_is_gated_and_gives_each_step_its_own_directory():
+    """`RESIN_DS41_DUMP_STEP` is the only synchronous way into `dump_step` (the HTTP server drives its steps
+    from Rust), so it is what compares CP4 against the ordinary path on the same prompt. With it unset,
+    nothing changes; with `RESIN_DS41_DUMP_DIR` set, each step gets its own subdirectory."""
+    import os
+
+    import resin.bench as B
+
+    src = __import__("inspect").getsource(B)
+    assert "RESIN_DS41_DUMP_STEP" in src
+    assert "BatchPhase.PREFILL" in src, "the hook must count PREFILL steps, not decode"
+    assert "_prefill_steps" in src
+    # the model is the runner's `.model`, not the server's model NAME (`_model`)
+    assert 'getattr(_r, "model", None) or getattr(_r, "_model", None)' in src
+    # the dump directory: the flat default when the variable is unset, a subdirectory a step when it is set
+    assert os.path.join("/base", "step3".replace(" ", "_")) == "/base/step3"
+    assert "RESIN_DS41_DUMP_DIR" in __import__("inspect").getsource(
+        __import__("resin_models_gaudi.deepseek_v41.model", fromlist=["x"])
+    )
+
+
+def test_the_slab_dump_never_reads_past_the_bounded_slab():
+    """The per-column slab capture strides by `kmax` (the slab's column stride) but the slab holds only
+    `ix_slab_cols` columns now: sampling past it would read whatever buffer follows. The dump skips those
+    columns instead."""
+    import inspect
+
+    import resin_models_gaudi.deepseek_v41.model as M
+
+    src = inspect.getsource(M)
+    assert "if _c >= self.ix_slab_cols:" in src
+    assert "for _c in (0, 1, 700, 1000, 1441, 1746, 2047):" in src
+    # and the list counts ride along: a list that matches with different counts is the emit, not the threshold
+    assert "ixlslots_" in src

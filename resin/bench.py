@@ -448,6 +448,23 @@ class _Stepper:
                 for event in events
                 if event.request_id == self.sample_request
             )
+        # RESIN_DS41_DUMP_STEP=<N>: dump the model's per-step diagnostic tensors for the Nth PREFILL step
+        # (every prefill step when N=0), under RESIN_DS41_DUMP_DIR. This is the only synchronous entry point
+        # into `model.dump_step` (the HTTP server drives its steps from Rust, so it can only dump after the
+        # warm-up): it exists to compare two engine configurations on the SAME synthetic prompt, which is how a
+        # divergence between the current path and a candidate path is classified.
+        _dump_n = os.environ.get("RESIN_DS41_DUMP_STEP")
+        if _dump_n is not None and plan.phase == BatchPhase.PREFILL:
+            self._prefill_steps = getattr(self, "_prefill_steps", 0) + 1
+            _n = int(_dump_n)
+            if _n == 0 or _n == self._prefill_steps:
+                # the model lives on the real runner as `.model` (DeepSeekV41GaudiRunner.model); the
+                # BenchmarkRunner wraps that runner as `.runner`, and `_model` is the HTTP server's model NAME
+                _r = getattr(runner, "runner", None) or runner
+                _model = getattr(_r, "model", None) or getattr(_r, "_model", None)
+                if _model is not None:
+                    synchronize()
+                    _model.dump_step(f"step{self._prefill_steps}")
         drafts, accepted = runner.speculation()
         graph_counts = runner.graph_counts()
         after_overlap = getattr(local, "overlap_stats", (0, 0))

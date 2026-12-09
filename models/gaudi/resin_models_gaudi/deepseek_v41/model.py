@@ -908,6 +908,12 @@ class DeepSeekV41Gaudi:
         rows are masked and which tiles are taken, never a shape. The tables the fill writes are per round
         (``cp4.Cp4.slots``) and are uploaded by the executor's ``upload`` section.
         """
+        """The CP4 round's launches, by section: what ``native.cp4_program`` walks.
+
+        Every collective shape is fixed at ``tp`` (or at ``R``): the round's real length only decides which
+        rows are masked and which tiles are taken, never a shape. The tables the fill writes are per round
+        (``cp4.Cp4.slots``) and are uploaded by the executor's ``upload`` section.
+        """
         tp, R, nb = self.cp4_tp, C4.R, self.arena_blocks
         G = self.nranks * tp
         cfg = self.cfg
@@ -1088,6 +1094,9 @@ class DeepSeekV41Gaudi:
             self.r["head", Shape(1, False)], None,
             {"X": b["x0"], "c": b["pre_mix"], "p": b["p_ffn0"], "X_out": b["x1"], "logits": self.logits},
         )
+        # the last round, for the per-step dump: a divergence between CP4 and the ordinary path has to be
+        # localised to a layer, and the ordinary path's own dump walks `_programs`
+        self._cp4_last = (rnd, prog)
         return prog
 
     def _cp4_ix_ops(self, s: Shape, ratio: int, layer: int, owner: int, head: dict) -> list:
@@ -2503,6 +2512,29 @@ class DeepSeekV41Gaudi:
                     if _df:
                         _df.write(line + "\n")
                 break
+        # the CP4 round's per-layer partials, at the same column the ordinary dump uses, so the two paths'
+        # layer-by-layer numbers line up: |p_attn|, |p_ffn| and the ffn residual's norm of the round's first
+        # column of the last slice
+        _last = getattr(self, "_cp4_last", None)
+        if _last is not None and _os.environ.get("RESIN_DS41_DUMP_STEP") is not None:
+            _rnd, _cprog = _last
+            _b = self.cp4.buf
+            _H = d.hidden
+            print(
+                f"[cp4 {tag}] round tp={_rnd.tp} start={_rnd.start_pos} real={_rnd.n_real} "
+                f"owner=rank{_rnd.owner.rank} slices={_rnd.n_slices}"
+            )
+            for _l in range(self.n_layers):
+                _pa = dev.d2h(_b["p_attn1"], (_H,), np.float32)
+                _pf = dev.d2h(_b["p_ffn0"], (_H,), np.float32)
+                _xf = dev.d2h(_b["x0"], (4 * _H,), np.float32)
+                print(
+                    f"[cp4 {tag}]   L{_l}: |p_attn| {np.linalg.norm(_pa):.4f} "
+                    f"|p_ffn| {np.linalg.norm(_pf):.4f} |x_ffn| {np.linalg.norm(_xf):.4f} "
+                    f"finite {np.isfinite(_xf).all()}"
+                )
+            print(f"[cp4 {tag}] combine: sh|{np.linalg.norm(dev.d2h(_b['sh'], (2 * _H,), np.float32)):.4f}| "
+                  f"routed|{np.linalg.norm(dev.d2h(_b['moe_recv'], (2 * _H,), np.float32)):.4f}|")
         if "ix_list" in self.io:
             _os.makedirs("/tmp/moe-oracle", exist_ok=True)
             T2 = 2048
@@ -2520,7 +2552,14 @@ class DeepSeekV41Gaudi:
         if _os.environ.get("RESIN_DS41_IXCAP"):
           try:
             import numpy as _np
-            _td2 = "/tmp/index-merge-fix"
+            # RESIN_DS41_DUMP_DIR=<dir> gives each step its own subdirectory (the per-step hook in
+            # resin/bench.py passes the step in `tag`); unset keeps the original flat path.
+            _base = _os.environ.get("RESIN_DS41_DUMP_DIR")
+            _td2 = (
+                _os.path.join(_base, tag.replace(" ", "_"))
+                if _base
+                else "/tmp/index-merge-fix"
+            )
             _os.makedirs(_td2, exist_ok=True)
             _rows = max(self.ix_rows(s) for s in self.shapes if not s.prefill)
             for _l, _cap in self.ixcap.items():
@@ -2538,13 +2577,22 @@ class DeepSeekV41Gaudi:
             _np.save(f"{_td2}/ix_score_sparse_{tag}_r{self.rank}.npy", dev.d2h(self.io["ix_score_sparse"], (_kc * SPARSE_BATCH,), np.float32).reshape(SPARSE_BATCH, _kc)[0])
             _np.save(f"{_td2}/ix_cpos_{tag}_r{self.rank}.npy", dev.d2h(self.io["ix_cpos"], (_kc * SPARSE_BATCH,), np.int32).reshape(SPARSE_BATCH, _kc)[0])
             _np.save(f"{_td2}/ixlist2_{tag}_r{self.rank}.npy", dev.d2h(self.io["ix_list"], (L.INDEX_TOP * MAX_T,), np.int32).reshape(MAX_T, L.INDEX_TOP)[0])
+            # the per-column list COUNTS: a divergence in lslots with an identical list is the emit, and one in
+            # the list with identical scores is the threshold -- the classification needs both
+            _np.save(
+                f"{_td2}/ixlslots_{tag}_r{self.rank}.npy",
+                dev.d2h(self.io["ix_lslots"], (8 * MAX_T,), np.int32).reshape(MAX_T, 8)[0],
+            )
             _np.save(f"{_td2}/ixlistfull_{tag}_r{self.rank}.npy", dev.d2h(self.io["ix_list"], (L.INDEX_TOP * TMAX,), np.int32).reshape(TMAX, L.INDEX_TOP))
             if IX_ROWS:
                 # the selection's INPUT: the slab the score wrote. A column's rows are contiguous (the slab is
-                # (kmax, TMAX) FCD-first), so this is one 2 MiB copy per column -- the cheapest way to tell "the
-                # score never wrote it" from "the selection read nothing".
+                # (kmax, ix_slab_cols) FCD-first), so this is one copy per column -- the cheapest way to tell "the
+                # score never wrote it" from "the selection read nothing". The slab holds ONE COLUMN CHUNK now,
+                # so only its own columns exist: sampling a column past it would read whatever buffer follows.
                 _n = min(self.kmax, 131072)
-                for _c in (0, 1, 1000):
+                for _c in (0, 1, 700, 1000, 1441, 1746, 2047):
+                    if _c >= self.ix_slab_cols:
+                        continue
                     _np.save(f"{_td2}/ixslab_c{_c}_{tag}_r{self.rank}.npy",
                              dev.d2h(self.ix_slab + 4 * self.kmax * _c, (_n,), np.float32))
             _np.save(f"{_td2}/ixvisb_{tag}_r{self.rank}.npy", dev.d2h(self.table + self.tables[Shape(1, False)].off["ix_visb"], (MAX_T,), np.int32))
