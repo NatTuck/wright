@@ -284,6 +284,16 @@ class DeepSeekV41GaudiRunner:
                     file=__import__("sys").stderr,
                     flush=True,
                 )
+        # is x0/x1 zero EVERYWHERE, or only at the owner's column? The whole buffer's norm answers it
+        for name in ("x0", "x1", "x2"):
+            whole = np.asarray(dev.d2h(b[name], (4 * H * 1024,), np.float32))
+            nz = int((whole != 0).sum())
+            print(
+                f"[cp4buf] rank {self.rank} {name}: nonzero {nz}/{4 * H * 1024} "
+                f"norm {float(np.linalg.norm(whole)):.4f}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
         # the owner's column: is the residual there finite at all, and is it the last real token's?
         owner = rnd.owner
         row = owner.local % 512
