@@ -1220,7 +1220,7 @@ class DeepSeekV41Gaudi:
                  "cp4_ids": b["moe_ids"], "cp4_wts": b["moe_wts"], "cp4_moe_acc": b["moe_acc"],
                  "cp4_zero_b": b["cp4_zero_b"], "cp4_zero": b["cp4_zero"]},
             )  # fmt: skip
-            prog["moe_rs"][layer] = ("reduce_scatter:moe_out", (b["moe_send"], b["moe_recv"], tp * cfg.hidden_size))
+            prog["moe_rs"][layer] = ("reduce_scatter:moe_out", (b["moe_acc"], b["moe_recv"], tp * cfg.hidden_size))
             for slice_ in range(rnd.n_slices):
                 prog["combine"][(layer, slice_)] = self._op(
                 self.r["cp4/add", R], layer,

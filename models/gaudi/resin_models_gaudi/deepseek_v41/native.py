@@ -330,7 +330,7 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             native.allgather(send, recv, count)
         elif kind == "reduce_scatter:moe_out":
             send, recv, count = payload
-            native.reduce_scatter(send, recv, count, bf16=True)
+            native.reduce_scatter(send, recv, count, bf16=False)
 
     def payload_pool(m, seam):
         return m.cp4.buf["comp_pool"] + seam.dst_row * C4.KV_ROW_BYTES

@@ -2749,7 +2749,7 @@ def cp4_moe_add_graph(device: Device, dims: Dims, tokens: int) -> Graph:
     lg.node(
         "rg_ds_xsum_b16_f32",
         [
-            lg.input("cp4_moe_recv", (H, T), BF16),
+            lg.input("cp4_moe_recv", (H, T), F32),
             lg.input("cp4_one_c", (H, d.experts), F32),
             lg.input("cp4_one_s", (1, T), F32),
             lg.input("cp4_identity", (64, T), I32),
