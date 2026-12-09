@@ -306,6 +306,29 @@ class DeepSeekV41GaudiRunner:
                 file=__import__("sys").stderr,
                 flush=True,
             )
+        from resin_models_gaudi.deepseek_v41 import cp4 as _cp4
+
+        if "emb" in m.w and "cap_emb_x" in b:
+            # the owner's EMBEDDING ROW as the table holds it (bf16, a token's H values contiguous): the
+            # ground truth the round's embed should have gathered
+            tok = int(
+                np.asarray(
+                    dev.d2h(
+                        b["cp4_tok"] + 4 * _cp4.R * rnd.owner.slice + 4 * (rnd.owner.local % _cp4.R),
+                        (1,),
+                        np.int32,
+                    )
+                )[0]
+            )
+            row = np.asarray(
+                dev.d2h(m.w["emb"] + 2 * H * tok, (H,), np.uint16)
+            )
+            values = (row.astype(np.uint32) << 16).view(np.float32)
+            print(
+                f"[cp4emb] rank {self.rank} table row for token {tok}: |e| "
+                f"{float(np.linalg.norm(values)):.4f} head {np.round(values[:4], 6).tolist()}",
+                flush=True,
+            )
         if "cap_emb_x" in b:
             ex = np.asarray(dev.d2h(b["cap_emb_x"], (4 * H,), np.float32))
             ec = np.asarray(dev.d2h(b["cap_emb_c"], (24,), np.float32))

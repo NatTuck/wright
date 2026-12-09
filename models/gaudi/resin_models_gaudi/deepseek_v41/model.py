@@ -81,6 +81,9 @@ TMAX = PREFILL_BUCKETS[-1]
 HEAD_COLS = 64
 COEF_LANES = 24
 CP4_PROBE = 256
+PF_CAPTURE_COL = 1023
+"""the column the ordinary prefill's per-layer probe reads: the CP4 round's owner column is (slice 1, row 511),
+so this is token 1023 of a rank -- the only column the two arms can compare token for token"""
 """feature rows the CP4_DEBUG per-layer probe copies: a token is a column of a (features, tokens) tensor, so a
 column is strided and only a row block is contiguous"""
 """lanes of the mHC coefficient table (T, 24): the pre-mix, the post and the comb matrix share them"""
@@ -3490,7 +3493,11 @@ class DeepSeekV41Gaudi:
         if cap is None:
             return
         column = 4 * self.d.hidden
-        last = column * 4 * (T - 1)  # a token is four streams of H, so a column is four of them
+        # The SAME token the CP4 arm's probe reads: the round's owner column is (slice 1, row 511), i.e. token
+        # 1023 of this rank, so the ordinary arm must read column 1023 of its first row -- not the row's last
+        # column, which is a different token and cannot be compared.
+        col = PF_CAPTURE_COL if T > PF_CAPTURE_COL else T - 1
+        last = column * 4 * col  # a token is four streams of H, so a column is four of them
         # the CP4 round's own names: x0 is the layer's output residual (the route's X_out, after the ffn's
         # counterpart) and x1 the attention's. A copy's count is BYTES, and a column is `column` f32s.
         native.copy(cap[0] + column * layer, ops["x_ffn"] + last, 4 * column)
