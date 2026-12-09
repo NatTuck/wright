@@ -930,7 +930,7 @@ class DeepSeekV41Gaudi:
         b["moe_wts"] = buf(4 * 64 * G)
         b["moe_acc"] = buf(4 * G * H)
         b["moe_send"] = buf(2 * G * H)
-        b["moe_recv"] = buf(2 * tp * H)
+        b["moe_recv"] = buf(4 * tp * H)  # f32: the reduce-scatter moves the MoE accumulation as f32
         b["sh"] = buf(2 * tp * H)
         b["sh_s"] = buf(4 * tp)
         # the tile tables: one fixed-capacity slot per tile of the largest capacity, and one expert-id row each
