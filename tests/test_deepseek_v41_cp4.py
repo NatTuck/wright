@@ -155,7 +155,9 @@ def test_a_later_rank_takes_its_predecessors_last_page_out_of_the_gather():
     # the gather holds two pages (258 rows) per rank; the second is what a predecessor's slice ends with
     assert prev.src == tuple(range(129, 258))
     assert prev.dst == tuple(range(129))
-    assert cp4.window_shift().src == tuple(range(3 * 129, 4 * 129))
+    # a slice's own last page is page 4 (local rows 384..511); page 3 holds rows 256..383, 128 positions
+    # early -- the shift was one page short and handed the slice's first column the wrong keys
+    assert cp4.window_shift().src == tuple(range(4 * 129, 5 * 129))
     seam = cp4.window_seam(round_of(), rank=2)
     assert seam.copies[0] == prev and seam.copies[1] == cp4.window_shift()
     assert seam.ring_slot == 3  # every rank publishes rank 3's tail

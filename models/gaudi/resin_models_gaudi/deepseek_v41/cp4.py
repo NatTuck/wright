@@ -257,8 +257,14 @@ def window_prev() -> IndexCopy:
 
 def window_shift() -> IndexCopy:
     """Slice ``sl > 0``: the previous local slice's last page, which the linear window already holds at page
-    3 (positions 384..511 of the slice's window), shifted into page 0."""
-    return IndexCopy(tuple(range(3 * 129, 4 * 129)), tuple(range(129)))
+    4, shifted into page 0.
+
+    The staging's page ``p`` holds local rows ``128 (p - 1) .. 128 p - 1`` of the slice (page 0 is the 128
+    positions before it), so the slice's LAST page -- local rows 384..511 -- is page 4. Page 3 holds rows
+    256..383, which is 128 positions early: the seam handed the slice's first column the keys from the wrong
+    place, and every column after it inherited the shift.
+    """
+    return IndexCopy(tuple(range(4 * 129, 5 * 129)), tuple(range(129)))
 
 
 def window_ring_store(real_end: int) -> IndexCopy:
