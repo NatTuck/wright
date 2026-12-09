@@ -883,7 +883,9 @@ class DeepSeekV41Gaudi:
         b["q_all"] = buf(2 * tp * heads * D)
         b["o_out"] = buf(4 * tp * heads * D)
         b["win_src"] = buf(C4.RANKS * C4.SEAM_ROWS * C4.KV_ROW_BYTES)
-        b["win_lin"] = buf(C4.WIN_STAGE_ROWS * C4.KV_ROW_BYTES)
+        # the graph declares the staging as WHOLE arena blocks (512 x 1024 rows u8), so the buffer is one block
+        # even though the linear window uses 645 of its 1024 rows
+        b["win_lin"] = buf(C4.ARENA_BLOCK_ROWS * C4.KV_ROW_BYTES)
         # the window seam sends the last two pages of the staging buffer
         b["win_tail_send"] = b["win_lin"] + (C4.WIN_STAGE_PAGES - C4.SEAM_PAGES) * 129 * C4.KV_ROW_BYTES
         # the replicated compressed/index owner pools: the whole context, at ratio 1 and 2, per KV source
