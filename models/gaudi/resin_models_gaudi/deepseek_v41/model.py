@@ -215,6 +215,15 @@ _SAMPLE_TABLE = 4 * PARAMS * MAX_T + 256  # the rows' parameters, then ``last``
 _SAMPLE_LAST = 4 * PARAMS * MAX_T
 
 
+def _evidence(line: str) -> None:
+    """A startup fact that must be READ, not filtered: the ledger and the replication gate. Every rank prints
+    it, to stderr, regardless of the model's `log` sink -- the model's log is for per-layer progress, which
+    three of four ranks suppress."""
+    import sys as _sys
+
+    print(line, file=_sys.stderr, flush=True)
+
+
 def bucket(n: int, prefill: bool) -> int:
     for b in PREFILL_BUCKETS if prefill else DECODE_BUCKETS:
         if n <= b:
@@ -723,9 +732,15 @@ class DeepSeekV41Gaudi:
         if not want.fits:
             # refuse BY NAME rather than OOM: the KV pool, the context and the batch are not reduced
             raise RuntimeError(want.refusal())
-        self.log(want.line())
+        _evidence(f"ds41 CP4 rank {self.rank}: {want.line()}")
         self.cp4_bytes = want.weights + want.activations + want.slice_state
-        self.cp4_arena = self._malloc(want.weights)
+        try:
+            self.cp4_arena = self._malloc(want.weights)
+        except Exception as error:  # the allocator can refuse a contiguous block the free count promised
+            raise RuntimeError(
+                want.refusal()
+                + f" The allocator refused the arena itself ({want.weights / 2**30:.2f} GiB): {error}"
+            ) from error
         self.cp4 = C4.Cp4(
             tp=self.cp4_tp,
             arena=self.cp4_arena,
@@ -744,7 +759,8 @@ class DeepSeekV41Gaudi:
                 cp4=want.weights,
             )
         )
-        self.log(self.ledger.lines()[-1])
+        for line in self.ledger.lines():
+            _evidence(f"ds41 CP4 rank {self.rank}: ledger {line}")
 
     def _cp4_replicate(self) -> None:
         """Issue the replication gathers and, unless it is switched off, verify every shard byte-for-byte.
@@ -784,14 +800,19 @@ class DeepSeekV41Gaudi:
                         f"({int(got[first])} vs {int(want[first])})"
                     )
         if bad:
+            _evidence(
+                f"ds41 CP4 rank {self.rank}: GATE FAIL " + "; ".join(bad[:8])
+                + (f" (+{len(bad) - 8} more)" if len(bad) > 8 else "")
+            )
             raise RuntimeError(
                 "CP4 replication is not byte-for-byte: " + "; ".join(bad[:8])
                 + (f" (+{len(bad) - 8} more)" if len(bad) > 8 else "")
             )
         if CP4_VERIFY:
-            self.log(
-                f"ds41 CP4: {self.n_layers} layers replicated byte-for-byte "
-                f"({self.cp4_bytes / 2**30:.2f} GiB per card)"
+            _evidence(
+                f"ds41 CP4 rank {self.rank}: GATE PASS {self.n_layers} layers replicated byte-for-byte, "
+                f"{self.cp4_bytes / 2**30:.2f} GiB per card, "
+                f"arena {self.cp4.bindings.layer_bytes * self.n_layers / 2**30:.4f} GiB"
             )
 
     def _cp4_dims(self):
@@ -1170,6 +1191,25 @@ class DeepSeekV41Gaudi:
             graphs["cp4_eg", R, layer] = L.engram_graph(dev, attn, R)
         return graphs
 
+    def cp4_reserve(self) -> int:
+        """The bytes the CP4 prefill's persistent arena and its round's buffers need, kept OUT of the KV pool.
+
+        The pool is sized from the free memory at attach, so without this term it grows into the headroom the
+        two reclaims freed and the CP4 arena's 5.71 GiB allocation then fails with ``status=26`` -- which is
+        exactly what the first boot did. Reserving is not shrinking the pool below its configured need: the
+        server's ``-np``/capacity cap still decides the pool (8 x 512k is 1599 slabs, 4.3 GiB), and what the
+        reclaims free beyond that is what CP4 spends.
+        """
+        if not self.cp4_requested:
+            return 0
+        cfg = self.cfg
+        return (
+            C4.arena_bytes(cfg, self.n_layers, self.nranks)
+            + C4.activations_bytes(cfg, self.cp4_tp, self.nranks)
+            + C4.slice_state_bytes(cfg, self.cp4_tp)
+            + C4.SAFETY_MARGIN
+        )
+
     @property
     def workspace_reserve(self) -> int:
         """Bytes kept out of the arena for the step tables and the shared workspace. The indexer's scores AND
@@ -1207,9 +1247,14 @@ class DeepSeekV41Gaudi:
         computed = 8 * pairs + 8 * L.INDEX_RUN * TMAX + 4 * bpairs + (1 << 30)
         # The vision tower's grid is the larger occupant of the SAME single workspace slot (see above), so it
         # joins the computed tables inside the max. Summing it to the max double-counted the slot by 6.69 GiB.
-        if self.media:
-            return max(WORKSPACE_RESERVE, computed + self.vision_grid_reserve())
-        return max(WORKSPACE_RESERVE, computed)
+        reserve = (
+            max(WORKSPACE_RESERVE, computed + self.vision_grid_reserve())
+            if self.media
+            else max(WORKSPACE_RESERVE, computed)
+        )
+        # the CP4 prefill's arena is additive persistent memory, so it is reserved out of the pool the same
+        # way the step tables and the recipe workspace slot are
+        return reserve + self.cp4_reserve()
 
     def vision_grid_reserve(self) -> int:
         """The tower's attention scratch for the largest grid the checkpoint's processor can plan.

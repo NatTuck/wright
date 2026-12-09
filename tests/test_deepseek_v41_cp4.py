@@ -1015,3 +1015,30 @@ def test_the_dump_prints_one_series_per_arm_under_the_same_field_names():
     assert src.count('"[dump {tag}]   L{') == 2, (
         "the ordinary block (L{i}) and the CP4 block (L{_l}) must both print `[dump {tag}]   L{n}: ...`"
     )
+
+
+def test_the_cp4_arena_is_reserved_out_of_the_kv_pool():
+    """The pool is sized from the free memory at attach, so without a reserve the reclaims' headroom goes into
+    the pool and the CP4 arena's 5.71 GiB allocation fails with status 26 -- which the first boot did. The
+    reserve is the arena plus the round's buffers plus the margin, and it is zero when CP4 is not requested."""
+    gib = 1 << 30
+    need = (
+        cp4.arena_bytes(CFG, 40)
+        + cp4.activations_bytes(CFG, 1024)
+        + cp4.slice_state_bytes(CFG, 1024)
+        + cp4.SAFETY_MARGIN
+    )
+    assert abs(need / gib - 6.8052) < 1e-3
+    # the same number the admission's `needed` is, so the pool cannot grow into it
+    a = cp4.admission(free=0, reclaimed=0, cfg=CFG, layers=40, tp=1024, workspace=0)
+    assert a.needed == need
+    import inspect
+
+    import resin_models_gaudi.deepseek_v41.model as M
+
+    src = inspect.getsource(M.DeepSeekV41Gaudi)
+    assert "def cp4_reserve(self) -> int:" in src
+    assert "if not self.cp4_requested:\n            return 0" in src
+    assert "return reserve + self.cp4_reserve()" in src
+    # and a refused arena says so by name instead of surfacing a bare status 26
+    assert "The allocator refused the arena itself" in src
