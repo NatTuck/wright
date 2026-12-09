@@ -940,6 +940,11 @@ class DeepSeekV41Gaudi:
         ident[0] = np.arange(tp, dtype=np.int32)
         ones_w = np.zeros((64, tp), np.float32)
         ones_w[0] = 1.0
+        # the guard's spans come from the ALLOCATIONS, not from the named addresses: `win_tail_send` is an
+        # interior pointer into the staging, and a span keyed by name would miss it
+        self._cp4_spans = sorted(
+            (address, address + size) for address, size in self._cp4_buf_sizes.items()
+        )
         self.cp4.buf_size = {
             name: self._cp4_buf_sizes[address]
             for name, address in b.items()
@@ -1261,17 +1266,19 @@ class DeepSeekV41Gaudi:
         graph declares T of them therefore overruns its neighbour and surfaces as "two sections overlap"
         (status 30) at a recipe whose name says nothing about the cause. This names it instead.
         """
-        spans = [
-            (address, address + self.cp4.buf_size[name], name)
-            for name, address in self.cp4.buf.items()
-        ]
+        spans = getattr(self, "_cp4_spans", None)
+        if not spans:
+            return
         for name, address in bound.items():
             tensor = recipe.persistent.get(name)
             if tensor is None:
                 continue
-            for start, stop, owner in spans:
+            for start, stop in spans:
                 if start <= address < stop:
                     if address + tensor.nbytes > stop:
+                        owner = next(
+                            (n for n, a in self.cp4.buf.items() if a == start), f"{start:#x}"
+                        )
                         raise RuntimeError(
                             f"{recipe.name}: {name} declares {tensor.nbytes} bytes "
                             f"({tensor.dims} {tensor.dtype}) but is bound {address - start} bytes into the "
