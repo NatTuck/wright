@@ -311,7 +311,7 @@ class DeepSeekV41GaudiRunner:
             ec = np.asarray(dev.d2h(b["cap_emb_c"], (24,), np.float32))
             print(
                 f"[cp4emb] rank {self.rank} after embed (owner's column): "
-                f"|x0| {float(np.linalg.norm(ex)):.4f} "
+                f"|x0| {float(np.linalg.norm(ex)):.4f} head {np.round(ex[:4], 6).tolist()} "
                 f"nonzero {int((ex != 0).sum())}/{4 * H} finite {bool(np.isfinite(ex).all())} | "
                 f"comb lanes 8..23 {np.round(ec[8:24], 4).tolist()}",
                 file=__import__("sys").stderr,

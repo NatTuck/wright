@@ -2975,6 +2975,14 @@ class DeepSeekV41Gaudi:
         # not when the CP4 round served this prompt: the ordinary prefill programs never ran, so the capture
         # buffers hold zeros, and printing them would compare this arm's CP4 series against the other arm's
         # ordinary one under the same field names (last-wins would even pick them)
+        if getattr(self, "_pfemb", None) is not None and not _cp4_ran:
+            emb = np.asarray(dev.d2h(self._pfemb, (4 * d.hidden,), np.float32))
+            print(
+                f"[emb] rank {self.rank} after embed (last column): |x0| "
+                f"{float(np.linalg.norm(emb)):.4f} head {np.round(emb[:4], 6).tolist()} "
+                f"finite {bool(np.isfinite(emb).all())}",
+                flush=True,
+            )
         if self._pfcap is not None and not _cp4_ran:
             H = d.hidden
             for layer in range(self.n_layers):
@@ -3856,6 +3864,9 @@ class DeepSeekV41Gaudi:
                     self._malloc(4 * H * self.n_layers),
                     self._malloc(4 * H * self.n_layers),
                 ]
+                # the embed's own output at the step's last column: the round's embed is the quantity the
+                # CP4 arm's `[cp4emb]` prints, so the two arms compare the same thing
+                self._pfemb = self._malloc(4 * 4 * H)
 
         def launch(op) -> None:
             if isinstance(op, _IxMergeOp):  # the group's own scores, at their rows of the merge buffer
@@ -3995,6 +4006,13 @@ class DeepSeekV41Gaudi:
             native.end()
         else:
             launch(prog.embed)
+        if s.prefill and self._pfcap is not None:
+            # the embed's output at the step's LAST column (the column the per-layer capture reads)
+            native.copy(
+                self._pfemb,
+                self.x[0] + 4 * 4 * self.d.hidden * (T - 1),
+                4 * 4 * self.d.hidden,
+            )
         # the tiled index chain's group tables: one launch per ratio for the whole step, whatever the number of
         # merge groups (ds_ix_gslot derives each group's slot records from the step's positions). These share
         # the embed section: the executor's `_sections` numbering assumes embed=0, layers=1..n, inject=n+1,
