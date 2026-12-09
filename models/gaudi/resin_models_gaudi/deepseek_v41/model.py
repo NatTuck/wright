@@ -1156,6 +1156,30 @@ class DeepSeekV41Gaudi:
         ops = self._ix_ops(s, ratio, layer, owner, head, tail, lambda n: base + tb.off[n])
         return list(ops.get("ixp") or []) + ([ops["ixsel"]] if ops.get("ixsel") else [])
 
+    def _refresh_consts(self) -> None:
+        """Allocate the constant inputs any recipe needs that is not there yet.
+
+        ``_compile`` sizes them from the ordinary recipes; the CP4 family uses constants the ordinary path
+        never does (the window attention's ``rope_s64``/``rope_b64`` for 64 heads), so it runs again after the
+        CP4 compile. Every one is a ones or a zeros buffer of its largest use.
+        """
+        sizes: dict[str, int] = {}
+        for recipe in self.r.values():
+            for n, t in recipe.persistent.items():
+                if n.startswith(("rope_b", "rope_s", "rope_lp")) or n in (
+                    "one",
+                    "dep",
+                    "ix_none",
+                    "rope_pages",
+                ):
+                    sizes[n] = max(sizes.get(n, 0), t.nbytes)
+        for n, nbytes in sizes.items():
+            if n in self.consts:
+                continue
+            a = np.ones if n.startswith("rope_b") or n == "one" else np.zeros
+            self.consts[n] = self._malloc(max(256, nbytes))
+            self.device.h2d(self.consts[n], a(max(256, nbytes) // 4, np.float32))
+
     def _ledger_field(self, reading: str, field: str) -> int:
         """A ledger reading's field, or 0 when that point has not been recorded yet (the CP4 compile records
         its point before the arena's readings exist)."""
@@ -1236,6 +1260,7 @@ class DeepSeekV41Gaudi:
                 cp4=self.cp4_reserve() - C4.SAFETY_MARGIN,
             )
         )
+        self._refresh_consts()
         for line in self.ledger.lines()[-1:]:
             _evidence(f"ds41 CP4 rank {self.rank}: ledger {line}")
         _evidence(
