@@ -1214,6 +1214,13 @@ def _configuration(args):
         else args.gpu_memory_utilization,
         overlap=args.overlap,
         numa=args.numa,
+        # the needle gate: depths, cases a depth, first seed, greedy answer length
+        needle_depths=None
+        if args.needle_depths is None
+        else [int(v) for v in str(args.needle_depths).split(",") if v.strip()],
+        needle_seeds=args.needle_seeds,
+        seed_base=args.seed_base,
+        answer_tokens=args.answer_tokens,
         step_transport=args.step_transport,
         cache_types=(args.cache_type_k, args.cache_type_v),
         text=dict(

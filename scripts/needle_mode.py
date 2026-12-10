@@ -53,7 +53,7 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
         spec,
         checkpoint,
         runner=raw,
-        tokenizer_checkpoint=options.get("tokenizer_checkpoint"),
+        tokenizer_checkpoint=(options.get("text") or {}).get("tokenizer_checkpoint"),
     )
     tokenizer = recipe.tokenizer
     depths = [int(v) for v in options["needle_depths"]]
