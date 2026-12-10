@@ -3782,6 +3782,16 @@ class DeepSeekV41Gaudi:
         prog.embed = self._op(
             self.r["embed", s], None, {**head, "X": x[1], "c": c[1], "X_out": x[0]}
         )
+        if os.environ.get("RESIN_DS41_CP4_DEBUG") and s.T == 2048:
+            # which tensor the embed gathers: the bound `emb` address beside `self.w["emb"]`'s
+            # `_Op` keeps the recipe and the address array in persistent order
+            _b = dict(zip(prog.embed.recipe.persistent, prog.embed.addresses.tolist()))
+            print(
+                f"[embaddr] rank {self.rank} T{s.T} bound emb {_b.get('emb', -1):#x} "
+                f"self.w[emb] {self.w.get('emb', -1):#x} "
+                f"match {_b.get('emb') == self.w.get('emb')}",
+                flush=True,
+            )
         if ("embed_img", s) in self.r:
             prog.embed_img = self._op(
                 self.r["embed_img", s],
