@@ -3252,7 +3252,8 @@ class DeepSeekV41Gaudi:
         if getattr(self, "_pfemb", None) is not None and not _cp4_ran:
             emb = np.asarray(dev.d2h(self._pfemb, (4 * d.hidden,), np.float32))  # the last column's view
             # the per-column map: 256 features a column, so each column's norm over those features
-            _T = 2048
+            # the bucket that RAN, so the map is right at any width (2048, 512, ...)
+            _T = bucket(columns, True) if columns else 2048
             blk = np.asarray(dev.d2h(self._pfemb, (256 * _T,), np.float32)).reshape(_T, 256)
             percol = np.linalg.norm(blk, axis=1)
             big = int((percol > 4 * 3.0).sum())
