@@ -637,13 +637,19 @@ class DeepSeekV41GaudiRunner:
         page is ``base + layer_rows[L]`` (the fill's own arithmetic, ``ds41/mod.rs::fill``: ``win[c] + slot +
         offset``). Nothing is bound when the plan has no window group, and then a prior copy refuses by name.
         """
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
         m = self.model
         try:
             group = plan.cache_groups[0]
             lo = int(group.block_indptr[0])
             hi = int(group.block_indptr[1])
             geo = self.geometry
-            block = min((rnd.real_end - 1) // geo.window_block_rows, hi - lo - 1)
+            # a window block holds ONE PAGE of positions -- `PAGE_TOKENS` = 128 -- so a position's block is
+            # `pos // 128`. Dividing by `geo.window_block_rows` (the block's ROW count, 5248) put every round's
+            # publication in block 0 and made every prior copy read block 0, which is why one round could still
+            # retrieve (its compressed history carried it) and every continuation round could not.
+            block = min((rnd.real_end - 1) // C4.WINDOW, hi - lo - 1)
             if block < 0:
                 raise ValueError("the plan has no window block for this round")
             i = lo + block
@@ -651,7 +657,7 @@ class DeepSeekV41GaudiRunner:
             # round). A round at start_pos 0 has none.
             prior_pos = rnd.start_pos - 1
             if prior_pos >= 0:
-                b_prior = min(prior_pos // geo.window_block_rows, hi - lo - 1)
+                b_prior = min(prior_pos // C4.WINDOW, hi - lo - 1)
                 j = lo + b_prior
                 m.cp4.win_prior_row = int(group.block_slab_ids[j]) * geo.slab_rows + int(
                     group.block_slotnums[j]
