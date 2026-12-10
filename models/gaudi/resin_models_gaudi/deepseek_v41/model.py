@@ -1577,6 +1577,9 @@ class DeepSeekV41Gaudi:
                     "pa": (part, "cap_pa"), "pf": (part, "cap_pf"), "o": (part, "cap_o"),
                     "p0": (part, "cap_p0"), "k": (page, "cap_k"), "q": (qcol_bytes, "cap_q"),
                     "xq": (xq_bytes, "cap_xq"),
+                    # the column-0 probes: a second column of the residual and the two partials there
+                    "x0c0": (probe, "cap_x0c0"), "x1c0": (probe, "cap_x1c0"),
+                    "pac0": (part, "cap_pac0"), "pfc0": (part, "cap_pfc0"),
                 }  # fmt: skip
                 for which, _src, count in prog["capture"][-1][1]:
                     stride, name = sizes[which]
