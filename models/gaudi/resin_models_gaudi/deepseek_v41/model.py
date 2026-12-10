@@ -3234,6 +3234,14 @@ class DeepSeekV41Gaudi:
                 f"values {np.round(x1[big], 4).tolist()}",
                 flush=True,
             )
+            # the tok table's first 64 entries: stale/garbage ids would put the defect upstream of the gather
+            _toks = np.asarray(
+                dev.d2h(self.table + self.tables[sh].off["tok"], (64,), np.int32)
+            )
+            print(
+                f"[embtok] rank {self.rank} tok[0:64] {_toks.tolist()}",
+                flush=True,
+            )
             print(f"[pfemb] rank {self.rank} cap[1] slot norms L0..L2 {np.round(_slots, 4).tolist()}", flush=True)
             print(
                 f"[pfemb] rank {self.rank} L0 x1 |x1| {float(np.linalg.norm(x1)):.4f} "
