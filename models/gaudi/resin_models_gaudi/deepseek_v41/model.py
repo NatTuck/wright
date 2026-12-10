@@ -1415,7 +1415,7 @@ class DeepSeekV41Gaudi:
                 _rows = getattr(self.cp4, "hist_block_rows", None)
                 if _rows is not None:
                     prog["hist_publish"] = C4.comp_history_copies(
-                        rnd, self.geo, _rows.__getitem__, self.cp4.buf["comp_pool_bytes"]
+                        rnd, self.geo, _rows, self.cp4.buf["comp_pool_bytes"]
                     )
             prog["seam"][layer] = seam
             # 2b. per slice: the pre-slice window copy, the attention, the route
