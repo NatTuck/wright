@@ -3214,6 +3214,12 @@ class DeepSeekV41Gaudi:
             row = np.asarray(dev.d2h(self.w["emb"] + 2 * d.hidden * col, (d.hidden,), np.uint16))
             e = (row.astype(np.uint32) << 16).view(np.float32)
             x1 = np.asarray(dev.d2h(self._pfcap[1], (4 * d.hidden,), np.float32))
+            # the capture-slot check: L0's slot must differ from L1's if the capture writes distinct layers
+            _slots = [
+                float(np.linalg.norm(np.asarray(dev.d2h(self._pfcap[1] + 4 * 4 * d.hidden * k, (4 * d.hidden,), np.float32))))
+                for k in (0, 1, 2)
+            ]
+            print(f"[pfemb] rank {self.rank} cap[1] slot norms L0..L2 {np.round(_slots, 4).tolist()}", flush=True)
             print(
                 f"[pfemb] rank {self.rank} L0 x1 |x1| {float(np.linalg.norm(x1)):.4f} "
                 f"head {np.round(x1[:4], 6).tolist()} | tok@1023 {tok} table row |e| "
