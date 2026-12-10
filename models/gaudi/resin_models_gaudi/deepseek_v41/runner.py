@@ -273,7 +273,7 @@ class DeepSeekV41GaudiRunner:
         for r in range(rows):
             row_tokens = [int(v) for v in plan.token_ids[indptr[r] : indptr[r + 1]]]
             if row_tokens:
-                self.executor.seen(int(plan.sequence_ids[r]), int(starts[r]), row_tokens)
+                self._context.seen(int(plan.sequence_ids[r]), int(starts[r]), row_tokens)
         # the sampler writes its logprob output only when the row asks for it (parameter lane 6); with the flag
         # clear the staging slot holds whatever was there, so passing it would hand the Engine a garbage
         # "logprob" -- NaN on the first step, which is exactly what it refused
