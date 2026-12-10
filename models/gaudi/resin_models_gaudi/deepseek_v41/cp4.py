@@ -387,14 +387,66 @@ def publish_rows(rnd: Round, arena_row: int, page: int = 0) -> list[int]:
     supplies it per round (exactly as the ordinary prefill's ``rows`` table comes from the arena); everything
     else here is static. The store's lanes are the staging's, but the scale row is the page's own last row.
     """
-    # the round's last page: the arena page holds 128 positions, of which the tail's are the real ones
+    # the round's last page: the arena page holds 128 positions, of which the tail's are the real ones. A
+    # store entry IS a column of the slice, so the table has one entry a column (`8 * R`) and the owner's rows
+    # are its FIRST columns -- the owner holds the round's last tokens.
     n = (rnd.real_end - 1) % WINDOW + 1
-    out = [-1] * (8 * WINDOW)
+    out = [-1] * (8 * R)
     for k in range(n):
         base = 8 * k
         out[base + 0] = arena_row + k
         out[base + 3] = arena_row + WINDOW
         out[base + 4] = k
+    return out
+
+
+def publish_rows_split(rnd: Round, arena_row: int) -> list[tuple[int, list[int]]]:
+    """The round-ending window publication as the launches it takes: ``(slice, rows table)`` pairs.
+
+    The reference computes the owner slice's window tail and, when the owner's slice is SHORTER than the ring
+    (``cross_slice_tail``: a padded round whose owner holds fewer than ``WIN_RING`` = 176 real rows), it also
+    runs the win-tail plan for the slice BEFORE it, copies that slice's last ``need_prev_tail`` rows into a pad
+    buffer, and publishes the owner's rows AFTER them -- so the page holds a full 176-row ring of the round's
+    real tail (``dsv41_cp4_prefill.cpp:3055-3078``).
+
+    One store cannot do both: the two sources are different slices' linear staging pages. So this returns the
+    PREVIOUS slice's store first (its rows land at the page's rows ``0 .. need_prev_tail``), then the owner's
+    (rows ``need_prev_tail .. WIN_RING``). Each entry is ``(slice, rows)`` with the store's 8-lane table, and
+    ``arena_row`` is the page's first row -- the one number only the engine's block table knows.
+    """
+    out: list[tuple[int, list[int]]] = []
+    need = rnd.need_prev_tail
+    owner = rnd.owner
+    if need:
+        prev = owner.slice - 1
+        if prev < 0:
+            raise Cp4GeometryError(
+                f"a cross-slice tail on rank {owner.rank} slice {owner.slice} has no slice before it"
+            )
+        prev_real = rnd.slice_real(owner.rank, prev)
+        if prev_real < need:
+            raise Cp4GeometryError(
+                f"the slice before the owner holds {prev_real} real rows, {need} are needed for the ring"
+            )
+        rows = [-1] * (8 * R)
+        for k in range(need):
+            # the previous slice's LAST `need` rows: a store entry IS its column, so entry R - need + k is that
+            # column and it lands at the page's row k (the owner's rows follow at need ..)
+            base = 8 * (R - need + k)
+            rows[base + 0] = arena_row + k
+            rows[base + 3] = arena_row + WINDOW
+            rows[base + 4] = k
+        out.append((prev, rows))
+    rows = [-1] * (8 * R)
+    real = owner.slice_real
+    for k in range(real):
+        # the owner's own rows are its FIRST `real` columns (it holds the round's last tokens), landing after
+        # the previous slice's contribution
+        base = 8 * k
+        rows[base + 0] = arena_row + need + k
+        rows[base + 3] = arena_row + WINDOW
+        rows[base + 4] = need + k
+    out.append((owner.slice, rows))
     return out
 
 
@@ -620,6 +672,22 @@ class CompSeam:
         """rows of this rank's send staging at ``tp``: the widest ratio's page count, so one buffer serves both
         (ratio 1 produces twice the entries of ratio 2, so it is the widest)"""
         return (tp // 128) * PAIR_ROWS
+
+
+def pool_of(model, layer: int) -> int:
+    """The replicated compressed pool of ``layer``'s KV OWNER.
+
+    The reference keeps four (`global_comp_kv_hbm_[0..3]`, one per KV source L2/L8/L14/L20, with
+    L24/L28/L32/L36 reading L20's). One pool is only correct inside a single round -- each layer's attention
+    runs before the next layer's seam overwrites the same rows -- so a continuation round needs every owner's
+    history for the earlier positions. Tolerant of a model stub without `geo`/`kv_owner` (slot 0).
+    """
+    b = model.cp4.buf
+    owners = tuple(getattr(getattr(model, "geo", None), "owners", ()) or ())
+    cfg = getattr(model, "cfg", None)
+    owner = cfg.kv_owner(layer) if hasattr(cfg, "kv_owner") else layer
+    slot = owners.index(owner) if owner in owners else 0
+    return b["comp_pool"] + slot * b.get("comp_pool_bytes", 0)
 
 
 def comp_seam(rnd: Round, layer: int, ratio: int) -> CompSeam:

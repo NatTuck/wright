@@ -370,7 +370,8 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             native.reduce_scatter(send, recv, count, bf16=False)
 
     def payload_pool(m, seam):
-        return m.cp4.buf["comp_pool"] + seam.dst_row * C4.KV_ROW_BYTES
+        # the OWNER's pool: `seam.layer` is the KV source this round is writing
+        return C4.pool_of(m, seam.layer) + seam.dst_row * C4.KV_ROW_BYTES
 
     for section in C4.round_sections(rnd, m.cfg, m.n_layers,
                                      engram_layers=m.engram_layers,

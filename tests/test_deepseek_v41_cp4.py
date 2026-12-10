@@ -877,7 +877,14 @@ class _Stub:
              "x0", "x1", "x2", "pre_mix", "p_attn0", "p_attn1", "p_ffn0", "rt", "q_all",
              "o_out", "head_x", "head_p", "head_c", "win_pages", "win_slots"))}
         self.cp4 = SimpleNamespace(tp=tp, buf=buf)
+        self.geo = SimpleNamespace(owners=tuple(cfg.kv_source_layers))
+        buf["comp_pool_bytes"] = 0x1000
         self._rnd = cp4.Round(tp, 0, 4 * tp, ranks)
+
+    def cp4_pool(self, layer):
+        """the layer's KV owner's compressed pool (one pool a KV source, as the reference keeps)"""
+        slot = self.geo.owners.index(self.cfg.kv_owner(layer))
+        return self.cp4.buf["comp_pool"] + slot * self.cp4.buf["comp_pool_bytes"]
 
     def op(self, tag):
         from resin_models_gaudi.glm5_3_flash.model import _Op
@@ -1242,7 +1249,9 @@ def test_the_publication_rows_write_the_owners_last_page_into_the_arena():
     # a short tail publishes only the positions it has
     short = cp4.publish_rows(round_of(n_real=3 * 1024 + 40), 5000)
     assert short[39 * 8] == 5039
-    assert short[40 * 8 :] == [-1] * (8 * (cp4.WINDOW - 40))
+    # the table is one entry a COLUMN of the slice (`8 * R`), so a short tail leaves the rest of the slice's
+    # columns unlisted -- not just the rest of one page
+    assert short[40 * 8 :] == [-1] * (8 * (cp4.R - 40))
 
 
 def test_the_rounds_index_tables_are_the_fills_arithmetic_at_its_own_columns():
@@ -1469,3 +1478,68 @@ def test_the_cp4_arena_is_reserved_out_of_the_kv_pool():
     assert "return reserve + self.cp4_reserve()" in src
     # and a refused arena says so by name instead of surfacing a bare status 26
     assert "The allocator refused the arena itself" in src
+
+
+def test_each_kv_owner_has_its_own_replicated_compressed_pool():
+    """The reference keeps FOUR compressed pools, one per KV source (``global_comp_kv_hbm_[0..3]`` for L2, L8,
+    L14, L20, with L24/L28/L32/L36 reading L20's). The round kept ONE and gathered every source into it at the
+    same rows, which is only correct inside a single round: each layer's attention runs before the next
+    layer's seam overwrites those rows, so a CONTINUATION round (start_pos > 0) would read another owner's
+    history for the earlier positions. The pools are per owner, and the layers that read an owner's pool share
+    it."""
+    from types import SimpleNamespace
+
+    owners = (2, 8, 14, 20)
+    kv_owner = {2: 2, 8: 8, 14: 14, 20: 20, 24: 20, 28: 20, 32: 20, 36: 20}
+    pool_bytes = 4096
+    model = SimpleNamespace(
+        cp4=SimpleNamespace(buf={"comp_pool": 0x100000, "comp_pool_bytes": pool_bytes}),
+        geo=SimpleNamespace(owners=owners),
+        cfg=SimpleNamespace(kv_owner=kv_owner.__getitem__),
+    )
+    base = 0x100000
+    assert cp4.pool_of(model, 2) == base
+    assert cp4.pool_of(model, 8) == base + pool_bytes
+    assert cp4.pool_of(model, 14) == base + 2 * pool_bytes
+    assert cp4.pool_of(model, 20) == base + 3 * pool_bytes
+    # the index sources read their KV source's pool, not their own slot
+    for layer in (24, 28, 32, 36):
+        assert cp4.pool_of(model, layer) == cp4.pool_of(model, 20)
+    assert len({cp4.pool_of(model, o) for o in owners}) == len(owners)
+    # a model stub with no geometry falls back to the first pool rather than raising
+    stub = SimpleNamespace(cp4=model.cp4)
+    assert cp4.pool_of(stub, 8) == base
+
+
+def test_the_cross_slice_tail_publishes_a_full_ring_from_two_slices():
+    """A padded round whose owner slice holds fewer than ``WIN_RING`` (176) real rows publishes the round's
+    tail from TWO slices: the reference runs the win-tail plan for the slice before the owner, copies its last
+    ``need_prev_tail`` rows into a pad buffer and publishes the owner's rows AFTER them
+    (``dsv41_cp4_prefill.cpp:3055-3078``). One store cannot do it -- the sources are different slices' staging
+    pages -- so the publication is two launches, and the page still ends up a full 176-row ring."""
+    # 4 ranks of 1024: 3673 real tokens put the owner (rank 3) at local 600 -> slice 1, row 88, so its slice
+    # holds 89 real rows and the ring needs 87 more from the slice before it. (A cross-slice tail can never
+    # land on slice 0: that needs fewer than 176 real rows in the round, and a padded round is at least 176.)
+    rnd = cp4.Round(1024, 0, 3673, 4)
+    assert rnd.is_padded and rnd.owner.rank == 3 and rnd.owner.slice == 1, rnd.owner
+    assert rnd.owner.slice_real == 89, rnd.owner.slice_real
+    assert rnd.cross_slice_tail and rnd.need_prev_tail == 176 - 89
+    parts = cp4.publish_rows_split(rnd, arena_row=7000)
+    assert [sl for sl, _ in parts] == [0, 1], "the slice before the owner, then the owner's"
+    prev, cur = parts[0][1], parts[1][1]
+    # the previous slice contributes its LAST `need` columns, at the page's rows 0 .. need
+    need = rnd.need_prev_tail
+    for k in range(need):
+        base = 8 * (cp4.R - need + k)
+        assert prev[base + 0] == 7000 + k
+        assert prev[base + 3] == 7000 + cp4.WINDOW, "the page's scale row"
+    # and the owner its own 128 rows after them, so the page holds the full ring
+    for k in range(rnd.owner.slice_real):
+        base = 8 * k
+        assert cur[base + 0] == 7000 + need + k
+    assert need + rnd.owner.slice_real == cp4.WIN_RING
+    # a round whose owner slice is whole publishes one launch, exactly the owner's rows
+    whole = cp4.Round(1024, 0, 4096, 4)
+    assert not whole.cross_slice_tail
+    one = cp4.publish_rows_split(whole, arena_row=0)
+    assert [sl for sl, _ in one] == [whole.owner.slice]

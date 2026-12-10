@@ -981,12 +981,19 @@ class DeepSeekV41Gaudi:
         # the replicated owner pool: the arena's history-block interleaving (PAIR_ROWS a 128-entry page)
         _pool_rows = (rows // 128 + 2) * C4.PAIR_ROWS
         b["comp_pool_blocks"] = -(-_pool_rows // C4.ARENA_BLOCK_ROWS)
-        b["comp_pool"] = buf(b["comp_pool_blocks"] * C4.ARENA_BLOCK_ROWS * C4.KV_ROW_BYTES)
+        # ONE POOL A KV OWNER, exactly as the reference keeps `global_comp_kv_hbm_[0..3]`. A single pool is
+        # only correct inside ONE round (each layer's attention runs before the next layer's seam overwrites
+        # the same rows); a continuation round needs every owner's history for the earlier positions, and
+        # L8/L14/L20 would otherwise overwrite L2's.
+        b["comp_pool_bytes"] = b["comp_pool_blocks"] * C4.ARENA_BLOCK_ROWS * C4.KV_ROW_BYTES
+        b["comp_pool"] = buf(b["comp_pool_bytes"] * len(self.geo.owners))
         # ZERO the pool once: a page the round has not written holds allocator garbage, and an e8m0 scale byte
         # of 255 decodes to NaN -- so an un-written page poisons every column that lists it. Zeroed, such a
         # page reads as zeros (the manual's "never substitute a value" applies to real scales, not to memory a
         # gather has not reached).
-        self.device.memset32(b["comp_pool"], 0, b["comp_pool_blocks"] * C4.ARENA_BLOCK_ROWS * C4.KV_ROW_BYTES // 4)
+        self.device.memset32(
+            b["comp_pool"], 0, b["comp_pool_bytes"] * len(self.geo.owners) // 4
+        )
         # the send staging: the arena's own page layout, so the store writes what the gather moves
         stage_rows = C4.comp_seam(C4.Round(tp, 0, 4 * tp, self.nranks), 2, 1).stage_rows(tp)
         b["comp_stage_rows"] = stage_rows
@@ -1132,6 +1139,12 @@ class DeepSeekV41Gaudi:
             a = np.full(256, -1, np.int32)
             a[: len(table.dst)] = table.dst
             self.device.h2d(b[name.replace("_src", "_dst")], a)
+
+    def cp4_pool(self, layer: int) -> int:
+        """The replicated compressed pool of ``layer``'s KV owner (``cp4.pool_of``)."""
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+        return C4.pool_of(self, layer)
 
     def _cp4_eg_table(self, layer: int, slice_: int) -> int:
         """Slice ``slice_``'s ``(256 * J, R)`` host-Engram embedding table for Engram ``layer``."""
@@ -1286,6 +1299,8 @@ class DeepSeekV41Gaudi:
             common["arena"] = b["win_lin"]
             common["slots"] = b["win_slots"]
             common["lat_pages"] = b["win_pages"]
+            # the LISTED gathers read this layer's OWNER's compressed pool (one a KV source), never a shared one
+            common["cmp_arena"] = C4.pool_of(self, layer)
             key = ("cp4/attn", layer)
             # 2a. the seam: the compressed rows of every slice, the window tail of the last one, then the
             #     gathers. The tail must be stored before the gather reads it, which is why it runs here and
@@ -1347,7 +1362,10 @@ class DeepSeekV41Gaudi:
                         self.r["eg", s], layer,
                         {"X": sl("x0", slice_, 4 * cfg.hidden_size),
                          "c": sl("pre_mix1", slice_, COEF_LANES),
-                         "p": sl("p_ffn0", slice_, cfg.hidden_size),
+                         # the partial the PREVIOUS layer's combine wrote, which is what this layer's
+                         # attention would apply: `p_ffn{layer % 2}`. Bound to `p_ffn0`, an engram layer at an
+                         # odd index applied the other ping-pong buffer -- the round before's partial
+                         "p": sl(f"p_ffn{layer % 2}", slice_, cfg.hidden_size),
                          # X_out and X_eg must be DIFFERENT buffers: the eg graph writes the residual to
                          # X_out and its combined (post-engram) stream to X_eg, which is what the layer's
                          # attention reads -- binding both to x2 aliased one launch's two sections (status 30)
@@ -1686,7 +1704,7 @@ class DeepSeekV41Gaudi:
         # the score body reads its keys from the ARENA input, which for a round is the replicated pool
         ops = self._ix_ops(
             s, ratio, layer, owner,
-            {**head, "arena": self.cp4.buf["comp_pool"]},
+            {**head, "arena": C4.pool_of(self, layer)},
             tail, addr, tbl, slice_, self._cp4_loff0,
             lambda key: self.r[("cp4/", *key)],
         )
@@ -3425,9 +3443,13 @@ class DeepSeekV41Gaudi:
                 _at = 4 * 4 * d.hidden * _k
                 _a0 = np.asarray(dev.d2h(self._pfcap[0] + _at, (4 * d.hidden,), np.float32))
                 _a1 = np.asarray(dev.d2h(self._pfcap[1] + _at, (4 * d.hidden,), np.float32))
+                _pa = np.asarray(dev.d2h(self._pfcap[2] + 4 * d.hidden * _k, (d.hidden,), np.float32))
+                _pf = np.asarray(dev.d2h(self._pfcap[3] + 4 * d.hidden * _k, (d.hidden,), np.float32))
                 print(
                     f"[pfcap] rank {self.rank} L{_k}: |x0| {float(np.linalg.norm(_a0)):.4f} "
-                    f"|x1| {float(np.linalg.norm(_a1)):.4f} tok {tok} "
+                    f"|x1| {float(np.linalg.norm(_a1)):.4f} "
+                    f"|p_attn| {float(np.linalg.norm(_pa)):.4f} "
+                    f"|p_ffn| {float(np.linalg.norm(_pf)):.4f} tok {tok} "
                     f"finite {bool(np.isfinite(_a0).all() and np.isfinite(_a1).all())}",
                     flush=True,
                 )
@@ -4012,6 +4034,19 @@ class DeepSeekV41Gaudi:
         # the gather. Measured, then fixed here.
         native.copy(cap[0] + 4 * column * layer, ops["x_ffn"] + last, 4 * column)
         native.copy(cap[1] + 4 * column * layer, ops["x_attn"] + last, 4 * column)
+        # the partials are H f32 (4H bytes) a column, so their slots are 4H bytes wide (a two-buffer capture
+        # has no room for them: it was built for the two residuals alone)
+        if len(cap) > 3:
+            native.copy(
+                cap[2] + 4 * self.d.hidden * layer,
+                ops["p_attn"] + 4 * self.d.hidden * col,
+                4 * self.d.hidden,
+            )
+            native.copy(
+                cap[3] + 4 * self.d.hidden * layer,
+                ops["p_ffn"] + 4 * self.d.hidden * col,
+                4 * self.d.hidden,
+            )
 
     def _program(self, s: Shape) -> _Program:
         if (prog := self._programs.get(s)) is not None:
@@ -4397,6 +4432,10 @@ class DeepSeekV41Gaudi:
                 self._pfcap = [
                     self._malloc(pfcap_bytes(H, self.n_layers)),
                     self._malloc(pfcap_bytes(H, self.n_layers)),
+                    # the two PARTIALS at the same column: x0/x1 alone cannot say whether a layer's gap is its
+                    # attention or its MoE, and `dump.L{n}` prints one ping-pong buffer forty times
+                    self._malloc(4 * H * self.n_layers),
+                    self._malloc(4 * H * self.n_layers),
                 ]
                 # the embed's own output over whole COLUMNS: the residual is (features, tokens) with the
                 # feature dim contiguous, so one token's `4 * H` values are ONE contiguous run and the first

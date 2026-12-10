@@ -219,6 +219,9 @@ def test_the_prefill_per_layer_capture_adds_no_call_when_its_flag_is_unset():
     last = column * 4 * (T - 1)
     # the dst stride is the copy's own size (`4 * column` bytes), not `column`: a `column`-byte stride put
     # every layer's copy over the next three slots and ran the last layers PAST the end of the buffer
+    # the two residuals, then the two PARTIALS at the same column (H f32 = 4H bytes each), so a layer's gap
+    # can be attributed to its attention or its MoE -- the ordinary arm's `dump.L{n}` block prints one
+    # ping-pong buffer forty times and is not a per-layer reference
     assert on.calls([0], [f"layer {layer}"]) == [
         ("copy", [0x100000 + 4 * column * layer, 0x30000 + last, 4 * column]),
         ("copy", [0x200000 + 4 * column * layer, 0x20000 + last, 4 * column]),

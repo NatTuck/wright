@@ -449,6 +449,12 @@ def attention_window_graph(
     pv = lg.tensor((D, M, S), F32)
     lg.node("batch_gemm", [P, ks], [pv], GEMM_NN)
     o = lg.tensor((D, W, 1), F32)
+    if dbg:
+        # THE RAW ATTENTION OUTPUT, the fused path's `o1` counterpart: the slot graph is the only
+        # implementation a CP4 round can use for its ratio-0 layers (the fused one gathers its window from the
+        # arena's page table and the round's window is the linear staging), so this is what a paired
+        # comparison has to read to tell "a different implementation" from "a wrong one"
+        lg.keep(o, dbg + "_o")
     lg.node(
         "rg_ds_slot_out_f32",
         [pv, mx, ls, table, lg.input("attn_sink", (nh,), F32)],
@@ -2799,10 +2805,15 @@ def cp4_moe_add_graph(device: Device, dims: Dims, tokens: int) -> Graph:
     # columns it poisoned went non-finite one layer later. The cast is one launch a slice.
     y16 = lg.tensor((H, T), BF16)
     lg.node("cast_f32_to_bf16", [lg.input("cp4_moe_recv", (H, T), F32)], [y16])
+    # THE PRODUCT IS A 3-D TENSOR TO THE KERNEL. `rg_ds_xsum_b16_f32` indexes its product as `y (H, 1, S)`
+    # (`yc = {128 * b, 0, s}`), so a tensor DECLARED (H, T) makes that third index stride by `H * T` -- every
+    # column past 0 read far outside the buffer. Measured: the combine's output at the probe column was 0.005
+    # against the ordinary path's 5.1, i.e. the routed product and the shared expert both vanished. The
+    # ordinary path binds `y2` as (H, 1, S) for exactly this reason; a reshape gives the kernel that shape.
     lg.node(
         "rg_ds_xsum_b16_f32",
         [
-            y16,
+            lg.view(y16, (H, 1, T)),
             lg.input("cp4_one_c", (H, d.experts), F32),
             lg.input("cp4_one_s", (1, T), F32),
             lg.input("cp4_identity", (64, T), I32),

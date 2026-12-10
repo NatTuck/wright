@@ -541,6 +541,40 @@ class DeepSeekV41GaudiRunner:
                 file=__import__("sys").stderr,
                 flush=True,
             )
+        # THE ROUND'S LISTING at the owner's column: a compressed layer that selected nothing reads zeros
+        # here and then attends over its window alone, which is a ~40% error on the partial with no NaN and
+        # no complaint. The bands are the round's two slices, `INDEX_TOP` slots a column.
+        from resin_models_gaudi.deepseek_v41 import cp4 as _L4
+
+        _top = 512
+        il = np.asarray(dev.d2h(m.io["ix_list"], (_top * 2048,), np.int32)).reshape(2048, _top)
+        ils = np.asarray(dev.d2h(m.io["ix_lslots"], (8 * 2048,), np.int32)).reshape(2048, 8)
+        _col = rnd.owner.slice * _L4.R + (rnd.owner.local % _L4.R)
+        _row = il[_col]
+        print(
+            f"[cp4list] rank {self.rank} owner column {_col}: slots nonzero {int((_row != 0).sum())}/{_top} "
+            f"first8 {_row[:8].tolist()} at100 {_row[100:104].tolist()} at508 {_row[508:].tolist()} "
+            f"| record {ils[_col].tolist()} "
+            f"| band0 nonzero {int((il[: _L4.R] != 0).sum())} "
+            f"band1 nonzero {int((il[_L4.R : 2 * _L4.R] != 0).sum())}",
+            file=__import__("sys").stderr,
+            flush=True,
+        )
+        # THE SLOT GRAPH'S RAW ATTENTION OUTPUT at the owner's row, the fused path's `o1` counterpart: the
+        # only implementation a CP4 round can use for its ratio-0 layers, so this is what decides "a different
+        # implementation" from "a wrong one". Layout (D, heads*T) with D contiguous: a token's block is
+        # `heads * D` floats at `row * heads * D`.
+        _nh, _D = m.cfg.num_attention_heads, m.cfg.head_dim
+        _orow = rnd.owner.local % _L4.R
+        _o = np.asarray(
+            dev.d2h(b["cap_slot_o"] + 4 * _nh * _D * _orow, (_nh * _D,), np.float32)
+        )
+        print(
+            f"[cp4o] rank {self.rank} slot attention out at owner row {_orow}: |o| "
+            f"{float(np.linalg.norm(_o)):.4f} head {np.round(_o[:6], 6).tolist()}",
+            file=__import__("sys").stderr,
+            flush=True,
+        )
         # the same columns for the partials, and the staging's SCALE row (page 1's row 128, one f32 a token):
         # an e8m0-style byte or a NaN here is what makes every key's logit NaN
         for name, rows in (("p_attn0", H), ("q_all", m.d.heads * m.d.head_dim)):
@@ -782,6 +816,20 @@ class DeepSeekV41GaudiRunner:
                     )
                 data = _engram_expand(weight[rows], scale[rows])
                 self._cp4_host.append(data)
+                if os.environ.get("RESIN_DS41_CP4_DEBUG"):
+                    # THE ENGRAM TABLE'S OWN NUMBERS at the owner's column, so the two arms' gathered
+                    # embeddings compare directly (the ordinary arm prints the same column of its `eg.{layer}`
+                    # step table): an ids or layout error shows here, before any attention reads it
+                    _r = rnd.owner.local % C4.R
+                    _flat = np.asarray(data, np.float32).reshape(-1)
+                    _col = _flat[_r * 256 * width : (_r + 1) * 256 * width]
+                    print(
+                        f"[cp4eg] rank {self.rank} L{layer} slice {sl} row {_r}: |eg column| "
+                        f"{float(np.linalg.norm(_col)):.4f} head {np.round(_col[:6], 6).tolist()} "
+                        f"ids head {rows[_r * width : _r * width + 4].tolist()}",
+                        file=__import__("sys").stderr,
+                        flush=True,
+                    )
                 m.device.h2d(
                     b["cp4_eg_emb"]
                     + 4 * 256 * width * C4.R * (sl * len(layers) + e),
