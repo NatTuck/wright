@@ -1584,12 +1584,14 @@ def test_the_window_publication_is_left_aligned_and_in_bytes():
     assert sc[0][3] == 127 * cp4.KV_ROW_BYTES, sc[0]
     assert sc[1][2] == (20000 + cp4.WINDOW) * cp4.KV_ROW_BYTES, sc[1]
     assert sc[1][3] == 4 * 127, sc[1]
-    # a padded round at a page boundary: 3673 real tokens leave the owner 89 rows and the page 89 positions
+    # A PADDED round whose tail starts before the seam's gather window cannot publish yet: 3673 real tokens
+    # leave the owner 89 rows and the tail's first column is 0, while the gather holds this rank's columns
+    # 258 .. 515. The reference pads the slice's tail into `win_pad_tail` before the gather; until that is
+    # wired, the round refuses by name rather than publishing another rank's keys.
     x = cp4.Round(1024, 0, 3673, 4)
     assert x.owner.slice_real == 89
-    cx = cp4.publish_copies(x, arena_row=0)
-    assert [c[0] for c in cx] == ["src", "src"], cx
-    assert cx[0][3] == 89 * cp4.KV_ROW_BYTES and cx[1][3] == 89 * 4, cx
+    with pytest.raises(cp4.Cp4GeometryError, match="short slice's tail is not in it"):
+        cp4.publish_copies(x, arena_row=0)
 
 
 def test_the_prior_page_and_the_publish_page_are_different_pages():
