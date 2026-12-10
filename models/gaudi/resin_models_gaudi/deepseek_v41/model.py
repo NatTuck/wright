@@ -1833,7 +1833,7 @@ class DeepSeekV41Gaudi:
         # EVERY allocation's span, so a binding can be checked against the buffer it lands in -- the
         # ordinary path had no equivalent of the CP4 spans, which is why a section overrunning its buffer
         # (ix_score (kvis, T) = 1.06 GB into a 264 MB slab at 512k) surfaced only as status 30 on the card
-        self._spans.append((address, address + nbytes))
+        self.__dict__.setdefault("_spans", []).append((address, address + nbytes))
         return address
 
     def release(self) -> None:
@@ -1841,8 +1841,6 @@ class DeepSeekV41Gaudi:
         for address in self._allocs:
             self.device.free(address)
         self._allocs = []
-        # every allocation's (start, stop): the bound-span check's table on the ordinary path too
-        self._spans: list[tuple[int, int]] = []
 
     @property
     def shapes(self) -> list[Shape]:
