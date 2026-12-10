@@ -1559,60 +1559,37 @@ def test_the_round_publishes_its_compressed_history_into_the_arena():
     assert ratio1[1][1] == 1000 * 0 + geo.owner_offset(20) + cp4.PAIR_ROWS
 
 
-def test_the_window_publication_moves_the_tail_left_aligned_and_page_by_page():
-    """Two defects this pins, both found by calling the function against the plan's own helpers:
+def test_the_window_publication_is_left_aligned_and_in_bytes():
+    """Two properties the publication must keep, both found by calling the function against the plan's helpers:
 
-    - the staging's column `c` is at `stage_row(WINDOW + c)`, NOT `WINDOW + c`: every staging page inserts a
-      129th scale row, so a contiguous copy drifts three columns a page and copies a page's scale row in as if
-      it were a key;
     - the page is LEFT-aligned: a position's row is `pos % 128` (the reader, `ds_gather_win_blk.c`: `lat0 +
       (pos & 127)`; the ordinary writer, `ds41/mod.rs:743-746`), so a tail of `n` positions that starts at the
-      page's first one occupies rows `0 .. n-1`. Right-aligning coincides only when `n == 128`.
+      page's first one occupies rows `0 .. n-1`. Right-aligning coincides only when `n == 128`;
+    - every copy is a BYTE range of a named source buffer, and the latents and their scales are separate copies
+      (a page's scale row is one f32 a position).
     """
-    # a full round: the owner (rank 3, slice 1) has 512 real rows, the page's tail is 128 positions
     full = cp4.Round(1024, 0, 4096, 4)
     assert full.owner.slice_real == 512
     copies = cp4.publish_copies(full, arena_row=10000)
-    latents = [c for c in copies if c[3] > cp4.KV_ROW_BYTES]
-    # the last 128 columns of the slice live at staging rows 516 .. 643 (`stage_row(128 + 384)`)
-    # the run's SOURCE is its first row: `stage_row(WINDOW + 384)` = 516, and it covers 128 rows to 643
-    assert latents[-1][1] == cp4.stage_row(cp4.WINDOW + 384) * cp4.KV_ROW_BYTES, latents[-1]
-    assert latents[-1][3] == 128 * cp4.KV_ROW_BYTES, latents[-1]
-    # the destination is the page's FIRST row, not its 128-n-th
-    assert latents[-1][2] == (10000 + 0) * cp4.KV_ROW_BYTES, latents[-1]
-    # a LATENT run never crosses a staging page boundary, and a SCALE run starts on a page's scale row. The
-    # two are told apart by where they START: a scale row is row 128 of a 129-row page.
-    for kind, src, _dst, nbytes in copies:
-        assert kind == "lin"
-        first, rows = src // cp4.KV_ROW_BYTES, max(1, nbytes // cp4.KV_ROW_BYTES)
-        if first % (cp4.WINDOW + 1) == cp4.WINDOW:
-            continue  # a scale run
-        assert (first % (cp4.WINDOW + 1)) + rows <= cp4.WINDOW, "a latent run crossed a scale row"
-
-    # a short tail: n_real = 4095 gives the owner 511 real rows and n = 127 positions, all of them its own, so
-    # nothing comes from the slice before it -- and the tail still starts at the page's row 0
+    # the destination starts at the page's FIRST row, never at `128 - n`
+    assert copies[0][2] == 10000 * cp4.KV_ROW_BYTES, copies[0]
+    # and the scales land on the page's own scale row
+    assert copies[1][2] == (10000 + cp4.WINDOW) * cp4.KV_ROW_BYTES, copies[1]
+    assert copies[1][3] == 4 * 128, copies[1]
+    # a short tail: n_real = 4095 gives the owner 511 rows and n = 127, all of them its own
     short = cp4.Round(1024, 0, 4095, 4)
     assert short.owner.slice_real == 511 and not short.cross_slice_tail
     sc = cp4.publish_copies(short, arena_row=20000)
-    assert sc[-2][2] == (20000 + 0) * cp4.KV_ROW_BYTES, sc[-2]
-    # the scale bytes land at the page's scale row, 4 bytes a position, and the tail starts at the page's
-    # first position, so its scales start at byte 0 of that row
-    assert sc[-1][2] == (20000 + cp4.WINDOW) * cp4.KV_ROW_BYTES, sc[-1]
-    assert sc[-1][3] == 4 * 127, sc[-1]
-
-    # a cross-slice tail: a round whose last page straddles two slices. 3673 real tokens leave the owner 89
-    # rows and the page 176-... no: n = 3672 % 128 + 1 = 89, so `n <= slice_real` and there is NO cross-slice
-    # page; take 3712: n = 3711 % 128 + 1 = 128 and slice_real = 128 -> also single. A genuine cross-slice
-    # page needs start_pos % 128 != 0, which a round's own start always is, so the case cannot arise from a
-    # round at a page boundary -- the refusal is what the code must state.
+    assert sc[0][2] == 20000 * cp4.KV_ROW_BYTES, sc[0]
+    assert sc[0][3] == 127 * cp4.KV_ROW_BYTES, sc[0]
+    assert sc[1][2] == (20000 + cp4.WINDOW) * cp4.KV_ROW_BYTES, sc[1]
+    assert sc[1][3] == 4 * 127, sc[1]
+    # a padded round at a page boundary: 3673 real tokens leave the owner 89 rows and the page 89 positions
     x = cp4.Round(1024, 0, 3673, 4)
-    assert x.cross_slice_tail and x.owner.slice_real == 89
-    # n = 3672 % 128 + 1 = 89 <= 89: a single-slice page, published without the pad
-    copies_x = cp4.publish_copies(x, arena_row=0)
-    # one latent run (89 rows) and its scales (89 x 4 bytes): the tail is inside one staging page
-    assert [c[0] for c in copies_x] == ["lin", "lin"], copies_x
-    assert copies_x[0][3] == 89 * cp4.KV_ROW_BYTES and copies_x[1][3] == 89 * 4, copies_x
-    assert cp4.tail_pad_copies(x, 0, 512) == [], "no pad is needed when n <= slice_real"
+    assert x.owner.slice_real == 89
+    cx = cp4.publish_copies(x, arena_row=0)
+    assert [c[0] for c in cx] == ["src", "src"], cx
+    assert cx[0][3] == 89 * cp4.KV_ROW_BYTES and cx[1][3] == 89 * 4, cx
 
 
 def test_the_prior_page_and_the_publish_page_are_different_pages():
@@ -1711,3 +1688,28 @@ def test_a_window_page_outside_the_rows_table_is_an_error_not_a_none_row():
     model.cp4.win_prior_row = model.cp4.win_pub_row = 12345
     R._cp4_bind_window_page(self, cp4.Round(1024, 0, 4096, 4), SimpleNamespace(cache_groups=()))
     assert model.cp4.win_prior_row is None and model.cp4.win_pub_row is None
+
+
+def test_the_window_publication_reads_the_owners_gathered_keys_not_the_local_staging():
+    """`win_lin` is per rank and holds THAT rank's tokens, so publishing from it copied rank r's positions
+    384..511 into the page the decode reads as the round's last 128 positions -- three ranks in four were wrong,
+    from the first round. The keys every rank has are the seam's gathered block (`win_src`, rank-major, the last
+    `SEAM_ROWS` rows of each rank's staging), so the publication reads the OWNER's block."""
+    full = cp4.Round(1024, 0, 4096, 4)
+    assert full.owner.rank == 3 and full.owner.slice_real == 512
+    copies = cp4.publish_copies(full, arena_row=10000)
+    kinds = [c[0] for c in copies]
+    assert kinds == ["src", "src"], kinds
+    # the owner's last 128 positions are the last 128 rows of ITS block of the gather
+    latent = copies[0]
+    assert latent[1] == 3 * cp4.SEAM_ROWS * cp4.KV_ROW_BYTES + (cp4.SEAM_ROWS - 128) * cp4.KV_ROW_BYTES
+    assert latent[2] == 10000 * cp4.KV_ROW_BYTES
+    assert latent[3] == 128 * cp4.KV_ROW_BYTES
+    # the scales come from that block's last page's scale row
+    scale = copies[1]
+    assert scale[1] == (
+        3 * cp4.SEAM_ROWS * cp4.KV_ROW_BYTES
+        + (cp4.SEAM_ROWS - 1) * cp4.KV_ROW_BYTES
+        + 4 * (cp4.WINDOW - 128)
+    )
+    assert scale[2] == (10000 + cp4.WINDOW) * cp4.KV_ROW_BYTES

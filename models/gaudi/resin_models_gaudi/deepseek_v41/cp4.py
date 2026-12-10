@@ -436,13 +436,28 @@ def publish_copies(rnd: Round, arena_row: int) -> list[tuple[str, int, int, int]
         out.append(("pad", 0, 0, need * KV_ROW_BYTES))
         out.append(("pad", PAD_SCALE_ROW * KV_ROW_BYTES, WINDOW * KV_ROW_BYTES, need * 4))
     owner_rows = min(n, real)
-    first = real - owner_rows  # the owner's first column in the tail
-    out.extend(
-        _page_runs(
-            first,
-            owner_rows,
-            arena_row,
-            need,  # the page row the owner's part starts at
+    # THE OWNER'S KEYS, out of the seam's gathered block: `win_src + owner_rank*SEAM_ROWS*512`, whose last
+    # `owner_rows` rows are the owner's last positions. Reading the local staging instead published THIS rank's
+    # tokens 384..511 into the page the decode reads as the round's last 128 positions.
+    out.append(
+        (
+            "src",
+            owner.rank * SEAM_ROWS * KV_ROW_BYTES
+            + (SEAM_ROWS - owner_rows) * KV_ROW_BYTES,
+            (arena_row + need) * KV_ROW_BYTES,
+            owner_rows * KV_ROW_BYTES,
+        )
+    )
+    # the scales: the gathered block's rows are 129-row pages, so the tail's scale bytes are in the last page's
+    # scale row, `SEAM_ROWS - 1` rows into the block
+    out.append(
+        (
+            "src",
+            owner.rank * SEAM_ROWS * KV_ROW_BYTES
+            + (SEAM_ROWS - 1) * KV_ROW_BYTES
+            + 4 * (WINDOW - owner_rows),
+            (arena_row + WINDOW) * KV_ROW_BYTES + 4 * need,
+            owner_rows * 4,
         )
     )
     return out
@@ -483,7 +498,7 @@ def comp_history_copies(rnd: Round, geo, block_row, pool_bytes: int) -> list[tup
     return out
 
 
-def _page_runs(first: int, count: int, arena_row: int, dst_row: int) -> list[tuple[str, int, int, int]]:
+def _unused_page_runs(first: int, count: int, arena_row: int, dst_row: int) -> list[tuple[str, int, int, int]]:
     """The staging -> page copies for columns ``first .. first+count-1``, split at staging page boundaries.
 
     A run inside one staging page is contiguous in both the staging's latent rows and its scale row, so a run

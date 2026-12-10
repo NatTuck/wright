@@ -446,7 +446,11 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             # byte, bytes) -- `lin` is the linear staging, `pad` the cross-slice pad.
             if section.slice == rnd.last_slice:
                 for kind, src, dst, nbytes in prog.get("publish", {}).get(section.layer, []):
-                    base = m.cp4.buf["win_lin"] if kind == "lin" else m.cp4.buf["win_pad_tail"]
+                    base = {
+                        "lin": m.cp4.buf["win_lin"],
+                        "pad": m.cp4.buf["win_pad_tail"],
+                        "src": m.cp4.buf["win_src"],
+                    }[kind]
                     native.copy_multi([base + src], [nbytes], [m.arena + dst])
                 # the DEBUG per-layer capture rides the same section (its copies are single-source too, so the
                 # two kinds are told apart by their buffers)
