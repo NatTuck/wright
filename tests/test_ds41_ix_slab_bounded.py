@@ -157,7 +157,7 @@ def test_the_selection_graphs_declare_the_slab_they_bind_at_512k():
     for seq in (32_768, 512_000):
         kmax = -(-(seq + M.TMAX) // 4096) * 4096
         cols = M.ix_slab_cols_for(kmax)
-        kvis = -(-kmax // M.L.INDEX_KEYS) * M.L.INDEX_KEYS
+        kvis = -(-kmax // M.INDEX_KEYS) * M.INDEX_KEYS
         slab = 4 * kvis * cols  # the allocation the selection graphs now fit inside
         declared_at_cols = 4 * kvis * cols
         declared_at_T = 4 * kvis * M.TMAX
