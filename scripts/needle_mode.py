@@ -27,22 +27,34 @@ FILLER = (
 )
 
 
-def _prompt(tokenizer, depth: int, seed: int) -> tuple[list[int], str]:
-    """(token ids of about ``depth`` tokens, the key the answer must contain)."""
+def _prompt(recipe, tokenizer, depth: int, seed: int) -> tuple[list[int], str]:
+    """(token ids of about ``depth`` tokens, the key the answer must contain).
+
+    The prompt goes through the recipe's own CHAT TEMPLATE (`recipe.render`), not the bare tokenizer: this is an
+    instruct model, and raw BPE text without the template makes it emit prose-shaped noise -- the first version of
+    this harness did exactly that and "retrieved" nothing for that reason, not because of the context.
+    """
+    from resin.recipe import Message, RenderOptions, Role, Text
+
     rng = random.Random(seed)
     key = rng.randint(KEY_LO, KEY_HI)
-    filler = list(tokenizer.encode(FILLER))
-    if not filler:
-        raise SystemExit("the tokenizer produced no tokens for the filler text")
-    body = (filler * (depth // len(filler) + 1))[: max(0, depth - 64)]
-    at = len(body) // 2 + rng.randint(-len(body) // 8, len(body) // 8)
-    key_ids = list(tokenizer.encode(f" The vault code for the basin survey is {key}. "))
-    question = list(
-        tokenizer.encode(
-            "\nQuestion: what is the vault code for the basin survey? Answer with the number only.\nAnswer:"
-        )
+    filler = FILLER * (depth // max(1, len(FILLER.split())) // 8 + 2)
+    # the key sits at a random position in the middle half of the passage
+    at = len(filler) // 2 + rng.randint(-len(filler) // 8, len(filler) // 8)
+    passage = (
+        filler[:at]
+        + f" The vault code for the basin survey is {key}. "
+        + filler[at:]
+        + "\n\nQuestion: what is the vault code for the basin survey? Answer with the number only."
     )
-    return body[:at] + key_ids + body[at:] + question, str(key)
+    message = Message(Role.USER, [Text(passage)])
+    tokens = list(recipe.render([message], options=RenderOptions()).token_ids)
+    if len(tokens) > depth:
+        # keep the question and trim the passage from its START, so the key (in the middle) survives
+        drop = len(tokens) - depth
+        keep_from = max(0, len(tokens) // 4)
+        tokens = tokens[:keep_from] + tokens[keep_from + drop :]
+    return tokens, str(key)
 
 
 def run_needle(engine, raw, spec, checkpoint, options) -> int:
@@ -65,7 +77,7 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
     rows: list[dict] = []
     for depth in depths:
         for seed in range(seeds):
-            tokens, key = _prompt(tokenizer, depth, seed + seed_base)
+            tokens, key = _prompt(recipe, tokenizer, depth, seed + seed_base)
             params = __import__("resin._resin", fromlist=["SamplingParams"]).SamplingParams(
                 max_output_tokens=answer_tokens, temperature=0.0
             )
