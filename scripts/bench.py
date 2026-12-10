@@ -535,7 +535,7 @@ def _run_rank(
         else DistributedEngine(worker, **engine_options)
     )
     try:
-        if options.get("needle_depths"):
+        if (options.get("text") or {}).get("needle_depths"):
             from scripts.needle_mode import run_needle
 
             raise SystemExit(
@@ -1214,13 +1214,7 @@ def _configuration(args):
         else args.gpu_memory_utilization,
         overlap=args.overlap,
         numa=args.numa,
-        # the needle gate: depths, cases a depth, first seed, greedy answer length
-        needle_depths=None
-        if args.needle_depths is None
-        else [int(v) for v in str(args.needle_depths).split(",") if v.strip()],
-        needle_seeds=args.needle_seeds,
-        seed_base=args.seed_base,
-        answer_tokens=args.answer_tokens,
+
         step_transport=args.step_transport,
         cache_types=(args.cache_type_k, args.cache_type_v),
         text=dict(
@@ -1238,6 +1232,13 @@ def _configuration(args):
             render_options=args.render_options,
             skip_unfit=args.skip_unfit or grid is not None,
             phases=phases,
+            # the needle gate travels inside `text`, which `run_benchmark` already forwards verbatim
+            needle_depths=None
+            if args.needle_depths is None
+            else [int(v) for v in str(args.needle_depths).split(",") if v.strip()],
+            needle_seeds=args.needle_seeds,
+            seed_base=args.seed_base,
+            answer_tokens=args.answer_tokens,
         ),
     )
     _validate_configuration(spec.name, cases, parallelism, options)

@@ -56,13 +56,14 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
         tokenizer_checkpoint=(options.get("text") or {}).get("tokenizer_checkpoint"),
     )
     tokenizer = recipe.tokenizer
-    depths = [int(v) for v in options["needle_depths"]]
-    seeds = int(options["needle_seeds"])
-    answer_tokens = int(options["answer_tokens"])
+    text = options.get("text") or {}
+    depths = [int(v) for v in text["needle_depths"]]
+    seeds = int(text["needle_seeds"])
+    answer_tokens = int(text["answer_tokens"])
     rows: list[dict] = []
     for depth in depths:
         for seed in range(seeds):
-            tokens, key = _prompt(tokenizer, depth, seed + options.get("seed_base", 0))
+            tokens, key = _prompt(tokenizer, depth, seed + int(text.get("seed_base", 0)))
             params = __import__("resin._resin", fromlist=["SamplingParams"]).SamplingParams(
                 max_output_tokens=answer_tokens, temperature=0.0
             )
