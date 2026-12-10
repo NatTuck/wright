@@ -1625,8 +1625,9 @@ class DeepSeekV41Gaudi:
             for start, stop in spans:
                 if start <= address < stop:
                     if address + tensor.nbytes > stop:
+                        named = self.cp4.buf if self.cp4 is not None else {}
                         owner = next(
-                            (n for n, a in self.cp4.buf.items() if a == start), f"{start:#x}"
+                            (n for n, a in named.items() if a == start), f"{start:#x}"
                         )
                         raise RuntimeError(
                             f"{recipe.name}: {name} declares {tensor.nbytes} bytes "
