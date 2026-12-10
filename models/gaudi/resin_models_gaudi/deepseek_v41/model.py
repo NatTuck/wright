@@ -1997,12 +1997,17 @@ class DeepSeekV41Gaudi:
         # got its cut for free as cand_thr; the plain path does not)
         # the threshold is computed INSIDE this graph: index_select_graph reads ix_thr as an input, and across
         # a recipe boundary nothing guarantees it was written
-        out["ixr_sel", s, r] = L.index_select_plain_graph(dev, d, T, kvis)
+        # THE SLAB IS ONE COLUMN CHUNK WIDE (`ix_cols`), so both SELECTION graphs must be built at `cols`
+        # columns exactly as the score graph is: built at T they declared `ix_score` as (kvis, T) f32 --
+        # 1.06 GB at 512k -- and bound it into the 264 MB slab, a 4x overrun the bind guard cannot see (it
+        # validates against the CP4 buffers, not the step image). That overrun is the 512k serving blocker:
+        # RG_LAUNCH_FAIL status 30 at the first compressed layer. At 32k the same declaration is 71 MB and fits.
+        out["ixr_sel", s, r] = L.index_select_plain_graph(dev, d, cols, kvis)
         # the candidate-pruned selection over the same slab: block maxima, the top PREFILTER_BLOCKS blocks by
         # max, their entries packed, then the same threshold/list. PROVABLY a superset of the plain list above
         # the cut (NBL >= INDEX_TOP: a dropped block carrying an above-cut key would need 513 keys above the
         # 512th), and measured 4.67x at 400k / 0.48x at 4k -- the fill picks per step (Counts::pfsel).
-        out["ixr_selpf", s, r] = L.index_select_graph(dev, d, T, kvis, prefilter=PREFILTER_BLOCKS)
+        out["ixr_selpf", s, r] = L.index_select_graph(dev, d, cols, kvis, prefilter=PREFILTER_BLOCKS)
         # THE DENSE ARM'S MASK, for real. `attention_out_graph(dense=...)` masks on `ix_tile` (the visible
         # range's scores), `ix_thr` and `ix_lslots`; nothing ever wrote the first two, so the mask was inert and
         # the arm attended over ~4x the keys the reference specifies -- measured: disabling it costs 23% at 4k,
@@ -2764,7 +2769,11 @@ class DeepSeekV41Gaudi:
         self.ix_slab_cols = ix_slab_cols_for(self.kmax)
         # (kvis, ix_slab_cols) f32: one COLUMN CHUNK, so 4*kmax*128 = 0.24609375 GiB at 512k instead of
         # 4*kmax*TMAX = 3.9375 GiB. The step runs ix_col_chunks chunks over this one allocation.
-        self.ix_slab = buf(4 * self.kmax * self.ix_slab_cols) if IX_ROWS else 0
+        # the slab holds (kvis, cols) scores and kvis is kmax ROUNDED UP to whole INDEX_KEYS tiles, so sizing
+        # it at kmax under-runs the selection graph's declaration by up to one tile (2047 * cols * 4 bytes);
+        # size it at the ratio-1 tile count, which is the largest of the two ratios.
+        self.ix_slab_kvis = self.ix_chunks(1) * L.INDEX_KEYS
+        self.ix_slab = buf(4 * self.ix_slab_kvis * self.ix_slab_cols) if IX_ROWS else 0
         # `ix_cbase` for a launch that covers a WHOLE step (the tiled chain, the sparse arm): a slot record whose
         # lane 5 is 0, so the listing's columns are unchanged there
         self.ix_czero = buf(4 * L.IX_SLOT_STRIDE) if IX_ROWS else 0

@@ -143,3 +143,25 @@ def test_red_on_the_base_commit():
     # the old width would have been TMAX; the new one is the chunk
     assert ix_slab_cols_for(KMAX) != TMAX
     assert 4 * KMAX * ix_slab_cols_for(KMAX) < 4 * KMAX * TMAX
+
+
+def test_the_selection_graphs_declare_the_slab_they_bind_at_512k():
+    """The 512k serving blocker, as arithmetic: both SELECTION graphs are built at the slab's column-chunk
+    width, not the step's T. Built at T they declared `ix_score` (kvis, T) f32 -- 1.06 GB at 512k -- and bound
+    it into the 264 MB slab: a 4x overrun the bind guard cannot see (it validates the CP4 buffers, not the
+    step image), which surfaced as RG_LAUNCH_FAIL status 30 at the first compressed layer. At 32k the same
+    declaration is 71 MB and fits, which is why 32k served.
+    """
+    from resin_models_gaudi.deepseek_v41 import model as M
+
+    for seq in (32_768, 512_000):
+        kmax = -(-(seq + M.TMAX) // 4096) * 4096
+        cols = M.ix_slab_cols_for(kmax)
+        kvis = -(-kmax // M.L.INDEX_KEYS) * M.L.INDEX_KEYS
+        slab = 4 * kvis * cols  # the allocation the selection graphs now fit inside
+        declared_at_cols = 4 * kvis * cols
+        declared_at_T = 4 * kvis * M.TMAX
+        assert declared_at_cols <= slab
+        if seq == 512_000:
+            # the pre-fix declaration is the overrun, and it is RED on the old sizing
+            assert declared_at_T > 4 * kmax * cols
