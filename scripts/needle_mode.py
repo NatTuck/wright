@@ -38,22 +38,26 @@ def _prompt(recipe, tokenizer, depth: int, seed: int) -> tuple[list[int], str]:
 
     rng = random.Random(seed)
     key = rng.randint(KEY_LO, KEY_HI)
-    filler = FILLER * (depth // max(1, len(FILLER.split())) // 8 + 2)
-    # the key sits at a random position in the middle half of the passage
-    at = len(filler) // 2 + rng.randint(-len(filler) // 8, len(filler) // 8)
-    passage = (
-        filler[:at]
-        + f" The vault code for the basin survey is {key}. "
-        + filler[at:]
-        + "\n\nQuestion: what is the vault code for the basin survey? Answer with the number only."
-    )
-    message = Message(Role.USER, [Text(passage)])
-    tokens = list(recipe.render([message], options=RenderOptions()).token_ids)
-    if len(tokens) > depth:
-        # keep the question and trim the passage from its START, so the key (in the middle) survives
-        drop = len(tokens) - depth
-        keep_from = max(0, len(tokens) // 4)
-        tokens = tokens[:keep_from] + tokens[keep_from + drop :]
+    question = "\n\nQuestion: what is the vault code for the basin survey? Answer with the number only."
+
+    def render(copies: int) -> list[int]:
+        filler = FILLER * copies
+        # the key sits at a random position in the middle half of the passage
+        at = len(filler) // 2 + rng.randint(-max(1, len(filler) // 8), max(1, len(filler) // 8))
+        passage = filler[:at] + f" The vault code for the basin survey is {key}. " + filler[at:] + question
+        return list(
+            recipe.render([Message(Role.USER, [Text(passage)])], options=RenderOptions()).token_ids
+        )
+
+    # size the FILLER, never the rendered ids: cutting rendered tokens deletes the key from the middle and the
+    # run then "retrieves nothing" for a reason that has nothing to do with the model
+    copies = max(1, depth // 40)
+    tokens = render(copies)
+    for _ in range(4):
+        if len(tokens) <= depth and len(tokens) >= depth * 95 // 100:
+            break
+        copies = max(1, int(copies * depth / max(1, len(tokens))))
+        tokens = render(copies)
     return tokens, str(key)
 
 
