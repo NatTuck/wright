@@ -3203,6 +3203,21 @@ class DeepSeekV41Gaudi:
         # not when the CP4 round served this prompt: the ordinary prefill programs never ran, so the capture
         # buffers hold zeros, and printing them would compare this arm's CP4 series against the other arm's
         # ordinary one under the same field names (last-wins would even pick them)
+        if self._pfcap is not None and not _cp4_ran:
+            # the ordinary arm's own embed check: its captured x1 at L0 (column 1023) beside the embedding
+            # table's row for the token the `tok` table names at that column, so 491.8 can be attributed
+            sh = Shape(2048, True)
+            toks = np.asarray(dev.d2h(self.table + self.tables[sh].off["tok"] + 4 * PF_CAPTURE_COL, (1,), np.int32))
+            tok = int(toks[0])
+            row = np.asarray(dev.d2h(self.w["emb"] + 2 * d.hidden * tok, (d.hidden,), np.uint16))
+            e = (row.astype(np.uint32) << 16).view(np.float32)
+            x1 = np.asarray(dev.d2h(self._pfcap[1], (4 * d.hidden,), np.float32))
+            print(
+                f"[pfemb] rank {self.rank} L0 x1 |x1| {float(np.linalg.norm(x1)):.4f} "
+                f"head {np.round(x1[:4], 6).tolist()} | tok@1023 {tok} table row |e| "
+                f"{float(np.linalg.norm(e)):.4f} head {np.round(e[:4], 6).tolist()}",
+                flush=True,
+            )
         if getattr(self, "_pfemb", None) is not None and not _cp4_ran:
             emb = np.asarray(dev.d2h(self._pfemb, (4 * d.hidden,), np.float32))
             print(
