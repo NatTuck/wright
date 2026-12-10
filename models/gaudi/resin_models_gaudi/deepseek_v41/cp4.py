@@ -1379,18 +1379,24 @@ class Cp4:
     buf_size: dict[str, int] = field(default_factory=dict)
     """each buffer's byte size, so a binding can be checked against the recipe's declared tensor"""
     win_prior_row: int | None = None
-    """the round's last-page BLOCK base row in the arena, from the Engine's block table (``layer_rows`` is
-    added per layer): set by the runner once a round's plan is known. ``None`` until then, and a prior copy
-    refuses by name rather than reading the staging."""
+    """the block base row of the page holding ``start_pos - 1`` -- what rank 0's slice 0 reads from the PREVIOUS
+    round -- from the Engine's block table (``layer_rows`` is added per layer). ``None`` until the runner binds
+    it, and a prior copy refuses by name rather than reading the staging."""
+    win_pub_row: int | None = None
+    """the block base row of the page holding ``real_end - 1`` -- what THIS round publishes. A different page
+    from ``win_prior_row`` for every round after the first; binding one for both made each continuation round
+    read the page of its own last position, which it had not written yet."""
     layer_rows: tuple[int, ...] = ()
     """each layer's row offset inside an arena block (the fill's ``layer_rows``): the window page of layer L
     is the block's base row plus ``layer_rows[L]``"""
 
-    def win_page_row(self, layer: int) -> int | None:
-        """Layer ``layer``'s window page first row, or ``None`` when the block table is not bound yet."""
-        if self.win_prior_row is None or layer >= len(self.layer_rows):
+    def win_page_row(self, layer: int, publish: bool = False) -> int | None:
+        """Layer ``layer``'s window page first row: the PRIOR page (what a continuation round reads) or, with
+        ``publish``, this round's own tail page (what it writes). ``None`` when the block table is not bound."""
+        row = self.win_pub_row if publish else self.win_prior_row
+        if row is None or layer >= len(self.layer_rows):
             return None
-        return self.win_prior_row + self.layer_rows[layer]
+        return row + self.layer_rows[layer]
     """the ARENA row of the per-layer window page a continuation round's rank-0 slice-0 seam reads: the page
     the round's own ring publication writes, whose first row the Engine's block table decides at run time.
     ``None`` until that binding exists (the open F5 item), and then a prior copy refuses by name instead of

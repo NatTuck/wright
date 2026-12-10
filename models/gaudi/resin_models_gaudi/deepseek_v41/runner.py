@@ -647,7 +647,19 @@ class DeepSeekV41GaudiRunner:
             if block < 0:
                 raise ValueError("the plan has no window block for this round")
             i = lo + block
-            m.cp4.win_prior_row = int(group.block_slab_ids[i]) * geo.slab_rows + int(
+            # the PRIOR page: the one holding `start_pos - 1` (rank 0's slice 0 reads it from the previous
+            # round). A round at start_pos 0 has none.
+            prior_pos = rnd.start_pos - 1
+            if prior_pos >= 0:
+                b_prior = min(prior_pos // geo.window_block_rows, hi - lo - 1)
+                j = lo + b_prior
+                m.cp4.win_prior_row = int(group.block_slab_ids[j]) * geo.slab_rows + int(
+                    group.block_slotnums[j]
+                ) * geo.window_block_rows
+            else:
+                m.cp4.win_prior_row = None
+            # and the PUBLISH page: the one holding this round's last real position
+            m.cp4.win_pub_row = int(group.block_slab_ids[i]) * geo.slab_rows + int(
                 group.block_slotnums[i]
             ) * geo.window_block_rows
             # and the HISTORY blocks, for the compressed-history scatter: block `b` of the row's table (the
@@ -665,8 +677,8 @@ class DeepSeekV41GaudiRunner:
             m.cp4.layer_rows = tuple(int(v) for v in m._layer_rows)
             if os.environ.get("RESIN_DS41_CP4_DEBUG"):
                 print(
-                    f"[cp4page] rank {self.rank} round last page: block {i} base row {m.cp4.win_prior_row} "
-                    f"layer rows head {m.cp4.layer_rows[:4]}",
+                    f"[cp4page] rank {self.rank} round pages: prior {m.cp4.win_prior_row} "
+                    f"publish {m.cp4.win_pub_row} layer rows head {m.cp4.layer_rows[:4]}",
                     file=__import__("sys").stderr,
                     flush=True,
                 )
@@ -688,7 +700,13 @@ class DeepSeekV41GaudiRunner:
 
         # the round's geometry AND the window page the publication bakes into the program: the page's first
         # arena row comes from the Engine's block table, so two sequences at the same position are two programs
-        key = (rnd.tp, rnd.start_pos, rnd.n_real, self.model.cp4.win_prior_row)
+        key = (
+            rnd.tp,
+            rnd.start_pos,
+            rnd.n_real,
+            self.model.cp4.win_prior_row,
+            self.model.cp4.win_pub_row,
+        )
         if key not in self._cp4_upload_programs:
             program = N.cp4_program(self, rnd)
             upload = GaudiProgram(1)

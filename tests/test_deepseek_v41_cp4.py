@@ -1613,3 +1613,22 @@ def test_the_window_publication_moves_the_tail_left_aligned_and_page_by_page():
     assert [c[0] for c in copies_x] == ["lin", "lin"], copies_x
     assert copies_x[0][3] == 89 * cp4.KV_ROW_BYTES and copies_x[1][3] == 89 * 4, copies_x
     assert cp4.tail_pad_copies(x, 0, 512) == [], "no pad is needed when n <= slice_real"
+
+
+def test_the_prior_page_and_the_publish_page_are_different_pages():
+    """A continuation round READS the page holding `start_pos - 1` (the previous round's tail) and WRITES the
+    page holding `real_end - 1` (its own). Binding one row for both made every round after the first read the
+    page of its own last position -- which it had not published yet -- so the first 128 queries of each round
+    attended over stale keys. At `start_pos == 0` there is no prior copy, which is why a single round was clean
+    and anything longer was garbage."""
+    cp = cp4.Cp4(tp=1024, arena=0, layers=40, bytes=0, bindings=cp4.layer_layout(CFG))
+    cp.layer_rows = (0, 129, 258)
+    cp.win_prior_row, cp.win_pub_row = None, 9000
+    # a round at position 0 has no prior page, and the publication still has its own
+    assert cp.win_page_row(2) is None
+    assert cp.win_page_row(2, publish=True) == 9000 + 258
+    # a continuation round has both, and they are different pages of the arena
+    cp.win_prior_row = 5000
+    assert cp.win_page_row(2) == 5000 + 258
+    assert cp.win_page_row(2, publish=True) == 9000 + 258
+    assert cp.win_page_row(2) != cp.win_page_row(2, publish=True)

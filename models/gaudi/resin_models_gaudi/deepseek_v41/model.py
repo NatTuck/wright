@@ -1616,7 +1616,11 @@ class DeepSeekV41Gaudi:
                         )
             # 2b-bis. the ring publication for this layer: after its slices have stored their keys, copy the
             # round's tail page out of the staging into this LAYER's arena window page (`win_page_row`)
-            _page = self.cp4.win_page_row(layer) if hasattr(self.cp4, "win_page_row") else None
+            _page = (
+                self.cp4.win_page_row(layer, publish=True)
+                if hasattr(self.cp4, "win_page_row")
+                else None
+            )
             prog["publish"][layer] = C4.publish_copies(rnd, _page) if _page is not None else []
             # 2c. the global routed MoE: four gathers, the tiles, one reduce-scatter
             # the gather's count is in f32 ELEMENTS (the runtime's allgather is f32), so a byte buffer's count
