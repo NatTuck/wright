@@ -41,7 +41,14 @@ def _prompt(recipe, tokenizer, depth: int, seed: int) -> tuple[list[int], str]:
     question = "\n\nQuestion: what is the vault code for the basin survey? Answer with the number only."
 
     def render(copies: int) -> list[int]:
-        filler = FILLER * copies
+        # VARIED filler: a repeated paragraph is a continuation trap -- the model answers by continuing the
+        # repetition ('PRO kurs Othersjs parad bags...') rather than following the instruction, which reads as a
+        # retrieval failure and is not one
+        filler = " ".join(
+            f"Volume {i} of the northern basin survey records the rainfall of {1900 + i % 120}, "
+            f"the frost dates of {i * 7 % 28 + 1} March, and the river gauge at station {i * 13 % 977}. "
+            for i in range(max(1, copies))
+        )
         # the key sits at a random position in the middle half of the passage
         at = len(filler) // 2 + rng.randint(-max(1, len(filler) // 8), max(1, len(filler) // 8))
         passage = filler[:at] + f" The vault code for the basin survey is {key}. " + filler[at:] + question
@@ -51,7 +58,7 @@ def _prompt(recipe, tokenizer, depth: int, seed: int) -> tuple[list[int], str]:
 
     # size the FILLER, never the rendered ids: cutting rendered tokens deletes the key from the middle and the
     # run then "retrieves nothing" for a reason that has nothing to do with the model
-    copies = max(1, depth // 40)
+    copies = max(1, depth // 30)
     tokens = render(copies)
     for _ in range(4):
         if len(tokens) <= depth and len(tokens) >= depth * 95 // 100:
