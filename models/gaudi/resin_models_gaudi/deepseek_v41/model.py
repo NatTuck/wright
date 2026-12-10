@@ -1011,6 +1011,14 @@ class DeepSeekV41Gaudi:
         # a section's BASE must be 256-aligned (Synapse validates at 256), so meta takes a 256-byte slot a
         # slice and the head's gather buffers are whole sections, not 4-byte and 96-byte runs
         b["cp4_meta"] = buf(256 * nsl)
+        # the listed gather's `cmp_loff` for a round: ZERO. The round's `cmp_blocks` rows are ABSOLUTE pool rows
+        # (`i * PAIR_ROWS`, and the gather writes at `dst_page * PAIR_ROWS`), and `ds_gather_list_f4.c` ADDS
+        # `lat_off` -- so the arena's per-owner page offset shifted every listed read 1/2/3 pages on owners
+        # 8/14/20, a silent wrong-key read on 38 of 40 layers.
+        b["cp4_loff0"] = self._cp4_const(
+            np.array([0, -1] + [0] * 62, np.int32)
+        )
+        self._cp4_loff0 = b["cp4_loff0"]
         # the routed MoE's meta: one round-global entry (pos0 0, the round's G tokens). The fill's TMAX-wide
         # `meta` is never written for a round, and moe_cnt/moe_asg read meta[1] as the token count -- so the
         # MoE routed ZERO tokens and only the shared expert survived the combine.
@@ -1168,10 +1176,9 @@ class DeepSeekV41Gaudi:
                 sl("x0", _own.slice, 4 * cfg.hidden_size)
                 + 4 * 4 * cfg.hidden_size * (_own.local % C4.R)
             )
-            prog["embed_capture"] = [
-                (_ocol, 4 * cfg.hidden_size, b["cap_emb_x"]),
-                (b["pre_mix1"], COEF_LANES, b["cap_emb_c"]),
-            ]
+            # x0's owner column only: a (T, 24) coefficient table's lanes are strided by T, so a 24-float copy
+            # of it reads lane 0's tokens (the head's `cp4_col_graph` gather is the honest reader)
+            prog["embed_capture"] = [(_ocol, 4 * cfg.hidden_size, b["cap_emb_x"])]
         # 1b. the round's index GROUP tables: the device builds each tile's slot records and first key from
         # `blk` and `ix_vis` (`ds_ix_gslot`), exactly as the ordinary program's `ixg` launch does -- without it
         # the chain read the previous ordinary step's records.
@@ -1275,7 +1282,7 @@ class DeepSeekV41Gaudi:
                     if self._cp4_capture else {}),
                  "rows": rows_base + 4 * 8 * C4.R * tail_sl,
                  "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
-                 "cmp_loff": self.loff[cfg.kv_owner(layer)] if ratio else 0},
+                 "cmp_loff": b["cp4_loff0"] if ratio else 0},
             )  # fmt: skip
             if owner:
                 # ONE gather: Wright's history block interleaves the latent page and its index page, so the
@@ -1332,7 +1339,7 @@ class DeepSeekV41Gaudi:
                          **({"cp4_dbg_mx": b["cap_mx"], "cp4_dbg_ls": b["cap_ls"]}
                             if self._cp4_capture else {}),
                          "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
-                         "cmp_loff": self.loff[cfg.kv_owner(layer)] if ratio else 0,
+                         "cmp_loff": b["cp4_loff0"] if ratio else 0,
                          # this slice's band of the listing (the chain writes relative columns)
                          "ix_list": self.io["ix_list"] + 4 * L.INDEX_TOP * C4.R * slice_,
                          "ix_lslots": self.io["ix_lslots"] + 4 * 8 * C4.R * slice_},
@@ -1417,9 +1424,11 @@ class DeepSeekV41Gaudi:
                             ("xq", xqcol, cfg.hidden_size // 4),
                         ],
                         [
+                            # ONE destination a source, in order: the coefficient probe is gone, so its
+                            # destination must go too (9 sources and 10 destinations shifted every probe from
+                            # index 2 on and dropped the last)
                             b["cap_x0"] + probe * layer,
                             b["cap_x1"] + probe * layer,
-                            b["cap_c"] + 4 * COEF_LANES * layer,
                             b["cap_pa"] + probe * layer,
                             b["cap_pf"] + probe * layer,
                             b["cap_o"] + probe * layer,
@@ -1537,8 +1546,9 @@ class DeepSeekV41Gaudi:
         """
         tb, base = self.tables[s], self.table
         addr = tbl if tbl is not None else (lambda n: base + tb.off[n])
-        tail = {"cmp_blocks": addr(f"cmp_blocks{ratio}"), "cmp_loff": self.loff[owner]}
-        ops = self._ix_ops(s, ratio, layer, owner, head, tail, addr, tbl, slice_)
+        # the round's listed rows are absolute pool rows, so the owner's arena offset must NOT be added
+        tail = {"cmp_blocks": addr(f"cmp_blocks{ratio}"), "cmp_loff": self._cp4_loff0}
+        ops = self._ix_ops(s, ratio, layer, owner, head, tail, addr, tbl, slice_, self._cp4_loff0)
         return list(ops.get("ixp") or []) + ([ops["ixsel"]] if ops.get("ixsel") else [])
 
     def _refresh_consts(self) -> None:
@@ -2084,6 +2094,7 @@ class DeepSeekV41Gaudi:
         t,
         tbl=None,
         slice_: int = 0,
+        loff=None,
     ) -> dict:
         """The tiled index chain's launches of one index source layer: the plain arm (each group's score launches
         and its merge), the candidate arm (with the group's block maxima, or its candidate mask, and the tail that
@@ -2102,6 +2113,8 @@ class DeepSeekV41Gaudi:
         off_list = 4 * L.INDEX_TOP * s.T * slice_
         off_lslots = 4 * 8 * s.T * slice_
         off_thr = 4 * 64 * s.T * slice_
+
+        lof = loff if loff is not None else self.loff[owner]
 
         def io(name: str) -> int:
             base = self.io[name]
@@ -2127,7 +2140,7 @@ class DeepSeekV41Gaudi:
                     **head,
                     "ix_vis": T(f"ix_vis{ratio}"),
                     "cmp_blocks": T(f"cmp_blocks{ratio}"),
-                    "cmp_loff": self.loff[owner],
+                    "cmp_loff": lof,
                     "ix_rinit": self.ix_rbuf[k % 2],
                     "ix_pinit": self.ix_pbuf[k % 2],
                     "ix_rout": self.ix_rbuf[(k + 1) % 2],
@@ -2191,7 +2204,7 @@ class DeepSeekV41Gaudi:
                              "ix_score": self.ix_slab,
                              "ix_vis": vis_b,
                              "cmp_blocks": T(f"cmp_blocks{ratio}"),
-                             "cmp_loff": self.loff[owner],
+                             "cmp_loff": lof,
                              "ix_q8": self.io["ix_q8"], "ix_qs": self.io["ix_qs"], "ix_w": self.io["ix_w"]}
                     for j in range(g):
                         tt = k * IX_CHAIN_G + j
@@ -2222,7 +2235,7 @@ class DeepSeekV41Gaudi:
             # long-context step pays nothing for them.
             dsc = {**head, "ix_score": self.ix_tile, "ix_vis": vis_b,
                    "cmp_blocks": T(f"cmp_blocks{ratio}"),
-                   "cmp_loff": self.loff[owner], "ix_q8": self.io["ix_q8"],
+                   "cmp_loff": lof, "ix_q8": self.io["ix_q8"],
                    "ix_qs": self.io["ix_qs"], "ix_w": self.io["ix_w"],
                    "ix_s0.p0": T(f"ix{ratio}.rec"),
                    "ix_sink0": self.io["ix_sink"], "ix_psink0": self.io["ix_sink"] + 256}
@@ -2288,7 +2301,7 @@ class DeepSeekV41Gaudi:
                                 "ix_slots": t("ixsc.rec") + 4 * L.IX_SLOT_STRIDE * s.ix_slots * (b * per + j),
                                 "ix_score": self.io["ix_score_sparse"],
                                 "ix_cpos": self.io["ix_cpos"],
-                                "cmp_loff": self.loff[owner],
+                                "cmp_loff": lof,
                                 "cmp_blocks": t(f"cmp_blocks{ratio}") + 4 * self.pages * co,
                                 "ix_q8": self.io["ix_q8"] + q8o,
                                 "ix_qs": self.io["ix_qs"] + wo,
@@ -3825,7 +3838,7 @@ class DeepSeekV41Gaudi:
                         )
                 tail = {
                     "cmp_blocks": t(f"cmp_blocks{ratio}"),
-                    "cmp_loff": self.loff[owner],
+                    "cmp_loff": lof,
                 }
                 dense = (
                     {"cslots": t(f"cslots{ratio}"), "cmp_lat": t(f"cmp_lat.{owner}")}
