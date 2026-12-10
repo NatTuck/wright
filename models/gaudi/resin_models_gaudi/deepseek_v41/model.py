@@ -1615,7 +1615,7 @@ class DeepSeekV41Gaudi:
         graph declares T of them therefore overruns its neighbour and surfaces as "two sections overlap"
         (status 30) at a recipe whose name says nothing about the cause. This names it instead.
         """
-        spans = getattr(self, "_cp4_spans", None)
+        spans = getattr(self, "_cp4_spans", None) or getattr(self, "_spans", None)
         if not spans:
             return
         for name, address in bound.items():
@@ -1830,6 +1830,10 @@ class DeepSeekV41Gaudi:
     def _malloc(self, nbytes: int) -> int:
         address = self.device.malloc(nbytes)
         self._allocs.append(address)
+        # EVERY allocation's span, so a binding can be checked against the buffer it lands in -- the
+        # ordinary path had no equivalent of the CP4 spans, which is why a section overrunning its buffer
+        # (ix_score (kvis, T) = 1.06 GB into a 264 MB slab at 512k) surfaced only as status 30 on the card
+        self._spans.append((address, address + nbytes))
         return address
 
     def release(self) -> None:
@@ -1837,6 +1841,8 @@ class DeepSeekV41Gaudi:
         for address in self._allocs:
             self.device.free(address)
         self._allocs = []
+        # every allocation's (start, stop): the bound-span check's table on the ordinary path too
+        self._spans: list[tuple[int, int]] = []
 
     @property
     def shapes(self) -> list[Shape]:
@@ -3776,7 +3782,9 @@ class DeepSeekV41Gaudi:
             for name, unbound in missing.items():
                 print(f"[unbound] {name}: {sorted(unbound)}", flush=True)
             raise ValueError(f"{len(missing)} recipe(s) with unbound names; see [unbound] above")
-        if self.cp4 is not None and self.cp4.buf:
+        if (self.cp4 is not None and self.cp4.buf) or os.environ.get("RESIN_DS41_BIND_CHECK"):
+            # the CP4 buffers' guard, generalised to every allocation: a bound span must fit the buffer it
+            # lands in, named at build time (RESIN_DS41_BIND_CHECK turns it on for the ordinary path)
             self._cp4_check_binds(recipe, bound)
         want = os.environ.get("RESIN_DS41_BIND_DUMP")
         if want and want in recipe.name:
