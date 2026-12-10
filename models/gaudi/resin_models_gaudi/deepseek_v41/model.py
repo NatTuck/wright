@@ -946,6 +946,9 @@ class DeepSeekV41Gaudi:
             b["cap_k"] = buf(4 * 128 * 512 * self.n_layers)  # the staging's first page, a layer
             # the collapse's downstream: the query projection (bf16) and the token quantization (fp8) are both
             # computed from the collapse's h8, so if all of them are zero the collapse is where it starts
+            # the slot graph's raw attention output (its `o`), the fused path's `o1` counterpart: one slice,
+            # (D, heads * R) with D contiguous
+            b["cap_slot_o"] = buf(4 * cfg.num_attention_heads * cfg.head_dim * C4.R)
             b["cap_q"] = buf(2 * cfg.num_attention_heads * cfg.head_dim * self.n_layers)
             b["cap_xq"] = buf(cfg.hidden_size * self.n_layers)
             # the discriminator: x0 and the coefficient table IMMEDIATELY after the embed launch, at the
@@ -1432,6 +1435,7 @@ class DeepSeekV41Gaudi:
                     self._op(
                         self.r[key], layer,
                         {**common, **io, **self._cp4_weights(layer),
+                         **({"cp4_dbg_o": b["cap_slot_o"]} if self._cp4_capture else {}),
                          "rows": rows_base + 4 * 8 * C4.R * slice_,
                          # the slot table of THIS slice (8 fields x 8 slots, 64 i32)
                          "slots": b["win_slots"] + 4 * 64 * slice_,
@@ -3445,6 +3449,28 @@ class DeepSeekV41Gaudi:
                 _a1 = np.asarray(dev.d2h(self._pfcap[1] + _at, (4 * d.hidden,), np.float32))
                 _pa = np.asarray(dev.d2h(self._pfcap[2] + 4 * d.hidden * _k, (d.hidden,), np.float32))
                 _pf = np.asarray(dev.d2h(self._pfcap[3] + 4 * d.hidden * _k, (d.hidden,), np.float32))
+                if _k == 0 and "p_attn" in ops:
+                    # THE FULL PARTIAL, from the all-gather's four blocks: `pall` is [r0 (H,T) | r1 | r2 | r3]
+                    # (an all-gather, not a sum), so the quantity comparable with the CP4 round's full partial
+                    # is the SUM of the four. Printed at L0 -- the one layer where the two arms differ ONLY in
+                    # the attention implementation (the CP4's ratio-0 layers run the slot graph).
+                    _pall = self.pall[self.pbuf.index(ops["p_attn"])]
+                    _each, _acc = [], np.zeros(d.hidden, np.float64)
+                    for _r in range(self.nranks):
+                        _v = np.asarray(
+                            dev.d2h(
+                                _pall + 4 * (_r * d.hidden * 2048 + d.hidden * col),
+                                (d.hidden,),
+                                np.float32,
+                            )
+                        )
+                        _each.append(float(np.linalg.norm(_v)))
+                        _acc += _v
+                    print(
+                        f"[pfull] rank {self.rank} L0: shard norms {np.round(_each, 3).tolist()} "
+                        f"sum |{float(np.linalg.norm(_acc)):.4f}|",
+                        flush=True,
+                    )
                 print(
                     f"[pfcap] rank {self.rank} L{_k}: |x0| {float(np.linalg.norm(_a0)):.4f} "
                     f"|x1| {float(np.linalg.norm(_a1)):.4f} "
