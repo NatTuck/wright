@@ -394,6 +394,29 @@ class DeepSeekV41GaudiRunner:
                 f"max {float(values.max()):.4f} min {float(values.min()):.4f}",
                 flush=True,
             )
+        # WHOLE-BUFFER scans: a column probe cannot tell "this column is bad" from "the path is dead", and
+        # these are the buffers the compressed layers write, so the first non-finite index localizes the fault
+        for name, count, dtype in (
+            ("cp4_xq", m.cp4.tp * m.d.hidden, np.uint8),
+            ("cp4_xs", m.cp4.tp, np.float32),
+            ("p_attn0", 5120 * m.cp4.tp, np.float32),
+            ("p_ffn0", 5120 * m.cp4.tp, np.float32),
+            ("p_ffn1", 5120 * m.cp4.tp, np.float32),
+        ):
+            values = np.asarray(dev.d2h(b[name], (count,), dtype))
+            if dtype is np.float32:
+                bad = np.flatnonzero(~np.isfinite(values))
+                print(
+                    f"[cp4buf] rank {self.rank} {name}: nonzero {int((values != 0).sum())}/{count} "
+                    f"nonfinite {int(bad.size)} first_bad {int(bad[0]) if bad.size else -1} "
+                    f"finite_absmax {float(np.abs(values[np.isfinite(values)]).max()) if bad.size < count else 0.0:.4f}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[cp4buf] rank {self.rank} {name}: nonzero {int((values != 0).sum())}/{count}",
+                    flush=True,
+                )
         # the partials and the shared expert, WHOLE buffers: if these are zero everywhere, no column is special
         # and the graph that writes them is dead
         for name, count, dtype in (
@@ -402,12 +425,18 @@ class DeepSeekV41GaudiRunner:
             ("p_ffn1", 5120 * m.cp4.tp, np.float32),
             ("q_all", m.d.heads * m.d.head_dim * m.cp4.tp, np.uint16),
             ("sh", 5120 * m.cp4.tp, np.uint16),
+            ("moe_recv", 5120 * m.cp4.tp, np.float32),
+            ("sh_s", m.cp4.tp, np.float32),
         ):
             raw = np.asarray(dev.d2h(b[name], (count,), dtype))
             values = (raw.astype(np.uint32) << 16).view(np.float32) if dtype is np.uint16 else raw
+            finite = values[np.isfinite(values)]
+            bad = int(count - finite.size)
             print(
                 f"[cp4buf] rank {self.rank} {name}: nonzero {int((values != 0).sum())}/{count} "
-                f"norm {float(np.linalg.norm(values)):.4f}",
+                f"nonfinite {bad} "
+                f"finite_absmax {float(np.abs(finite).max()) if finite.size else 0.0:.4f} "
+                f"finite_norm {float(np.linalg.norm(finite)) if finite.size else 0.0:.4f}",
                 flush=True,
             )
         # is x0/x1 zero EVERYWHERE, or only at the owner's column? The whole buffer's norm answers it
