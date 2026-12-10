@@ -1580,12 +1580,13 @@ def test_the_window_publication_moves_the_tail_left_aligned_and_page_by_page():
     assert latents[-1][3] == 128 * cp4.KV_ROW_BYTES, latents[-1]
     # the destination is the page's FIRST row, not its 128-n-th
     assert latents[-1][2] == (10000 + 0) * cp4.KV_ROW_BYTES, latents[-1]
-    # a LATENT run never crosses a staging page boundary (a scale run lives ON a page's scale row, by design)
+    # a LATENT run never crosses a staging page boundary, and a SCALE run starts on a page's scale row. The
+    # two are told apart by where they START: a scale row is row 128 of a 129-row page.
     for kind, src, _dst, nbytes in copies:
         assert kind == "lin"
-        if nbytes < cp4.KV_ROW_BYTES or nbytes % cp4.KV_ROW_BYTES:
-            continue  # a scale run: 4 bytes a position
-        first, rows = src // cp4.KV_ROW_BYTES, nbytes // cp4.KV_ROW_BYTES
+        first, rows = src // cp4.KV_ROW_BYTES, max(1, nbytes // cp4.KV_ROW_BYTES)
+        if first % (cp4.WINDOW + 1) == cp4.WINDOW:
+            continue  # a scale run
         assert (first % (cp4.WINDOW + 1)) + rows <= cp4.WINDOW, "a latent run crossed a scale row"
 
     # a short tail: n_real = 4095 gives the owner 511 real rows and n = 127 positions, all of them its own, so
