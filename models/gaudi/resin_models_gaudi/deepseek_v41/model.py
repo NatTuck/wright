@@ -1622,6 +1622,20 @@ class DeepSeekV41Gaudi:
                 else None
             )
             prog["publish"][layer] = C4.publish_copies(rnd, _page) if _page is not None else []
+            if self._cp4_capture and layer < 2:
+                # WHICH rows this round publishes: the round's own tail page, its rows 0 .. n-1 (the page is
+                # LEFT-aligned by position) and the page's scale row
+                _pc = prog["publish"][layer]
+                print(
+                    f"[cp4pub] rank {self.rank} L{layer} start {rnd.start_pos} real_end {rnd.real_end} "
+                    f"page_row {_page} copies "
+                    + " ".join(
+                        f"({k},{src // C4.KV_ROW_BYTES}r->{dst // C4.KV_ROW_BYTES}r,{nb}B)"
+                        for k, src, dst, nb in _pc
+                    ),
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
             # 2c. the global routed MoE: four gathers, the tiles, one reduce-scatter
             # the gather's count is in f32 ELEMENTS (the runtime's allgather is f32), so a byte buffer's count
             # is its bytes / 4: the token table is fp8, the route tables are i32
