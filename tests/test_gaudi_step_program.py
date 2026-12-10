@@ -217,7 +217,39 @@ def test_the_prefill_per_layer_capture_adds_no_call_when_its_flag_is_unset():
     on.finish()
     column = 4 * H  # one column: four streams of H f32
     last = column * 4 * (T - 1)
+    # the dst stride is the copy's own size (`4 * column` bytes), not `column`: a `column`-byte stride put
+    # every layer's copy over the next three slots and ran the last layers PAST the end of the buffer
     assert on.calls([0], [f"layer {layer}"]) == [
-        ("copy", [0x100000 + column * layer, 0x30000 + last, 4 * column]),
-        ("copy", [0x200000 + column * layer, 0x20000 + last, 4 * column]),
+        ("copy", [0x100000 + 4 * column * layer, 0x30000 + last, 4 * column]),
+        ("copy", [0x200000 + 4 * column * layer, 0x20000 + last, 4 * column]),
     ]
+
+
+def test_the_per_layer_capture_slots_tile_its_buffer():
+    """Every layer's copy must land in its own slot and the last must fit the buffer ``_step_program``
+    allocates (``pfcap_bytes``). This is the RED-on-the-old-code check: with a `column`-byte stride each copy
+    of `4 * column` bytes covered four slots, and layer 39 of 40 wrote 61,440 bytes past the end of the
+    buffer -- into `_pfemb`, the embed's own map, whose first 60 rows of 256 f32 that is exactly."""
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41.model import DeepSeekV41Gaudi, pfcap_bytes
+
+    H, T, n = 8, 4, 40
+    column = 4 * H
+    base = 0x100000
+    size = pfcap_bytes(H, n)
+    assert size == 4 * column * n, "one `4 * column` slot a layer"
+    model = SimpleNamespace(_pfcap=[base, 0x400000], d=SimpleNamespace(hidden=H))
+    prev = None
+    for layer in range(n):
+        prog = native.GaudiProgram(1)
+        prog.section(f"layer {layer}")
+        DeepSeekV41Gaudi._pf_capture(model, prog, {"x_attn": 0, "x_ffn": 0}, T, layer)
+        prog.finish()
+        (_, (dst, _, count)), _ = prog.calls([0], [f"layer {layer}"])
+        assert count == 4 * column, f"layer {layer}: the copy is one column"
+        assert dst + count <= base + size, f"layer {layer} writes past the capture buffer"
+        if prev is not None:
+            assert dst == prev + count, f"layer {layer}'s slot overlaps layer {layer - 1}'s"
+        prev = dst
+    assert prev + 4 * column == base + size, "the slots tile the whole buffer"

@@ -61,7 +61,7 @@ from resin_models_gaudi.glm5_3_flash.layers import sample_graph
 from resin_models_gaudi.glm5_3_flash.model import (
     _Op,
 )
-from resin_models_gaudi.loading.convert import kperm
+from resin_models_gaudi.loading.convert import bf16_to_f32, kperm
 from resin_models_gaudi.loading.progress import info, progress, weight_file_bytes
 from resin_models_gaudi.loading.upload import WeightLoader
 from resin_models_gaudi.synapse.graph import Recipe, RecipeCache
@@ -81,6 +81,17 @@ TMAX = PREFILL_BUCKETS[-1]
 HEAD_COLS = 64
 COEF_LANES = 24
 CP4_PROBE = 256
+def pfcap_bytes(hidden: int, layers: int) -> int:
+    """The per-layer capture's buffer: one `4 * hidden` f32 column a layer, at the stride its copy writes
+    (`4 * column` bytes, i.e. the copy's own size -- a `column`-byte slot made the layers overlap four ways
+    and ran the last ones past the end of the buffer)."""
+    return 4 * (4 * hidden) * layers
+
+
+PF_EMB_COLS = 64
+"""columns of the embed's own output the CP4_DEBUG probe copies: a token's `4 * H` values are one contiguous
+run, so the first `PF_EMB_COLS` of them are a contiguous block (the old `256 * T` byte copy was a prefix of
+the buffer, i.e. only its first `256 * T / (4 * H)` columns, read as if it were a column map)"""
 PF_CAPTURE_COL = 1023
 """the column the ordinary prefill's per-layer probe reads: the CP4 round's owner column is (slice 1, row 511),
 so this is token 1023 of a rank -- the only column the two arms can compare token for token"""
@@ -3206,24 +3217,28 @@ class DeepSeekV41Gaudi:
         if self._pfcap is not None and not _cp4_ran:
             # the ordinary arm's own embed check: its captured x1 at L0 (column 1023) beside the embedding
             # table's row for the token the `tok` table names at that column, so 491.8 can be attributed
-            sh = Shape(2048, True)
+            # the bucket that RAN (a 512-token row's table is the 512 one; the 2048 table is stale there)
+            sh = Shape(bucket(columns, True) if columns else 2048, True)
             toks = np.asarray(dev.d2h(self.table + self.tables[sh].off["tok"] + 4 * PF_CAPTURE_COL, (1,), np.int32))
             tok = int(toks[0])
-            # the shard offset: `emb` is (H, vocab_shard), so global token t is column t - vocab_start
-            col = min(max(tok - int(self.sl.vocab.start), 0), self.sl.vocab.stop - self.sl.vocab.start - 1)
-            row = np.asarray(dev.d2h(self.w["emb"] + 2 * d.hidden * col, (d.hidden,), np.uint16))
-            e = (row.astype(np.uint32) << 16).view(np.float32)
+            # The table is the FULL vocabulary on every rank -- the fill writes the raw global token id and
+            # the graph indexes by it -- so the row is column `tok`. This instrument used to subtract
+            # `vocab.start` (claiming a shard), which read the wrong row on every rank past 0.
+            col = min(max(tok, 0), self.cfg.vocab_size - 1)
+            e = bf16_to_f32(
+                np.asarray(dev.d2h(self.w["emb"] + 2 * d.hidden * col, (d.hidden,), np.uint16))
+            )
             x1 = np.asarray(dev.d2h(self._pfcap[1], (4 * d.hidden,), np.float32))
             # the capture-slot check: L0's slot must differ from L1's if the capture writes distinct layers
             _slots = [
                 float(np.linalg.norm(np.asarray(dev.d2h(self._pfcap[1] + 4 * 4 * d.hidden * k, (4 * d.hidden,), np.float32))))
                 for k in (0, 1, 2)
             ]
-            # the device table's first row vs the host tensor the address was named for
+            # the device table's first row: bf16 bits and their f32 values
             dev0 = np.asarray(dev.d2h(self.w["emb"], (8,), np.uint16))
             print(
                 f"[embrow] rank {self.rank} device emb row0 head {dev0.tolist()} "
-                f"(as f32 {(dev0.astype(np.uint32) << 16).view(np.float32)[:4].tolist()})",
+                f"(as f32 {np.round(bf16_to_f32(dev0), 6).tolist()})",
                 flush=True,
             )
             # WHICH features carry the large entries in the embed's output at the probe column
@@ -3250,21 +3265,53 @@ class DeepSeekV41Gaudi:
                 flush=True,
             )
         if getattr(self, "_pfemb", None) is not None and not _cp4_ran:
-            emb = np.asarray(dev.d2h(self._pfemb, (4 * d.hidden,), np.float32))  # the last column's view
-            # the per-column map: 256 features a column, so each column's norm over those features
-            # the bucket that RAN, so the map is right at any width (2048, 512, ...)
-            _T = bucket(columns, True) if columns else 2048
-            blk = np.asarray(dev.d2h(self._pfemb, (256 * _T,), np.float32)).reshape(_T, 256)
-            percol = np.linalg.norm(blk, axis=1)
-            big = int((percol > 4 * 3.0).sum())
-            idx = np.flatnonzero(percol > 4 * 3.0)[:12].tolist()
+            H = d.hidden
+            # The embed's own output over whole COLUMNS: the residual is (features, tokens) with the feature
+            # dim contiguous, so column t is the contiguous run [t*4H, (t+1)*4H) and the first PF_EMB_COLS
+            # columns are one contiguous block. One column's 4 streams each hold the same embedding row
+            # (mhc_post mode 1: Xo_j = y), so |column| = 2|e| for the token the `tok` table names there.
+            C = PF_EMB_COLS
+            blk = np.asarray(dev.d2h(self._pfemb, (C * 4 * H,), np.float32)).reshape(C, 4, H)
+            percol = np.linalg.norm(blk.reshape(C, 4 * H), axis=1)
+            # the same 12.0 the committed map used, now on the quantity it claimed to measure: a column's
+            # 256-feature block, so a column is "over" when ANY of its blocks is (a healthy one is ~1.5)
+            blocks = np.linalg.norm(blk.reshape(C, -1, 256), axis=2)
+            over = blocks.max(1)
+            big = int((over > 12.0).sum())
+            idx = np.flatnonzero(over > 12.0)[:12].tolist()
             print(
-                f"[embcol] rank {self.rank} columns over 12.0: {big}/{_T} first {idx} "
-                f"median {float(np.median(percol)):.3f} max {float(percol.max()):.3f}",
+                f"[embcol] rank {self.rank} columns over 12.0: {big}/{C} first {idx} "
+                f"median {float(np.median(over)):.3f} max {float(over.max()):.3f} "
+                f"|col| median {float(np.median(percol)):.3f}",
                 flush=True,
             )
+            # THE ORACLE: the token each column's `tok` entry names, its table row, and what the embed wrote.
+            # mhc_post mode 1 puts the row in all four streams, so the ratio |column| / (2|e|) is 1.000000
+            # when the gather and the post are right -- no reference tensor, no second instrument.
+            # the bucket that RAN, so the oracle reads the same step's token table at either width
+            sh = Shape(bucket(columns, True) if columns else 2048, True)
+            toks = np.asarray(
+                dev.d2h(self.table + self.tables[sh].off["tok"], (min(C, 8),), np.int32)
+            )
+            rows = np.stack([
+                bf16_to_f32(np.asarray(dev.d2h(
+                    self.w["emb"] + 2 * H * min(max(int(t), 0), self.cfg.vocab_size - 1), (H,), np.uint16)))
+                for t in toks
+            ])
+            got = percol[: len(toks)] / 2.0
+            want = np.linalg.norm(rows, axis=1)
+            ratio = got / np.maximum(want, 1e-30)
+            # and column by column against its own row: the max |difference| in the stream that should equal it
+            diff = np.abs(blk[: len(toks), 0, :] - rows).max()
             print(
-                f"[emb] rank {self.rank} after embed (last column): |x0| "
+                f"[emborc] rank {self.rank} columns 0..{len(toks) - 1}: tokens {toks.tolist()} "
+                f"|col|/2 vs |table row| {np.round(ratio, 6).tolist()} "
+                f"max|stream0 - row| {float(diff):.3e}",
+                flush=True,
+            )
+            emb = blk[0].reshape(4 * H)
+            print(
+                f"[emb] rank {self.rank} after embed (column 0): |x0| "
                 f"{float(np.linalg.norm(emb)):.4f} head {np.round(emb[:4], 6).tolist()} "
                 f"finite {bool(np.isfinite(emb).all())}",
                 flush=True,
@@ -3272,8 +3319,9 @@ class DeepSeekV41Gaudi:
         if self._pfcap is not None and not _cp4_ran:
             H = d.hidden
             for layer in range(self.n_layers):
-                x0 = np.asarray(dev.d2h(self._pfcap[0] + 4 * H * layer, (4 * H,), np.float32))
-                x1 = np.asarray(dev.d2h(self._pfcap[1] + 4 * H * layer, (4 * H,), np.float32))
+                # the slot stride the writer uses: a column is `4 * H` f32, so a layer is `4 * (4 * H)` BYTES
+                x0 = np.asarray(dev.d2h(self._pfcap[0] + 4 * 4 * H * layer, (4 * H,), np.float32))
+                x1 = np.asarray(dev.d2h(self._pfcap[1] + 4 * 4 * H * layer, (4 * H,), np.float32))
                 print(
                     f"[cap] rank {self.rank} L{layer}: |x0| {float(np.linalg.norm(x0)):.4f} "
                     f"|x1| {float(np.linalg.norm(x1)):.4f} "
@@ -3604,9 +3652,12 @@ class DeepSeekV41Gaudi:
               f"top2 {srt[1]:.3f} margin {srt[0] - srt[1]:.3f} entropy {ent:.3f} "
               f"top1 p {p.max():.4f} top5 ids {np.argsort(logits)[::-1][:5].tolist()}")
         # is the residual (or its mean over the 4 streams) an embedding row?
-        # the whole embedding matrix is 2.6 GiB of d2h: skip it when only the arena read is wanted
+        # the whole embedding matrix is 1.2 GiB of d2h: skip it when only the arena read is wanted
+        # (`emb` is bf16 and the row order of a (vocab, H) read IS the layout -- element [v][h] at v*H + h
+        # -- so the read is `d.vocab * H` uint16 and the conversion follows; reading it as f32, as this did,
+        # took 2 bytes for a 4-byte value and compared the residual against garbage)
         emb = (np.zeros((d.vocab, H), np.float32) if _os.environ.get("RESIN_DS41_DUMP_ARENA")
-               else np.asarray(dev.d2h(self.w["emb"], (d.vocab, H), np.float32)))
+               else bf16_to_f32(np.asarray(dev.d2h(self.w["emb"], (d.vocab, H), np.uint16))))
         h = a.reshape(4, H).mean(0)
         en = np.linalg.norm(emb, axis=1)
         num = emb @ h
@@ -3664,7 +3715,7 @@ class DeepSeekV41Gaudi:
                     ids = tk.encode(word).ids
                     if not ids:
                         continue
-                    row = dev.d2h(self.w["emb"] + 4 * H * ids[0], (H,), np.float32)
+                    row = bf16_to_f32(np.asarray(dev.d2h(self.w["emb"] + 2 * H * ids[0], (H,), np.uint16)))
                     x = np.zeros((4 * H, 1), np.float32)
                     x[:H, 0] = row
                     dev.h2d(xb, x)
@@ -3783,8 +3834,15 @@ class DeepSeekV41Gaudi:
         last = column * 4 * col  # a token is four streams of H, so a column is four of them
         # the CP4 round's own names: x0 is the layer's output residual (the route's X_out, after the ffn's
         # counterpart) and x1 the attention's. A copy's count is BYTES, and a column is `column` f32s.
-        native.copy(cap[0] + column * layer, ops["x_ffn"] + last, 4 * column)
-        native.copy(cap[1] + column * layer, ops["x_attn"] + last, 4 * column)
+        #
+        # THE SLOT STRIDE IS 4 * column BYTES, not `column`: the copy writes `4 * column` bytes, so a
+        # `column`-byte stride made every slot overlap the next three and ran the last layers PAST the end of
+        # the buffer -- layer 39 wrote 61,440 bytes into whatever followed it, which is `_pfemb`, i.e. the
+        # embed's own map. That overrun, not the embed, is what the map's first 59/60 "columns" were: 61,440
+        # bytes is exactly 60 rows of 256 f32, and it is why the number did not move with the width or with
+        # the gather. Measured, then fixed here.
+        native.copy(cap[0] + 4 * column * layer, ops["x_ffn"] + last, 4 * column)
+        native.copy(cap[1] + 4 * column * layer, ops["x_attn"] + last, 4 * column)
 
     def _program(self, s: Shape) -> _Program:
         if (prog := self._programs.get(s)) is not None:
@@ -4166,15 +4224,18 @@ class DeepSeekV41Gaudi:
             # the per-layer capture's two buffers, once per model: 40 columns of 4H floats apiece
             if self._pfcap is None:
                 H = self.d.hidden
+                # one `4 * H` f32 column a layer, at the stride the copy writes (`pfcap_bytes`)
                 self._pfcap = [
-                    self._malloc(4 * H * self.n_layers),
-                    self._malloc(4 * H * self.n_layers),
+                    self._malloc(pfcap_bytes(H, self.n_layers)),
+                    self._malloc(pfcap_bytes(H, self.n_layers)),
                 ]
-                # the embed's own output at the step's last column: the round's embed is the quantity the
-                # CP4 arm's `[cp4emb]` prints, so the two arms compare the same thing
-                # the embed's first 256 FEATURE rows across every column (the layout is (features, tokens)
-                # with the feature dim contiguous), so a per-column norm map is possible at all
-                self._pfemb = self._malloc(4 * 256 * TMAX)
+                # the embed's own output over whole COLUMNS: the residual is (features, tokens) with the
+                # feature dim contiguous, so one token's `4 * H` values are ONE contiguous run and the first
+                # `PF_EMB_COLS` columns are a contiguous block of `PF_EMB_COLS * 4 * H` f32. The map used to
+                # copy `4 * 256 * T` BYTES and read it as (T, 256), which is not a column map at all: that
+                # block is only the first `256 * T / (4 * H)` tokens (25.6 at T = 2048, 6.4 at T = 512), and
+                # the rows it printed were 256-element slices of them.
+                self._pfemb = self._malloc(4 * PF_EMB_COLS * 4 * H)
 
         def launch(op) -> None:
             if isinstance(op, _IxMergeOp):  # the group's own scores, at their rows of the merge buffer
@@ -4315,8 +4376,9 @@ class DeepSeekV41Gaudi:
         else:
             launch(prog.embed)
         if s.prefill and self._pfcap is not None:
-            # the embed's output at the step's LAST column (the column the per-layer capture reads)
-            native.copy(self._pfemb, self.x[0], 4 * 256 * T)
+            # the embed's output over the first `PF_EMB_COLS` columns (whole columns: the feature dim is
+            # contiguous, so a column is one run and the block is contiguous)
+            native.copy(self._pfemb, self.x[0], 4 * PF_EMB_COLS * 4 * self.d.hidden)
         # the tiled index chain's group tables: one launch per ratio for the whole step, whatever the number of
         # merge groups (ds_ix_gslot derives each group's slot records from the step's positions). These share
         # the embed section: the executor's `_sections` numbering assumes embed=0, layers=1..n, inject=n+1,

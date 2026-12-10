@@ -320,11 +320,11 @@ class DeepSeekV41GaudiRunner:
                     )
                 )[0]
             )
-            # `emb` is this rank's vocabulary SHARD: the row for global token t is column t - vocab_start
-            col = min(max(tok - int(m.sl.vocab.start), 0), H * 0 + (m.sl.vocab.stop - m.sl.vocab.start) - 1)
-            row = np.asarray(
-                dev.d2h(m.w["emb"] + 2 * H * col, (H,), np.uint16)
-            )
+            # the table is the FULL vocabulary on every rank (the fill writes the raw global id), so the row
+            # for token t is column t. The old shard subtraction (`t - vocab_start`) read the wrong row on
+            # every rank past 0 and was only right on rank 0, where vocab_start is 0.
+            col = min(max(tok, 0), m.cfg.vocab_size - 1)
+            row = np.asarray(dev.d2h(m.w["emb"] + 2 * H * col, (H,), np.uint16))
             values = (row.astype(np.uint32) << 16).view(np.float32)
             print(
                 f"[cp4emb] rank {self.rank} table row for token {tok}: |e| "
