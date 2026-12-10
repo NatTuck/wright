@@ -396,7 +396,10 @@ class DeepSeekV41GaudiRunner:
                 o = np.asarray(dev.d2h(b["cap_o"] + 4 * H * layer, (H,), np.float32))
                 p0 = np.asarray(dev.d2h(b["cap_p0"] + 4 * H * layer, (H,), np.float32))
                 # the staging is BYTES: read it as u8, not as floats
-                k = np.asarray(dev.d2h(b["cap_k"] + 4 * 128 * 512 * layer, (128 * 512,), np.uint8))
+                # the WRITER's stride is `page * layer` (128 * 512 BYTES a slot), not 4x that: a 4x stride
+                # read the slot of layer 4*layer, so layers 10 and up read past the last written slot and
+                # printed a ZERO staging -- which is what "the window store stops at layer 10" was
+                k = np.asarray(dev.d2h(b["cap_k"] + 128 * 512 * layer, (128 * 512,), np.uint8))
                 q16 = np.asarray(
                     dev.d2h(
                         b["cap_q"] + 2 * m.d.heads * m.d.head_dim * layer,
