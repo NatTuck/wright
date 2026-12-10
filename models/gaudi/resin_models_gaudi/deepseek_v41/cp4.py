@@ -73,8 +73,15 @@ claim ``pos0 + 64 b`` and half the entries its last column can see."""
 WIN_STAGE_PAGES = 5
 """the staging buffer's pages: five 128-position pages (128 rows each plus their scale row)"""
 WIN_STAGE_ROWS = WIN_STAGE_PAGES * 129
-SEAM_PAGES = 2
-"""pages of the staging the window seam gathers: the last 128 positions and the 48 before them"""
+SEAM_PAGES = 4
+"""pages of the staging the window seam gathers: the WHOLE window staging, i.e. every column of the tail
+slice (page 0 holds the 128 positions before it and is not sent).
+
+It was 2 (the last two pages, columns 256..511), which made the round's window publication -- which copies
+the tail's page out of the gathered block -- impossible for every round whose tail starts before column 256:
+half the padded rounds, including the 3840-token first row the prefix-cache planner produces for a 4096-token
+prompt. Sending every page costs 4 * SEAM_ROWS * 512 bytes a layer a rank (~1 MB, ~28 MB a round, ~16 us of
+DMA) and makes the block hold the slice's every column, so any tail's page is in it."""
 SEAM_ROWS = SEAM_PAGES * 129
 
 
@@ -173,6 +180,20 @@ class Round:
     def cross_slice_tail(self) -> bool:
         """the owner's slice holds fewer than 176 real rows, so its ring tail reaches into the slice before"""
         return self.is_padded and self.owner.slice_real < WIN_RING
+
+    @property
+    def publishable(self) -> bool:
+        """Whether the round's window tail can be published: its page's every column must be in the seam's
+        gathered block, which holds the whole window staging (``SEAM_PAGES = 4``). That is every round -- the
+        owner's slice always holds at least the tail's ``n`` real rows, because a position's offset inside a
+        512-row slice is never less than its offset inside a 128-position page -- so this is an invariant a
+        test holds over the admitted geometries, not a selection rule.
+        """
+        real = self.owner.slice_real
+        if real <= 0:
+            return True
+        n = (self.real_end - 1) % WINDOW + 1
+        return real - min(n, real) >= R - SEAM_PAGES * WINDOW
 
     @property
     def need_prev_tail(self) -> int:
@@ -287,11 +308,16 @@ def window_prior(start_pos: int) -> IndexCopy:
 
 
 def window_prev() -> IndexCopy:
-    """Rank ``r > 0``'s slice 0: rank ``r-1``'s **last page** out of the two-page gather, into the linear
+    """Rank ``r > 0``'s slice 0: rank ``r-1``'s **last page** out of the gathered block, into the linear
     window's first page. A page is 129 rows (128 keys and their scale row), so the copy is whole pages and
-    the staging stays contiguous."""
+    the staging stays contiguous.
+
+    The block's last page is the slice's columns 384..511, which are rank ``r-1``'s last 128 positions (its
+    range is full: a rank before the round's owner holds ``tp`` real rows), i.e. exactly the 128 positions
+    before this rank's slice 0.
+    """
     return IndexCopy(
-        tuple(range(129, 258)), tuple(range(129)), base="win_src"
+        tuple(range((SEAM_PAGES - 1) * 129, SEAM_PAGES * 129)), tuple(range(129)), base="win_src"
     )
 
 
@@ -405,7 +431,8 @@ def publish_rows(rnd: Round, arena_row: int, page: int = 0) -> list[int]:
 def publish_copies(rnd: Round, arena_row: int) -> list[tuple[str, int, int, int]]:
     """The round-ending window publication, in BYTES: ``(source, source byte, page byte, nbytes)``.
 
-    ``source`` is ``"lin"`` (the linear staging) or ``"pad"`` (the cross-slice pad, ``tail_pad_copies``).
+    ``source`` is ``"src"``: the seam's gathered block of the round's OWNER rank (``win_src`` +
+    ``owner.rank * SEAM_ROWS`` rows), which is the only place the owner's keys exist on every rank.
 
     The page holds the 128 positions starting at ``page = (real_end - 1) // WINDOW * WINDOW``, and a position's
     row in it is ``position % 128`` -- the reader's own arithmetic (``ds_gather_win_blk.c``:
@@ -413,59 +440,55 @@ def publish_copies(rnd: Round, arena_row: int) -> list[tuple[str, int, int, int]
     ``win[c] + pos % page + offset``). So the round's tail of ``n = (real_end - 1) % WINDOW + 1`` positions
     starts at the page's FIRST row and occupies rows ``0 .. n-1``.
 
-    Two places it is easy to be wrong, and this function is the one place that is right:
-    - the staging's column ``c`` is NOT row ``WINDOW + c``: every staging page inserts a 129th scale row
-      (``stage_row``), so a contiguous copy drifts three columns a page and copies a scale row in as a key;
-    - the tail is LEFT-aligned in the page, not right-aligned; the two coincide only when ``n == 128``.
+    Three places it is easy to be wrong, and this function is the one place that is right:
+
+    - the gathered block is a copy of the STAGING's pages, and every staging page inserts a 129th scale row. A
+      column ``c`` of the slice is block row ``(WINDOW + c) // WINDOW * 129 + (WINDOW + c) % WINDOW`` MINUS the
+      block's first page, so a contiguous copy that crosses a page boundary copies a SCALE row in as a key and
+      shifts every row after it. The tail is therefore split into runs, one a page;
+    - the tail is LEFT-aligned in the page, not right-aligned; the two coincide only when ``n == 128``;
+    - the block must hold the tail's every column. It does: ``SEAM_PAGES = 4`` sends the whole staging, so the
+      block's first column is 0 and any round's tail is in it (the old two-page block refused every tail that
+      started before column 256, which is half the padded rounds). The guard below states that invariant.
     """
     owner = rnd.owner
     real = owner.slice_real
     if real <= 0:
         return []
     n = (rnd.real_end - 1) % WINDOW + 1
-    need = max(0, n - real)
-    if need and not rnd.cross_slice_tail:
+    owner_rows = min(n, real)
+    first = real - owner_rows  # the owner's first column in the tail
+    block_first = R - SEAM_PAGES * WINDOW  # the first column the gathered block holds
+    if first < block_first:  # unreachable at SEAM_PAGES = 4; the guard is the invariant, not a case
         raise Cp4GeometryError(
-            f"the round's last page holds {n} positions, the owner's slice {real}, and the round is not "
-            "flagged as a cross-slice tail"
+            f"the round's tail starts at the owner's column {first}, and the seam's gathered block holds "
+            f"columns {block_first} .. {R - 1}: SEAM_PAGES is too small for the publication"
         )
     out: list[tuple[str, int, int, int]] = []
-    if need:
-        # the slice before the owner's contribution, out of the pad (`tail_pad_copies` put it there): the
-        # pad's latent rows 0 .. need-1 and its scale bytes, to the page's rows 0 .. need-1
-        out.append(("pad", 0, 0, need * KV_ROW_BYTES))
-        out.append(("pad", PAD_SCALE_ROW * KV_ROW_BYTES, WINDOW * KV_ROW_BYTES, need * 4))
-    owner_rows = min(n, real)
-    # THE OWNER'S KEYS, out of the seam's gathered block: `win_src + owner_rank*SEAM_ROWS*512`, whose last
-    # `owner_rows` rows are the owner's last positions. Reading the local staging instead published THIS rank's
-    # tokens 384..511 into the page the decode reads as the round's last 128 positions.
-    first = real - owner_rows  # the owner's first column in the tail
-    if first < SEAM_ROWS:
-        raise Cp4GeometryError(
-            f"the round's tail starts at column {first}, and the seam's gather holds this rank's columns "
-            f"{SEAM_ROWS} .. {SEAM_ROWS + SEAM_ROWS - 1}: a short slice's tail is not in it (the reference "
-            "pads it into `win_pad_tail` before the gather)"
+    base = owner.rank * SEAM_ROWS * KV_ROW_BYTES
+    done = 0
+    while done < owner_rows:
+        page, within = divmod(WINDOW + first + done, WINDOW)
+        run = min(WINDOW - within, owner_rows - done)
+        block = (page - (WIN_STAGE_PAGES - SEAM_PAGES)) * (WINDOW + 1)
+        out.append(
+            (
+                "src",
+                base + (block + within) * KV_ROW_BYTES,
+                (arena_row + done) * KV_ROW_BYTES,
+                run * KV_ROW_BYTES,
+            )
         )
-    out.append(
-        (
-            "src",
-            owner.rank * SEAM_ROWS * KV_ROW_BYTES + (first - SEAM_ROWS) * KV_ROW_BYTES,
-            (arena_row + need) * KV_ROW_BYTES,
-            owner_rows * KV_ROW_BYTES,
+        # the scales: the run's page's own scale row (the block's 129th row of that page), 4 bytes a position
+        out.append(
+            (
+                "src",
+                base + (block + WINDOW) * KV_ROW_BYTES + 4 * within,
+                (arena_row + WINDOW) * KV_ROW_BYTES + 4 * done,
+                run * 4,
+            )
         )
-    )
-    # the scales: the block's rows are 129-row pages, so the tail's scales are in the LAST page's scale row,
-    # `SEAM_ROWS - 1` rows into the block, at 4 bytes a position
-    out.append(
-        (
-            "src",
-            owner.rank * SEAM_ROWS * KV_ROW_BYTES
-            + (SEAM_ROWS - 1) * KV_ROW_BYTES
-            + 4 * (first % WINDOW),
-            (arena_row + WINDOW) * KV_ROW_BYTES + 4 * need,
-            owner_rows * 4,
-        )
-    )
+        done += run
     return out
 
 
@@ -486,11 +509,18 @@ def comp_history_copies(rnd: Round, geo, block_row, pool_bytes: int) -> list[tup
 
     The page count is the WHOLE round's, not this rank's quarter: the pool is replicated (the seam's all-gather
     put every rank's pages in it), and every rank's arena must hold all the entries a decode will read.
+
+    A PADDED round publishes only the pages its REAL entries fill, not the whole ``4 * Tp`` round's. The
+    compressor's staging past the real entries is padding (its store rows are ``-1``, so ``ds_cpool`` never
+    wrote them) and the plan's HISTORY table has one block a 256 real tokens: publishing
+    ``round_tokens // ratio // WINDOW`` pages scatters pages the plan has no block for -- a destination outside
+    the row's table, which the binding refuses by name. An entry holds ``ratio`` tokens and only whole groups
+    exist, so ``n_real // ratio`` entries do, and ``ceil(entries / WINDOW)`` pages hold them.
     """
     out: list[tuple[int, int, int]] = []
     for slot, owner in enumerate(geo.owners):
         ratio = geo.ratios[geo.owners.index(owner)]
-        pages = rnd.round_tokens // ratio // WINDOW
+        pages = -(-(rnd.n_real // ratio) // WINDOW)
         first = rnd.start_pos // ratio // WINDOW
         per_block = geo.owner_pages(owner)
         for k in range(pages):
@@ -1322,7 +1352,10 @@ def activations_bytes(cfg, tp: int, ranks: int = RANKS) -> int:
     n += R * heads * D * 4  # o_out
     n += 4 * heads * D * R  # the online-softmax accumulator
     # seams
-    n += ranks * WIN_RING * (D + 64) * 2  # the 176-row window gather, 4 slots
+    # the window gather: four slots of the staging the seam sends (SEAM_ROWS rows a rank, a 512-byte row),
+    # not the reference's 176-row ring -- this build sends whole staging pages so that any tail's page has a
+    # source in the gathered block
+    n += ranks * SEAM_ROWS * KV_ROW_BYTES
     n += WIN_RING * H * 2 * 3  # the DSpark target staging
     n += m_loc * comp * 2 * 2  # compressed KV and index K send buffers
     n += m_loc * 2 * 4 * 2  # the ratio-1/2 slot tables

@@ -50,6 +50,12 @@ CONTINUATION_PUBLISH_TOKENS = 2048
 # Full-layer execution is the only prefill semantics. This remains a named zero so old configurations can be
 # rejected explicitly: bounded replay is retired, and a nonzero value must never silently select it again.
 REPLAY_TOKENS = 0
+# The CP4 round's program cache is BOUNDED: a 512k context is ~128 rounds a request and a program is ~1000
+# ops, so an unbounded cache grows with every request's every round. A miss costs a host walk, not a compile.
+_CP4_PROGRAMS = 8
+# and the round's host tables' ring: an h2d reads pinned host memory asynchronously, so an array must outlive
+# its copy. Eight rounds of slack is far more than one stream is ever behind, and it bounds the memory.
+_CP4_HOST_STEPS = 8
 
 
 def _validate_replay(replay: int | None) -> None:
@@ -216,14 +222,17 @@ class DeepSeekV41GaudiRunner:
                 file=__import__("sys").stderr,
                 flush=True,
             )
+        if rows != 1:
+            # ONE ROUND A STEP, and a round is one row. A multi-row plan cannot be a round: the round's
+            # program is built from ONE (start_pos, n_real) pair, so its tables, its owner and its single
+            # logit column are row 0's -- and the sampler then reads that one column for every row, giving
+            # rows 1..n row 0's token. Two same-length prompts at start 0 reach this (the Engine packs
+            # short rows into one step). The ordinary full-layer path serves the whole plan, unchanged.
+            return self.executor.forward(plan)
         rounds = [m.cp4_round(starts[r] + lengths[r], starts[r]) for r in range(rows)]
         if any(r is None or r.n_real != lengths[i] for i, r in enumerate(rounds)):
             # not a round: the ordinary full-layer path serves it, unchanged
             return self.executor.forward(plan)
-        if len({(r.tp, r.start_pos) for r in rounds}) != 1:
-            raise RuntimeError(
-                "the CP4 prefill runs one round a step: this plan's rows start at different positions"
-            )
         rnd = rounds[0]
         self._cp4_bind_window_page(rnd, plan)
         if os.environ.get("RESIN_DS41_CP4_DEBUG"):
@@ -233,9 +242,16 @@ class DeepSeekV41GaudiRunner:
             for _n in ("x0", "x1", "x2"):
                 m.device.memset32(m.cp4.buf[_n], 0, m.cp4_tp * 4 * m.d.hidden)
         program, upload = self._cp4_programs(rnd)
+        # the host tables' ring: this round gets a fresh list and the arrays of `_CP4_HOST_STEPS` rounds ago are
+        # released (see the constant)
+        self._cp4_host_ring.append(self._cp4_host)
+        while len(self._cp4_host_ring) > _CP4_HOST_STEPS:
+            self._cp4_host_ring.pop(0)
+        self._cp4_host = []
         self._cp4_upload_step_tables(rnd, plan)
         self._cp4_upload_tables(rnd, upload)
         self.executor.cp4_pass(program, upload, list(range(len(program.sections))), "cp4 round")
+        self._cp4_print_probe()
         if os.environ.get("RESIN_DS41_CP4_DEBUG"):
             self._cp4_debug(rnd)
         params = plan_params(plan, m.d.vocab)
@@ -662,6 +678,38 @@ class DeepSeekV41GaudiRunner:
             flush=True,
         )
 
+    def _cp4_probe(self):
+        """A pinned host buffer for one round's stream-ordered probes, or ``None`` when they are off.
+
+        The probes are DOWNLOAD ops pushed INTO the round's program, so what they read is the device's state at
+        exactly that point in the stream. That is the only honest instrument here: a host read during the BUILD
+        (``cp4_program``) is before the round and shows the fresh buffers, and a read after the round cannot
+        tell "the copy never happened" from "something overwrote it afterwards".
+
+        Slots (16 bytes each), all for layer 0:
+        ``0`` the staging's last page (the tail launch's store), ``1`` the gathered block after the gather,
+        ``2`` the publication's source just before its copy, ``3`` its destination just after.
+        """
+        if not os.environ.get("RESIN_DS41_CP4_PUBPROBE"):
+            return None
+        if getattr(self, "_cp4_probe_buf", None) is None:
+            self._cp4_probe_buf = self.device.host_buffer((64,), np.uint8)
+        return self._cp4_probe_buf
+
+    def _cp4_print_probe(self) -> None:
+        """Print the round's probe slots (see ``_cp4_probe``), after the stream has passed their downloads."""
+        buf = getattr(self, "_cp4_probe_buf", None)
+        if buf is None:
+            return
+        self.model.device.sync()
+        names = ("staging_last_page", "gathered_block", "publication_src", "publication_dst")
+        for i, name in enumerate(names):
+            print(
+                f"[cp4probe] rank {self.rank} L0 {name}: {buf[16 * i : 16 * (i + 1)].tolist()}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+
     def _cp4_bind_window_page(self, rnd, plan) -> None:
         """Bind the round's last arena window page: its BLOCK's base row, from the Engine's block table.
 
@@ -674,6 +722,9 @@ class DeepSeekV41GaudiRunner:
         from resin_models_gaudi.deepseek_v41 import cp4 as C4
 
         m = self.model
+        # NO STALE MAPPING: a plan that fails to bind must not leave the previous request's history rows in
+        # place, or the next round scatters into another request's blocks. Cleared before the try and in it.
+        m.cp4.hist_block_rows = None
         try:
             group = plan.cache_groups[0]
             lo = int(group.block_indptr[0])
@@ -713,7 +764,15 @@ class DeepSeekV41GaudiRunner:
             h_lo, h_hi = int(hist.block_indptr[0]), int(hist.block_indptr[1])
 
             def _hist_row(block: int) -> int:
-                j = min(max(block, 0), h_hi - h_lo - 1) + h_lo
+                # RAISE outside the row's table: clamping scatters every page past the plan's real entries
+                # onto the last block, which is another owner's (or the next block's) data written into this
+                # one -- the same class as the window page's clamp. A negative index is worse: it reaches
+                # into the previous row's blocks.
+                if not 0 <= block < h_hi - h_lo:
+                    raise ValueError(
+                        f"history block {block} is outside this row's table of {h_hi - h_lo} blocks"
+                    )
+                j = block + h_lo
                 return int(hist.block_slab_ids[j]) * geo.slab_rows + int(
                     hist.block_slotnums[j]
                 ) * geo.history_block_rows
@@ -740,6 +799,23 @@ class DeepSeekV41GaudiRunner:
                     flush=True,
                 )
 
+    def _cp4_hist_key(self, rnd) -> tuple:
+        """The compressed-history destinations the round's program bakes, for the program cache's key.
+
+        ``cp4.comp_history_copies`` resolves every published page through ``Cp4.hist_block_rows``, which comes
+        from the plan's block table -- so two plans with identical round geometry and identical WINDOW pages
+        but different HISTORY tables bake DIFFERENT scatter destinations. A key without this reuses the first
+        request's program and scatters into the first request's blocks: cross-request arena corruption.
+        """
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+        m = self.model
+        rows = getattr(m.cp4, "hist_block_rows", None)
+        if rows is None:
+            return ()
+        # the pool offset is not part of the destination, and the source offset is fixed by the pool size
+        return tuple(dst for _, dst, _ in C4.comp_history_copies(rnd, m.geo, rows, 0))
+
     def _cp4_programs(self, rnd):
         """The round's program and its upload program, built once a round geometry."""
         from resin._resin import GaudiProgram
@@ -748,15 +824,21 @@ class DeepSeekV41GaudiRunner:
         from resin_models_gaudi.deepseek_v41 import native as N
 
         # the round's geometry AND the window page the publication bakes into the program: the page's first
-        # arena row comes from the Engine's block table, so two sequences at the same position are two programs
+        # arena row comes from the Engine's block table, so two sequences at the same position are two programs.
+        # The HISTORY mapping is in the key for the same reason (see `_cp4_hist_key`).
         key = (
             rnd.tp,
             rnd.start_pos,
             rnd.n_real,
             self.model.cp4.win_prior_row,
             self.model.cp4.win_pub_row,
+            self._cp4_hist_key(rnd),
         )
         if key not in self._cp4_upload_programs:
+            if len(self._cp4_upload_programs) >= _CP4_PROGRAMS:
+                # a BOUND, not a leak: a 512k context is 128 rounds a request and a program is ~1000 ops, so
+                # an unbounded cache grows with every request's every round. Rebuilding one is a host walk.
+                self._cp4_upload_programs.pop(next(iter(self._cp4_upload_programs)))
             program = N.cp4_program(self, rnd)
             upload = GaudiProgram(1)
             upload.section("cp4 tables")
@@ -1089,7 +1171,10 @@ class DeepSeekV41GaudiRunner:
                     f"{self.model.cp4_tp})"
                 )
             self._cp4_upload_programs: dict = {}
-            self._cp4_host: list = []  # the uploaded tables must outlive their copies
+            # the uploaded tables must outlive their copies: the current round's arrays, and the previous
+            # rounds' (`_CP4_HOST_STEPS` of them)
+            self._cp4_host: list = []
+            self._cp4_host_ring: list = []
             self.forward = self._forward_cp4
         if self.media:
             # innermost, so the diagnostic wrappers below still see one call

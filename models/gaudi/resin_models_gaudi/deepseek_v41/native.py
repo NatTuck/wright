@@ -315,6 +315,13 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
 
     _trace = os.environ.get("RESIN_DS41_CP4_TRACE", "") not in ("", "0")
     _ordinal = [0]
+    # the stream-ordered publication probe (see `DeepSeekV41GaudiRunner._cp4_probe`): `None` when off
+    _probe = runner._cp4_probe() if hasattr(runner, "_cp4_probe") else None
+    _probe_at = None if _probe is None else _probe.ctypes.data
+
+    def probe(slot: int, src: int) -> None:
+        """A 16-byte read of `src` at THIS point in the stream, into the probe buffer's slot."""
+        native.download(_probe_at + 16 * slot, src, 16)
 
     def collective(name: str, args) -> None:
         kind, payload = name, args
@@ -400,6 +407,14 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             launch(seam["tail"])
             for name, payload in seam["collectives"]:
                 collective(name, payload)
+            if _probe is not None and section.layer == 0:
+                # the tail launch's store (the staging's last page: column 384 of the tail slice) and, after the
+                # gather, the block every rank received for the round's owner
+                probe(0, m.cp4.buf["win_lin"] + (C4.WIN_STAGE_ROWS - 129) * C4.KV_ROW_BYTES)
+                _pub = prog.get("publish", {}).get(0) or []
+                if _pub:
+                    probe(1, {"lin": m.cp4.buf["win_lin"], "pad": m.cp4.buf["win_pad_tail"],
+                              "src": m.cp4.buf["win_src"]}[_pub[0][0]] + _pub[0][1])
             # the compressed-history scatter: this round's entries into the arena's HISTORY blocks, so that a
             # decode (or an ordinary tail row, or a prefix hit) after the round reads real entries
             for src, dst_row, rows in prog.get("hist_publish") or []:
@@ -445,24 +460,18 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             # slice's keys, and the next layer's store overwrites them. A copy is (source, source byte, page
             # byte, bytes) -- `lin` is the linear staging, `pad` the cross-slice pad.
             if section.slice == rnd.last_slice:
-                for kind, src, dst, nbytes in prog.get("publish", {}).get(section.layer, []):
+                _pub = prog.get("publish", {}).get(section.layer, [])
+                for _i, (kind, src, dst, nbytes) in enumerate(_pub):
                     base = {
                         "lin": m.cp4.buf["win_lin"],
                         "pad": m.cp4.buf["win_pad_tail"],
                         "src": m.cp4.buf["win_src"],
                     }[kind]
+                    if _probe is not None and section.layer == 0 and _i == 0:
+                        probe(2, base + src)  # the source, in stream order, immediately before the copy
                     native.copy_multi([base + src], [nbytes], [m.arena + dst])
-                    if os.environ.get("RESIN_DS41_CP4_DEBUG") and section.layer < 2:
-                        # read the page back IMMEDIATELY: "the copy did not happen" and "something overwrote
-                        # the page afterwards" look identical at the end of the round
-                        m.device.sync()
-                        _back = np.asarray(m.device.d2h(m.arena + dst, (16,), np.uint8))
-                        print(
-                            f"[cp4wback] rank {m.rank} L{section.layer} dst {dst // C4.KV_ROW_BYTES}r: "
-                            f"{_back.tolist()}",
-                            file=__import__("sys").stderr,
-                            flush=True,
-                        )
+                    if _probe is not None and section.layer == 0 and _i == 0:
+                        probe(3, m.arena + dst)  # and the destination, immediately after it
                 # the DEBUG per-layer capture rides the same section (its copies are single-source too, so the
                 # two kinds are told apart by their buffers)
                 for layer, sources, dsts in prog.get("capture") or []:

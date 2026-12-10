@@ -164,8 +164,10 @@ def test_rank_zero_slice_zero_takes_the_previous_round_out_of_its_own_ring():
 
 def test_a_later_rank_takes_its_predecessors_last_page_out_of_the_gather():
     prev = cp4.window_prev()
-    # the gather holds two pages (258 rows) per rank; the second is what a predecessor's slice ends with
-    assert prev.src == tuple(range(129, 258))
+    # the gathered block holds the whole staging (`SEAM_PAGES = 4` pages, 516 rows) per rank, so a
+    # predecessor's slice ends with the block's LAST page
+    assert cp4.SEAM_PAGES == 4 and cp4.SEAM_ROWS == 516
+    assert prev.src == tuple(range(3 * 129, 4 * 129))
     assert prev.dst == tuple(range(129))
     # a slice's own last page is page 4 (local rows 384..511); page 3 holds rows 256..383, 128 positions
     # early -- the shift was one page short and handed the slice's first column the wrong keys
@@ -198,10 +200,12 @@ def test_the_round_ending_tail_is_one_whole_window_page():
     ring = cp4.window_ring_store(4096)
     assert ring.count == 129
     assert ring.src == tuple(range(129)) and ring.dst == tuple(range(129))
-    # the seam gathers two pages of the staging, contiguous: the last 128 positions and the 48 before them
+    # the seam gathers the WHOLE staging (every page, contiguous), so the published page's every column has
+    # a source: with two pages, a tail that starts before column 256 had none
     seam = cp4.window_seam(round_of(), rank=2)
-    assert seam.send_rows == cp4.SEAM_ROWS == 258
+    assert seam.send_rows == cp4.SEAM_ROWS == 4 * 129
     assert cp4.SEAM_ROWS % 129 == 0
+    assert cp4.SEAM_ROWS == cp4.WIN_STAGE_ROWS - 129  # every page but page 0 (the 128 before the slice)
 
 
 # ------------------------------------------------------------------ the masks, in position space
@@ -832,6 +836,74 @@ def test_a_prefix_cached_prompt_s_tail_rows_are_still_rounds():
     for start, length in zip(starts, lengths):
         rnd = cp4.plan_round(1024, start, start + length)
         assert rnd is not None and rnd.n_real == length and rnd.is_padded == (length < 4096)
+
+
+def test_a_multi_row_plan_takes_the_ordinary_path():
+    """ONE ROUND A STEP, and a round is ONE row. A multi-row plan cannot be a round: the round's program is
+    built from one (start_pos, n_real) pair, so its tables, its owner column and its single sampled column are
+    row 0's -- and the sampler then reads that one column for every row. Two same-length prompts at start 0
+    reach it (the Engine packs short rows into one step), and row 1 would get row 0's token with no error.
+
+    The ordinary full-layer path serves the whole plan, unchanged, until batched CP4 exists.
+    """
+    from types import SimpleNamespace
+
+    from resin import BatchPhase
+
+    from resin_models_gaudi.deepseek_v41 import runner as R
+
+    ordinary = SimpleNamespace(forward=lambda plan: ("ordinary", plan))
+    runner = SimpleNamespace(
+        model=SimpleNamespace(cp4_round=lambda end, start: cp4.Round(1024, start, end - start, 4)),
+        executor=ordinary,
+        rank=0,
+    )
+    plan = SimpleNamespace(
+        phase=BatchPhase.PREFILL,
+        sequence_ids=[7, 8],
+        token_indptr=[0, 4096, 8192],
+        context_lengths=[0, 0],
+        token_ids=list(range(8192)),
+    )
+    # both rows are exactly one round at the same position, which is the case that used to run row 0 twice
+    assert runner.model.cp4_round(4096, 0) == cp4.Round(1024, 0, 4096, 4)
+    out = R.DeepSeekV41GaudiRunner._forward_cp4(runner, plan)
+    assert out == ("ordinary", plan)
+
+
+def test_the_program_cache_key_carries_the_history_mapping(monkeypatch):
+    """The round's program bakes the compressed-history SCATTER destinations, which come from the plan's block
+    table. Two plans with the same round geometry and the same window pages but a different HISTORY table
+    therefore bake different destinations; a key without the mapping reuses the first program and scatters the
+    second request's pages into the first request's blocks."""
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41 import native as N
+    from resin_models_gaudi.deepseek_v41 import runner as R
+
+    built = []
+
+    def _build(runner, rnd, **kwargs):
+        built.append(rnd)
+        return f"program {len(built)}"
+
+    monkeypatch.setattr(N, "cp4_program", _build)
+    model = SimpleNamespace(
+        cp4=SimpleNamespace(win_prior_row=None, win_pub_row=100, hist_block_rows=lambda b: 5000 + b),
+        geo=_history_geo(),
+    )
+    runner = SimpleNamespace(model=model, _cp4_upload_programs={})
+    # the two methods under test, on the stub runner
+    runner._cp4_hist_key = lambda rnd: R.DeepSeekV41GaudiRunner._cp4_hist_key(runner, rnd)
+    rnd = cp4.Round(1024, 4096, 4096, 4)
+    first, _ = R.DeepSeekV41GaudiRunner._cp4_programs(runner, rnd)
+    again, _ = R.DeepSeekV41GaudiRunner._cp4_programs(runner, rnd)
+    assert again is first and len(built) == 1
+    # the SAME geometry and window page, a different history table
+    model.cp4.hist_block_rows = lambda b: 9000 + b
+    second, _ = R.DeepSeekV41GaudiRunner._cp4_programs(runner, rnd)
+    assert second is not first, "a different history mapping reused the first request's program"
+    assert len(built) == 2
 
 
 def test_plan_round_hands_a_short_row_to_the_ordinary_path():
@@ -1559,6 +1631,108 @@ def test_the_round_publishes_its_compressed_history_into_the_arena():
     assert ratio1[1][1] == 1000 * 0 + geo.owner_offset(20) + cp4.PAIR_ROWS
 
 
+def _history_geo():
+    from types import SimpleNamespace
+
+    owners = (2, 8, 14, 20)
+    geo = SimpleNamespace(
+        owners=owners,
+        ratios=(2, 2, 2, 1, 2, 2, 2, 2),
+        owner_pages=lambda o: 256 // geo.ratios[owners.index(o)] // 128,
+        owner_offset=lambda o: sum(
+            cp4.PAIR_ROWS * (256 // geo.ratios[owners.index(x)] // 128)
+            for x in owners[: owners.index(o)]
+        ),
+    )
+    return geo
+
+
+def test_a_padded_round_publishes_only_the_history_its_real_entries_fill():
+    """A padded round published `round_tokens // ratio // WINDOW` pages -- the WHOLE 4*Tp round's -- so its
+    scatter named arena blocks past the plan's real entries, and the row's table CLAMPED them onto its last
+    block: every page of the round scattered onto one block, overwriting another owner's entries there (and
+    for an empty table, a negative index reached into the previous row's blocks).
+
+    A 404-real-token round at ratio 2 has 202 entries, i.e. TWO pages; at ratio 1, 404 entries, i.e. FOUR.
+    """
+    geo = _history_geo()
+    rnd = cp4.Round(1024, 4096, 404, 4)
+    copies = cp4.comp_history_copies(rnd, geo, lambda block: 1000 * block, 0x100000)
+    # ratio 2: pages 16 and 17 (start_pos 4096 -> entry 2048 -> page 16); ratio 1: pages 32..35
+    assert len(copies) == 2 * 3 + 4, len(copies)
+    pool = 0x100000
+    # ratio 2: pages 16, 17, one page pair a 256-token HISTORY block, so one block a page
+    ratio2 = copies[:6]  # owner-major, page-minor
+    for k, page in enumerate((16, 17)):
+        for slot, owner in enumerate((2, 8, 14)):
+            src, dst, rows = ratio2[slot * 2 + k]
+            assert src == slot * pool + page * cp4.PAIR_ROWS * cp4.KV_ROW_BYTES
+            assert dst == 1000 * page + geo.owner_offset(owner)
+            assert rows == cp4.PAIR_ROWS
+    # ratio 1: pages 32..35, TWO page pairs a block, so pages 32/33 are block 16's slots 0/1
+    ratio1 = copies[6:]
+    assert [(c[1] // 1000, c[1] % 1000) for c in ratio1] == [
+        (16, geo.owner_offset(20)),
+        (16, geo.owner_offset(20) + cp4.PAIR_ROWS),
+        (17, geo.owner_offset(20)),
+        (17, geo.owner_offset(20) + cp4.PAIR_ROWS),
+    ]
+    assert [c[0] for c in ratio1] == [
+        3 * pool + page * cp4.PAIR_ROWS * cp4.KV_ROW_BYTES for page in (32, 33, 34, 35)
+    ]
+    # and the whole round's page count is what a FULL round publishes
+    full = cp4.comp_history_copies(cp4.Round(1024, 0, 4096, 4), geo, lambda b: 1000 * b, 0x100000)
+    assert len(full) == 16 * 3 + 32
+
+
+def test_the_history_block_binding_raises_outside_the_rows_table():
+    """The binding CLAMPED (`min(max(block, 0), width - 1)`), which is the same class of bug as the window
+    page's clamp: a block the plan does not have scatters onto the last one it does. An empty table made the
+    index -1, which reaches into the PREVIOUS row's blocks. Both raise now, by name."""
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41 import runner as R
+
+    class _Table:
+        # the plan's arrays are indexed across ROWS, so this row's range [4, 8) needs eight entries
+        block_indptr = [4, 8]
+        block_slab_ids = [10, 11, 12, 13, 14, 15, 16, 17]
+        block_slotnums = [0, 1, 2, 3, 0, 1, 2, 3]
+
+    model = SimpleNamespace(
+        cp4=SimpleNamespace(), geo=SimpleNamespace(slab_rows=5248, history_block_rows=512)
+    )
+    # the window group's rows are irrelevant here: one block, at slab 0
+    # the window group: one block a 128 positions, and the round ends at position 4095 -> block 31
+    win = SimpleNamespace(
+        block_indptr=[0, 32], block_slab_ids=list(range(32)), block_slotnums=[0] * 32,
+        block_table_start_indices=[0],
+    )  # fmt: skip
+    self_ = SimpleNamespace(
+        rank=0,
+        model=model,
+        geometry=SimpleNamespace(slab_rows=5248, window_block_rows=5248, history_block_rows=512),
+    )
+    R.DeepSeekV41GaudiRunner._cp4_bind_window_page(
+        self_, cp4.Round(1024, 0, 4096, 4), SimpleNamespace(cache_groups=(win, _Table()))
+    )
+    row = model.cp4.hist_block_rows
+    assert row(0) == 14 * 5248 + 0 * 512
+    assert row(3) == 17 * 5248 + 3 * 512
+    for bad in (-1, 4, 99):
+        with pytest.raises(ValueError, match="outside this row's table"):
+            row(bad)
+    # an EMPTY table is not "block 0": it is an error, and the mapping is cleared, not left stale
+    empty = SimpleNamespace(
+        block_indptr=[4, 4], block_slab_ids=[10, 11, 12, 13, 14, 15, 16, 17], block_slotnums=[0] * 8
+    )
+    R.DeepSeekV41GaudiRunner._cp4_bind_window_page(
+        self_, cp4.Round(1024, 0, 4096, 4), SimpleNamespace(cache_groups=(win, empty))
+    )
+    with pytest.raises(ValueError, match="outside this row's table of 0 blocks"):
+        model.cp4.hist_block_rows(0)
+
+
 def test_the_window_publication_is_left_aligned_and_in_bytes():
     """Two properties the publication must keep, both found by calling the function against the plan's helpers:
 
@@ -1584,14 +1758,12 @@ def test_the_window_publication_is_left_aligned_and_in_bytes():
     assert sc[0][3] == 127 * cp4.KV_ROW_BYTES, sc[0]
     assert sc[1][2] == (20000 + cp4.WINDOW) * cp4.KV_ROW_BYTES, sc[1]
     assert sc[1][3] == 4 * 127, sc[1]
-    # A PADDED round whose tail starts before the seam's gather window cannot publish yet: 3673 real tokens
-    # leave the owner 89 rows and the tail's first column is 0, while the gather holds this rank's columns
-    # 258 .. 515. The reference pads the slice's tail into `win_pad_tail` before the gather; until that is
-    # wired, the round refuses by name rather than publishing another rank's keys.
+    # a PADDED round publishes too: 3673 real tokens leave the owner 89 rows in slice 0, and the gathered block
+    # holds every column of the staging (SEAM_PAGES = 4), so the tail's first column (0) has a source
     x = cp4.Round(1024, 0, 3673, 4)
-    assert x.owner.slice_real == 89
-    with pytest.raises(cp4.Cp4GeometryError, match="short slice's tail is not in it"):
-        cp4.publish_copies(x, arena_row=0)
+    assert x.owner.slice_real == 89 and x.publishable
+    xc = cp4.publish_copies(x, arena_row=0)
+    assert xc[0][3] == 89 * cp4.KV_ROW_BYTES, xc[0]
 
 
 def test_the_prior_page_and_the_publish_page_are_different_pages():
@@ -1702,18 +1874,95 @@ def test_the_window_publication_reads_the_owners_gathered_keys_not_the_local_sta
     copies = cp4.publish_copies(full, arena_row=10000)
     kinds = [c[0] for c in copies]
     assert kinds == ["src", "src"], kinds
-    # the owner's last 128 positions are the last 128 rows of ITS block of the gather
+    # the owner's block of the gather is at `owner.rank * SEAM_ROWS` rows of `win_src`, and the tail's first
+    # column (384) is `stage_row(WINDOW + 384) - WIN_STAGE_OFFSET` rows into it -- the staging's own row
+    # arithmetic, because every staging page inserts a 129th scale row
     latent = copies[0]
-    # the gather holds the owner's columns SEAM_ROWS .. 2*SEAM_ROWS-1, so the tail's first column (384) sits
-    # `384 - SEAM_ROWS` rows into the owner's block
-    assert latent[1] == 3 * cp4.SEAM_ROWS * cp4.KV_ROW_BYTES + (384 - cp4.SEAM_ROWS) * cp4.KV_ROW_BYTES
+    offset = cp4.WIN_STAGE_PAGES - cp4.SEAM_PAGES
+    assert latent[1] == 3 * cp4.SEAM_ROWS * cp4.KV_ROW_BYTES + (
+        cp4.stage_row(cp4.WINDOW + 384) - offset * 129
+    ) * cp4.KV_ROW_BYTES
     assert latent[2] == 10000 * cp4.KV_ROW_BYTES
     assert latent[3] == 128 * cp4.KV_ROW_BYTES
-    # the scales come from that block's last page's scale row
+    # the scales come from that block's page's scale row
     scale = copies[1]
     assert scale[1] == (
         3 * cp4.SEAM_ROWS * cp4.KV_ROW_BYTES
-        + (cp4.SEAM_ROWS - 1) * cp4.KV_ROW_BYTES
+        + (cp4.stage_scale_row(4) - offset * 129) * cp4.KV_ROW_BYTES
         + 4 * (384 % cp4.WINDOW)
     )
     assert scale[2] == (10000 + cp4.WINDOW) * cp4.KV_ROW_BYTES
+
+
+def _staging_image():
+    """The linear staging as the store writes it, in BYTES: five pages of 129 rows, where page ``p``'s row
+    ``k`` is the byte ``p * 128 + k`` and its 129th row is those 128 columns' scales as f32 (which is exactly
+    one 512-byte row, the layout the store writes).
+
+    Written with ``stage_row``/``stage_scale_row`` -- the WRITER's own expressions -- so a reader that
+    recomputes the layout differently disagrees with this image instead of with itself.
+    """
+    import numpy as np
+
+    image = np.zeros((cp4.WIN_STAGE_ROWS, cp4.KV_ROW_BYTES), np.uint8)
+    for page in range(cp4.WIN_STAGE_PAGES):
+        for k in range(cp4.WINDOW):
+            image[cp4.stage_row(page * 128 + k)] = (page * 128 + k) % 251
+        scales = np.arange(cp4.WINDOW, dtype=np.float32) + page * 128
+        image[cp4.stage_scale_row(page)] = np.frombuffer(scales.tobytes(), np.uint8)
+    return image
+
+
+def test_the_publication_reconstructs_the_page_from_the_gathered_block():
+    """The round's publication, checked against an independent reconstruction of the staging.
+
+    The gathered block is the staging's rows from page 1 on (``win_tail_send``), and the published page's row
+    ``j`` must hold the staging row of the owner's column ``first + j`` -- exactly what a decode reads at
+    ``lat0 + (pos & 127)``. This is the check that the block row is a STAGING row: every staging page inserts
+    a 129th scale row, so a contiguous copy of 128 rows drifts a row a page, copies a SCALE row in as a key,
+    and shifts everything after it (the old offset was ``first - SEAM_ROWS``, which was three rows short even
+    for a full round).
+    """
+    import numpy as np
+
+    image = _staging_image()
+    offset = (cp4.WIN_STAGE_PAGES - cp4.SEAM_PAGES) * 129
+    block = image[offset:].tobytes()  # what the seam sends, per rank
+    for n_real, tp in ((4096, 1024), (4095, 1024), (3840, 1024), (3673, 1024), (5000, 1024),
+                       (6273, 1024), (8192, 1024)):  # fmt: skip
+        start = 0 if n_real <= 4 * tp else 4 * tp
+        rnd = cp4.Round(tp, start, n_real - start, 4)
+        assert rnd.publishable, (n_real, rnd.owner)
+        real = rnd.owner.slice_real
+        n = (rnd.real_end - 1) % cp4.WINDOW + 1
+        first = real - min(n, real)
+        base = rnd.owner.rank * cp4.SEAM_ROWS * cp4.KV_ROW_BYTES
+        page = np.zeros(cp4.WINDOW + 1, dtype=np.uint8)
+        page_bytes = np.zeros((cp4.WINDOW + 1, cp4.KV_ROW_BYTES), np.uint8)
+        page_scales = np.zeros(cp4.WINDOW, np.float32)
+        for kind, src, dst, nbytes in cp4.publish_copies(rnd, arena_row=0):
+            assert kind == "src"
+            chunk = block[src - base : src - base + nbytes]
+            assert len(chunk) == nbytes, (kind, src, nbytes)
+            if dst >= cp4.WINDOW * cp4.KV_ROW_BYTES:
+                # the page's scale row: 4 bytes a position
+                at = (dst - cp4.WINDOW * cp4.KV_ROW_BYTES) // 4
+                page_scales[at : at + nbytes // 4] = np.frombuffer(chunk, np.float32)
+            else:
+                assert dst % cp4.KV_ROW_BYTES == 0, (kind, src, dst)
+                row = dst // cp4.KV_ROW_BYTES
+                for i in range(nbytes // cp4.KV_ROW_BYTES):
+                    page_bytes[row + i] = np.frombuffer(
+                        chunk[i * cp4.KV_ROW_BYTES : (i + 1) * cp4.KV_ROW_BYTES], np.uint8
+                    )
+        # row j of the page is the staging row of the owner's column `first + j`, and its scale is that
+        # column's
+        for j in range(n):
+            column = first + j
+            row = cp4.stage_row(cp4.WINDOW + column)
+            assert page_bytes[j].tolist() == image[row].tolist(), (n_real, j)
+            scale_row = cp4.stage_scale_row((cp4.WINDOW + column) // cp4.WINDOW)
+            at = 4 * (column % cp4.WINDOW)
+            assert page_scales[j] == np.frombuffer(
+                image[scale_row, at : at + 4].tobytes(), np.float32
+            )[0], (n_real, j, page_scales[j])

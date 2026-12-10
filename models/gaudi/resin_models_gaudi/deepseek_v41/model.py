@@ -1395,6 +1395,11 @@ class DeepSeekV41Gaudi:
             seam["tail"] = self._op(
                 self.r[key], layer,
                 {**common, **attn_io, **self._cp4_weights(layer),
+                 # the TAIL SLICE's own slot table: `common["slots"]` is slice 0's, and a padded round's tail
+                 # slice has its own `klen` (WINDOW + its real rows). The store is driven by `rows`, but the
+                 # attention half of this launch reads `slots`, and a wrong `klen` made it read past the real
+                 # rows -- harmless (its outputs go to scratch) and not a reason to leave it wrong.
+                 "slots": b["win_slots"] + 4 * 64 * tail_sl,
                  "tok": sl_tok(tail_sl), "cs": sl_cs(tail_sl, ratio),
                  "cs_inv": sl_cs(tail_sl, ratio, True), "meta": sl_meta(tail_sl),
                  **({"cp4_dbg_mx": b["cap_mx"], "cp4_dbg_ls": b["cap_ls"]}
@@ -2258,48 +2263,6 @@ class DeepSeekV41Gaudi:
         of 8 so each tile's slot-table section base (rec + 32*stride*t) is 256-aligned (sections validate at 256).
         The chain reads only ``shape.blocks`` slots of it; the gslot's tail columns are padding it never reads."""
         return -(-shape.blocks // 8) * 8
-
-    def _ix_group_names(
-        self, s: Shape, ratio: int, g: int, head: dict, kind: str
-    ) -> dict:
-        """A merge group's tables: kind "m" the group's merge (its visible rows, the column's visible entries,
-        the group's first key, the running positions and the buffers it reads and writes), "b" its block maxima
-        (at its slice of the published array) with its pin, or "k" its candidate mask."""
-        tb, T, _run = self.tables[s], s.T, L.INDEX_RUN
-        first = g * self.ix_tp(s) * L.BLOCK_TILE
-        names = dict(head)
-        # the group's first key and the column's visible entries: the kernels derive the group's visible rows,
-        # counts and pin from these (the fill writes neither)
-        base = {
-            "ix_vis": self.table + tb.off[f"ix_vis{ratio}"],
-            "ix_gbase": self.table + tb.off[f"ix{ratio}.gb"] + 256 * g,
-        }
-        if kind == "b":
-            names.update(
-                base,
-                ix_tile=self.ix_tile,
-                ix_bmax=self.io["cand_bmax"] + 4 * T * first,
-            )
-        elif kind == "k":  # the mask reads the score launches' tile and writes the group's rows in place
-            names.update(
-                base,
-                ix_tile=self.ix_tile,
-                ix_tile_out=self.ix_tile,
-                ix_bmax=self.io["cand_bmax"] + 4 * T * first,
-                cand_thr=self.io["cand_thr"],
-            )
-        else:
-            names.update(
-                base,
-                ix_merge=self.ix_merge[g % 2],
-                ix_pos=self.ix_pos[g % 2],
-                ix_pos_out=self.ix_pos[1 - g % 2],
-                ix_thr=self.io["ix_thr"] if g == 0 else self.io["ix_thr2"],
-                ix_lslots=self.io["ix_lslots"],
-                ix_list=self.io["ix_list"],
-                ix_sout=self.ix_merge[1 - g % 2],
-            )
-        return names
 
     def _ix_group_names(
         self, s: Shape, ratio: int, g: int, head: dict, kind: str
