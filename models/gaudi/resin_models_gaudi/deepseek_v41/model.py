@@ -3445,25 +3445,27 @@ class DeepSeekV41Gaudi:
             # position 2560 -- column 512 of this last chunk (2048 + 512). A key that matches means the two
             # arms' attention differs only in its implementation; a key that does not means the store or the
             # rows table differs, and the attention is not the place to look.
-            _col = 512
-            # the table is per LAYER (`rows.{layer}`): the CP4 arm's staging holds the LAST layer's keys at the
-            # end of its round, so the comparison is layer 39's window page for the same position
-            _row = int(
-                np.asarray(
-                    dev.d2h(
-                        self.table + self.tables[sh].off[f"rows.{self.n_layers - 1}"] + 4 * 8 * _col,
-                        (1,),
-                        np.int32,
-                    )
-                )[0]
-            )
-            if _row >= 0:
-                _lat = np.asarray(dev.d2h(self.arena + _row * 512, (16,), np.uint8))
-                _sc = np.asarray(
-                    dev.d2h(self.arena + (_row + cp4_page) * 512, (4,), np.float32)
+            # the table is per LAYER (`rows.{layer}`), and the comparison has to be at an EARLY layer: by layer
+            # 39 the two arms' residuals have already diverged, so their keys differ for that reason alone. Layer
+            # 0 is the layer where the residual still agrees to 4%, and the CP4 arm prints its staging page's
+            # head per layer (`stage_head`) at the same absolute position (2560 = column 512 of this chunk).
+            for _l in (0, self.n_layers - 1):
+                _col = 512
+                _row = int(
+                    np.asarray(
+                        dev.d2h(
+                            self.table + self.tables[sh].off[f"rows.{_l}"] + 4 * 8 * _col,
+                            (1,),
+                            np.int32,
+                        )
+                    )[0]
                 )
+                if _row < 0:
+                    continue
+                _lat = np.asarray(dev.d2h(self.arena + _row * 512, (16,), np.uint8))
+                _sc = np.asarray(dev.d2h(self.arena + (_row + cp4_page) * 512, (4,), np.float32))
                 print(
-                    f"[pfkey] rank {self.rank} col {_col} (position 2560) arena row {_row}: "
+                    f"[pfkey] rank {self.rank} L{_l} col {_col} (position 2560) arena row {_row}: "
                     f"latent head {_lat.tolist()} scale {float(_sc[0]):.8g}",
                     flush=True,
                 )
