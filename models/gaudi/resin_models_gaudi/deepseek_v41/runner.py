@@ -645,29 +645,35 @@ class DeepSeekV41GaudiRunner:
             lo = int(group.block_indptr[0])
             hi = int(group.block_indptr[1])
             geo = self.geometry
-            # a window block holds ONE PAGE of positions -- `PAGE_TOKENS` = 128 -- so a position's block is
-            # `pos // 128`. Dividing by `geo.window_block_rows` (the block's ROW count, 5248) put every round's
-            # publication in block 0 and made every prior copy read block 0, which is why one round could still
-            # retrieve (its compressed history carried it) and every continuation round could not.
-            block = min((rnd.real_end - 1) // C4.WINDOW, hi - lo - 1)
-            if block < 0:
-                raise ValueError("the plan has no window block for this round")
-            i = lo + block
-            # the PRIOR page: the one holding `start_pos - 1` (rank 0's slice 0 reads it from the previous
-            # round). A round at start_pos 0 has none.
-            prior_pos = rnd.start_pos - 1
-            if prior_pos >= 0:
-                b_prior = min(prior_pos // C4.WINDOW, hi - lo - 1)
-                j = lo + b_prior
-                m.cp4.win_prior_row = int(group.block_slab_ids[j]) * geo.slab_rows + int(
+            # A window block holds ONE PAGE of positions -- `PAGE_TOKENS` = 128 -- AND the row's table is a
+            # SLIDING window of them: `block_table_start_indices[0]` is the first LOGICAL block the table holds
+            # (34 of them at `sliding_window=128`, `max_write=4096`), so a position's row-relative index is
+            # `pos // 128 - start`. The ordinary fill uses exactly this (`ds41/mod.rs:664`, `:727-728`:
+            # `pg - rows.window_first[k]`). Dividing by the block's ROW count put every round in block 0;
+            # using the global block as the row index put round 2's prior copy on logical 61 instead of 31.
+            width = hi - lo
+            start = int(group.block_table_start_indices[0])
+
+            def page_row(pos: int) -> int:
+                offset = pos // C4.WINDOW - start
+                if not 0 <= offset < width:
+                    raise ValueError(
+                        f"window block {pos // C4.WINDOW} is outside this row's table "
+                        f"({start} .. {start + width - 1})"
+                    )
+                j = lo + offset
+                return int(group.block_slab_ids[j]) * geo.slab_rows + int(
                     group.block_slotnums[j]
                 ) * geo.window_block_rows
-            else:
-                m.cp4.win_prior_row = None
+
+            # the PRIOR page: the one holding `start_pos - 1` (rank 0's slice 0 reads it from the previous
+            # round). A round at start_pos 0 has none.
+            m.cp4.win_prior_row = (
+                page_row(rnd.start_pos - 1) if rnd.start_pos > 0 else None
+            )
+            i = lo + ((rnd.real_end - 1) // C4.WINDOW - start)
             # and the PUBLISH page: the one holding this round's last real position
-            m.cp4.win_pub_row = int(group.block_slab_ids[i]) * geo.slab_rows + int(
-                group.block_slotnums[i]
-            ) * geo.window_block_rows
+            m.cp4.win_pub_row = page_row(rnd.real_end - 1)
             # and the HISTORY blocks, for the compressed-history scatter: block `b` of the row's table (the
             # index is the entry page's position over a 256-token block)
             hist = plan.cache_groups[1]

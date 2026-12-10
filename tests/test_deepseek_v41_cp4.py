@@ -1632,3 +1632,48 @@ def test_the_prior_page_and_the_publish_page_are_different_pages():
     assert cp.win_page_row(2) == 5000 + 258
     assert cp.win_page_row(2, publish=True) == 9000 + 258
     assert cp.win_page_row(2) != cp.win_page_row(2, publish=True)
+
+
+def test_the_window_page_index_is_row_relative_not_global():
+    """The WINDOW group's row table is a SLIDING window of blocks: `block_table_start_indices[0]` is the first
+    LOGICAL block it holds (34 of them at sliding_window=128, max_write=4096). A position's row-relative index is
+    `pos // 128 - start`, which is the ordinary fill's own convention (`ds41/mod.rs:664`, `:727-728`:
+    `pg - rows.window_first[k]`). Using the global block selects another block entirely: round 2 (start 4096,
+    end 8192) holds logical 30..63, its publication is logical 63 -> offset 33, and rank 0's prior copy reads
+    logical 31 -> offset 1 -- not the clamped 31, which is logical 61.
+    """
+    import numpy as np
+
+    from types import SimpleNamespace
+
+    start, width = 30, 34
+    slabs = np.array([1] * width, np.uint32)
+    slots = np.arange(width, dtype=np.uint32)
+    group = SimpleNamespace(
+        block_indptr=np.array([0, width], np.uint32),
+        block_slab_ids=slabs,
+        block_slotnums=slots,
+        block_table_start_indices=np.array([start], np.uint32),
+    )
+    geo = SimpleNamespace(slab_rows=5248, window_block_rows=5248, history_block_rows=1024)
+    model = SimpleNamespace(
+        cp4=cp4.Cp4(tp=1024, arena=0, layers=40, bytes=0, bindings=cp4.layer_layout(CFG)),
+        _layer_rows=[129 * i for i in range(40)],
+    )
+
+    def bind(rnd):
+        from resin_models_gaudi.deepseek_v41.runner import DeepSeekV41GaudiRunner as R
+
+        R._cp4_bind_window_page(SimpleNamespace(model=model, geometry=geo, rank=0), rnd, SimpleNamespace(
+            cache_groups=(group, group)
+        ))
+        return model.cp4.win_prior_row, model.cp4.win_pub_row
+
+    # round 2: publication = logical 63 -> slot 33, prior = logical 31 -> slot 1
+    prior, publish = bind(cp4.Round(1024, 4096, 4096, 4))
+    assert publish == 1 * geo.slab_rows + 33 * geo.window_block_rows, publish
+    assert prior == 1 * geo.slab_rows + 1 * geo.window_block_rows, prior
+    # a round at position 0 has no prior page, and publishes logical 31 -> slot 1
+    prior0, publish0 = bind(cp4.Round(1024, 0, 4096, 4))
+    assert prior0 is None
+    assert publish0 == 1 * geo.slab_rows + 1 * geo.window_block_rows, publish0
