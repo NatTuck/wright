@@ -1304,6 +1304,10 @@ class DeepSeekV41Gaudi:
             common["lat_pages"] = b["win_pages"]
             # the LISTED gathers read this layer's OWNER's compressed pool (one a KV source), never a shared one
             common["cmp_arena"] = C4.pool_of(self, layer)
+            if self._cp4_capture:
+                # the slot graph's raw attention output (its `o`); the TAIL launch runs the same recipe, so it
+                # must bind this too or the recipe is unbound
+                common["cp4_dbg_o"] = b["cap_slot_o"]
             key = ("cp4/attn", layer)
             # 2a. the seam: the compressed rows of every slice, the window tail of the last one, then the
             #     gathers. The tail must be stored before the gather reads it, which is why it runs here and
@@ -1435,7 +1439,6 @@ class DeepSeekV41Gaudi:
                     self._op(
                         self.r[key], layer,
                         {**common, **io, **self._cp4_weights(layer),
-                         **({"cp4_dbg_o": b["cap_slot_o"]} if self._cp4_capture else {}),
                          "rows": rows_base + 4 * 8 * C4.R * slice_,
                          # the slot table of THIS slice (8 fields x 8 slots, 64 i32)
                          "slots": b["win_slots"] + 4 * 64 * slice_,
