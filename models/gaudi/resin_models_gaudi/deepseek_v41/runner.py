@@ -392,6 +392,17 @@ class DeepSeekV41GaudiRunner:
                 f"max {float(values.max()):.4f} min {float(values.min()):.4f}",
                 flush=True,
             )
+        # the combine's route lane in the KERNEL's order: lane 0's row for column t at t*4 bytes, and the
+        # weight, cross-checked against moe_recv's band for the same column
+        for name, count, dtype in (
+            ("moe_identity", 64 * m.cp4.tp, np.int32),
+            ("moe_one_w", 64 * m.cp4.tp, np.float32),
+        ):
+            flat = np.asarray(dev.d2h(b[name], (count,), dtype))
+            lane0 = flat[0::64][:8]
+            print(f"[cp4lane] rank {self.rank} {name} lane0[:8] {lane0.tolist()}", flush=True)
+        band = np.asarray(dev.d2h(b["moe_recv"], (8,), np.float32))
+        print(f"[cp4lane] rank {self.rank} moe_recv band[:8] {np.round(band, 4).tolist()}", flush=True)
         # the COMBINE's own tables: if these are wrong the combine writes garbage from sane inputs
         for name, count, dtype in (
             ("moe_one_c", 5120 * m.cfg.num_routed_experts, np.float32),
