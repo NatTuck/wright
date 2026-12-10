@@ -535,7 +535,9 @@ def _run_rank(
         else DistributedEngine(worker, **engine_options)
     )
     try:
-        if (options.get("text") or {}).get("needle_depths"):
+        # the needle gate is switched by an ENVIRONMENT variable, not an option: `run_benchmark` forwards the
+        # options through three signatures and a dict, and one of them drops a key it does not know
+        if os.environ.get("RESIN_NEEDLE_DEPTHS"):
             from scripts.needle_mode import run_needle
 
             raise SystemExit(
