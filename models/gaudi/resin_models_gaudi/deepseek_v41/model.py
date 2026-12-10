@@ -1045,10 +1045,15 @@ class DeepSeekV41Gaudi:
         b["head_p"] = buf(4 * H)
         b["head_c"] = buf(4 * hc)
         # the combine's trivial route table: route 0 of column t is row t with weight 1
-        ident = np.zeros((64, tp), np.int32)
-        ident[0] = np.arange(tp, dtype=np.int32)
-        ones_w = np.zeros((64, tp), np.float32)
-        ones_w[0] = 1.0
+        # TOKEN-major: the kernel reads route k of column t at `k + t * 64` (the runtime's dim0 is the
+        # contiguous one), so the table is (tp, 64) in numpy and route 0 is lane 0 of every token -- built as
+        # (64, tp) with `ident[0] = arange`, every column read a different token's row (0, 64, 128, ...), i.e.
+        # the route paired a wrong row with a weight of 1 and the combine wrote 1e34-scale garbage from sane
+        # inputs.
+        ident = np.zeros((tp, 64), np.int32)
+        ident[:, 0] = np.arange(tp, dtype=np.int32)
+        ones_w = np.zeros((tp, 64), np.float32)
+        ones_w[:, 0] = 1.0
         # the guard's spans come from the ALLOCATIONS, not from the named addresses: `win_tail_send` is an
         # interior pointer into the staging, and a span keyed by name would miss it
         self._cp4_spans = sorted(
