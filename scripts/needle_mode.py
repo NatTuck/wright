@@ -38,7 +38,12 @@ def _prompt(recipe, tokenizer, depth: int, seed: int) -> tuple[list[int], str]:
 
     rng = random.Random(seed)
     key = rng.randint(KEY_LO, KEY_HI)
-    question = "\n\nQuestion: what is the vault code for the basin survey? Answer with the number only."
+    # the instruction has to be one a 6-token answer can satisfy: an open "what is" makes the model explain
+    # ("To find the answer...") and the key never appears, which reads as a retrieval failure and is not one
+    question = (
+        "\n\nQuestion: what is the vault code for the basin survey? "
+        "Reply with only the six-digit number, nothing else.\nAnswer:"
+    )
 
     def render(copies: int) -> list[int]:
         # VARIED filler: a repeated paragraph is a continuation trap -- the model answers by continuing the
