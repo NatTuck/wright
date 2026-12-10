@@ -3219,6 +3219,21 @@ class DeepSeekV41Gaudi:
                 float(np.linalg.norm(np.asarray(dev.d2h(self._pfcap[1] + 4 * 4 * d.hidden * k, (4 * d.hidden,), np.float32))))
                 for k in (0, 1, 2)
             ]
+            # the device table's first row vs the host tensor the address was named for
+            dev0 = np.asarray(dev.d2h(self.w["emb"], (8,), np.uint16))
+            print(
+                f"[embrow] rank {self.rank} device emb row0 head {dev0.tolist()} "
+                f"(as f32 {(dev0.astype(np.uint32) << 16).view(np.float32)[:4].tolist()})",
+                flush=True,
+            )
+            # WHICH features carry the large entries in the embed's output at the probe column
+            mag = np.abs(x1)
+            big = np.argsort(mag)[-8:][::-1]
+            print(
+                f"[embidx] rank {self.rank} L0 x1 largest feature indices {big.tolist()} "
+                f"values {np.round(x1[big], 4).tolist()}",
+                flush=True,
+            )
             print(f"[pfemb] rank {self.rank} cap[1] slot norms L0..L2 {np.round(_slots, 4).tolist()}", flush=True)
             print(
                 f"[pfemb] rank {self.rank} L0 x1 |x1| {float(np.linalg.norm(x1)):.4f} "
