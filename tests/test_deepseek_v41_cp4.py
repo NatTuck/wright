@@ -1609,5 +1609,7 @@ def test_the_window_publication_moves_the_tail_left_aligned_and_page_by_page():
     assert x.cross_slice_tail and x.owner.slice_real == 89
     # n = 3672 % 128 + 1 = 89 <= 89: a single-slice page, published without the pad
     copies_x = cp4.publish_copies(x, arena_row=0)
-    assert [c[0] for c in copies_x] == ["lin", "lin", "lin"], copies_x
+    # one latent run (89 rows) and its scales (89 x 4 bytes): the tail is inside one staging page
+    assert [c[0] for c in copies_x] == ["lin", "lin"], copies_x
+    assert copies_x[0][3] == 89 * cp4.KV_ROW_BYTES and copies_x[1][3] == 89 * 4, copies_x
     assert cp4.tail_pad_copies(x, 0, 512) == [], "no pad is needed when n <= slice_real"
