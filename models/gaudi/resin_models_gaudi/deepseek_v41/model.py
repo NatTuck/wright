@@ -1226,6 +1226,10 @@ class DeepSeekV41Gaudi:
 
         prog: dict = {
             "rnd": rnd,
+            # the round-ending window publication, per layer: the copies that put the round's tail page into
+            # the arena's window page. Empty when the block table is not bound (then nothing is published and
+            # a continuation round refuses at its prior copy).
+            "publish": {},  # fmt: skip
             "embed": [],
             "engram": {},
             "seam": {},
@@ -1592,6 +1596,10 @@ class DeepSeekV41Gaudi:
                             f"CP4 capture buffer {name!r} holds {self.cp4.buf_size.get(name, 0)} bytes but "
                             f"{self.n_layers} slots of {stride} need {stride * self.n_layers}"
                         )
+            # 2b-bis. the ring publication for this layer: after its slices have stored their keys, copy the
+            # round's tail page out of the staging into this LAYER's arena window page (`win_page_row`)
+            _page = self.cp4.win_page_row(layer) if hasattr(self.cp4, "win_page_row") else None
+            prog["publish"][layer] = C4.publish_copies(rnd, _page) if _page is not None else []
             # 2c. the global routed MoE: four gathers, the tiles, one reduce-scatter
             # the gather's count is in f32 ELEMENTS (the runtime's allgather is f32), so a byte buffer's count
             # is its bytes / 4: the token table is fp8, the route tables are i32

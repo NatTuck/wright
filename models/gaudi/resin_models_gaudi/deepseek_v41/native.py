@@ -426,6 +426,15 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             collective(name, payload)
         elif kind == "combine":
             launch(prog["combine"][(section.layer, section.slice)])
+            # the round-ending window publication rides the layer's last slice: the staging holds that
+            # slice's keys, and the next layer's store overwrites them
+            if section.slice == rnd.last_slice:
+                for src_row, dst_row, rows in prog.get("publish", {}).get(section.layer, []):
+                    native.copy_multi(
+                        [m.cp4.buf["win_lin"] + src_row * C4.KV_ROW_BYTES],
+                        [rows * C4.KV_ROW_BYTES],
+                        [m.arena + dst_row * C4.KV_ROW_BYTES],
+                    )
             # the debug capture rides the last slice's combine, so x0/x1 hold that layer's final X_out
             if section.slice == rnd.last_slice:
                 for layer, sources, dsts in prog.get("capture") or []:

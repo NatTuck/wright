@@ -665,7 +665,9 @@ class DeepSeekV41GaudiRunner:
         from resin_models_gaudi.deepseek_v41 import cp4 as C4
         from resin_models_gaudi.deepseek_v41 import native as N
 
-        key = (rnd.tp, rnd.start_pos, rnd.n_real)
+        # the round's geometry AND the window page the publication bakes into the program: the page's first
+        # arena row comes from the Engine's block table, so two sequences at the same position are two programs
+        key = (rnd.tp, rnd.start_pos, rnd.n_real, self.model.cp4.win_prior_row)
         if key not in self._cp4_upload_programs:
             program = N.cp4_program(self, rnd)
             upload = GaudiProgram(1)
