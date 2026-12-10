@@ -3408,6 +3408,7 @@ class DeepSeekV41Gaudi:
             )
             x1 = np.asarray(dev.d2h(self._pfcap[1], (4 * d.hidden,), np.float32))
             # the capture-slot check: L0's slot must differ from L1's if the capture writes distinct layers
+            cp4_page = 128
             _slots = [
                 float(np.linalg.norm(np.asarray(dev.d2h(self._pfcap[1] + 4 * 4 * d.hidden * k, (4 * d.hidden,), np.float32))))
                 for k in (0, 1, 2)
@@ -3436,6 +3437,27 @@ class DeepSeekV41Gaudi:
                 flush=True,
             )
             print(f"[pfemb] rank {self.rank} cap[1] slot norms L0..L2 {np.round(_slots, 4).tolist()}", flush=True)
+            # THE WINDOW KEY BYTES for one known position: the CP4 arm prints its staging page's head, and the
+            # round's staging row `WINDOW + r` is local column r of its slice, so the comparable column here is
+            # position 2560 -- column 512 of this last chunk (2048 + 512). A key that matches means the two
+            # arms' attention differs only in its implementation; a key that does not means the store or the
+            # rows table differs, and the attention is not the place to look.
+            _col = 512
+            _row = int(
+                np.asarray(
+                    dev.d2h(self.table + self.tables[sh].off["rows"] + 4 * 8 * _col, (1,), np.int32)
+                )[0]
+            )
+            if _row >= 0:
+                _lat = np.asarray(dev.d2h(self.arena + _row * 512, (16,), np.uint8))
+                _sc = np.asarray(
+                    dev.d2h(self.arena + (_row + cp4_page) * 512, (4,), np.float32)
+                )
+                print(
+                    f"[pfkey] rank {self.rank} col {_col} (position 2560) arena row {_row}: "
+                    f"latent head {_lat.tolist()} scale {float(_sc[0]):.8g}",
+                    flush=True,
+                )
             print(
                 f"[pfemb] rank {self.rank} L0 x1 |x1| {float(np.linalg.norm(x1)):.4f} "
                 f"head {np.round(x1[:4], 6).tolist()} | tok@1023 {tok} table row |e| "

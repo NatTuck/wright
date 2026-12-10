@@ -1096,19 +1096,29 @@ def test_the_prior_page_copy_refuses_by_name_until_the_ring_page_is_bound():
 
     from resin_models_gaudi.deepseek_v41 import native as N
 
+    model_page_row, model_layer_rows = None, (0, 129, 258)
     prior = cp4.window_prior(4096)
     assert prior.base == "win_arena"
     model = SimpleNamespace(
-        cp4=SimpleNamespace(buf={"win_lin": 0x1000, "win_src": 0x2000}, win_prior_row=None),
+        cp4=SimpleNamespace(
+            buf={"win_lin": 0x1000, "win_src": 0x2000},
+            win_prior_row=None,
+            layer_rows=(0, 129, 258),
+            win_page_row=lambda layer: None
+            if model_page_row is None
+            else model_page_row + model_layer_rows[layer],
+        ),
         arena=0x100000,
         rank=0,
     )
     with pytest.raises(RuntimeError, match="ring publication is not bound"):
         N._win_copy_source(model, 2, prior)
-    # bound: the page's first row is the source's base, and the scale row travels with the latents
+    # bound: layer 2's page is the BLOCK's base row plus its own layer offset (the fill's arithmetic), and the
+    # scale row travels with the latents
+    model_page_row, model_layer_rows = 700, (0, 129, 258)
     model.cp4.win_prior_row = 700
     base = N._win_copy_source(model, 2, prior)
-    assert base == 0x100000 + 700 * cp4.KV_ROW_BYTES
+    assert base == 0x100000 + (700 + 258) * cp4.KV_ROW_BYTES
     # the other two sources are unchanged, and the shift reads the staging
     assert N._win_copy_source(model, 2, cp4.window_shift()) == 0x1000
     model.rank = 3

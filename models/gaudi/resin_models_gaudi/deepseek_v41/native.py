@@ -274,7 +274,7 @@ def _win_copy_source(m, layer: int, copy) -> int:
             + (getattr(m, "rank", 0) - 1) * C4.SEAM_ROWS * C4.KV_ROW_BYTES
         )
     if copy.base == "win_arena":
-        row = getattr(m.cp4, "win_prior_row", None)
+        row = m.cp4.win_page_row(layer) if hasattr(m.cp4, "win_page_row") else None
         if row is None:
             raise RuntimeError(
                 "CP4 round: rank 0's slice 0 needs the previous round's 128 positions out of this layer's "

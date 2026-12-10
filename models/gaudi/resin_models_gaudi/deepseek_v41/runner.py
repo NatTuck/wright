@@ -225,6 +225,7 @@ class DeepSeekV41GaudiRunner:
                 "the CP4 prefill runs one round a step: this plan's rows start at different positions"
             )
         rnd = rounds[0]
+        self._cp4_bind_window_page(rnd, plan)
         if os.environ.get("RESIN_DS41_CP4_DEBUG"):
             # ZERO the three residual buffers before the round: a column a graph never writes then reads 0, and
             # a column that reads a non-zero value it never produced names a write that is MISSING rather than
@@ -614,6 +615,45 @@ class DeepSeekV41GaudiRunner:
             file=__import__("sys").stderr,
             flush=True,
         )
+
+    def _cp4_bind_window_page(self, rnd, plan) -> None:
+        """Bind the round's last arena window page: its BLOCK's base row, from the Engine's block table.
+
+        ``cp4.window_prior`` (rank 0's slice 0 of a continuation round) and the round-ending publication both
+        address that page, and only the block table knows where it is. A block's base row is
+        ``slab_id * slab_rows + slotnum * window_block_rows`` (``gaudi_ds41.rs::blocks``), and layer ``L``'s
+        page is ``base + layer_rows[L]`` (the fill's own arithmetic, ``ds41/mod.rs::fill``: ``win[c] + slot +
+        offset``). Nothing is bound when the plan has no window group, and then a prior copy refuses by name.
+        """
+        m = self.model
+        try:
+            group = plan.cache_groups[0]
+            lo = int(group.block_indptr[0])
+            hi = int(group.block_indptr[1])
+            geo = self.geometry
+            block = min((rnd.real_end - 1) // geo.window_block_rows, hi - lo - 1)
+            if block < 0:
+                raise ValueError("the plan has no window block for this round")
+            i = lo + block
+            m.cp4.win_prior_row = int(group.block_slab_ids[i]) * geo.slab_rows + int(
+                group.block_slotnums[i]
+            ) * geo.window_block_rows
+            m.cp4.layer_rows = tuple(int(v) for v in m._layer_rows)
+            if os.environ.get("RESIN_DS41_CP4_DEBUG"):
+                print(
+                    f"[cp4page] rank {self.rank} round last page: block {i} base row {m.cp4.win_prior_row} "
+                    f"layer rows head {m.cp4.layer_rows[:4]}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
+        except Exception as error:
+            m.cp4.win_prior_row = None
+            if os.environ.get("RESIN_DS41_CP4_DEBUG"):
+                print(
+                    f"[cp4page] rank {self.rank}: no window page bound ({error})",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
 
     def _cp4_programs(self, rnd):
         """The round's program and its upload program, built once a round geometry."""

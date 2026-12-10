@@ -450,6 +450,42 @@ def publish_rows_split(rnd: Round, arena_row: int) -> list[tuple[int, list[int]]
     return out
 
 
+def publish_copies(rnd: Round, arena_row: int) -> list[tuple[int, int, int]]:
+    """The round-ending window publication as byte copies: ``(staging row, arena row, rows)``.
+
+    The round's tail page holds the LAST ``n = (real_end - 1) % WINDOW + 1`` real positions of the round, and
+    the linear staging already holds their keys (``stage_rows`` put local column ``r`` at staging row
+    ``WINDOW + r``, page 1 onward). So the publication is a copy of those rows plus their page's SCALE row --
+    ``ds_gather_win_blk.c`` reads every key's scale at ``lat0 + 128``, so a copy of the latent rows alone leaves
+    the arena page's scale row stale and every later reader of that page decodes garbage.
+
+    ``arena_row`` is the page's first row (``Cp4.win_page_row(layer)``). A cross-slice tail (the owner's slice
+    shorter than ``WIN_RING``) publishes from TWO slices and needs ``publish_rows_split``'s pad buffer first;
+    this returns the owner's share alone and the caller refuses rather than publish half a ring.
+    """
+    if rnd.cross_slice_tail:
+        raise Cp4GeometryError(
+            "a cross-slice tail publishes from two slices: copy the slice before the owner into "
+            "`win_pad_tail` first (the reference's `win_pad_tail`, dsv41_cp4_prefill.cpp:3055-3078)"
+        )
+    owner = rnd.owner
+    real = owner.slice_real
+    if real <= 0:
+        return []
+    n = (rnd.real_end - 1) % WINDOW + 1
+    if n > real:
+        raise Cp4GeometryError(
+            f"the round's last page holds {n} positions but the owner's slice has {real} real rows"
+        )
+    out: list[tuple[int, int, int]] = []
+    # the latent rows: staging `WINDOW + (real - n) ..` -> the page's `WINDOW - n ..`
+    out.append((WINDOW + real - n, arena_row + WINDOW - n, n))
+    # the scale row of the staging page holding the last column -> the page's own scale row
+    last_page = 1 + (real - 1) // PAGE
+    out.append((last_page * (PAGE + 1) + PAGE, arena_row + WINDOW, 1))
+    return out
+
+
 def win_slots(rnd: Round, rank: int, heads: int = 64) -> list[int]:
     """The linear staging's slot tables, flat: ``n_slices * 64`` i32, one (8 fields, 8 slots) table a slice.
 
@@ -1264,6 +1300,18 @@ class Cp4:
     buf_size: dict[str, int] = field(default_factory=dict)
     """each buffer's byte size, so a binding can be checked against the recipe's declared tensor"""
     win_prior_row: int | None = None
+    """the round's last-page BLOCK base row in the arena, from the Engine's block table (``layer_rows`` is
+    added per layer): set by the runner once a round's plan is known. ``None`` until then, and a prior copy
+    refuses by name rather than reading the staging."""
+    layer_rows: tuple[int, ...] = ()
+    """each layer's row offset inside an arena block (the fill's ``layer_rows``): the window page of layer L
+    is the block's base row plus ``layer_rows[L]``"""
+
+    def win_page_row(self, layer: int) -> int | None:
+        """Layer ``layer``'s window page first row, or ``None`` when the block table is not bound yet."""
+        if self.win_prior_row is None or layer >= len(self.layer_rows):
+            return None
+        return self.win_prior_row + self.layer_rows[layer]
     """the ARENA row of the per-layer window page a continuation round's rank-0 slice-0 seam reads: the page
     the round's own ring publication writes, whose first row the Engine's block table decides at run time.
     ``None`` until that binding exists (the open F5 item), and then a prior copy refuses by name instead of
