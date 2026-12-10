@@ -590,6 +590,25 @@ class DeepSeekV41GaudiRunner:
         )
         # THE PUBLISHED WINDOW PAGE's row for the round's last position: the decode reads the last 128
         # positions out of it, so a page holding the wrong keys is "sane prefill, noisy decode"
+        # what the seam's gather actually holds, in the owner's block and in rank 0's
+        for _r in (0, rnd.owner.rank):
+            _blk = np.asarray(
+                dev.d2h(b["win_src"] + _r * _L4.SEAM_ROWS * _L4.KV_ROW_BYTES, (16,), np.uint8)
+            )
+            _tail = np.asarray(
+                dev.d2h(
+                    b["win_src"]
+                    + _r * _L4.SEAM_ROWS * _L4.KV_ROW_BYTES
+                    + 126 * _L4.KV_ROW_BYTES,
+                    (16,),
+                    np.uint8,
+                )
+            )
+            print(
+                f"[cp4src] rank {self.rank} win_src block {_r}: head {_blk.tolist()} row126 {_tail.tolist()}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
         _pr = m.cp4.win_page_row(0, publish=True)
         if _pr is not None:
             _row = _pr + ((rnd.real_end - 1) % _L4.WINDOW)
