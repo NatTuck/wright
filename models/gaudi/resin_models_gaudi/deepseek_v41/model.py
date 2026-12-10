@@ -1246,7 +1246,9 @@ class DeepSeekV41Gaudi:
             # so its side outputs go to scratch: writing them to the real coefficient/partial buffers would
             # clobber what the per-slice attention is about to produce.
             attn_io = {
-                "X": sl("x0", tail_sl, 4 * cfg.hidden_size),
+                # an engram layer's graph is `residual=False`: it starts from the post-engram residual (x2), so
+                # the cross-rank window handoff on layers 1/14 must carry x2 and not pre-engram keys
+                "X": sl("x2" if layer in self.engram_layers else "x0", tail_sl, 4 * cfg.hidden_size),
                 "c": sl("pre_mix1", tail_sl, COEF_LANES),
                 "p": sl("p_ffn0", tail_sl, cfg.hidden_size),
                 "X_out": b["tail_x"],
@@ -1548,7 +1550,13 @@ class DeepSeekV41Gaudi:
         addr = tbl if tbl is not None else (lambda n: base + tb.off[n])
         # the round's listed rows are absolute pool rows, so the owner's arena offset must NOT be added
         tail = {"cmp_blocks": addr(f"cmp_blocks{ratio}"), "cmp_loff": self._cp4_loff0}
-        ops = self._ix_ops(s, ratio, layer, owner, head, tail, addr, tbl, slice_, self._cp4_loff0)
+        # the score body reads its keys from the ARENA input, which for a round is the replicated pool
+        ops = self._ix_ops(
+            s, ratio, layer, owner,
+            {**head, "arena": self.cp4.buf["comp_pool"]},
+            tail, addr, tbl, slice_, self._cp4_loff0,
+            lambda key: self.r[("cp4/", *key)],
+        )
         return list(ops.get("ixp") or []) + ([ops["ixsel"]] if ops.get("ixsel") else [])
 
     def _refresh_consts(self) -> None:
@@ -1638,6 +1646,16 @@ class DeepSeekV41Gaudi:
         # (H, 1) instead of (H, 1, ranks), which is what the broadcast fills
         graphs["cp4/head"] = L.head_graph(dev, replace(attn, gather_tokens=0), 1)
         graphs["cp4/route", R] = L.cp4_route_graph(dev, shared, R)
+        # the round's INDEX SCORE family: the ordinary rows-arm builders at the replicated pool's block count.
+        # The ordinary recipes declare the arena's count, so the pool cannot be bound to them (a section-size
+        # mismatch), and their score body reads keys from that arena -- the round's scores must read its own
+        # pool or the top-512 selects rows from the wrong KV even with the listed gather fixed.
+        _pool_blocks = -(-((self.kmax // 128 + 2) * C4.PAIR_ROWS) // C4.ARENA_BLOCK_ROWS)
+        for _r in (1, 2):
+            for _key, _g in self.rows_arm_graphs(
+                dev, attn, s, _r, _pool_blocks, R // C4.WIN_STAGE_SLOTS
+            ).items():
+                graphs[("cp4/", *_key)] = _g
         # the owner's coefficient row, gathered (a (T, 24) table's lanes are strided)
         graphs["cp4/col"] = L.cp4_col_graph(dev, attn, R)
         graphs["cp4/add", R] = L.cp4_moe_add_graph(dev, attn, R)
@@ -2095,6 +2113,7 @@ class DeepSeekV41Gaudi:
         tbl=None,
         slice_: int = 0,
         loff=None,
+        rcp=None,
     ) -> dict:
         """The tiled index chain's launches of one index source layer: the plain arm (each group's score launches
         and its merge), the candidate arm (with the group's block maxima, or its candidate mask, and the tail that
@@ -2115,6 +2134,10 @@ class DeepSeekV41Gaudi:
         off_thr = 4 * 64 * s.T * slice_
 
         lof = loff if loff is not None else self.loff[owner]
+
+        def RC(key):
+            """A recipe by key: the ordinary family, or the round's own (same builders, the pool's blocks)."""
+            return self.r[key] if rcp is None else rcp(key)
 
         def io(name: str) -> int:
             base = self.io[name]
@@ -2215,7 +2238,7 @@ class DeepSeekV41Gaudi:
                         )
                         names[f"ix_sink{j}"] = self.io["ix_sink"] + 256 * (2 * tt)
                         names[f"ix_psink{j}"] = self.io["ix_sink"] + 256 * (2 * tt + 1)
-                    scores.append(self._op(self.r["ixr_score", s, ratio, k], layer, names))
+                    scores.append(self._op(RC(("ixr_score", s, ratio, k)), layer, names))
                 out.extend(scores)
                 # the selection over THIS chunk's slab: its columns are relative, its outputs go to the chunk's
                 # absolute column, and `ix_cbase` carries the chunk's first block so the listing's record is
@@ -2225,10 +2248,10 @@ class DeepSeekV41Gaudi:
                        "ix_lslots": io("ix_lslots") + 4 * 8 * co,
                        "ix_thr_out": io("ix_thr") + 4 * 64 * co,
                        "ix_cbase": T(f"ix{ratio}.rec") + 4 * L.IX_SLOT_STRIDE * b0}
-                plain_sel = self._op(self.r["ixr_sel", s, ratio], layer, sel)
+                plain_sel = self._op(RC(("ixr_sel", s, ratio)), layer, sel)
                 pf = {**sel, "ix_visb": T(self._visb(ratio)) + 4 * co,
                       "ix_visc": self.ix_visc + 4 * co}
-                pf_sel = self._op(self.r["ixr_selpf", s, ratio], layer, pf)
+                pf_sel = self._op(RC(("ixr_selpf", s, ratio)), layer, pf)
                 chunks.append((scores, plain_sel, pf_sel))
             # the dense arm's mask inputs: tile 0's scores into ix_tile, their threshold into ix_thr. Only a
             # dense step launches them (the step program selects on the fill's Counts::dense register), so a
@@ -2239,8 +2262,8 @@ class DeepSeekV41Gaudi:
                    "ix_qs": self.io["ix_qs"], "ix_w": self.io["ix_w"],
                    "ix_s0.p0": T(f"ix{ratio}.rec"),
                    "ix_sink0": self.io["ix_sink"], "ix_psink0": self.io["ix_sink"] + 256}
-            ops_dense = [self._op(self.r["ixr_dscore", s, ratio], layer, dsc),
-                         self._op(self.r["ixr_dthr", s, ratio], layer,
+            ops_dense = [self._op(RC(("ixr_dscore", s, ratio)), layer, dsc),
+                         self._op(RC(("ixr_dthr", s, ratio)), layer,
                                   {"ix_score": self.ix_tile, "ix_vis": vis_b,
                                    "ix_thr": io("ix_thr")})]
             return out, plain_sel, pf_sel, ops_dense, chunks
