@@ -331,6 +331,20 @@ class DeepSeekV41GaudiRunner:
                 f"{float(np.linalg.norm(values)):.4f} head {np.round(values[:4], 6).tolist()}",
                 flush=True,
             )
+        if "cap_emb_x" in b and hasattr(rnd, "owner"):
+            # the round's post-embed residual at the OWNER's column, head values, byte-comparable with the
+            # ordinary arm's [pfemb] line at column 1023 (both are x1 at L0, i.e. the embed itself)
+            _o = rnd.owner
+            _col = (
+                b["x1"]
+                + 4 * 4 * H * (_o.local % _cp4.R)
+                + 4 * 4 * H * _cp4.R * _o.slice
+            )
+            _head = np.asarray(dev.d2h(_col, (8,), np.float32))
+            print(
+                f"[cp4emb1023] rank {self.rank} x1 head {np.round(_head, 6).tolist()}",
+                flush=True,
+            )
         if "cap_emb_x" in b:
             ex = np.asarray(dev.d2h(b["cap_emb_x"], (4 * H,), np.float32))
             print(
