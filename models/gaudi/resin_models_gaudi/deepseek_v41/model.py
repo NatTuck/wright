@@ -2280,7 +2280,10 @@ class DeepSeekV41Gaudi:
                 sel = {**head, "ix_score": self.ix_slab, "ix_vis": vis_b + 4 * co,
                        "ix_list": io("ix_list") + 4 * L.INDEX_TOP * co,
                        "ix_lslots": io("ix_lslots") + 4 * 8 * co,
-                       "ix_thr_out": io("ix_thr") + 4 * 64 * co,
+                       # the threshold is consumed by THIS chunk's selection, so it needs no column offset --
+                       # and `ix_thr` is (64, TMAX), so an offset by the chunk's absolute column overran it
+                       # (the last chunk of a 2048-token step: 491,520 + 163,840 into a 524,288-byte buffer)
+                       "ix_thr_out": io("ix_thr"),
                        "ix_cbase": T(f"ix{ratio}.rec") + 4 * L.IX_SLOT_STRIDE * b0}
                 plain_sel = self._op(RC(("ixr_sel", s, ratio)), layer, sel)
                 pf = {**sel, "ix_visb": T(self._visb(ratio)) + 4 * co,
