@@ -1462,6 +1462,14 @@ class DeepSeekV41Gaudi:
             # the ranks' token ranges and each rank keeps its own slice of the MoE output
             prog["moe_rs"][layer] = ("reduce_scatter:moe_out", (b["moe_acc"], b["moe_recv"], tp * cfg.hidden_size))
             for slice_ in range(rnd.n_slices):
+                if self._cp4_capture:
+                    print(
+                        f"[cp4add] rank {self.rank} layer {layer} slice {slice_} "
+                        f"p_out {sl(f'p_ffn{(layer + 1) % 2}', slice_, cfg.hidden_size):#x} "
+                        f"p_ffn0 {b['p_ffn0']:#x} p_ffn1 {b['p_ffn1']:#x} "
+                        f"moe_recv {sl('moe_recv', slice_, cfg.hidden_size):#x}",
+                        flush=True,
+                    )
                 prog["combine"][(layer, slice_)] = self._op(
                 self.r["cp4/add", R], layer,
                     {"cp4_moe_recv": sl("moe_recv", slice_, cfg.hidden_size),
@@ -1469,23 +1477,6 @@ class DeepSeekV41Gaudi:
                      "cp4_identity": b["moe_identity"], "cp4_one_w": b["moe_one_w"],
                      "cp4_sh": sl("sh", slice_, cfg.hidden_size, 2), "cp4_sh_s": sl("sh_s", slice_, 1),
                      "p_out": sl(f"p_ffn{(layer + 1) % 2}", slice_, cfg.hidden_size)},
-                    # RESIN_DS41_CP4_DEBUG: the combine's own addresses, so the scan's base can be compared
-                    # with the writer's band by ADDRESS and not by inference
-                    **(  # fmt: skip
-                        {}
-                        if not self._cp4_capture
-                        else {
-                            "_dbg": print(
-                                f"[cp4add] rank {self.rank} layer {layer} slice {slice_} "
-                                f"p_out {sl(f'p_ffn{(layer + 1) % 2}', slice_, cfg.hidden_size):#x} "
-                                f"p_ffn0 {b['p_ffn0']:#x} p_ffn1 {b['p_ffn1']:#x} "
-                                f"moe_recv {sl('moe_recv', slice_, cfg.hidden_size):#x} "
-                                f"identity {b['moe_identity']:#x} one_w {b['moe_one_w']:#x}",
-                                flush=True,
-                            )
-                            or 0
-                        }
-                    ),
                 )  # fmt: skip
         # 3. the head for the OWNER's last real column: the owner's column is broadcast to every rank into a
         # one-column buffer, the head runs on it, and its logits slice is all-gathered into the compact buffer
