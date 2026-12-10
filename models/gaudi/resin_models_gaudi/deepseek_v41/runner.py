@@ -588,6 +588,21 @@ class DeepSeekV41GaudiRunner:
             file=__import__("sys").stderr,
             flush=True,
         )
+        # THE PUBLISHED WINDOW PAGE's row for the round's last position: the decode reads the last 128
+        # positions out of it, so a page holding the wrong keys is "sane prefill, noisy decode"
+        _pr = m.cp4.win_page_row(0, publish=True)
+        if _pr is not None:
+            _row = _pr + ((rnd.real_end - 1) % _L4.WINDOW)
+            _lat = np.asarray(dev.d2h(m.arena + _row * _L4.KV_ROW_BYTES, (16,), np.uint8))
+            _sc = np.asarray(
+                dev.d2h(m.arena + (_pr + _L4.WINDOW) * _L4.KV_ROW_BYTES, (4,), np.float32)
+            )
+            print(
+                f"[cp4win] rank {self.rank} published page row {_pr} pos {rnd.real_end - 1} "
+                f"(row {_row}): latent head {_lat.tolist()} scale {float(_sc[0]):.8g}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
         # the same columns for the partials, and the staging's SCALE row (page 1's row 128, one f32 a token):
         # an e8m0-style byte or a NaN here is what makes every key's logit NaN
         for name, rows in (("p_attn0", H), ("q_all", m.d.heads * m.d.head_dim)):

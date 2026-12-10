@@ -3494,7 +3494,9 @@ class DeepSeekV41Gaudi:
             # 0 is the layer where the residual still agrees to 4%, and the CP4 arm prints its staging page's
             # head per layer (`stage_head`) at the same absolute position (2560 = column 512 of this chunk).
             for _l in (0, self.n_layers - 1):
-                _col = 512
+                # the LAST column of the last chunk: for an 8192 prompt that is position 8191, the round's last
+                # position, so the two arms' pages are compared for the same key
+                _col = min(PF_CAPTURE_COL, T - 1)
                 _row = int(
                     np.asarray(
                         dev.d2h(
