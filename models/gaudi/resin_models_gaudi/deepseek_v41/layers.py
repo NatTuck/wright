@@ -2005,7 +2005,9 @@ def cmp_arena(lg: LayerGraph, blocks: int) -> Tensor:
     return lg.input("cmp_arena", (ROW_BYTES, ARENA_BLOCK_ROWS, blocks), U8)
 
 
-def _gather_listed(lg: LayerGraph, cmp_arena_blocks: int, blocks: int) -> Tensor:
+def _gather_listed(
+    lg: LayerGraph, arena_blocks: int, blocks: int, cmp_arena_blocks: int = 0
+) -> Tensor:
     """The listed compressed latents of every column: (head_dim, 512, T) bf16.  The gather emits a packed
     fp4 codes+scales staging slab; a separate dequant producer (ds_ldec_f4) decodes it to bf16 so the
     compiler SRAM-slices the dequant tile feeding batch_gemm and overlaps TPC-dequant with MME-GEMM."""
@@ -2014,7 +2016,12 @@ def _gather_listed(lg: LayerGraph, cmp_arena_blocks: int, blocks: int) -> Tensor
     scales = lg.tensor((D // 16, K, T), U8)
     lg.node(
         "rg_ds_gather_list_f4_f32",
-        [cmp_arena(lg, cmp_arena_blocks), lg.input("ix_list", (K, T), I32), lg.input("cmp_blocks", (blocks, T), I32),
+        [
+         # the compressed keys' arena: a CP4 round's is its own replicated pool; on the ordinary path it is
+         # the SAME buffer as `arena`, and binding both inputs to one range makes Synapse refuse the launch
+         # (status 30), so the graph keeps a single arena there.
+         cmp_arena(lg, cmp_arena_blocks) if cmp_arena_blocks else lg.arena(arena_blocks),
+         lg.input("ix_list", (K, T), I32), lg.input("cmp_blocks", (blocks, T), I32),
          lg.input("cmp_loff", (64,), I32), lg.input("ix_lslots", (8, T), I32), lg.dep()],
         [codes, scales],
         struct.pack("i", 0),  # shared=0: the page table is (P, T), this column's own row
@@ -2030,7 +2037,9 @@ def _gather_listed(lg: LayerGraph, cmp_arena_blocks: int, blocks: int) -> Tensor
     return ks
 
 
-def _gather_dense(lg: LayerGraph, cmp_arena_blocks: int, keys: int) -> Tensor:
+def _gather_dense(
+    lg: LayerGraph, arena_blocks: int, keys: int, cmp_arena_blocks: int = 0
+) -> Tensor:
     """Every visible compressed latent of each query block's slot: (head_dim, keys, slots) bf16, from the owner's
     latent pages ``cmp_lat`` (keys / 128, slots) and the slots ``cslots`` (8, slots).  Staging gather + separate
     dequant producer (ds_ldec_f4) for SRAM slicing / TPC-dequant ∥ MME-GEMM overlap, as _gather_listed."""
@@ -2040,7 +2049,9 @@ def _gather_dense(lg: LayerGraph, cmp_arena_blocks: int, keys: int) -> Tensor:
     lp = lg.input("cmp_lat", (keys // PAGE, S), I32)
     lg.node(
         "rg_ds_gather_dense_f4_f32",
-        [cmp_arena(lg, cmp_arena_blocks), lp, lp, lg.input("cslots", (8, S), I32), lg.dep()],
+        [
+         cmp_arena(lg, cmp_arena_blocks) if cmp_arena_blocks else lg.arena(arena_blocks),
+         lp, lp, lg.input("cslots", (8, S), I32), lg.dep()],
         [codes, scales],
     )
     codes2 = lg.tensor((D // 2, keys * S), U8)
@@ -2442,7 +2453,7 @@ def attention_out_graph(
     D, nh = d.head_dim, d.heads
     W = nh * T
     if dense:
-        ks = ks if ks is not None else _gather_dense(lg, cmp_arena_blocks or arena_blocks, dense)
+        ks = ks if ks is not None else _gather_dense(lg, arena_blocks, dense, cmp_arena_blocks)
         if win_keys:
             o_out = lg.input(dbg_o, (D, W, 1), F32) if dbg_o else None
             o = _dense_fused(lg, arena_blocks, ks, scores, win_slots, win_keys, win_dep, o_out)
@@ -2454,7 +2465,7 @@ def attention_out_graph(
     K = INDEX_TOP if ks is None else ks.shape[1]
     lslots = lg.input("ix_lslots", (8, T), I32)
     if ks is None:
-        ks = _gather_listed(lg, cmp_arena_blocks or arena_blocks, blocks)
+        ks = _gather_listed(lg, arena_blocks, blocks, cmp_arena_blocks)
     qs = lg.view(
         lg.input("q_all", (D, W), BF16), (D, nh, T)
     )  # column c's heads: slot c
@@ -2546,9 +2557,9 @@ def attention_graph(
     )
     cmpb = cmp_arena_blocks or arena_blocks
     gather = (
-        (lambda g: early.append(_gather_dense(g, cmpb, dense)))
+        (lambda g: early.append(_gather_dense(g, arena_blocks, dense, cmpb if cmp_arena_blocks else 0)))
         if dense
-        else (lambda g: early.append(_gather_listed(g, cmpb, blocks)))
+        else (lambda g: early.append(_gather_listed(g, arena_blocks, blocks, cmpb if cmp_arena_blocks else 0)))
     )
     attention_pre_graph(
         device, dims, T, slots, keys, arena_blocks, ratio=ratio, owner=False, source=False,
