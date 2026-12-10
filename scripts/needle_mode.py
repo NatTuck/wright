@@ -93,13 +93,18 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
                     "hit": key in text.replace(",", "").replace(" ", ""),
                 }
             )
+            print(
+                f"[needle] depth {depth} seed {seed} key {key} -> {text!r} (tokens {out[:8]})",
+                flush=True,
+            )
             if getattr(engine, "cancel", None) is not None:
                 try:
                     engine.cancel(lease)
                 except Exception:
                     pass
-    if options.get("output"):
-        Path(options["output"]).write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    out_path = os.environ.get("RESIN_NEEDLE_OUT")
+    if out_path:
+        Path(out_path).write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     for depth in depths:
         here = [r for r in rows if r["depth"] == depth]
         hits = sum(1 for r in here if r["hit"])

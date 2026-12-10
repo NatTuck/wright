@@ -540,9 +540,12 @@ def _run_rank(
         if os.environ.get("RESIN_NEEDLE_DEPTHS"):
             from scripts.needle_mode import run_needle
 
-            raise SystemExit(
-                run_needle(engine, raw, spec, checkpoint, options) if rank == 0 else 0
-            )
+            # the followers serve the driver's requests and must not fall through to the sweep
+            if worker is not None and not groups.is_driver:
+                raise SystemExit(0)
+            if rank == 0:
+                run_needle(engine, raw, spec, checkpoint, options)
+            raise SystemExit(0)
         if options.get("grid"):
             _run_grid(
                 engine,
