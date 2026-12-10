@@ -57,6 +57,8 @@ ARENA_BLOCK_ROWS = 1024
 """one window or compressed latent key row: ``head_dim`` FP8 codes"""
 INDEX_ROW_BYTES = 128
 """one index key row: ``index_head_dim`` FP8 codes"""
+HISTORY_TOKENS = 256
+"""tokens one arena HISTORY block spans (``cache.HISTORY_TOKENS``)"""
 WIN_STAGE_KEYS = 640
 """the linear window a slice's queries read: 128 positions before the slice and its own 512"""
 WIN_STAGE_SLOTS = 8
@@ -481,8 +483,42 @@ def publish_copies(rnd: Round, arena_row: int) -> list[tuple[int, int, int]]:
     # the latent rows: staging `WINDOW + (real - n) ..` -> the page's `WINDOW - n ..`
     out.append((WINDOW + real - n, arena_row + WINDOW - n, n))
     # the scale row of the staging page holding the last column -> the page's own scale row
-    last_page = 1 + (real - 1) // PAGE
-    out.append((last_page * (PAGE + 1) + PAGE, arena_row + WINDOW, 1))
+    last_page = 1 + (real - 1) // WINDOW
+    out.append((last_page * (WINDOW + 1) + WINDOW, arena_row + WINDOW, 1))
+    return out
+
+
+def comp_history_copies(rnd: Round, geo, block_row, pool_bytes: int) -> list[tuple[int, int, int]]:
+    """The round's compressed-history publication: ``(src byte offset in the pool, dst arena row, rows)``.
+
+    The round's compressed entries live only in the private replicated ``comp_pool`` (the attention's
+    ``cmp_arena``), while an ordinary tail row, ANY decode after the round (the needle query) and a prefix-cache
+    hit read the ARENA's HISTORY blocks -- which the round never wrote. The reference has no such gap: its CP4
+    gather writes ``comp_kv_slot_addr(pool, slot) + (start_pos/ratio)*KV_DIM*2`` and decode reads the same
+    address (``dsv41_cp4_prefill.cpp:3092-3097``, ``dsv41_engine.cpp:7377, :7815``).
+
+    A SCATTER, not a re-pointed gather: the arena interleaves all four owners inside each 256-token HISTORY
+    block, and at ratio 2 an owner has one page pair a HISTORY block, so a rank's pages belong to different
+    arena blocks and no contiguous gather can land there. ``block_row(block)`` gives a HISTORY block's first
+    arena row (the plan's history group); a page lands at
+    ``block_row(p * ratio // HISTORY_TOKENS) + owner_offset(o) + PAIR_ROWS * (p % owner_pages(o))``.
+    """
+    out: list[tuple[int, int, int]] = []
+    for slot, owner in enumerate(geo.owners):
+        ratio = geo.ratios[geo.owners.index(owner)]
+        # the WHOLE round's pages, not this rank's quarter: the pool is replicated (the seam's all-gather put
+        # every rank's pages in it), and every rank's arena must hold all the entries a decode will read
+        pages = rnd.round_tokens // ratio // WINDOW
+        first = rnd.start_pos // ratio // WINDOW
+        per_block = geo.owner_pages(owner)
+        for k in range(pages):
+            p = first + k
+            dst = (
+                int(block_row(p * ratio * WINDOW // HISTORY_TOKENS))
+                + geo.owner_offset(owner)
+                + PAIR_ROWS * (p % per_block)
+            )
+            out.append((slot * pool_bytes + p * PAIR_ROWS * KV_ROW_BYTES, dst, PAIR_ROWS))
     return out
 
 

@@ -400,6 +400,14 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             launch(seam["tail"])
             for name, payload in seam["collectives"]:
                 collective(name, payload)
+            # the compressed-history scatter: this round's entries into the arena's HISTORY blocks, so that a
+            # decode (or an ordinary tail row, or a prefix hit) after the round reads real entries
+            for src, dst_row, rows in prog.get("hist_publish") or []:
+                native.copy_multi(
+                    [m.cp4.buf["comp_pool"] + src],
+                    [rows * C4.KV_ROW_BYTES],
+                    [m.arena + dst_row * C4.KV_ROW_BYTES],
+                )
         elif kind == "win_copy":
             copy = prog["win_copy"][(section.layer, section.slice)]
             if copy is not None:

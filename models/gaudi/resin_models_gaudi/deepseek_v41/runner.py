@@ -641,6 +641,18 @@ class DeepSeekV41GaudiRunner:
             m.cp4.win_prior_row = int(group.block_slab_ids[i]) * geo.slab_rows + int(
                 group.block_slotnums[i]
             ) * geo.window_block_rows
+            # and the HISTORY blocks, for the compressed-history scatter: block `b` of the row's table (the
+            # index is the entry page's position over a 256-token block)
+            hist = plan.cache_groups[1]
+            h_lo, h_hi = int(hist.block_indptr[0]), int(hist.block_indptr[1])
+
+            def _hist_row(block: int) -> int:
+                j = min(max(block, 0), h_hi - h_lo - 1) + h_lo
+                return int(hist.block_slab_ids[j]) * geo.slab_rows + int(
+                    hist.block_slotnums[j]
+                ) * geo.history_block_rows
+
+            m.cp4.hist_block_rows = _hist_row
             m.cp4.layer_rows = tuple(int(v) for v in m._layer_rows)
             if os.environ.get("RESIN_DS41_CP4_DEBUG"):
                 print(

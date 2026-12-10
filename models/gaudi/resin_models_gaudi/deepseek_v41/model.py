@@ -1230,6 +1230,7 @@ class DeepSeekV41Gaudi:
             # the arena's window page. Empty when the block table is not bound (then nothing is published and
             # a continuation round refuses at its prior copy).
             "publish": {},  # fmt: skip
+            "hist_publish": [],  # the compressed-history scatter, after the last KV source's seam
             "embed": [],
             "engram": {},
             "seam": {},
@@ -1407,6 +1408,15 @@ class DeepSeekV41Gaudi:
                 # broadcast in place from the owner would overwrite the other ranks' pending state that decode
                 # reads. The reference's own root-3 broadcast is for a geometry this round cannot have.
             seam["collectives"].append(("allgather:window", C4.window_seam(rnd, self.rank)))
+            if layer == max(C4.kv_source_layers(self.cfg, self.n_layers)):
+                # AFTER the last KV source's seam every owner's pool holds this round's pages, so they can be
+                # scattered into the arena's HISTORY blocks -- what an ordinary tail row, a decode after the
+                # round and a prefix-cache hit read
+                _rows = getattr(self.cp4, "hist_block_rows", None)
+                if _rows is not None:
+                    prog["hist_publish"] = C4.comp_history_copies(
+                        rnd, self.geo, _rows.__getitem__, self.cp4.buf["comp_pool_bytes"]
+                    )
             prog["seam"][layer] = seam
             # 2b. per slice: the pre-slice window copy, the attention, the route
             for slice_ in range(rnd.n_slices):

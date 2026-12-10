@@ -1553,3 +1553,41 @@ def test_the_cross_slice_tail_publishes_a_full_ring_from_two_slices():
     assert not whole.cross_slice_tail
     one = cp4.publish_rows_split(whole, arena_row=0)
     assert [sl for sl, _ in one] == [whole.owner.slice]
+
+
+def test_the_round_publishes_its_compressed_history_into_the_arena():
+    """The round's compressed entries live only in the private replicated pool; the ARENA's HISTORY blocks --
+    which an ordinary tail row, ANY decode after the round (the needle query) and a prefix-cache hit read -- were
+    never written. The reference has no such gap (`dsv41_cp4_prefill.cpp:3092-3097` writes the slot decode reads
+    at `dsv41_engine.cpp:7377`). The publication is a SCATTER: the arena interleaves four owners per 256-token
+    HISTORY block, and at ratio 2 an owner has one page pair a block."""
+    from types import SimpleNamespace
+
+    owners = (2, 8, 14, 20)
+    geo = SimpleNamespace(
+        owners=owners,
+        ratios=(2, 2, 2, 1, 2, 2, 2, 2),  # index 2 -> 2, index 8/14 -> 2, index 20 -> 1
+        owner_pages=lambda o: 256 // geo.ratios[owners.index(o)] // 128,
+        owner_offset=lambda o: sum(
+            cp4.PAIR_ROWS * (256 // geo.ratios[owners.index(x)] // 128)
+            for x in owners[: owners.index(o)]
+        ),
+    )
+    pool_bytes = 0x100000
+    rnd = cp4.Round(1024, 0, 4096, 4)
+    copies = cp4.comp_history_copies(rnd, geo, lambda block: 1000 * block, pool_bytes)
+    # 16 pages a ratio-2 owner and 32 for the ratio-1 owner: 80 a round
+    assert len(copies) == 16 * 3 + 32, len(copies)
+    # the first page of owner 2 (ratio 2, the first owner) is its pool's page 0 -> arena block 0 + its offset
+    src, dst, rows = copies[0]
+    assert rows == cp4.PAIR_ROWS
+    assert src == 0
+    assert dst == 0 + geo.owner_offset(2) + 0
+    # page 1 of a ratio-2 owner is the NEXT HISTORY block (one page pair a block at ratio 2), not the next page
+    # of the same block -- that is why this cannot be one contiguous gather
+    src1, dst1, _ = copies[1]
+    assert src1 == cp4.PAIR_ROWS * cp4.KV_ROW_BYTES
+    assert dst1 == 1000 * 1 + geo.owner_offset(2)
+    # the ratio-1 owner packs TWO pages a block, so its second page is 97 rows further into the SAME block
+    ratio1 = [c for c in copies[48:]]  # the last owner's 32 pages
+    assert ratio1[1][1] == 1000 * 0 + geo.owner_offset(20) + cp4.PAIR_ROWS
