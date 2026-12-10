@@ -1255,12 +1255,18 @@ class DeepSeekV41Gaudi:
                              "cmp_norm": self.w[f"l{layer}.cmp_norm"],
                              "ix_wk": self.w[f"l{layer}.ix_wk"],
                              "ix_knorm": self.w[f"l{layer}.ix_knorm"],
-                             "cs_g": sl("cp4_cs_g2", slice_) if ratio > 1 else sl("cp4_cs_g1", slice_),
+                             # the round's own group rotary: (R, 128) a slice for ratio 1, (R/2, 128) for the
+                             # ratio-2 groups, so the per-slice strides differ from `sl`'s (lanes, tp) rule
+                             "cs_g": (
+                                 b["cp4_cs_g2"] + 4 * 128 * (C4.R // 2) * slice_
+                                 if ratio > 1
+                                 else b["cp4_cs_g1"] + 4 * 128 * C4.R * slice_
+                             ),
                              "cp4_comp_stage": b["comp_stage"],
                              "cmp_store": t("cp4_comp_store") + 4 * 8 * R * slice_,
                              "cmp_sink": self.io["cmp_sink"], "cmp_stored": self.io["cmp_stored"],
-                             **({"cmp_groups": sl("cp4_cmp_groups", slice_, 4),
-                                 "cmp_rows": sl("cp4_cmp_rows", slice_),
+                             **({"cmp_groups": b["cp4_cmp_groups"] + 4 * 4 * (C4.R // 2) * slice_,
+                                 "cmp_rows": b["cp4_cmp_rows"] + 4 * C4.R * slice_,
                                  "cmp_state": self.state} if ratio > 1 else {})},
                         )
                     )  # fmt: skip
