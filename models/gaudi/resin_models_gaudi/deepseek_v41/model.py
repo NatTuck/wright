@@ -3861,7 +3861,7 @@ class DeepSeekV41Gaudi:
                         )
                 tail = {
                     "cmp_blocks": t(f"cmp_blocks{ratio}"),
-                    "cmp_loff": lof,
+                    "cmp_loff": self.loff[owner],
                 }
                 dense = (
                     {"cslots": t(f"cslots{ratio}"), "cmp_lat": t(f"cmp_lat.{owner}")}
