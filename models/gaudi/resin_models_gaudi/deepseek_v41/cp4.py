@@ -1176,6 +1176,11 @@ class Cp4:
         }
         for sl in range(rnd.n_slices):
             out[f"stage_rows.{sl}"] = stage_rows(rnd, rank, sl)
+            # the COMPRESSOR store's rows, one table a ratio: the fill writes these for a plan row and a round
+            # runs no fill, so every compressed store wrote staging row 0 of its pair (the whole seam was
+            # reading one entry repeated)
+            for r in (1, 2):
+                out[f"comp_store_r{r}.{sl}"] = comp_store_rows(rnd, sl, r)
         if pages and kmax:
             # the round's own INDEX tables (the fill writes these for a plan row; a round is 4*Tp tokens)
             out.update(

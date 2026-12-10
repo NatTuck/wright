@@ -225,6 +225,12 @@ class DeepSeekV41GaudiRunner:
                 "the CP4 prefill runs one round a step: this plan's rows start at different positions"
             )
         rnd = rounds[0]
+        if os.environ.get("RESIN_DS41_CP4_DEBUG"):
+            # ZERO the three residual buffers before the round: a column a graph never writes then reads 0, and
+            # a column that reads a non-zero value it never produced names a write that is MISSING rather than
+            # a value that is wrong (the two are indistinguishable from a dump of uninitialised memory)
+            for _n in ("x0", "x1", "x2"):
+                m.device.memset32(m.cp4.buf[_n], 0, m.cp4_tp * 4 * m.d.hidden)
         program, upload = self._cp4_programs(rnd)
         self._cp4_upload_step_tables(rnd, plan)
         self._cp4_upload_tables(rnd, upload)
@@ -345,6 +351,19 @@ class DeepSeekV41GaudiRunner:
                 f"[cp4emb1023] rank {self.rank} x1 head {np.round(_head, 6).tolist()}",
                 flush=True,
             )
+        if "cap_emb0" in b:
+            # the SAME two columns the [cap] series cannot give us: the embed's output and layer 0's attention
+            # output at COLUMN 0 of slice 0 -- the token whose attention is non-finite
+            for name, label in (("cap_emb0", "after embed"), ("cap_c0", "L0 attention out")):
+                v = np.asarray(dev.d2h(b[name], (4 * H,), np.float32))
+                bad = np.flatnonzero(~np.isfinite(v))
+                print(
+                    f"[cp4col0] rank {self.rank} {label} column 0: finite {int(np.isfinite(v).sum())}/{4 * H} "
+                    f"norm {float(np.linalg.norm(v[np.isfinite(v)])):.4f} "
+                    f"head {np.round(v[:4], 6).tolist()} bad {bad[:4].tolist()}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
         if "cap_emb_x" in b:
             ex = np.asarray(dev.d2h(b["cap_emb_x"], (4 * H,), np.float32))
             print(
@@ -365,9 +384,12 @@ class DeepSeekV41GaudiRunner:
                 return float(np.linalg.norm(values)) if values.size else 0.0
 
             for layer in range(m.n_layers):
-                x0 = np.asarray(dev.d2h(b["cap_x0"] + rows * layer, (rows,), np.float32))
-                x1 = np.asarray(dev.d2h(b["cap_x1"] + rows * layer, (rows,), np.float32))
-                c = np.asarray(dev.d2h(b["cap_c"] + 4 * 24 * layer, (24,), np.float32))
+                # the writer's stride is 4 bytes a float times the column's floats (4 * rows bytes), not
+                # `rows`: the reader was 4x short, so every slot read the tail of another layer's column
+                x0 = np.asarray(dev.d2h(b["cap_x0"] + 4 * rows * layer, (rows,), np.float32))
+                x1 = np.asarray(dev.d2h(b["cap_x1"] + 4 * rows * layer, (rows,), np.float32))
+                # NO coefficient column: the probe that wrote it is gone (a (T, 24) table's lanes are strided
+                # by T, so a 24-float copy reads lane 0's tokens), so a reader here can only print stale bytes
                 pa = np.asarray(dev.d2h(b["cap_pa"] + 4 * H * layer, (H,), np.float32))
                 pf = np.asarray(dev.d2h(b["cap_pf"] + 4 * H * layer, (H,), np.float32))
                 o = np.asarray(dev.d2h(b["cap_o"] + 4 * H * layer, (H,), np.float32))
@@ -385,12 +407,18 @@ class DeepSeekV41GaudiRunner:
                 xq = np.asarray(
                     dev.d2h(b["cap_xq"] + m.d.hidden * layer, (m.d.hidden,), np.uint8)
                 )
+                _at = 4 * 4 * H * layer
+                c0 = np.asarray(dev.d2h(b["cap_x0c0"] + _at, (4 * H,), np.float32))
+                c1 = np.asarray(dev.d2h(b["cap_x1c0"] + _at, (4 * H,), np.float32))
+                f0 = np.asarray(dev.d2h(b["cap_pac0"] + 4 * H * layer, (H,), np.float32))
+                f1 = np.asarray(dev.d2h(b["cap_pfc0"] + 4 * H * layer, (H,), np.float32))
                 print(
                     f"[cap] rank {self.rank} L{layer}: |x0| {norm(x0):.4f} |x1| {norm(x1):.4f} "
-                    f"|c| {norm(c):.4f} |p_attn| {norm(pa):.4f} |p_ffn| {norm(pf):.4f} "
+                    f"|p_attn| {norm(pa):.4f} |p_ffn| {norm(pf):.4f} "
                     f"|o| {norm(o):.4f} |p_attn0| {norm(p0):.4f} "
                     f"|q| {norm(q):.4f} xq_nz {int((xq != 0).sum())}/{xq.size} "
                     f"stage_nz {int((k != 0).sum())} stage_head {k[:12].tolist()} "
+                    f"col0 x0 {norm(c0):.4f} x1 {norm(c1):.4f} pa {norm(f0):.4f} pf {norm(f1):.4f} "
                     f"finite {bool(np.isfinite(x0).all() and np.isfinite(x1).all())}",
                     flush=True,
                 )
@@ -486,16 +514,61 @@ class DeepSeekV41GaudiRunner:
                 f"finite_norm {float(np.linalg.norm(finite)) if finite.size else 0.0:.4f}",
                 flush=True,
             )
-        # is x0/x1 zero EVERYWHERE, or only at the owner's column? The whole buffer's norm answers it
+        # is x0/x1 zero EVERYWHERE, or only at the owner's column? The whole buffer's norm answers it. The
+        # COLUMN indices of the non-finite entries say which tokens: a slice's first/last column is a seam
+        # bug, a scattered set is a key/staging bug, every column is the graph itself
         for name in ("x0", "x1", "x2"):
             whole = np.asarray(dev.d2h(b[name], (4 * H * 1024,), np.float32))
             nz = int((whole != 0).sum())
+            cols = np.unique(np.flatnonzero(~np.isfinite(whole)) // (4 * H))
             print(
                 f"[cp4buf] rank {self.rank} {name}: nonzero {nz}/{4 * H * 1024} "
-                f"norm {float(np.linalg.norm(whole)):.4f}",
+                f"norm {float(np.linalg.norm(whole)):.4f} badcols {cols.size} "
+                f"first {cols[:8].tolist()}",
                 file=__import__("sys").stderr,
                 flush=True,
             )
+        # WHICH columns carry the residual's magnitude: the mean column norm and the five worst, so an
+        # anomaly localised to a slice's first/last row is visible as the column INDICES, not a total norm
+        for name in ("x0", "x1"):
+            whole = np.asarray(dev.d2h(b[name], (4 * H * 1024,), np.float32)).reshape(1024, 4 * H)
+            per = np.linalg.norm(np.nan_to_num(whole), axis=1)
+            top = np.argsort(per)[-5:][::-1]
+            print(
+                f"[cp4col] rank {self.rank} {name}: mean column norm {float(per.mean()):.4f} "
+                f"max {float(per.max()):.4f} at {top.tolist()} "
+                f"values {np.round(per[top], 3).tolist()}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+        # the same columns for the partials, and the staging's SCALE row (page 1's row 128, one f32 a token):
+        # an e8m0-style byte or a NaN here is what makes every key's logit NaN
+        for name, rows in (("p_attn0", H), ("q_all", m.d.heads * m.d.head_dim)):
+            count = rows * m.cp4.tp
+            raw = np.asarray(dev.d2h(b[name], (count,), np.uint16 if name == "q_all" else np.float32))
+            vals = (raw.astype(np.uint32) << 16).view(np.float32) if name == "q_all" else raw
+            cols = np.unique(np.flatnonzero(~np.isfinite(vals)) // rows)
+            print(
+                f"[cp4buf] rank {self.rank} {name}: badcols {cols.size}/{m.cp4.tp} "
+                f"first {cols[:8].tolist()}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+        from resin_models_gaudi.deepseek_v41 import cp4 as _C4
+
+        scale_row = np.asarray(
+            dev.d2h(b["win_lin"] + (129 + 128) * _C4.KV_ROW_BYTES, (128,), np.float32)
+        )
+        latent = np.asarray(
+            dev.d2h(b["win_lin"] + 129 * _C4.KV_ROW_BYTES, (16,), np.uint8)
+        )
+        print(
+            f"[cp4stage] rank {self.rank} page1 scale row: finite {int(np.isfinite(scale_row).sum())}/128 "
+            f"absmax {float(np.abs(scale_row[np.isfinite(scale_row)]).max()) if np.isfinite(scale_row).any() else 0.0:.6g} "
+            f"head {np.round(scale_row[:6], 6).tolist()} latent head {latent.tolist()}",
+            file=__import__("sys").stderr,
+            flush=True,
+        )
         # the owner's column: is the residual there finite at all, and is it the last real token's?
         owner = rnd.owner
         row = owner.local % 512
@@ -638,6 +711,78 @@ class DeepSeekV41GaudiRunner:
             meta[0], meta[1] = pos0, real
             self._cp4_host.append(meta)
             m.device.h2d(b["cp4_meta"] + 256 * sl, meta)
+        self._cp4_upload_engram(rnd, plan, row_tokens)
+
+    def _cp4_upload_engram(self, rnd, plan, row_tokens) -> None:
+        """The round's host-Engram gather: one ``(256 * J, R)`` f32 table a (slice, layer).
+
+        ``Ds41Fill`` gathers these for a plan row -- ``engram_ids`` then ``engram_gather_into``, one
+        ``eg.{layer}`` table a step -- and a round runs no fill, so the round does the same two steps here in
+        numpy, from the SAME ``EngramHash`` the fill's parameters are built from and the SAME mmap tables
+        (``eg_host``). Every rank maps the whole shard file a layer, so every rank gathers the full rows and
+        nothing is summed. The layout is the fill's: column ``c``'s ``width`` rows of 256 f32 contiguous at
+        ``c * width * 256``, i.e. ``eg_emb[256 * j + i, c]``.
+
+        The hash's window is the ``n - 1`` tokens before each column, which for a round that starts a chunk
+        are NOT in ``token_ids``: they are the prompt's, which the plan carries (``prefill_prompt``) for
+        exactly this reason.
+        """
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+        m = self.model
+        layers = m._cp4_eg_layers
+        if not layers:
+            return
+        from resin_models_gaudi.deepseek_v41.weights import _engram_expand
+
+        b = m.cp4.buf
+        h = m._engram_hash()
+        n = h.multipliers.shape[1]
+        keep = n - 1
+        width = keep * m.cfg.engram_n_heads
+        toks = np.asarray(row_tokens, np.int64)
+        start = rnd.start_pos
+        prompt = np.asarray(plan.prefill_prompt, np.int64)
+        pad = int(h.pad_id)
+        vocab = len(h.token_map)
+
+        def compress(tokens):
+            """the map's compressed ids, ``pad_id`` for a token it does not hold (the fill's own rule)"""
+            t = np.asarray(tokens, np.int64)
+            inside = (t >= 0) & (t < vocab)
+            return np.where(inside, h.token_map[np.clip(t, 0, vocab - 1)], pad)
+
+        for sl in range(rnd.n_slices):
+            first = self.rank * rnd.tp + sl * C4.R
+            real = min(max(0, rnd.n_real - first), C4.R)
+            pos0 = start + first
+            # the window's head: the `keep` tokens before the slice's first position, from the round when it
+            # holds them and from the prompt when it does not (a round that starts a chunk, or a prompt's start)
+            if first >= keep:
+                before = toks[first - keep : first]
+            elif pos0:
+                before = prompt[max(0, pos0 - keep) : pos0]
+            else:
+                before = np.zeros(0, np.int64)
+            hist = np.full(len(before) + C4.R, pad, np.int64)
+            hist[: len(before)] = compress(before)
+            hist[len(before) : len(before) + real] = compress(toks[first : first + real])
+            ids = h.ids(hist, np.arange(pos0, pos0 + C4.R), offset=pos0 - len(before))
+            for e, layer in enumerate(layers):
+                weight, scale = m.eg_host[layer]
+                rows = ids[:, m.cfg.engram_layer_ids.index(layer), :].reshape(-1)
+                if rows.size and (rows.min() < 0 or rows.max() >= len(weight)):
+                    raise RuntimeError(
+                        f"CP4 round Engram gather: rows {int(rows.min())}..{int(rows.max())} are outside "
+                        f"layer {layer}'s host table of {len(weight)} rows"
+                    )
+                data = _engram_expand(weight[rows], scale[rows])
+                self._cp4_host.append(data)
+                m.device.h2d(
+                    b["cp4_eg_emb"]
+                    + 4 * 256 * width * C4.R * (sl * len(layers) + e),
+                    data,
+                )
 
     def _cp4_table_address(self, name: str, rnd) -> int | None:
         """Where a round table lives in the step tables (the fill's layout)."""
@@ -665,6 +810,9 @@ class DeepSeekV41GaudiRunner:
         if name.startswith("stage_rows."):
             sl = int(name.split(".")[1])
             return m.table + tb.off["cp4_rows"] + 4 * 8 * 512 * sl
+        if name.startswith("comp_store_r"):
+            r, sl = name[len("comp_store_r")], int(name.split(".")[1])
+            return m.table + tb.off[f"cp4_comp_store{r}"] + 4 * 8 * 512 * sl
         return None
 
     @property

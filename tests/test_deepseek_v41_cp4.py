@@ -1085,6 +1085,9 @@ def test_the_rounds_uploaded_tables_include_one_store_table_a_slice():
         "owner_col",
         "win_mask", "comp_mask_r1", "comp_mask_r2", "comp_pos", "rope_pos", "comp_gpos_r2",
         "stage_rows.0", "stage_rows.1",
+        # the COMPRESSOR store's rows, one table a ratio: the fill writes these for a plan row, and a round
+        # runs no fill -- every compressed store wrote staging row 0 of its pair without them
+        "comp_store_r1.0", "comp_store_r1.1", "comp_store_r2.0", "comp_store_r2.1",
     }
     # with the model's page count and kmax the round also carries its own INDEX tables (the fill writes those
     # for a plan row, and a round is 4*Tp tokens, so without them every compressed layer selected its keys out

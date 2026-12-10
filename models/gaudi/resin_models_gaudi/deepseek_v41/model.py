@@ -405,7 +405,10 @@ class _Tables:
             # table after another. Only when CP4 is asked for, so the ordinary path's tables are
             # byte-identical to what they were.
             add("cp4_rows", i32, 8, 512 * 8)
-            add("cp4_comp_store", i32, 8, 512 * 8)
+            # the compressor store's rows: ONE TABLE A RATIO, because a ratio-1 slice stores 512 entries and a
+            # ratio-2 slice 256, and the two shapes' lane tables are not the same table
+            add("cp4_comp_store1", i32, 8, 512 * 8)
+            add("cp4_comp_store2", i32, 8, 512 * 8)
             # the round's host tables: the window and compressed masks, the positions, the compressor state
             add("cp4_win_mask", i32, 1024 * 256 // 2)
             add("cp4_comp_mask_r1", i32, 1024 * 512 // 2)
@@ -872,7 +875,18 @@ class DeepSeekV41Gaudi:
         routed experts' TP4 shard. A sub-layer's arithmetic does not depend on how many ranks hold its
         weights, only on how wide the tensors are -- so these are the same builders with a different width."""
         cfg = self.cfg
-        attn = replace(self.d, heads=cfg.num_attention_heads, groups=cfg.o_groups)
+        # `gather_tokens=0`: the round does NOT shard the residual, so a sub-layer's partial is COMPLETE on
+        # every rank and `p` is (H, T), not (H, T, ranks). Left at the TP4 value the mhc post summed FOUR
+        # phantom rank partials -- reading 3/4 of the band past each slice's own -- which made the residual
+        # ~4x too large (measured: |x1| 526 at layer 0 against the ordinary path's 11.3) and, before the
+        # combine's f32->bf16 cast, fed it non-finite garbage. The head already took this arm
+        # (`cp4/head`'s own `gather_tokens=0`); the attention and the route need it too.
+        attn = replace(
+            self.d,
+            heads=cfg.num_attention_heads,
+            groups=cfg.o_groups,
+            gather_tokens=0,
+        )
         shared = replace(
             attn, expert=cfg.n_shared_experts * cfg.moe_intermediate_size
         )
@@ -937,6 +951,14 @@ class DeepSeekV41Gaudi:
             # the discriminator: x0 and the coefficient table IMMEDIATELY after the embed launch, at the
             # OWNER's column (the column the ordinary arm's capture reads, so the two embeds compare)
             b["cap_emb_x"] = buf(4 * 4 * H)
+            b["cap_emb0"] = buf(4 * 4 * H)  # the embed's output at column 0 of slice 0
+            b["cap_c0"] = buf(4 * 4 * H)  # layer 0's attention output at the same column
+            # THE COLUMN-0 PROBES, a layer: the two residuals at the first column of each slice (the columns
+            # that go non-finite) and the combine's output at the same two columns, so the first layer AND the
+            # first sub-layer that produces a NaN at a known column name themselves
+            # ONE SLOT A LAYER (a shared slot printed the last layer's numbers 40 times)
+            for _n in ("cap_x0c0", "cap_x1c0", "cap_pac0", "cap_pfc0"):
+                b[_n] = buf(4 * 4 * H * self.n_layers)
             b["cap_emb_c"] = buf(4 * COEF_LANES)
         # the window-tail launch's side outputs, sized as the graph declares them: X_out is (4H, T) f32 and
         # p_out (H, T) f32 at T = R, c_out (T, 24) -- not one column. A short buffer here overruns its
@@ -1029,6 +1051,16 @@ class DeepSeekV41Gaudi:
         b["cp4_cs_g2"] = buf(4 * 128 * (C4.R // 2) * nsl)
         b["cp4_cmp_groups"] = buf(4 * 4 * (C4.R // 2) * nsl)
         b["cp4_cmp_rows"] = buf(4 * C4.R * nsl)
+        # The round's host-Engram embeddings: one (256 * J, R) f32 table a (slice, layer) pair, the layout the
+        # ordinary fill writes (`eg_emb[256*j + i, c]`, a column contiguous). The step tables are TMAX wide and
+        # hold ONE slice's rows, so binding `t(f"eg.{layer}")` from every slice made slice 1 read slice 0's
+        # rows -- and nothing gathered either of them, because a round never runs `Ds41Fill`. Every rank maps
+        # the WHOLE table (a shard file a layer, `eg_host`), so each gathers the full rows: no allreduce.
+        self._cp4_eg_layers = (
+            list(self.engram_layers) if self.engram == "host" else []
+        )
+        if self._cp4_eg_layers:
+            b["cp4_eg_emb"] = buf(4 * 256 * J * C4.R * nsl * len(self._cp4_eg_layers))
         # the listed gather's `cmp_loff` for a round: ZERO. The round's `cmp_blocks` rows are ABSOLUTE pool rows
         # (`i * PAIR_ROWS`, and the gather writes at `dst_page * PAIR_ROWS`), and `ds_gather_list_f4.c` ADDS
         # `lat_off` -- so the arena's per-owner page offset shifted every listed read 1/2/3 pages on owners
@@ -1101,6 +1133,17 @@ class DeepSeekV41Gaudi:
             a[: len(table.dst)] = table.dst
             self.device.h2d(b[name.replace("_src", "_dst")], a)
         del prior
+
+    def _cp4_eg_table(self, layer: int, slice_: int) -> int:
+        """Slice ``slice_``'s ``(256 * J, R)`` host-Engram embedding table for Engram ``layer``."""
+        if self.engram == "card":
+            raise NotImplementedError(
+                "a CP4 round has no card-Engram gather: its `eg_idx` tables are TMAX wide and per step, and "
+                "the round runs no fill -- serve Engram with engram='host' (the -tp4-text preset's setting)"
+            )
+        e = self._cp4_eg_layers.index(layer)
+        nsl = self.cp4_tp // C4.R
+        return self.cp4.buf["cp4_eg_emb"] + 4 * 256 * J * C4.R * (slice_ * len(self._cp4_eg_layers) + e)
 
     def _cp4_program(self, rnd: C4.Round) -> dict:
         """The CP4 round's launches, by section: what ``native.cp4_program`` walks.
@@ -1201,7 +1244,12 @@ class DeepSeekV41Gaudi:
             )
             # x0's owner column only: a (T, 24) coefficient table's lanes are strided by T, so a 24-float copy
             # of it reads lane 0's tokens (the head's `cp4_col_graph` gather is the honest reader)
-            prog["embed_capture"] = [(_ocol, 4 * cfg.hidden_size, b["cap_emb_x"])]
+            prog["embed_capture"] = [
+                # the owner's column of the embed's output, the whole 4-stream column (a copy's count is BYTES)
+                (_ocol, 4 * 4 * cfg.hidden_size, b["cap_emb_x"]),
+                # and COLUMN 0 of slice 0: the round's first token, whose attention is the one that is NaN
+                (sl("x0", 0, 4 * cfg.hidden_size), 4 * 4 * cfg.hidden_size, b["cap_emb0"]),
+            ]
         # 1b. the round's index GROUP tables: the device builds each tile's slot records and first key from
         # `blk` and `ix_vis` (`ds_ix_gslot`), exactly as the ordinary program's `ixg` launch does -- without it
         # the chain read the previous ordinary step's records.
@@ -1263,7 +1311,7 @@ class DeepSeekV41Gaudi:
                                  else b["cp4_cs_g1"] + 4 * 128 * C4.R * slice_
                              ),
                              "cp4_comp_stage": b["comp_stage"],
-                             "cmp_store": t("cp4_comp_store") + 4 * 8 * R * slice_,
+                             "cmp_store": t(f"cp4_comp_store{ratio}") + 4 * 8 * R * slice_,
                              "cmp_sink": self.io["cmp_sink"], "cmp_stored": self.io["cmp_stored"],
                              **({"cmp_groups": b["cp4_cmp_groups"] + 4 * 4 * (C4.R // 2) * slice_,
                                  "cmp_rows": b["cp4_cmp_rows"] + 4 * C4.R * slice_,
@@ -1302,7 +1350,9 @@ class DeepSeekV41Gaudi:
                          # attention reads -- binding both to x2 aliased one launch's two sections (status 30)
                          "X_out": sl("x1", slice_, 4 * cfg.hidden_size),
                          "X_eg": sl("x2", slice_, 4 * cfg.hidden_size),
-                         "eg_emb": self.io["eg_emb"] if self.engram == "card" else t(f"eg.{layer}")},
+                         # a (slice, layer) table of the round's own: the step table holds one slice and no
+                         # fill runs, so the round gathers these host-side (`_cp4_upload_engram`)
+                         "eg_emb": self._cp4_eg_table(layer, slice_)},
                     )  # fmt: skip
             seam["tail"] = self._op(
                 self.r[key], layer,
@@ -1432,41 +1482,58 @@ class DeepSeekV41Gaudi:
                         layer,
                         [
                             # the OWNER'S COLUMN of each tensor: a token's features are contiguous (dim0 is
-                            # the contiguous dim), so each of these is one copy
-                            ("x0", xcol, 4 * cfg.hidden_size),
-                            ("x1", xcol1, 4 * cfg.hidden_size),
+                            # the contiguous dim), so each of these is one copy. A copy's count is BYTES: a
+                            # column of x is 4 * 4H f32, and the partials are H f32 (4H bytes) each.
+                            ("x0", xcol, 4 * 4 * cfg.hidden_size),
+                            ("x1", xcol1, 4 * 4 * cfg.hidden_size),
                             # NO coefficient probe: a (T, 24) table's lanes are strided by T, so a 24-float
                             # copy reads lane 0's tokens and can report live-looking values from a dead path.
                             # The head's `cp4_col_graph` gather is the only honest reader of one token's lanes.
                             # the attention's partial (what the route applies) and the ffn's (what the NEXT
                             # layer's attention applies)
-                            ("pa", pcol, cfg.hidden_size),
-                            ("pf", pcolf, cfg.hidden_size),
+                            ("pa", pcol, 4 * cfg.hidden_size),
+                            ("pf", pcolf, 4 * cfg.hidden_size),
                             # the attention's raw output at the same column
-                            ("o", ocol, cfg.hidden_size),
+                            ("o", ocol, 4 * cfg.hidden_size),
                             # slice 0's attention partial, so the owner's slice has a reference in one boot
-                            ("p0", sl("p_attn0", 0, cfg.hidden_size) + 4 * cfg.hidden_size * orow, cfg.hidden_size),
+                            ("p0", sl("p_attn0", 0, cfg.hidden_size) + 4 * cfg.hidden_size * orow, 4 * cfg.hidden_size),
                             # the staging's FIRST STORED page (page 1: the store writes pages 1..4, page 0
                             # holds the seam's 128 positions), so this is the keys the gather reads
-                            ("k", b["win_lin"] + 129 * C4.KV_ROW_BYTES, 128 * 512 // 4),
+                            # a staging page is 128 rows of 512 BYTES: one copy of 128 * 512 bytes
+                            ("k", b["win_lin"] + 129 * C4.KV_ROW_BYTES, 128 * 512),
                             # the collapse's downstream, at the owner's column: q (bf16, 2 bytes a value) and
                             # the token quantization (fp8, a byte a value)
-                            ("q", qcol, cfg.num_attention_heads * cfg.head_dim // 2),
-                            ("xq", xqcol, cfg.hidden_size // 4),
+                            # q is BF16 (two bytes a value) and xq FP8 (one): their counts are bytes too
+                            ("q", qcol, 2 * cfg.num_attention_heads * cfg.head_dim),
+                            ("xq", xqcol, cfg.hidden_size),
+                            # COLUMN 0 of slice 0 through this layer's chain: the residual entering the
+                            # attention, the attention's own residual, its partial, and the combine's output
+                            ("x0c0", sl("x0", 0, 4 * cfg.hidden_size), 4 * 4 * cfg.hidden_size),
+                            ("x1c0", sl("x1", 0, 4 * cfg.hidden_size), 4 * 4 * cfg.hidden_size),
+                            ("pac0", sl("p_attn0", 0, cfg.hidden_size), 4 * cfg.hidden_size),
+                            ("pfc0", sl(f"p_ffn{layer % 2}", 0, cfg.hidden_size), 4 * cfg.hidden_size),
                         ],
+                        
                         [
                             # ONE destination a source, in order: the coefficient probe is gone, so its
                             # destination must go too (9 sources and 10 destinations shifted every probe from
                             # index 2 on and dropped the last)
                             b["cap_x0"] + probe * layer,
                             b["cap_x1"] + probe * layer,
-                            b["cap_pa"] + probe * layer,
-                            b["cap_pf"] + probe * layer,
-                            b["cap_o"] + probe * layer,
-                            b["cap_p0"] + probe * layer,
+                            # a PARTIAL is H f32 = 4H bytes a layer, and its buffer is exactly that wide: the
+                            # 4H-float `probe` stride this list used for every destination wrote layers 10 and
+                            # up PAST the end of `cap_pa` and left layers 1..9 reading each other's slots
+                            b["cap_pa"] + 4 * cfg.hidden_size * layer,
+                            b["cap_pf"] + 4 * cfg.hidden_size * layer,
+                            b["cap_o"] + 4 * cfg.hidden_size * layer,
+                            b["cap_p0"] + 4 * cfg.hidden_size * layer,
                             b["cap_k"] + 4 * 128 * 512 * layer,
                             b["cap_q"] + 2 * cfg.num_attention_heads * cfg.head_dim * layer,
                             b["cap_xq"] + cfg.hidden_size * layer,
+                            b["cap_x0c0"] + 4 * 4 * cfg.hidden_size * layer,
+                            b["cap_x1c0"] + 4 * 4 * cfg.hidden_size * layer,
+                            b["cap_pac0"] + 4 * cfg.hidden_size * layer,
+                            b["cap_pfc0"] + 4 * cfg.hidden_size * layer,
                         ],
                     )
                 )
@@ -3300,6 +3367,20 @@ class DeepSeekV41Gaudi:
                 f"{float(np.linalg.norm(e)):.4f} head {np.round(e[:4], 6).tolist()}",
                 flush=True,
             )
+            # THE PER-LAYER SERIES, the ordinary arm's counterpart of the CP4 arm's `[cap]`: `_pf_capture`
+            # copies each layer's two residuals out of the ping-pong buffers at column PF_CAPTURE_COL, and
+            # this reads them back. The `dump.L{n}` block above cannot serve as the reference -- every layer
+            # prints the SAME ping-pong buffer, i.e. the last layer's numbers 40 times.
+            for _k in range(self.n_layers):
+                _at = 4 * 4 * d.hidden * _k
+                _a0 = np.asarray(dev.d2h(self._pfcap[0] + _at, (4 * d.hidden,), np.float32))
+                _a1 = np.asarray(dev.d2h(self._pfcap[1] + _at, (4 * d.hidden,), np.float32))
+                print(
+                    f"[pfcap] rank {self.rank} L{_k}: |x0| {float(np.linalg.norm(_a0)):.4f} "
+                    f"|x1| {float(np.linalg.norm(_a1)):.4f} tok {tok} "
+                    f"finite {bool(np.isfinite(_a0).all() and np.isfinite(_a1).all())}",
+                    flush=True,
+                )
         if getattr(self, "_pfemb", None) is not None and not _cp4_ran:
             H = d.hidden
             # The embed's own output over whole COLUMNS: the residual is (features, tokens) with the feature

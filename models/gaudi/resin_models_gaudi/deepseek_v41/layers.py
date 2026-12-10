@@ -2782,8 +2782,8 @@ def cp4_routed_graph(
 def cp4_moe_add_graph(device: Device, dims: Dims, tokens: int) -> Graph:
     """The CP4 combine: ``p_out = reduce_scattered routed product + shared expert``, on the owned tokens only.
 
-    The routed product comes back from the reduce-scatter as BF16 (hidden, T); the shared expert is this
-    rank's own (hidden, T) BF16 product and its scale. The kernel is the one ``ffn_graph`` already uses for
+    The routed product comes back from the reduce-scatter as F32 (hidden, T) and is cast to BF16 here; the
+    shared expert is this rank's own (hidden, T) BF16 product and its scale. The kernel is the one ``ffn_graph`` already uses for
     exactly this sum (``rg_ds_xsum_b16_f32``): its route table is bound to an identity (route ``0`` of column
     ``t`` is row ``t``, weight 1) and its row factor and activation scale to ones, which leaves
     ``routed[t] + sh[t] * shs[t]``. Nothing about the accumulation changes -- only how many routes the table
@@ -2792,10 +2792,17 @@ def cp4_moe_add_graph(device: Device, dims: Dims, tokens: int) -> Graph:
     d, T = dims, tokens
     lg = LayerGraph(device, f"cp4_moe_add_T{T}", d, T)
     H = d.hidden
+    # THE ROUTED PRODUCT IS F32 AND THIS KERNEL READS IT AS BF16. Wright's reduce-scatter moves the MoE
+    # accumulation as f32 (deviation ledger row 1), and `rg_ds_xsum_b16_f32`'s Y16 branch loads `y` with
+    # `v_bf16_ld_tnsr_b` -- so binding the f32 buffer made the kernel read each f32 as TWO bf16 halves, i.e.
+    # every other 16-bit word is a mantissa fragment. Measured: `p_ffn` absmax 1e34 (a residual is ~10) and the
+    # columns it poisoned went non-finite one layer later. The cast is one launch a slice.
+    y16 = lg.tensor((H, T), BF16)
+    lg.node("cast_f32_to_bf16", [lg.input("cp4_moe_recv", (H, T), F32)], [y16])
     lg.node(
         "rg_ds_xsum_b16_f32",
         [
-            lg.input("cp4_moe_recv", (H, T), F32),
+            y16,
             lg.input("cp4_one_c", (H, d.experts), F32),
             lg.input("cp4_one_s", (1, T), F32),
             lg.input("cp4_identity", (64, T), I32),

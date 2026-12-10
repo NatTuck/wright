@@ -878,6 +878,14 @@ impl BatchPlan {
         arrays::readonly_view(this.clone().into_any(), &this.get().token_ids)
     }
 
+    /// The full prompt of a single-row prefill (empty otherwise). The runner's cross-chunk Engram prefetch
+    /// reads it, and so does a CP4 round's host Engram gather: the n-1 tokens before the round's first
+    /// position are the hash's `before`, and for the round that starts a chunk they are not in `token_ids`.
+    #[getter]
+    fn prefill_prompt<'py>(this: Bound<'py, Self>) -> Bound<'py, PyArray1<u32>> {
+        arrays::readonly_view(this.clone().into_any(), &this.get().prefill_prompt)
+    }
+
     /// Offsets into `token_ids` for each sequence.
     #[getter]
     fn token_indptr<'py>(this: Bound<'py, Self>) -> Bound<'py, PyArray1<u32>> {
