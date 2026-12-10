@@ -3496,7 +3496,7 @@ class DeepSeekV41Gaudi:
             for _l in (0, self.n_layers - 1):
                 # the LAST column of the last chunk: for an 8192 prompt that is position 8191, the round's last
                 # position, so the two arms' pages are compared for the same key
-                _col = min(PF_CAPTURE_COL, T - 1)
+                _col = 2047  # the LAST column of the last chunk: the same position the CP4 round publishes
                 _row = int(
                     np.asarray(
                         dev.d2h(
