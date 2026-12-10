@@ -402,89 +402,49 @@ def publish_rows(rnd: Round, arena_row: int, page: int = 0) -> list[int]:
     return out
 
 
-def publish_rows_split(rnd: Round, arena_row: int) -> list[tuple[int, list[int]]]:
-    """The round-ending window publication as the launches it takes: ``(slice, rows table)`` pairs.
+def publish_copies(rnd: Round, arena_row: int) -> list[tuple[str, int, int, int]]:
+    """The round-ending window publication, in BYTES: ``(source, source byte, page byte, nbytes)``.
 
-    The reference computes the owner slice's window tail and, when the owner's slice is SHORTER than the ring
-    (``cross_slice_tail``: a padded round whose owner holds fewer than ``WIN_RING`` = 176 real rows), it also
-    runs the win-tail plan for the slice BEFORE it, copies that slice's last ``need_prev_tail`` rows into a pad
-    buffer, and publishes the owner's rows AFTER them -- so the page holds a full 176-row ring of the round's
-    real tail (``dsv41_cp4_prefill.cpp:3055-3078``).
+    ``source`` is ``"lin"`` (the linear staging) or ``"pad"`` (the cross-slice pad, ``tail_pad_copies``).
 
-    One store cannot do both: the two sources are different slices' linear staging pages. So this returns the
-    PREVIOUS slice's store first (its rows land at the page's rows ``0 .. need_prev_tail``), then the owner's
-    (rows ``need_prev_tail .. WIN_RING``). Each entry is ``(slice, rows)`` with the store's 8-lane table, and
-    ``arena_row`` is the page's first row -- the one number only the engine's block table knows.
+    The page holds the 128 positions starting at ``page = (real_end - 1) // WINDOW * WINDOW``, and a position's
+    row in it is ``position % 128`` -- the reader's own arithmetic (``ds_gather_win_blk.c``:
+    ``lat0 + (pos & 127)``) and the ordinary writer's (``ds41/mod.rs:743-746``:
+    ``win[c] + pos % page + offset``). So the round's tail of ``n = (real_end - 1) % WINDOW + 1`` positions
+    starts at the page's FIRST row and occupies rows ``0 .. n-1``.
+
+    Two places it is easy to be wrong, and this function is the one place that is right:
+    - the staging's column ``c`` is NOT row ``WINDOW + c``: every staging page inserts a 129th scale row
+      (``stage_row``), so a contiguous copy drifts three columns a page and copies a scale row in as a key;
+    - the tail is LEFT-aligned in the page, not right-aligned; the two coincide only when ``n == 128``.
     """
-    out: list[tuple[int, list[int]]] = []
-    need = rnd.need_prev_tail
-    owner = rnd.owner
-    if need:
-        prev = owner.slice - 1
-        if prev < 0:
-            raise Cp4GeometryError(
-                f"a cross-slice tail on rank {owner.rank} slice {owner.slice} has no slice before it"
-            )
-        prev_real = rnd.slice_real(owner.rank, prev)
-        if prev_real < need:
-            raise Cp4GeometryError(
-                f"the slice before the owner holds {prev_real} real rows, {need} are needed for the ring"
-            )
-        rows = [-1] * (8 * R)
-        for k in range(need):
-            # the previous slice's LAST `need` rows: a store entry IS its column, so entry R - need + k is that
-            # column and it lands at the page's row k (the owner's rows follow at need ..)
-            base = 8 * (R - need + k)
-            rows[base + 0] = arena_row + k
-            rows[base + 3] = arena_row + WINDOW
-            rows[base + 4] = k
-        out.append((prev, rows))
-    rows = [-1] * (8 * R)
-    real = owner.slice_real
-    for k in range(real):
-        # the owner's own rows are its FIRST `real` columns (it holds the round's last tokens), landing after
-        # the previous slice's contribution
-        base = 8 * k
-        rows[base + 0] = arena_row + need + k
-        rows[base + 3] = arena_row + WINDOW
-        rows[base + 4] = need + k
-    out.append((owner.slice, rows))
-    return out
-
-
-def publish_copies(rnd: Round, arena_row: int) -> list[tuple[int, int, int]]:
-    """The round-ending window publication as byte copies: ``(staging row, arena row, rows)``.
-
-    The round's tail page holds the LAST ``n = (real_end - 1) % WINDOW + 1`` real positions of the round, and
-    the linear staging already holds their keys (``stage_rows`` put local column ``r`` at staging row
-    ``WINDOW + r``, page 1 onward). So the publication is a copy of those rows plus their page's SCALE row --
-    ``ds_gather_win_blk.c`` reads every key's scale at ``lat0 + 128``, so a copy of the latent rows alone leaves
-    the arena page's scale row stale and every later reader of that page decodes garbage.
-
-    ``arena_row`` is the page's first row (``Cp4.win_page_row(layer)``). A cross-slice tail (the owner's slice
-    shorter than ``WIN_RING``) publishes from TWO slices and needs ``publish_rows_split``'s pad buffer first;
-    this returns the owner's share alone and the caller refuses rather than publish half a ring.
-    """
-    if rnd.cross_slice_tail:
-        raise Cp4GeometryError(
-            "a cross-slice tail publishes from two slices: copy the slice before the owner into "
-            "`win_pad_tail` first (the reference's `win_pad_tail`, dsv41_cp4_prefill.cpp:3055-3078)"
-        )
     owner = rnd.owner
     real = owner.slice_real
     if real <= 0:
         return []
     n = (rnd.real_end - 1) % WINDOW + 1
-    if n > real:
+    need = max(0, n - real)
+    if need and not rnd.cross_slice_tail:
         raise Cp4GeometryError(
-            f"the round's last page holds {n} positions but the owner's slice has {real} real rows"
+            f"the round's last page holds {n} positions, the owner's slice {real}, and the round is not "
+            "flagged as a cross-slice tail"
         )
-    out: list[tuple[int, int, int]] = []
-    # the latent rows: staging `WINDOW + (real - n) ..` -> the page's `WINDOW - n ..`
-    out.append((WINDOW + real - n, arena_row + WINDOW - n, n))
-    # the scale row of the staging page holding the last column -> the page's own scale row
-    last_page = 1 + (real - 1) // WINDOW
-    out.append((last_page * (WINDOW + 1) + WINDOW, arena_row + WINDOW, 1))
+    out: list[tuple[str, int, int, int]] = []
+    if need:
+        # the slice before the owner's contribution, out of the pad (`tail_pad_copies` put it there): the
+        # pad's latent rows 0 .. need-1 and its scale bytes, to the page's rows 0 .. need-1
+        out.append(("pad", 0, 0, need * KV_ROW_BYTES))
+        out.append(("pad", PAD_SCALE_ROW * KV_ROW_BYTES, WINDOW * KV_ROW_BYTES, need * 4))
+    owner_rows = min(n, real)
+    first = real - owner_rows  # the owner's first column in the tail
+    out.extend(
+        _page_runs(
+            first,
+            owner_rows,
+            arena_row,
+            need,  # the page row the owner's part starts at
+        )
+    )
     return out
 
 
@@ -501,13 +461,14 @@ def comp_history_copies(rnd: Round, geo, block_row, pool_bytes: int) -> list[tup
     block, and at ratio 2 an owner has one page pair a HISTORY block, so a rank's pages belong to different
     arena blocks and no contiguous gather can land there. ``block_row(block)`` gives a HISTORY block's first
     arena row (the plan's history group); a page lands at
-    ``block_row(p * ratio // HISTORY_TOKENS) + owner_offset(o) + PAIR_ROWS * (p % owner_pages(o))``.
+    ``block_row(p * ratio * WINDOW // HISTORY_TOKENS) + owner_offset(o) + PAIR_ROWS * (p % owner_pages(o))``.
+
+    The page count is the WHOLE round's, not this rank's quarter: the pool is replicated (the seam's all-gather
+    put every rank's pages in it), and every rank's arena must hold all the entries a decode will read.
     """
     out: list[tuple[int, int, int]] = []
     for slot, owner in enumerate(geo.owners):
         ratio = geo.ratios[geo.owners.index(owner)]
-        # the WHOLE round's pages, not this rank's quarter: the pool is replicated (the seam's all-gather put
-        # every rank's pages in it), and every rank's arena must hold all the entries a decode will read
         pages = rnd.round_tokens // ratio // WINDOW
         first = rnd.start_pos // ratio // WINDOW
         per_block = geo.owner_pages(owner)
@@ -519,6 +480,88 @@ def comp_history_copies(rnd: Round, geo, block_row, pool_bytes: int) -> list[tup
                 + PAIR_ROWS * (p % per_block)
             )
             out.append((slot * pool_bytes + p * PAIR_ROWS * KV_ROW_BYTES, dst, PAIR_ROWS))
+    return out
+
+
+def _page_runs(first: int, count: int, arena_row: int, dst_row: int) -> list[tuple[str, int, int, int]]:
+    """The staging -> page copies for columns ``first .. first+count-1``, split at staging page boundaries.
+
+    A run inside one staging page is contiguous in both the staging's latent rows and its scale row, so a run
+    is two copies (the latents and their scales) and a 128-column tail is at most two runs.
+    """
+    out: list[tuple[str, int, int, int]] = []
+    done = 0
+    while done < count:
+        c = first + done
+        off = WINDOW + c
+        page, within = divmod(off, WINDOW)
+        run = min(WINDOW - within, count - done)
+        out.append(
+            (
+                "lin",
+                (page * (WINDOW + 1) + within) * KV_ROW_BYTES,
+                (arena_row + dst_row + done) * KV_ROW_BYTES,
+                run * KV_ROW_BYTES,
+            )
+        )
+        out.append(
+            (
+                "lin",
+                (page * (WINDOW + 1) + WINDOW) * KV_ROW_BYTES + 4 * within,
+                (arena_row + WINDOW) * KV_ROW_BYTES + 4 * (dst_row + done),
+                run * 4,
+            )
+        )
+        done += run
+    return out
+
+
+PAD_ROW = -1
+"""the pad buffer's first row, as the older row-based callers named it"""
+PAD_SCALE_ROW = WINDOW
+"""the pad's scale row: its latent rows 0 .. WINDOW-1, then their scales"""
+
+
+def tail_pad_copies(rnd: Round, sl: int, real: int) -> list[tuple[int, int, int, int]]:
+    """The slice before the owner's contribution to the round's last page: ``(src byte, pad byte, nbytes)``.
+
+    ``real`` is that slice's real rows. Its LAST ``need = n - slice_real`` rows are the positions just before
+    the owner's slice, and they must be saved into the pad while they are still in the staging -- the owner's
+    own store overwrites them. Empty unless this slice is the one before a cross-slice owner.
+    """
+    if not rnd.cross_slice_tail or sl != rnd.owner.slice - 1:
+        return []
+    n = (rnd.real_end - 1) % WINDOW + 1
+    need = max(0, n - rnd.owner.slice_real)
+    if need <= 0:
+        return []
+    if need > real:
+        raise Cp4GeometryError(
+            f"the slice before the owner holds {real} real rows, {need} are needed for the page"
+        )
+    out: list[tuple[int, int, int, int]] = []
+    done = 0
+    first = real - need
+    while done < need:
+        c = first + done
+        off = WINDOW + c
+        page, within = divmod(off, WINDOW)
+        run = min(WINDOW - within, need - done)
+        out.append(
+            (
+                (page * (WINDOW + 1) + within) * KV_ROW_BYTES,
+                done * KV_ROW_BYTES,
+                run * KV_ROW_BYTES,
+            )
+        )
+        out.append(
+            (
+                (page * (WINDOW + 1) + WINDOW) * KV_ROW_BYTES + 4 * within,
+                PAD_SCALE_ROW * KV_ROW_BYTES + 4 * done,
+                run * 4,
+            )
+        )
+        done += run
     return out
 
 

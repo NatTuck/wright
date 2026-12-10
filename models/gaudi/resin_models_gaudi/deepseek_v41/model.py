@@ -1075,6 +1075,11 @@ class DeepSeekV41Gaudi:
         # (`i * PAIR_ROWS`, and the gather writes at `dst_page * PAIR_ROWS`), and `ds_gather_list_f4.c` ADDS
         # `lat_off` -- so the arena's per-owner page offset shifted every listed read 1/2/3 pages on owners
         # 8/14/20, a silent wrong-key read on 38 of 40 layers.
+        # the cross-slice tail's pad: the slice before the owner's last rows (latents, then their scales),
+        # saved while they are still in the staging -- the owner's own store overwrites them. ONE buffer, filled
+        # and consumed inside each layer, exactly as the reference's `win_pad_tail` is
+        # (`dsv41_cp4_prefill.cpp:3055-3078` fills it, :3084-3098 gathers it, same layer block).
+        b["win_pad_tail"] = buf((C4.WINDOW + 1) * C4.KV_ROW_BYTES)
         b["cp4_loff0"] = self._cp4_const(
             np.array([0, -1] + [0] * 62, np.int32)
         )
@@ -1481,6 +1486,9 @@ class DeepSeekV41Gaudi:
                         )
                     )
                 prog["attn"][(layer, slice_)] = ops
+                _pad = C4.tail_pad_copies(rnd, slice_, rnd.slice_real(self.rank, slice_))
+                if _pad:
+                    prog.setdefault("pad", {})[(layer, slice_)] = _pad
                 prog["route"][(layer, slice_)] = self._op(
                     self.r["cp4/route", R], layer,
                     {**self._cp4_weights(layer), "meta": sl_meta(slice_),

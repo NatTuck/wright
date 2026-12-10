@@ -1521,40 +1521,6 @@ def test_each_kv_owner_has_its_own_replicated_compressed_pool():
     assert cp4.pool_of(stub, 8) == base
 
 
-def test_the_cross_slice_tail_publishes_a_full_ring_from_two_slices():
-    """A padded round whose owner slice holds fewer than ``WIN_RING`` (176) real rows publishes the round's
-    tail from TWO slices: the reference runs the win-tail plan for the slice before the owner, copies its last
-    ``need_prev_tail`` rows into a pad buffer and publishes the owner's rows AFTER them
-    (``dsv41_cp4_prefill.cpp:3055-3078``). One store cannot do it -- the sources are different slices' staging
-    pages -- so the publication is two launches, and the page still ends up a full 176-row ring."""
-    # 4 ranks of 1024: 3673 real tokens put the owner (rank 3) at local 600 -> slice 1, row 88, so its slice
-    # holds 89 real rows and the ring needs 87 more from the slice before it. (A cross-slice tail can never
-    # land on slice 0: that needs fewer than 176 real rows in the round, and a padded round is at least 176.)
-    rnd = cp4.Round(1024, 0, 3673, 4)
-    assert rnd.is_padded and rnd.owner.rank == 3 and rnd.owner.slice == 1, rnd.owner
-    assert rnd.owner.slice_real == 89, rnd.owner.slice_real
-    assert rnd.cross_slice_tail and rnd.need_prev_tail == 176 - 89
-    parts = cp4.publish_rows_split(rnd, arena_row=7000)
-    assert [sl for sl, _ in parts] == [0, 1], "the slice before the owner, then the owner's"
-    prev, cur = parts[0][1], parts[1][1]
-    # the previous slice contributes its LAST `need` columns, at the page's rows 0 .. need
-    need = rnd.need_prev_tail
-    for k in range(need):
-        base = 8 * (cp4.R - need + k)
-        assert prev[base + 0] == 7000 + k
-        assert prev[base + 3] == 7000 + cp4.WINDOW, "the page's scale row"
-    # and the owner its own 128 rows after them, so the page holds the full ring
-    for k in range(rnd.owner.slice_real):
-        base = 8 * k
-        assert cur[base + 0] == 7000 + need + k
-    assert need + rnd.owner.slice_real == cp4.WIN_RING
-    # a round whose owner slice is whole publishes one launch, exactly the owner's rows
-    whole = cp4.Round(1024, 0, 4096, 4)
-    assert not whole.cross_slice_tail
-    one = cp4.publish_rows_split(whole, arena_row=0)
-    assert [sl for sl, _ in one] == [whole.owner.slice]
-
-
 def test_the_round_publishes_its_compressed_history_into_the_arena():
     """The round's compressed entries live only in the private replicated pool; the ARENA's HISTORY blocks --
     which an ordinary tail row, ANY decode after the round (the needle query) and a prefix-cache hit read -- were
@@ -1591,3 +1557,54 @@ def test_the_round_publishes_its_compressed_history_into_the_arena():
     # the ratio-1 owner packs TWO pages a block, so its second page is 97 rows further into the SAME block
     ratio1 = [c for c in copies[48:]]  # the last owner's 32 pages
     assert ratio1[1][1] == 1000 * 0 + geo.owner_offset(20) + cp4.PAIR_ROWS
+
+
+def test_the_window_publication_moves_the_tail_left_aligned_and_page_by_page():
+    """Two defects this pins, both found by calling the function against the plan's own helpers:
+
+    - the staging's column `c` is at `stage_row(WINDOW + c)`, NOT `WINDOW + c`: every staging page inserts a
+      129th scale row, so a contiguous copy drifts three columns a page and copies a page's scale row in as if
+      it were a key;
+    - the page is LEFT-aligned: a position's row is `pos % 128` (the reader, `ds_gather_win_blk.c`: `lat0 +
+      (pos & 127)`; the ordinary writer, `ds41/mod.rs:743-746`), so a tail of `n` positions that starts at the
+      page's first one occupies rows `0 .. n-1`. Right-aligning coincides only when `n == 128`.
+    """
+    # a full round: the owner (rank 3, slice 1) has 512 real rows, the page's tail is 128 positions
+    full = cp4.Round(1024, 0, 4096, 4)
+    assert full.owner.slice_real == 512
+    copies = cp4.publish_copies(full, arena_row=10000)
+    latents = [c for c in copies if c[3] > cp4.KV_ROW_BYTES]
+    # the last 128 columns of the slice live at staging rows 516 .. 643 (`stage_row(128 + 384)`)
+    # the run's SOURCE is its first row: `stage_row(WINDOW + 384)` = 516, and it covers 128 rows to 643
+    assert latents[-1][1] == cp4.stage_row(cp4.WINDOW + 384) * cp4.KV_ROW_BYTES, latents[-1]
+    assert latents[-1][3] == 128 * cp4.KV_ROW_BYTES, latents[-1]
+    # the destination is the page's FIRST row, not its 128-n-th
+    assert latents[-1][2] == (10000 + 0) * cp4.KV_ROW_BYTES, latents[-1]
+    # a LATENT run never crosses a staging page boundary (a scale run lives ON a page's scale row, by design)
+    for kind, src, _dst, nbytes in copies:
+        assert kind == "lin"
+        if nbytes < cp4.KV_ROW_BYTES or nbytes % cp4.KV_ROW_BYTES:
+            continue  # a scale run: 4 bytes a position
+        first, rows = src // cp4.KV_ROW_BYTES, nbytes // cp4.KV_ROW_BYTES
+        assert (first % (cp4.WINDOW + 1)) + rows <= cp4.WINDOW, "a latent run crossed a scale row"
+
+    # a short tail: n_real = 4095 gives the owner 511 real rows and n = 127 positions, all of them its own, so
+    # nothing comes from the slice before it -- and the tail still starts at the page's row 0
+    short = cp4.Round(1024, 0, 4095, 4)
+    assert short.owner.slice_real == 511 and not short.cross_slice_tail
+    sc = cp4.publish_copies(short, arena_row=20000)
+    assert sc[-2][2] == (20000 + 0) * cp4.KV_ROW_BYTES, sc[-2]
+    # the scale bytes land at the page's scale row, 4 bytes a position, from the position's own byte
+    assert sc[-1][2] == (20000 + cp4.WINDOW) * cp4.KV_ROW_BYTES + 4 * (127 - 1), sc[-1]
+
+    # a cross-slice tail: a round whose last page straddles two slices. 3673 real tokens leave the owner 89
+    # rows and the page 176-... no: n = 3672 % 128 + 1 = 89, so `n <= slice_real` and there is NO cross-slice
+    # page; take 3712: n = 3711 % 128 + 1 = 128 and slice_real = 128 -> also single. A genuine cross-slice
+    # page needs start_pos % 128 != 0, which a round's own start always is, so the case cannot arise from a
+    # round at a page boundary -- the refusal is what the code must state.
+    x = cp4.Round(1024, 0, 3673, 4)
+    assert x.cross_slice_tail and x.owner.slice_real == 89
+    # n = 3672 % 128 + 1 = 89 <= 89: a single-slice page, published without the pad
+    copies_x = cp4.publish_copies(x, arena_row=0)
+    assert [c[0] for c in copies_x] == ["lin", "lin", "lin"], copies_x
+    assert cp4.tail_pad_copies(x, 0, 512) == [], "no pad is needed when n <= slice_real"

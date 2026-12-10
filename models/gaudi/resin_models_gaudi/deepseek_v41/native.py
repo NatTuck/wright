@@ -422,6 +422,13 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
         elif kind == "attn":
             for op in prog["attn"][(section.layer, section.slice)]:
                 launch(op)
+        elif kind == "pad":
+            for src, dst, nbytes in prog["pad"][(section.layer, section.slice)]:
+                native.copy_multi(
+                    [m.cp4.buf["win_lin"] + src],
+                    [nbytes],
+                    [m.cp4.buf["win_pad_tail"] + dst],
+                )
         elif kind == "route":
             launch(prog["route"][(section.layer, section.slice)])
         elif kind == "moe_ag":
@@ -435,25 +442,18 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
         elif kind == "combine":
             launch(prog["combine"][(section.layer, section.slice)])
             # the round-ending window publication rides the layer's last slice: the staging holds that
-            # slice's keys, and the next layer's store overwrites them
+            # slice's keys, and the next layer's store overwrites them. A copy is (source, source byte, page
+            # byte, bytes) -- `lin` is the linear staging, `pad` the cross-slice pad.
             if section.slice == rnd.last_slice:
-                for src_row, dst_row, rows in prog.get("publish", {}).get(section.layer, []):
-                    native.copy_multi(
-                        [m.cp4.buf["win_lin"] + src_row * C4.KV_ROW_BYTES],
-                        [rows * C4.KV_ROW_BYTES],
-                        [m.arena + dst_row * C4.KV_ROW_BYTES],
-                    )
-            # the debug capture rides the last slice's combine, so x0/x1 hold that layer's final X_out
-            if section.slice == rnd.last_slice:
+                for kind, src, dst, nbytes in prog.get("publish", {}).get(section.layer, []):
+                    base = m.cp4.buf["win_lin"] if kind == "lin" else m.cp4.buf["win_pad_tail"]
+                    native.copy_multi([base + src], [nbytes], [m.arena + dst])
+                # the DEBUG per-layer capture rides the same section (its copies are single-source too, so the
+                # two kinds are told apart by their buffers)
                 for layer, sources, dsts in prog.get("capture") or []:
                     if layer != section.layer:
                         continue
                     for (which, src, count), dst in zip(sources, dsts):
-                        # a capture entry's count is BYTES (`4 * 4 * hidden` for a column of the residual,
-                        # `4 * hidden` for a partial, `128 * 512` for a staging page), and a copy's size is
-                        # bytes: `4 * count` wrote 4x the slot, so every layer overlapped the next three and
-                        # the last layers ran into the following allocation (layer 39 of `cap_x0` overwrote
-                        # `cap_x1`'s layers 0..2, which is the "[cap] misaligned at L0" reading).
                         native.copy_multi([src], [count], [dst])
         elif kind == "head":
             # the owner's coefficient row first: a (T, 24) table's lanes are strided, so it is a gather
