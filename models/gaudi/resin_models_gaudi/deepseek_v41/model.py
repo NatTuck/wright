@@ -1973,7 +1973,13 @@ class DeepSeekV41Gaudi:
         and the resident bytes.
         """
         nblk = max(1, self.ix_slab_cols // shape.qb)
-        return min(shape.T, nblk * shape.qb)
+        # the chunk must also DIVIDE the step's T: the per-chunk bindings offset by the chunk's absolute
+        # column (`+ 4*INDEX_TOP*co`, `+ 4*8*co`), so a last chunk that runs past T overruns the (TMAX-wide)
+        # buffers -- at T=2048 with a 640-column slab width the last chunk began at 1920 and needed 2560.
+        width = min(shape.T, nblk * shape.qb)
+        while width > shape.qb and shape.T % width:
+            width -= shape.qb
+        return width
 
     def ix_col_chunks(self, shape: Shape) -> int:
         """score/select chunks a step of ``shape`` runs"""
