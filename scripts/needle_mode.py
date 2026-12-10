@@ -1,0 +1,106 @@
+"""The needle-in-a-haystack gate for the CP4 prefill, as a mode of the bench harness.
+
+Why a mode and not a separate script: the harness already owns the four-rank setup, the model load, the
+distributed engine and the card claim, and a second copy of that is a second way to get it wrong.
+
+Why the gate exists at all: the CP4 prefill is a numerically DISTINCT path from the ordinary one (deviation 8 in
+`docs/cp4-prefill-build.md` -- the ratio-0 layers run the slot attention over the linear staging, and the measured
+per-layer residual difference at bit-identical keys is ~4%), so a paired logit-EQUALITY gate cannot pass. The gate
+that can is behavioural: does the model still retrieve a fact from a long context? It is also the gate that
+exercises what a round must publish -- the window ring page and the COMPRESSED history -- because retrieval runs
+in DECODE, after the round, out of the arena.
+
+The prompt: real prose filler, a random 6-digit key in the middle half, and the question at the end; the answer is
+generated greedily and checked for the key.
+"""
+from __future__ import annotations
+
+import json
+import random
+import sys
+from pathlib import Path
+
+KEY_LO, KEY_HI = 100000, 999999
+FILLER = (
+    "The archive holds the survey records of the northern basin, and each volume is bound in cloth. "
+    "Climatologists consult the volumes for the rainfall series, the frost dates and the river gauges. "
+)
+
+
+def _prompt(tokenizer, depth: int, seed: int) -> tuple[list[int], str]:
+    """(token ids of about ``depth`` tokens, the key the answer must contain)."""
+    rng = random.Random(seed)
+    key = rng.randint(KEY_LO, KEY_HI)
+    filler = list(tokenizer.encode(FILLER))
+    if not filler:
+        raise SystemExit("the tokenizer produced no tokens for the filler text")
+    body = (filler * (depth // len(filler) + 1))[: max(0, depth - 64)]
+    at = len(body) // 2 + rng.randint(-len(body) // 8, len(body) // 8)
+    key_ids = list(tokenizer.encode(f" The vault code for the basin survey is {key}. "))
+    question = list(
+        tokenizer.encode(
+            "\nQuestion: what is the vault code for the basin survey? Answer with the number only.\nAnswer:"
+        )
+    )
+    return body[:at] + key_ids + body[at:] + question, str(key)
+
+
+def run_needle(engine, raw, spec, checkpoint, options) -> int:
+    """One greedy generation per (depth, seed); rank 0 records and grades them, every rank steps."""
+    from deploy.models import create_recipe
+
+    recipe = create_recipe(
+        spec,
+        checkpoint,
+        runner=raw,
+        tokenizer_checkpoint=options.get("tokenizer_checkpoint"),
+    )
+    tokenizer = recipe.tokenizer
+    depths = [int(v) for v in options["needle_depths"]]
+    seeds = int(options["needle_seeds"])
+    answer_tokens = int(options["answer_tokens"])
+    rows: list[dict] = []
+    for depth in depths:
+        for seed in range(seeds):
+            tokens, key = _prompt(tokenizer, depth, seed + options.get("seed_base", 0))
+            params = __import__("resin._resin", fromlist=["SamplingParams"]).SamplingParams(
+                max_output_tokens=answer_tokens, temperature=0.0
+            )
+            lease = engine.submit(tokens, sampling_params=params)
+            want = getattr(lease, "request_id", None)
+            out: list[int] = []
+            done = False
+            for _ in range(answer_tokens + 8):
+                for event in engine.step():
+                    if want is not None and event.request_id != want:
+                        continue
+                    out.append(int(event.token_id))
+                    if event.finished:
+                        done = True
+                if done or len(out) >= answer_tokens:
+                    break
+            text = tokenizer.decode(out) if out else ""
+            rows.append(
+                {
+                    "depth": depth,
+                    "seed": seed,
+                    "key": key,
+                    "answer": text,
+                    "tokens": out,
+                    "hit": key in text.replace(",", "").replace(" ", ""),
+                }
+            )
+            if getattr(engine, "cancel", None) is not None:
+                try:
+                    engine.cancel(lease)
+                except Exception:
+                    pass
+    if options.get("output"):
+        Path(options["output"]).write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    for depth in depths:
+        here = [r for r in rows if r["depth"] == depth]
+        hits = sum(1 for r in here if r["hit"])
+        print(f"[needle] depth {depth}: {hits}/{len(here)} retrieved", flush=True)
+    total = sum(1 for r in rows if r["hit"])
+    print(f"[needle] TOTAL {total}/{len(rows)}", flush=True)
+    return 0 if total == len(rows) else 1

@@ -535,6 +535,12 @@ def _run_rank(
         else DistributedEngine(worker, **engine_options)
     )
     try:
+        if options.get("needle_depths"):
+            from scripts.needle_mode import run_needle
+
+            raise SystemExit(
+                run_needle(engine, raw, spec, checkpoint, options) if rank == 0 else 0
+            )
         if options.get("grid"):
             _run_grid(
                 engine,
@@ -968,6 +974,16 @@ def argument_parser() -> argparse.ArgumentParser:
         "--accepted-drafts",
         type=int,
         help="force this many accepted drafts per step; omit for natural acceptance",
+    )
+    parser.add_argument(
+        "--needle-depths",
+        default=None,
+        help="run the needle gate instead of a timing sweep: comma-separated context depths",
+    )
+    parser.add_argument("--needle-seeds", type=int, default=8, help="needle cases a depth")
+    parser.add_argument("--seed-base", type=int, default=0, help="first needle seed")
+    parser.add_argument(
+        "--answer-tokens", type=int, default=16, help="greedy tokens a needle answer may take"
     )
     parser.add_argument("--warmup-steps", type=int, default=5)
     parser.add_argument("--measure-steps", type=int, default=20)
