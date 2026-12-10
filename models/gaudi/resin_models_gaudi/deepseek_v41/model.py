@@ -3242,7 +3242,18 @@ class DeepSeekV41Gaudi:
                 flush=True,
             )
         if getattr(self, "_pfemb", None) is not None and not _cp4_ran:
-            emb = np.asarray(dev.d2h(self._pfemb, (4 * d.hidden,), np.float32))
+            emb = np.asarray(dev.d2h(self._pfemb, (4 * d.hidden,), np.float32))  # the last column's view
+            # the per-column map: 256 features a column, so each column's norm over those features
+            _T = 2048
+            blk = np.asarray(dev.d2h(self._pfemb, (256 * _T,), np.float32)).reshape(_T, 256)
+            percol = np.linalg.norm(blk, axis=1)
+            big = int((percol > 4 * 3.0).sum())
+            idx = np.flatnonzero(percol > 4 * 3.0)[:12].tolist()
+            print(
+                f"[embcol] rank {self.rank} columns over 12.0: {big}/{_T} first {idx} "
+                f"median {float(np.median(percol)):.3f} max {float(percol.max()):.3f}",
+                flush=True,
+            )
             print(
                 f"[emb] rank {self.rank} after embed (last column): |x0| "
                 f"{float(np.linalg.norm(emb)):.4f} head {np.round(emb[:4], 6).tolist()} "
@@ -4152,7 +4163,9 @@ class DeepSeekV41Gaudi:
                 ]
                 # the embed's own output at the step's last column: the round's embed is the quantity the
                 # CP4 arm's `[cp4emb]` prints, so the two arms compare the same thing
-                self._pfemb = self._malloc(4 * 4 * H)
+                # the embed's first 256 FEATURE rows across every column (the layout is (features, tokens)
+                # with the feature dim contiguous), so a per-column norm map is possible at all
+                self._pfemb = self._malloc(4 * 256 * TMAX)
 
         def launch(op) -> None:
             if isinstance(op, _IxMergeOp):  # the group's own scores, at their rows of the merge buffer
@@ -4294,11 +4307,7 @@ class DeepSeekV41Gaudi:
             launch(prog.embed)
         if s.prefill and self._pfcap is not None:
             # the embed's output at the step's LAST column (the column the per-layer capture reads)
-            native.copy(
-                self._pfemb,
-                self.x[0] + 4 * 4 * self.d.hidden * (T - 1),
-                4 * 4 * self.d.hidden,
-            )
+            native.copy(self._pfemb, self.x[0], 4 * 256 * T)
         # the tiled index chain's group tables: one launch per ratio for the whole step, whatever the number of
         # merge groups (ds_ix_gslot derives each group's slot records from the step's positions). These share
         # the embed section: the executor's `_sections` numbering assumes embed=0, layers=1..n, inject=n+1,
