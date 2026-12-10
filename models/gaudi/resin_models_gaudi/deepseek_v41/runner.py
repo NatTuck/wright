@@ -392,6 +392,28 @@ class DeepSeekV41GaudiRunner:
                 f"max {float(values.max()):.4f} min {float(values.min()):.4f}",
                 flush=True,
             )
+        # the COMBINE's own tables: if these are wrong the combine writes garbage from sane inputs
+        for name, count, dtype in (
+            ("moe_one_c", 5120 * m.cfg.num_routed_experts, np.float32),
+            ("moe_one_s", m.cp4.tp, np.float32),
+            ("moe_identity", 64 * m.cp4.tp, np.int32),
+            ("moe_one_w", 64 * m.cp4.tp, np.float32),
+        ):
+            values = np.asarray(dev.d2h(b[name], (count,), dtype))
+            if dtype is np.int32:
+                print(
+                    f"[cp4tab] rank {self.rank} {name}: nonzero {int((values != 0).sum())}/{count} "
+                    f"head {values[:8].tolist()} row1 {values[m.cp4.tp : m.cp4.tp + 4].tolist()}",
+                    flush=True,
+                )
+            else:
+                finite = values[np.isfinite(values)]
+                print(
+                    f"[cp4tab] rank {self.rank} {name}: nonzero {int((values != 0).sum())}/{count} "
+                    f"nonfinite {int(count - finite.size)} "
+                    f"absmax {float(np.abs(finite).max()) if finite.size else 0.0:.4f}",
+                    flush=True,
+                )
         # WHOLE-BUFFER scans: a column probe cannot tell "this column is bad" from "the path is dead", and
         # these are the buffers the compressed layers write, so the first non-finite index localizes the fault
         for name, count, dtype in (
