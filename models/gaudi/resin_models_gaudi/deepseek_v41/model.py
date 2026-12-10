@@ -3446,9 +3446,15 @@ class DeepSeekV41Gaudi:
             # arms' attention differs only in its implementation; a key that does not means the store or the
             # rows table differs, and the attention is not the place to look.
             _col = 512
+            # the table is per LAYER (`rows.{layer}`): the CP4 arm's staging holds the LAST layer's keys at the
+            # end of its round, so the comparison is layer 39's window page for the same position
             _row = int(
                 np.asarray(
-                    dev.d2h(self.table + self.tables[sh].off["rows"] + 4 * 8 * _col, (1,), np.int32)
+                    dev.d2h(
+                        self.table + self.tables[sh].off[f"rows.{self.n_layers - 1}"] + 4 * 8 * _col,
+                        (1,),
+                        np.int32,
+                    )
                 )[0]
             )
             if _row >= 0:
