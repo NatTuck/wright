@@ -1702,7 +1702,9 @@ def test_the_window_publication_reads_the_owners_gathered_keys_not_the_local_sta
     assert kinds == ["src", "src"], kinds
     # the owner's last 128 positions are the last 128 rows of ITS block of the gather
     latent = copies[0]
-    assert latent[1] == 3 * cp4.SEAM_ROWS * cp4.KV_ROW_BYTES + (cp4.SEAM_ROWS - 128) * cp4.KV_ROW_BYTES
+    # the gather holds the owner's columns SEAM_ROWS .. 2*SEAM_ROWS-1, so the tail's first column (384) sits
+    # `384 - SEAM_ROWS` rows into the owner's block
+    assert latent[1] == 3 * cp4.SEAM_ROWS * cp4.KV_ROW_BYTES + (384 - cp4.SEAM_ROWS) * cp4.KV_ROW_BYTES
     assert latent[2] == 10000 * cp4.KV_ROW_BYTES
     assert latent[3] == 128 * cp4.KV_ROW_BYTES
     # the scales come from that block's last page's scale row
@@ -1710,6 +1712,6 @@ def test_the_window_publication_reads_the_owners_gathered_keys_not_the_local_sta
     assert scale[1] == (
         3 * cp4.SEAM_ROWS * cp4.KV_ROW_BYTES
         + (cp4.SEAM_ROWS - 1) * cp4.KV_ROW_BYTES
-        + 4 * (cp4.WINDOW - 128)
+        + 4 * (384 % cp4.WINDOW)
     )
     assert scale[2] == (10000 + cp4.WINDOW) * cp4.KV_ROW_BYTES

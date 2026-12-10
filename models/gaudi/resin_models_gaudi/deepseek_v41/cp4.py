@@ -439,23 +439,29 @@ def publish_copies(rnd: Round, arena_row: int) -> list[tuple[str, int, int, int]
     # THE OWNER'S KEYS, out of the seam's gathered block: `win_src + owner_rank*SEAM_ROWS*512`, whose last
     # `owner_rows` rows are the owner's last positions. Reading the local staging instead published THIS rank's
     # tokens 384..511 into the page the decode reads as the round's last 128 positions.
+    first = real - owner_rows  # the owner's first column in the tail
+    if first < SEAM_ROWS:
+        raise Cp4GeometryError(
+            f"the round's tail starts at column {first}, and the seam's gather holds this rank's columns "
+            f"{SEAM_ROWS} .. {SEAM_ROWS + SEAM_ROWS - 1}: a short slice's tail is not in it (the reference "
+            "pads it into `win_pad_tail` before the gather)"
+        )
     out.append(
         (
             "src",
-            owner.rank * SEAM_ROWS * KV_ROW_BYTES
-            + (SEAM_ROWS - owner_rows) * KV_ROW_BYTES,
+            owner.rank * SEAM_ROWS * KV_ROW_BYTES + (first - SEAM_ROWS) * KV_ROW_BYTES,
             (arena_row + need) * KV_ROW_BYTES,
             owner_rows * KV_ROW_BYTES,
         )
     )
-    # the scales: the gathered block's rows are 129-row pages, so the tail's scale bytes are in the last page's
-    # scale row, `SEAM_ROWS - 1` rows into the block
+    # the scales: the block's rows are 129-row pages, so the tail's scales are in the LAST page's scale row,
+    # `SEAM_ROWS - 1` rows into the block, at 4 bytes a position
     out.append(
         (
             "src",
             owner.rank * SEAM_ROWS * KV_ROW_BYTES
             + (SEAM_ROWS - 1) * KV_ROW_BYTES
-            + 4 * (WINDOW - owner_rows),
+            + 4 * (first % WINDOW),
             (arena_row + WINDOW) * KV_ROW_BYTES + 4 * need,
             owner_rows * 4,
         )
