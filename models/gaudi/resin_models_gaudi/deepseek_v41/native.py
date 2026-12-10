@@ -452,6 +452,17 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                         "src": m.cp4.buf["win_src"],
                     }[kind]
                     native.copy_multi([base + src], [nbytes], [m.arena + dst])
+                    if os.environ.get("RESIN_DS41_CP4_DEBUG") and section.layer < 2:
+                        # read the page back IMMEDIATELY: "the copy did not happen" and "something overwrote
+                        # the page afterwards" look identical at the end of the round
+                        m.device.sync()
+                        _back = np.asarray(m.device.d2h(m.arena + dst, (16,), np.uint8))
+                        print(
+                            f"[cp4wback] rank {m.rank} L{section.layer} dst {dst // C4.KV_ROW_BYTES}r: "
+                            f"{_back.tolist()}",
+                            file=__import__("sys").stderr,
+                            flush=True,
+                        )
                 # the DEBUG per-layer capture rides the same section (its copies are single-source too, so the
                 # two kinds are told apart by their buffers)
                 for layer, sources, dsts in prog.get("capture") or []:
