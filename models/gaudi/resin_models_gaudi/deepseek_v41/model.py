@@ -1022,6 +1022,13 @@ class DeepSeekV41Gaudi:
         # a section's BASE must be 256-aligned (Synapse validates at 256), so meta takes a 256-byte slot a
         # slice and the head's gather buffers are whole sections, not 4-byte and 96-byte runs
         b["cp4_meta"] = buf(256 * nsl)
+        # the compressor's own per-round tables: the group rotary (cs_g1 per column, cs_g2 per ratio-2 group),
+        # the group records and the pending rows. The fill writes these for a plan row and a round never runs
+        # it, so every compressed layer rotated its keys at the PREVIOUS step's positions.
+        b["cp4_cs_g1"] = buf(4 * 128 * C4.R * nsl)
+        b["cp4_cs_g2"] = buf(4 * 128 * (C4.R // 2) * nsl)
+        b["cp4_cmp_groups"] = buf(4 * 4 * (C4.R // 2) * nsl)
+        b["cp4_cmp_rows"] = buf(4 * C4.R * nsl)
         # the listed gather's `cmp_loff` for a round: ZERO. The round's `cmp_blocks` rows are ABSOLUTE pool rows
         # (`i * PAIR_ROWS`, and the gather writes at `dst_page * PAIR_ROWS`), and `ds_gather_list_f4.c` ADDS
         # `lat_off` -- so the arena's per-owner page offset shifted every listed read 1/2/3 pages on owners
@@ -1248,12 +1255,12 @@ class DeepSeekV41Gaudi:
                              "cmp_norm": self.w[f"l{layer}.cmp_norm"],
                              "ix_wk": self.w[f"l{layer}.ix_wk"],
                              "ix_knorm": self.w[f"l{layer}.ix_knorm"],
-                             "cs_g": cs_g,
+                             "cs_g": sl("cp4_cs_g2", slice_) if ratio > 1 else sl("cp4_cs_g1", slice_),
                              "cp4_comp_stage": b["comp_stage"],
                              "cmp_store": t("cp4_comp_store") + 4 * 8 * R * slice_,
                              "cmp_sink": self.io["cmp_sink"], "cmp_stored": self.io["cmp_stored"],
-                             **({"cmp_groups": t(f"cmp_groups.{layer}"),
-                                 "cmp_rows": t(f"cmp_rows.{layer}"),
+                             **({"cmp_groups": sl("cp4_cmp_groups", slice_, 4),
+                                 "cmp_rows": sl("cp4_cmp_rows", slice_),
                                  "cmp_state": self.state} if ratio > 1 else {})},
                         )
                     )  # fmt: skip

@@ -599,6 +599,27 @@ class DeepSeekV41GaudiRunner:
                 inverse[:, 64:] = -inverse[:, 64:]
                 self._cp4_host.append(inverse)
                 m.device.h2d(b[f"cp4_cs{r}_inv"] + 4 * 128 * C4.R * sl, inverse)
+            # the compressor's per-round tables: the group rotary at each group's FIRST token, the group
+            # records, and the pending rows (a round stores its state explicitly, so all -1)
+            cs1 = m._cs_all[1]
+            g1 = np.ascontiguousarray(cs1[positions], np.float32)          # (R, 128) per column
+            self._cp4_host.append(g1)
+            m.device.h2d(b["cp4_cs_g1"] + 4 * 128 * C4.R * sl, g1)
+            gpos = positions[0::2]                                          # each ratio-2 group's first token
+            g2 = np.ascontiguousarray(cs1[gpos], np.float32)               # (R/2, 128) per group
+            self._cp4_host.append(g2)
+            m.device.h2d(b["cp4_cs_g2"] + 4 * 128 * (C4.R // 2) * sl, g2)
+            groups = np.zeros((C4.R // 2, 4), np.int32)
+            for g in range(C4.R // 2):
+                c = 2 * g + 1                                              # the group's odd column
+                inside = c < real
+                groups[g, 0] = c - 1 if inside else -1
+                groups[g, 1] = c if inside else 0
+            self._cp4_host.append(groups)
+            m.device.h2d(b["cp4_cmp_groups"] + 4 * 4 * (C4.R // 2) * sl, groups)
+            rows = np.full(C4.R, -1, np.int32)
+            self._cp4_host.append(rows)
+            m.device.h2d(b["cp4_cmp_rows"] + 4 * C4.R * sl, rows)
             meta = np.zeros(8, np.int32)
             meta[0], meta[1] = pos0, real
             self._cp4_host.append(meta)
