@@ -671,7 +671,6 @@ class DeepSeekV41GaudiRunner:
             m.cp4.win_prior_row = (
                 page_row(rnd.start_pos - 1) if rnd.start_pos > 0 else None
             )
-            i = lo + ((rnd.real_end - 1) // C4.WINDOW - start)
             # and the PUBLISH page: the one holding this round's last real position
             m.cp4.win_pub_row = page_row(rnd.real_end - 1)
             # and the HISTORY blocks, for the compressed-history scatter: block `b` of the row's table (the
@@ -694,8 +693,12 @@ class DeepSeekV41GaudiRunner:
                     file=__import__("sys").stderr,
                     flush=True,
                 )
-        except Exception as error:
+        except (AttributeError, IndexError, KeyError) as error:
+            # NO window group in this plan: nothing to bind, and a prior copy refuses by name. A page OUTSIDE
+            # the row's table is NOT this case -- `page_row` raises a ValueError that must surface here, because
+            # turning it into a None row makes the failure appear later as a wrong-key read.
             m.cp4.win_prior_row = None
+            m.cp4.win_pub_row = None
             if os.environ.get("RESIN_DS41_CP4_DEBUG"):
                 print(
                     f"[cp4page] rank {self.rank}: no window page bound ({error})",

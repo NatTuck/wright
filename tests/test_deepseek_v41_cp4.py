@@ -1677,3 +1677,37 @@ def test_the_window_page_index_is_row_relative_not_global():
     prior0, publish0 = bind(cp4.Round(1024, 0, 4096, 4))
     assert prior0 is None
     assert publish0 == 1 * geo.slab_rows + 1 * geo.window_block_rows, publish0
+
+
+def test_a_window_page_outside_the_rows_table_is_an_error_not_a_none_row():
+    """`page_row` must FAIL for a position outside the row's sliding table, and that failure must not be
+    swallowed: the broad `except Exception` used to turn it into `win_prior_row = None` (leaving a stale
+    `win_pub_row`), so the mistake surfaced later as a wrong-key read instead of at the binding."""
+    import numpy as np
+
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41.runner import DeepSeekV41GaudiRunner as R
+
+    width = 34
+    group = SimpleNamespace(
+        block_indptr=np.array([0, width], np.uint32),
+        block_slab_ids=np.array([1] * width, np.uint32),
+        block_slotnums=np.arange(width, dtype=np.uint32),
+        block_table_start_indices=np.array([30], np.uint32),
+    )
+    geo = SimpleNamespace(slab_rows=5248, window_block_rows=5248, history_block_rows=1024)
+    model = SimpleNamespace(
+        cp4=cp4.Cp4(tp=1024, arena=0, layers=40, bytes=0, bindings=cp4.layer_layout(CFG)),
+        _layer_rows=[129 * i for i in range(40)],
+    )
+    self = SimpleNamespace(model=model, geometry=geo, rank=0)
+    # a round whose last position is beyond logical 63 (the table holds 30..63) must raise, not bind None
+    with pytest.raises(ValueError, match="outside this row's table"):
+        R._cp4_bind_window_page(
+            self, cp4.Round(1024, 8192, 4096, 4), SimpleNamespace(cache_groups=(group, group))
+        )
+    # and a plan with no window group binds nothing, without raising
+    model.cp4.win_prior_row = model.cp4.win_pub_row = 12345
+    R._cp4_bind_window_page(self, cp4.Round(1024, 0, 4096, 4), SimpleNamespace(cache_groups=()))
+    assert model.cp4.win_prior_row is None and model.cp4.win_pub_row is None
