@@ -265,6 +265,15 @@ class DeepSeekV41GaudiRunner:
             raise
         if len(tokens) != rows:
             raise RuntimeError(f"the CP4 sampler returned {len(tokens)} tokens for {rows} rows")
+        # RECORD THE ROUND'S TOKENS, exactly as the ordinary prefill does after its pass
+        # (`gaudi_ds41.rs:2264` `self.seen(py, sequence, p, chunk)`). The record is what the Engram hash reads
+        # for the tokens BEFORE a position, and it is also what `Context::before` restores from the window
+        # blocks -- so without this the next step (a decode, or the ordinary tail row of a 4*Tp+1 prompt)
+        # fails with "starts at position N after a block with no recorded tokens".
+        for r in range(rows):
+            row_tokens = [int(v) for v in plan.token_ids[indptr[r] : indptr[r + 1]]]
+            if row_tokens:
+                self.executor.seen(int(plan.sequence_ids[r]), int(starts[r]), row_tokens)
         # the sampler writes its logprob output only when the row asks for it (parameter lane 6); with the flag
         # clear the staging slot holds whatever was there, so passing it would hand the Engine a garbage
         # "logprob" -- NaN on the first step, which is exactly what it refused
