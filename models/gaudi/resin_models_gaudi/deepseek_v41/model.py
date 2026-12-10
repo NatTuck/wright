@@ -4347,7 +4347,14 @@ class DeepSeekV41Gaudi:
                 reduce(ops["p_ffn"])
             if s.prefill:
                 # RESIN_DS41_CP4_DEBUG: this layer's two residuals, out of the ping-pong while it is still
-                # this layer's (nothing happens with the flag unset)
+                # this layer's (nothing happens with the flag unset). At layer 0 it also prints WHICH
+                # ping-pong buffer each probe reads, so a swapped label cannot masquerade as a numerics gap.
+                if layer == 0 and self._pfcap is not None:
+                    print(
+                        f"[pfcap] rank {self.rank} L0 x_attn {ops['x_attn']:#x} "
+                        f"x_ffn {ops['x_ffn']:#x} x0 {self.x[0]:#x} x1 {self.x[1]:#x}",
+                        flush=True,
+                    )
                 self._pf_capture(native, ops, T, layer)
         native.section("inject")
         if prog.inject is not None:
