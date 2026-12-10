@@ -1595,8 +1595,10 @@ def test_the_window_publication_moves_the_tail_left_aligned_and_page_by_page():
     assert short.owner.slice_real == 511 and not short.cross_slice_tail
     sc = cp4.publish_copies(short, arena_row=20000)
     assert sc[-2][2] == (20000 + 0) * cp4.KV_ROW_BYTES, sc[-2]
-    # the scale bytes land at the page's scale row, 4 bytes a position, from the position's own byte
-    assert sc[-1][2] == (20000 + cp4.WINDOW) * cp4.KV_ROW_BYTES + 4 * (127 - 1), sc[-1]
+    # the scale bytes land at the page's scale row, 4 bytes a position, and the tail starts at the page's
+    # first position, so its scales start at byte 0 of that row
+    assert sc[-1][2] == (20000 + cp4.WINDOW) * cp4.KV_ROW_BYTES, sc[-1]
+    assert sc[-1][3] == 4 * 127, sc[-1]
 
     # a cross-slice tail: a round whose last page straddles two slices. 3673 real tokens leave the owner 89
     # rows and the page 176-... no: n = 3672 % 128 + 1 = 89, so `n <= slice_real` and there is NO cross-slice
