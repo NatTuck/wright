@@ -3209,7 +3209,9 @@ class DeepSeekV41Gaudi:
             sh = Shape(2048, True)
             toks = np.asarray(dev.d2h(self.table + self.tables[sh].off["tok"] + 4 * PF_CAPTURE_COL, (1,), np.int32))
             tok = int(toks[0])
-            row = np.asarray(dev.d2h(self.w["emb"] + 2 * d.hidden * tok, (d.hidden,), np.uint16))
+            # the shard offset: `emb` is (H, vocab_shard), so global token t is column t - vocab_start
+            col = min(max(tok - int(self.sl.vocab.start), 0), self.sl.vocab.stop - self.sl.vocab.start - 1)
+            row = np.asarray(dev.d2h(self.w["emb"] + 2 * d.hidden * col, (d.hidden,), np.uint16))
             e = (row.astype(np.uint32) << 16).view(np.float32)
             x1 = np.asarray(dev.d2h(self._pfcap[1], (4 * d.hidden,), np.float32))
             print(

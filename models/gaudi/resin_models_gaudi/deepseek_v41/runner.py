@@ -320,8 +320,10 @@ class DeepSeekV41GaudiRunner:
                     )
                 )[0]
             )
+            # `emb` is this rank's vocabulary SHARD: the row for global token t is column t - vocab_start
+            col = min(max(tok - int(m.sl.vocab.start), 0), H * 0 + (m.sl.vocab.stop - m.sl.vocab.start) - 1)
             row = np.asarray(
-                dev.d2h(m.w["emb"] + 2 * H * tok, (H,), np.uint16)
+                dev.d2h(m.w["emb"] + 2 * H * col, (H,), np.uint16)
             )
             values = (row.astype(np.uint32) << 16).view(np.float32)
             print(
