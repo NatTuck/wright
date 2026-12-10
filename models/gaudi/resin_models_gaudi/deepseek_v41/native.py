@@ -253,6 +253,43 @@ def build_executor(runner):
 CP4_UNBUILT = ""
 
 
+def _win_copy_source(m, layer: int, copy) -> int:
+    """The base address a window copy's ``src`` row numbers index, by ``IndexCopy.base``.
+
+    Three sources, three buffers: the linear staging (a later slice shifts the previous local slice's last
+    page), the window gather's receive block (rank ``r > 0``'s slice 0 takes its predecessor's page), and the
+    ARENA's per-layer window page (rank 0's slice 0 takes the previous round's 128 positions out of the ring
+    the round publishes). The last one's first row is decided by the Engine's block table at run time, so it
+    is not a host constant: ``Cp4.win_prior_row`` carries it once the ring publication is bound (the open F5
+    item), and until then a prior copy refuses by name rather than reading the staging -- which handed the
+    round's first 128 queries another layer's keys with ``kmin`` 0, so nothing masked them.
+    """
+    if copy.base == "win_lin":
+        return m.cp4.buf["win_lin"]
+    if copy.base == "win_src":
+        # the predecessor's block of the window gather (SEAM_ROWS rows a rank), so its last page is the 128
+        # positions before this rank's slice 0
+        return (
+            m.cp4.buf["win_src"]
+            + (getattr(m, "rank", 0) - 1) * C4.SEAM_ROWS * C4.KV_ROW_BYTES
+        )
+    if copy.base == "win_arena":
+        row = getattr(m.cp4, "win_prior_row", None)
+        if row is None:
+            raise RuntimeError(
+                "CP4 round: rank 0's slice 0 needs the previous round's 128 positions out of this layer's "
+                "ARENA window page, and the round's window-ring publication is not bound yet (the open F5 "
+                "item: `cp4.window_ring_store`/`cp4.publish_rows` are defined but never launched, and the "
+                "page's first row comes from the Engine's block table). Reading the linear staging instead "
+                "would hand the round's first 128 queries another layer's keys with `kmin` 0, so the round "
+                "refuses by name: set `Cp4.win_prior_row` (the page's first arena row) for layer "
+                f"{layer}, or serve this prompt with the ordinary path (a round at start_pos 0 needs no "
+                "prior copy)."
+            )
+        return m.arena + row * C4.KV_ROW_BYTES
+    raise RuntimeError(f"CP4 window copy from an unknown base {copy.base!r}")
+
+
 def cp4_program(runner, rnd, *, allow_partial: bool = False):
     """The CP4 round of ``rnd`` as one native program: the section order is ``cp4.round_sections``'s, and
     every collective in it is one the plan names.
@@ -347,7 +384,9 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             for op in prog.get("ixg") or []:
                 launch(op)
             for src, count, dst in prog.get("embed_capture") or []:
-                native.copy_multi([src], [4 * count], [dst])
+                # the count a capture entry carries is BYTES, and a copy's size IS bytes
+                # (`synMemCopyAsyncMultiple`, runtime.cpp) -- `4 * count` wrote four times each buffer's slot
+                native.copy_multi([src], [count], [dst])
         elif kind == "engram":
             # one launch a SLICE: each slice's engram reads its own residual band and writes x2 for its own
             # attention (one a layer left slice 1 without an engram)
@@ -361,17 +400,11 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             for name, payload in seam["collectives"]:
                 collective(name, payload)
         elif kind == "win_copy":
-            copy, src_name = prog["win_copy"][(section.layer, section.slice)]
+            copy = prog["win_copy"][(section.layer, section.slice)]
             if copy is not None:
-                if src_name == "win_src":
-                    # the predecessor's block of the window gather (SEAM_ROWS rows a rank), so its last page
-                    # is the 128 positions before this rank's slice 0
-                    source = (
-                        m.cp4.buf["win_src"]
-                        + (m.rank - 1) * C4.SEAM_ROWS * C4.KV_ROW_BYTES
-                    )
-                else:
-                    source = m.cp4.buf["win_lin"]
+                # the copy names its own source buffer (`IndexCopy.base`): the linear staging, the window
+                # gather's receive block, or the ARENA page the round's ring publication writes
+                source = _win_copy_source(m, section.layer, copy)
                 native.copy_multi(
                     [source + C4.KV_ROW_BYTES * r for r in copy.src],
                     [C4.KV_ROW_BYTES] * len(copy.src),
@@ -398,7 +431,12 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                     if layer != section.layer:
                         continue
                     for (which, src, count), dst in zip(sources, dsts):
-                        native.copy_multi([src], [4 * count], [dst])
+                        # a capture entry's count is BYTES (`4 * 4 * hidden` for a column of the residual,
+                        # `4 * hidden` for a partial, `128 * 512` for a staging page), and a copy's size is
+                        # bytes: `4 * count` wrote 4x the slot, so every layer overlapped the next three and
+                        # the last layers ran into the following allocation (layer 39 of `cap_x0` overwrote
+                        # `cap_x1`'s layers 0..2, which is the "[cap] misaligned at L0" reading).
+                        native.copy_multi([src], [count], [dst])
         elif kind == "head":
             # the owner's coefficient row first: a (T, 24) table's lanes are strided, so it is a gather
             launch(prog["head_col"])

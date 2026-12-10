@@ -136,18 +136,30 @@ def test_no_ratio_two_group_ever_straddles_a_rank_boundary():
 
 # ------------------------------------------------------------------ the window seam
 def test_rank_zero_slice_zero_takes_the_previous_round_out_of_its_own_ring():
+    """The prior copy reads the ARENA window page the ring publication writes, page-relative, and it carries
+    the page's SCALE row.
+
+    Two defects this pins: the source used to be the per-layer ring as `position % 176` read out of the
+    *linear staging* (a different buffer -- the staging holds the current layer's slices), and the copy took
+    only the 128 latent rows, so staging page 0's scale row kept the previous layer's scales. The window
+    gather reads every key's scale from `lat0 + 128` (`ds_gather_win_blk.c`) and `kmin` is 0 for every
+    continuation round, so nothing masked either fault.
+    """
     empty = cp4.window_prior(0)
-    assert empty.count == 0
+    assert empty.count == 0  # nothing before position 0, not even a scale row
     at = cp4.window_prior(200)
-    assert at.count == 128
-    # ring slot (position % 176) -> page 0 of the linear window, in position order
-    assert at.src == tuple(p % 176 for p in range(200 - 128, 200))
-    assert at.dst == tuple(cp4.stage_row(r) for r in range(128))
-    # a short prefix fills only the rows it has, right-aligned
+    # the page holds positions [200-128, 200) at rows 0..127 of a 129-row page; the scale row is row 128
+    assert at.count == 129
+    assert at.src == tuple(range(128)) + (128,)
+    assert at.dst == tuple(cp4.stage_row(r) for r in range(128)) + (cp4.stage_scale_row(0),)
+    assert at.base == "win_arena"
+    # a short prefix fills only the rows it has, right-aligned, and still carries the scale row
     short = cp4.window_prior(50)
-    assert short.count == 50
-    # right-aligned in page 0, in the staging's page-row addressing
-    assert short.dst == tuple(cp4.stage_row(r) for r in range(128 - 50, 128))
+    assert short.count == 51
+    assert short.dst == tuple(cp4.stage_row(r) for r in range(128 - 50, 128)) + (
+        cp4.stage_scale_row(0),
+    )
+    assert short.src == tuple(range(78, 128)) + (128,)
 
 
 def test_a_later_rank_takes_its_predecessors_last_page_out_of_the_gather():
@@ -172,11 +184,12 @@ def test_the_128_row_boundary_is_where_the_seam_switches_source():
     the copies themselves and on the window a row may see."""
     for start in (126, 128, 130):
         prior = cp4.window_prior(start)
-        assert prior.count == min(start, 128)
-        assert prior.dst[-1] == 127  # always the slot next to the current slice
-    assert cp4.window_prior(127).count == 127
-    assert cp4.window_prior(128).count == 128
-    assert cp4.window_prior(129).count == 128
+        assert prior.count == min(start, 128) + 1  # the latent rows and the page's scale row
+        assert prior.dst[-2] == 127  # always the slot next to the current slice
+        assert prior.dst[-1] == cp4.stage_scale_row(0)
+    assert cp4.window_prior(127).count == 128
+    assert cp4.window_prior(128).count == 129
+    assert cp4.window_prior(129).count == 129
 
 
 def test_the_round_ending_tail_is_one_whole_window_page():
@@ -891,12 +904,10 @@ class _Stub:
                 }
             prog["seam"][layer] = seam
             for slice_ in range(rnd.n_slices):
-                # the copy and its SOURCE: rank r>0's slice 0 reads the predecessor's page out of the window
-                # gather's receive block, every other slice shifts the local staging
-                prog["win_copy"][(layer, slice_)] = (
-                    cp4.window_seam(rnd, 0).copies[slice_],
-                    "win_src" if (slice_ == 0 and 0 > 0) else "win_lin",
-                )
+                # the copy, which carries its own SOURCE (`IndexCopy.base`): the linear staging for a later
+                # slice, the window gather's receive block for rank r>0's slice 0, the ARENA ring page for
+                # rank 0's slice 0 of a continuation round
+                prog["win_copy"][(layer, slice_)] = cp4.window_seam(rnd, 0).copies[slice_]
                 prog["attn"][(layer, slice_)] = [self.op("pre"), self.op("out_tile"),
                                                  self.op("out_wo")]  # fmt: skip
                 prog["route"][(layer, slice_)] = self.op("route")
@@ -916,6 +927,25 @@ class _Stub:
             ("broadcast:last_c", (0, 0, 24, 3)),
         ]
         prog["head_gather"] = ("allgather:logits", (0, 0, 32320))
+        # the debug capture, as `_cp4_program` builds it: a count in BYTES a source and a destination whose
+        # per-layer stride is that same count. `native.cp4_program` must pass the count through unchanged.
+        H = self.cfg.hidden_size
+        heads, D = self.cfg.num_attention_heads, self.cfg.head_dim
+        # the byte count of each probe, exactly as `_cp4_program` states them
+        self.cap_sizes = {
+            "x0": 4 * 4 * H, "x1": 4 * 4 * H,
+            "pa": 4 * H, "pf": 4 * H, "o": 4 * H, "p0": 4 * H,
+            "k": 128 * 512, "q": 2 * heads * D, "xq": H,
+        }  # fmt: skip
+        prog["embed_capture"] = [(0x5000, 4 * 4 * H, 0x6000)]
+        prog["capture"] = [
+            (
+                layer,
+                [(name, 0x7000 + size * layer, size) for name, size in self.cap_sizes.items()],
+                [0x9000 + size * layer for size in self.cap_sizes.values()],
+            )
+            for layer in range(self.n_layers)
+        ]
         return prog
 
 
@@ -938,6 +968,169 @@ def test_the_round_program_follows_the_plans_section_order():
         if name.endswith(("attn 0", "attn 1", "route 0", "route 1", "combine 0", "combine 1",
                           "win copy 0", "win copy 1")) or name == "embed":
             assert prog.collective_free(name), name
+
+
+def test_the_capture_copies_are_their_count_in_bytes_not_four_times_it():
+    """A capture entry's count is BYTES and its destination stride is that same count, so each copy exactly
+    fills its slot. A copy's size IS bytes (`synMemCopyAsyncMultiple`).
+
+    Two ways this went wrong. The counts were once 4-byte WORDS with byte strides (so `pa`/`pf`/`o`/`p0`
+    filled a quarter of their slot), and when the counts were converted to bytes the program kept multiplying
+    by four -- which wrote 4x every slot, so the layers overlapped three ways AND each probe's tail ran into
+    the next allocation (layer 39 of `cap_x0` overwrote `cap_x1`'s layers 0..2: the "[cap] misaligned against
+    the stride-free read at L0" reading, 11.26 vs 7.09).
+    """
+    from resin_models_gaudi.deepseek_v41 import native as N
+
+    rnd = round_of()
+    stub, prog = _program_calls(rnd, CFG, 40)
+    calls = prog.calls([0] * N._REGISTERS, prog.sections)
+    sizes = stub.cap_sizes
+
+    def copies():
+        """`(srcs, bytes, dsts)` of every `copy_multi`, whose args are `[n, src..., bytes..., dst...]`."""
+        for kind, args in calls:
+            if kind != "copy_multi":
+                continue
+            n = args[0]
+            yield args[1 : 1 + n], args[1 + n : 1 + 2 * n], args[1 + 2 * n :]
+
+    # a capture probe is ONE copy a source; a window copy is 129 rows, so the length tells them apart
+    caps = [(src, byt, dst) for src, byt, dst in copies() if len(src) == 1]
+    # the embed capture: the owner's 4-stream column, one copy of `4 * 4 * H` bytes
+    assert caps[0] == ([0x5000], [4 * 4 * stub.cfg.hidden_size], [0x6000])
+    # one copy a probe, in the list's order: 9 probes x 40 layers
+    per_layer = len(sizes)
+    layers = caps[1:]
+    assert len(layers) == per_layer * 40, len(layers)
+    for layer in range(40):
+        for i, (name, size) in enumerate(sizes.items()):
+            src, byt, dst = layers[per_layer * layer + i]
+            # the count is the probe's byte size and the stride is the same size, so no copy can overlap its
+            # neighbour or run past the buffer
+            assert byt == [size], (name, byt, size)
+            assert src == [0x7000 + size * layer], (name, src)
+            assert dst == [0x9000 + size * layer], (name, dst)
+    # a window copy is the other kind: 129 rows of 512 bytes each, so the two are distinguishable
+    win = [(src, byt, dst) for src, byt, dst in copies() if len(src) > 1]
+    assert win
+    for src, byt, dst in win:
+        assert len(src) == len(byt) == len(dst)
+        assert set(byt) == {cp4.KV_ROW_BYTES}, byt[:4]
+
+
+def test_the_cp4_index_chain_runs_every_column_chunk_not_only_the_last():
+    """The rows arm's slab holds ONE column chunk, so a slice of R columns runs `ix_col_chunks(R)` chunks that
+    share it: chunk c's selection must run before chunk c+1's first score launch.
+
+    `_cp4_ix_ops` returned `ops["ixp"]` + `ops["ixsel"]`, which after the bounded-slab change are the LAST
+    chunk's scores and the LAST chunk's selection -- so at R=512 (4 chunks of 128) only columns 384..511 got a
+    listing and the rest of every compressed layer selected out of the previous layer's listing.
+    """
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41.model import DeepSeekV41Gaudi, Shape
+
+    s = Shape(cp4.R, True)
+    marks = [f"score{c}.{g}" for c in range(4) for g in range(2)]
+    chunks = [
+        ([marks[2 * c], marks[2 * c + 1]], f"sel{c}", None) for c in range(4)
+    ]
+    fake = SimpleNamespace(
+        tables={s: SimpleNamespace(off={"cmp_blocks1": 0, "cmp_blocks2": 0})},
+        table=0,
+        cp4=SimpleNamespace(buf={"comp_pool": 0}),
+        _cp4_loff0=0,
+        _ix_ops=lambda *a, **k: {"ixp": chunks[-1][0], "ixsel": chunks[-1][1],
+                                 "ixpf": None, "ixdense": [], "ixchunks": chunks},
+        r={},
+    )
+    out = DeepSeekV41Gaudi._cp4_ix_ops(fake, s, 2, 20, 0, {"meta": 0, "tok": 0})
+    # every chunk's scores then its selection, in chunk order -- the order the ordinary program walks
+    assert out == [m for scores, sel, _ in chunks for m in [*scores, sel]]
+
+
+def test_the_bind_guard_sees_the_ordinary_buffers_too():
+    """`_cp4_check_binds` must check EVERY allocation, not just the CP4 `buf()` set.
+
+    `_cp4_spans` is built from `_cp4_buf_sizes` alone, so it misses the `_cp4_const` buffers (the identity
+    route table, the ones factors, `cp4_loff0`, `moe_meta`) and every ordinary buffer the round also binds --
+    `logits`, `logits_all`, the `io[...]` tables, `state`, the step image. The guard fell back to `_spans`
+    only when `_cp4_spans` was EMPTY, so with any CP4 buffer at all a section overrunning an ordinary buffer
+    was silently unchecked -- the class of fault that surfaces only as status 30 on the card.
+    """
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41.model import DeepSeekV41Gaudi
+
+    fake = SimpleNamespace(
+        _cp4_spans=[(0x1000, 0x2000)],
+        _spans=[(0x1000, 0x2000), (0x8000, 0x8400)],
+        cp4=SimpleNamespace(buf={"cp4_thing": 0x1000}),
+    )
+    tensor = SimpleNamespace(nbytes=2048, shape=(512,), dtype="f32")
+    recipe = SimpleNamespace(name="cp4/attn_T512", persistent={"t": tensor})
+    # inside its CP4 buffer and fitting: accepted
+    DeepSeekV41Gaudi._cp4_check_binds(fake, recipe, {"t": 0x1000})
+    # running past the CP4 buffer: named
+    with pytest.raises(RuntimeError, match="do not fit"):
+        DeepSeekV41Gaudi._cp4_check_binds(fake, recipe, {"t": 0x1900})
+    # into an ORDINARY buffer, which the CP4 span set alone never matched
+    with pytest.raises(RuntimeError, match="do not fit"):
+        DeepSeekV41Gaudi._cp4_check_binds(fake, recipe, {"t": 0x8300})
+
+
+def test_the_prior_page_copy_refuses_by_name_until_the_ring_page_is_bound():
+    """Rank 0's slice 0 of a continuation round reads the ARENA window page the ring publication writes, whose
+    first row the Engine's block table decides. Until that is bound the round must refuse, not read the linear
+    staging: the staging holds the CURRENT layer's slices, so the round's first 128 queries got another
+    layer's keys and `kmin` is 0 for `start_pos >= 128`, so nothing masked them."""
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41 import native as N
+
+    prior = cp4.window_prior(4096)
+    assert prior.base == "win_arena"
+    model = SimpleNamespace(
+        cp4=SimpleNamespace(buf={"win_lin": 0x1000, "win_src": 0x2000}, win_prior_row=None),
+        arena=0x100000,
+        rank=0,
+    )
+    with pytest.raises(RuntimeError, match="ring publication is not bound"):
+        N._win_copy_source(model, 2, prior)
+    # bound: the page's first row is the source's base, and the scale row travels with the latents
+    model.cp4.win_prior_row = 700
+    base = N._win_copy_source(model, 2, prior)
+    assert base == 0x100000 + 700 * cp4.KV_ROW_BYTES
+    # the other two sources are unchanged, and the shift reads the staging
+    assert N._win_copy_source(model, 2, cp4.window_shift()) == 0x1000
+    model.rank = 3
+    assert N._win_copy_source(model, 2, cp4.window_prev()) == 0x2000 + 2 * cp4.SEAM_ROWS * cp4.KV_ROW_BYTES
+
+
+def test_a_padded_compressor_entry_is_never_stored():
+    """A padded ratio-2 group is `cmp_groups = [-1, 0, 0, 0]`, which `ds_cpool.c` reads as "pool column 0
+    against pending-state row 0" -- a garbage-but-finite latent. The reference emits zeros for a
+    `comp_pos = -1` row and its RoPE scatter skips them; the fill writes `-1` in `cmp_store` for them. The
+    round stores every entry, so the garbage reached the replicated pool."""
+    # a full round: every entry of every slice is real
+    full = cp4.Round(1024, 0, 4096)
+    for sl in range(2):
+        for ratio in (1, 2):
+            rows = cp4.comp_store_rows(full, sl, ratio, rank=3)
+            assert all(rows[8 * e] >= 0 for e in range(cp4.R // ratio))
+    # rank 3's last slice holds 511 of 512 tokens: the ratio-2 group at c = 511 is half-done and must not be
+    # stored, and neither must any entry of a slice with no real rows at all
+    padded = cp4.Round(1024, 0, 4095)
+    rows = cp4.comp_store_rows(padded, 1, 2, rank=3)
+    assert rows[8 * 255] == -1  # the half-done group
+    assert rows[8 * 254] >= 0  # the group before it is whole
+    # a rank whose whole range is padding stores nothing at all
+    half = cp4.Round(1024, 0, 2048)
+    assert all(v == -1 for v in cp4.comp_store_rows(half, 0, 2, rank=2))
+    assert all(v == -1 for v in cp4.comp_store_rows(half, 0, 1, rank=2))
+    # ... and rank 0 of the same round is untouched
+    assert all(cp4.comp_store_rows(half, 0, 1, rank=0)[8 * e] >= 0 for e in range(512))
 
 
 def test_the_round_program_makes_exactly_the_plans_collectives_in_its_order():
@@ -1057,12 +1250,24 @@ def test_the_rounds_index_tables_are_the_fills_arithmetic_at_its_own_columns():
     fill's `(pos + 1) / ratio`, each query block publishes its first position and the entries its last column
     sees, and a column's history pages are the pool's consecutive `pair_rows` blocks up to its count."""
     rnd = round_of()
-    t = cp4.index_tables(rnd, 0, heads=64, qb=64, pages=8, kmax=8192, pair_rows=97)
+    # `qb` is the STEP SHAPE's query block (`Shape.qb` = 128 for a prefill row), which is the width
+    # `ds_ix_gslot` reads `blk` at: it reads `blk[0, b]`/`blk[1, b]` for b in 0..`Shape.blocks`. The staging's
+    # 64-column window slot is a different number, and using it made blocks 1..3 claim q = pos0 + 64b and half
+    # the entries their last column can see.
+    t = cp4.index_tables(rnd, 0, heads=64, qb=cp4.QUERY_BLOCK, pages=8, kmax=8192, pair_rows=97)
     assert t["ix_vis1"][:4] == [1, 2, 3, 4]
     assert t["ix_vis2"][:4] == [0, 1, 1, 2]
-    # a block's first position and the entries its last column sees (64 columns, ratio 2)
-    assert t["blk2"][:4] == [0, 32, 64, 64]
-    assert t["blk2"][2 * 7 : 2 * 7 + 2] == [448, 256]
+    # a block's first position and the entries its last column sees (128 columns, ratio 2): 512 columns are
+    # four blocks, and the last one's last column (511) sees (0 + 512) / 2 = 256 entries
+    assert t["blk2"][:8] == [0, 64, 128, 128, 256, 192, 384, 256]
+    # a slice's block table is `2 * R` lanes and the round carries one a slice
+    assert len(t["blk2"]) == 2 * cp4.R * rnd.n_slices
+    # slice 1 starts at position 512: its first block claims q = 512, seen = (512 + 128) / 2 = 320
+    assert t["blk2"][2 * cp4.R : 2 * cp4.R + 2] == [512, 320]
+    # a query block narrower than the shape's would silently mislabel every block after the first
+    for bad in (64, 96, 0, -128):
+        with pytest.raises(cp4.Cp4GeometryError):
+            cp4.index_tables(rnd, 0, heads=64, qb=bad, pages=8, kmax=8192, pair_rows=97)
     # the pages: page i is row i * pair_rows, and a column sees ceil(vis / 128) of them
     c = 300
     assert t["ix_vis2"][c] == 150
@@ -1085,14 +1290,14 @@ def test_the_rounds_uploaded_tables_include_one_store_table_a_slice():
         "owner_col",
         "win_mask", "comp_mask_r1", "comp_mask_r2", "comp_pos", "rope_pos", "comp_gpos_r2",
         "stage_rows.0", "stage_rows.1",
-        # the COMPRESSOR store's rows, one table a ratio: the fill writes these for a plan row, and a round
-        # runs no fill -- every compressed store wrote staging row 0 of its pair without them
+        # the compressor STORE's rows, one table a ratio and a slice: the fill writes these for a plan row and
+        # a round runs no fill, so every compressed store wrote staging row 0 of its pair
         "comp_store_r1.0", "comp_store_r1.1", "comp_store_r2.0", "comp_store_r2.1",
     }
     # with the model's page count and kmax the round also carries its own INDEX tables (the fill writes those
     # for a plan row, and a round is 4*Tp tokens, so without them every compressed layer selected its keys out
     # of the previous ordinary step's tables)
-    indexed = stub.slots(r, 0, qb=64, pages=64, kmax=8192, pair_rows=cp4.PAIR_ROWS)
+    indexed = stub.slots(r, 0, qb=cp4.QUERY_BLOCK, pages=64, kmax=8192, pair_rows=cp4.PAIR_ROWS)
     assert {"ix_vis1", "ix_vis2", "blk1", "blk2", "ix_visb1", "ix_visb2",
             "cmp_blocks1", "cmp_blocks2"} <= set(indexed)
     assert len(indexed["cmp_blocks1"]) == 2 * 512 * 64

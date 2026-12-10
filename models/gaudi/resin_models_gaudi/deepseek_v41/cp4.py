@@ -62,6 +62,12 @@ WIN_STAGE_KEYS = 640
 WIN_STAGE_SLOTS = 8
 """query slots of the staging's attention: 8 slots of 64 columns cover a slice's R columns"""
 WIN_SLOT_COLS = 64
+QUERY_BLOCK = 128
+"""the step shape's query block (``Shape.qb`` for a prefill row, ``QUERY_BLOCK`` in ``model``): the width the
+index chain's ``blk`` table has one entry per, and the width a window slot's mask covers at most. NOT
+``WIN_SLOT_COLS``: the staging's attention packs 8 slots of 64 columns over one slice, but ``blk`` is read
+by ``ds_ix_gslot`` against ``Shape.blocks`` blocks of ``qb`` columns, so a 64-column ``blk`` makes block b
+claim ``pos0 + 64 b`` and half the entries its last column can see."""
 WIN_STAGE_PAGES = 5
 """the staging buffer's pages: five 128-position pages (128 rows each plus their scale row)"""
 WIN_STAGE_ROWS = WIN_STAGE_PAGES * 129
@@ -224,26 +230,58 @@ def plan_round(tp: int, start_pos: int, prompt_tokens: int, ranks: int = RANKS) 
 # ------------------------------------------------------------------ the window seam
 @dataclass(frozen=True, slots=True)
 class IndexCopy:
-    """A gather/scatter of rows: ``count`` entries, ``src[k] -> dst[k]``, -1 meaning "no row"."""
+    """A gather/scatter of rows: ``count`` entries, ``src[k] -> dst[k]``, -1 meaning "no row".
+
+    ``base`` names the buffer the ``src`` row numbers index, because the three window copies read three
+    different places and only one of them is the linear staging:
+
+    - ``win_lin``  -- the linear staging itself (a later slice shifts the previous local slice's last page);
+    - ``win_src``  -- the window gather's receive block (rank ``r > 0``'s slice 0 takes its predecessor's
+      page out of it);
+    - ``win_arena`` -- the ARENA's per-layer window page (rank 0's slice 0 takes the previous round's 128
+      positions out of the ring the round publishes). Its first row is decided by the Engine's block table
+      at run time, so the row numbers are page-relative and the executor adds the page's base row.
+    """
 
     src: tuple[int, ...]
     dst: tuple[int, ...]
+    base: str = "win_lin"
 
     @property
     def count(self) -> int:
         return sum(1 for s in self.src if s >= 0)
 
 
-def window_prior(start_pos: int, ring: int = WIN_RING) -> IndexCopy:
-    """Rank 0's slice 0 from the previous round: the last ``min(start_pos, 128)`` positions out of its own
-    per-layer window ring (``ring_row = position % 176``), placed at the top of the linear window."""
+def stage_scale_row(page: int) -> int:
+    """The staging row holding ``page``'s 128 token scales: a page is 129 rows, the last one its scales."""
+    return page * 129 + 128
+
+
+def window_prior(start_pos: int) -> IndexCopy:
+    """Rank 0's slice 0 from the previous round: the last ``min(start_pos, 128)`` positions out of the
+    per-layer **arena** window page that holds them, placed at the top of the linear window.
+
+    The source is the 129-row arena page ``window_ring_store``/``publish_rows`` writes (128 fp8 latent rows
+    and their f32 scale row), addressed RELATIVE to that page's first row -- which the Engine's block table
+    decides at run time, exactly as ``publish_rows``' ``arena_row`` does, so ``base`` is ``win_arena`` and the
+    executor adds the base row (``Cp4.win_prior_row``).
+
+    The scale row travels with the latents: the window gather reads every key's scale from ``lat0 + 128``
+    (``ds_gather_win_blk.c``), so a copy of the 128 latent rows alone left staging page 0's scale row holding
+    whatever the previous layer left there -- and ``kmin`` is 0 for every continuation round
+    (``start_pos >= 128``), so nothing masked the page.
+
+    This used to read the per-layer ring as ``position % 176`` out of the *linear staging*, which is a
+    different buffer: the staging holds the current layer's slices, not the previous round's tail.
+    """
     n = min(start_pos, WINDOW)
-    src, dst = [], []
-    for k in range(n):
-        position = start_pos - n + k
-        src.append(position % ring)
-        dst.append(stage_row(WINDOW - n + k))
-    return IndexCopy(tuple(src), tuple(dst))
+    if n == 0:
+        return IndexCopy((), (), base="win_arena")  # nothing before position 0: no copy, not even scales
+    src = [WINDOW - n + k for k in range(n)]
+    dst = [stage_row(WINDOW - n + k) for k in range(n)]
+    src.append(WINDOW)  # the page's scale row (its 129th row)
+    dst.append(stage_scale_row(0))  # staging page 0's scale row
+    return IndexCopy(tuple(src), tuple(dst), base="win_arena")
 
 
 def window_prev() -> IndexCopy:
@@ -251,7 +289,7 @@ def window_prev() -> IndexCopy:
     window's first page. A page is 129 rows (128 keys and their scale row), so the copy is whole pages and
     the staging stays contiguous."""
     return IndexCopy(
-        tuple(range(129, 258)), tuple(range(129))
+        tuple(range(129, 258)), tuple(range(129)), base="win_src"
     )
 
 
@@ -421,7 +459,18 @@ def index_tables(
     - ``cmp_blocks{r}`` (R, pages) -- each column's HISTORY page rows: the round's compressed pages live
       consecutively in the replicated pool, one ``pair_rows`` block an entry page, so page ``i`` is row
       ``i * pair_rows``; a column sees the pages of the entries below its count and ``-1`` past them.
+
+    ``qb`` is the STEP SHAPE's query block (``Shape.qb``), because ``blk`` is read by ``ds_ix_gslot`` against
+    ``Shape.blocks`` blocks of ``qb`` columns; the staging's 64-column window slot is a different number and
+    using it here made blocks 1..3 claim the wrong first position and half the visible entries. A slice is
+    always at least one query block wide, so the only admitted value is ``QUERY_BLOCK``.
     """
+    if qb != min(R, QUERY_BLOCK):
+        raise Cp4GeometryError(
+            f"a CP4 round's index `blk` table is {min(R, QUERY_BLOCK)} columns a block (the step shape's "
+            f"`Shape.qb`, which `ds_ix_gslot` reads it at), not {qb}: a narrower block mislabels every block "
+            "after the first with the wrong first position and half the entries its last column can see"
+        )
     out: dict[str, list[int]] = {}
     for ratio in (1, 2):
         vis_all: list[int] = []
@@ -620,18 +669,30 @@ def groups_span_ranks(rnd: Round, ratio: int = 2) -> bool:
     return False
 
 
-def comp_store_rows(rnd: Round, sl: int, ratio: int) -> list[int]:
+def comp_store_rows(rnd: Round, sl: int, ratio: int, rank: int = 0) -> list[int]:
     """The compressor store's ``rows`` table for one slice: ``8 * (R // ratio)`` i32 in the store's own lanes
     (``ds_store_f4.c``): lane 0 the latent page's first row, lane 1 the entry's index within its page.
 
     The staging holds the round's pages in order, page ``p`` at row ``p * PAIR_ROWS`` (97: the 80-row latent
     page then the 17-row index page), so the slice's first page is ``sl * R / ratio / 128``. The index page's
     first row is ``lat0 + CMP_PAGE_ROWS`` and the store derives it, so lane 0 is the pair's first row.
+
+    An entry past the slice's REAL token count is ``-1`` in every lane, so the store skips it. That matters:
+    a padded ratio-2 group is ``cmp_groups = [-1, 0, 0, 0]``, which ``ds_cpool.c`` reads as "pool column 0
+    against pending-state row 0" and so yields a garbage latent -- finite, so the store would happily write it
+    into the send staging and the all-gather would carry it into the replicated pool. The reference emits exact
+    zeros for a ``comp_pos = -1`` row and its RoPE scatter skips them
+    (``direct_kv_compress_r2_safe_gaudi2.c``, ``direct_aux_ops_gaudi2.c`` mode 3); the ordinary fill writes
+    ``-1`` here for them (``ds41/mod.rs::fill``'s ``cmp_store``).
     """
     entries = R // ratio
     first_page = sl * entries // 128
+    real = min(max(0, rnd.n_real - (rank * rnd.tp + sl * R)), R)
     out = [-1] * (8 * entries)
     for e in range(entries):
+        # the entry holds tokens [e*ratio, (e+1)*ratio) of the slice; it exists only if all of them are real
+        if (e + 1) * ratio > real:
+            continue
         page, within = divmod(e, 128)
         base = 8 * e
         out[base + 0] = (first_page + page) * PAIR_ROWS
@@ -1134,6 +1195,11 @@ class Cp4:
     buf: dict[str, int] = field(default_factory=dict)
     buf_size: dict[str, int] = field(default_factory=dict)
     """each buffer's byte size, so a binding can be checked against the recipe's declared tensor"""
+    win_prior_row: int | None = None
+    """the ARENA row of the per-layer window page a continuation round's rank-0 slice-0 seam reads: the page
+    the round's own ring publication writes, whose first row the Engine's block table decides at run time.
+    ``None`` until that binding exists (the open F5 item), and then a prior copy refuses by name instead of
+    reading the linear staging."""
 
     def layer(self, index: int) -> int:
         """the address of layer ``index``'s block of the replicated arena"""
@@ -1155,7 +1221,7 @@ class Cp4:
         rank: int,
         heads: int = 64,
         *,
-        qb: int = 64,
+        qb: int = QUERY_BLOCK,
         pages: int = 0,
         kmax: int = 0,
         pair_rows: int = 97,
@@ -1177,10 +1243,10 @@ class Cp4:
         for sl in range(rnd.n_slices):
             out[f"stage_rows.{sl}"] = stage_rows(rnd, rank, sl)
             # the COMPRESSOR store's rows, one table a ratio: the fill writes these for a plan row and a round
-            # runs no fill, so every compressed store wrote staging row 0 of its pair (the whole seam was
-            # reading one entry repeated)
+            # runs no fill, so every compressed store wrote staging row 0 of its pair (the whole seam read one
+            # entry repeated). Padded entries are -1, so a padded group's pooled garbage is never stored.
             for r in (1, 2):
-                out[f"comp_store_r{r}.{sl}"] = comp_store_rows(rnd, sl, r)
+                out[f"comp_store_r{r}.{sl}"] = comp_store_rows(rnd, sl, r, rank)
         if pages and kmax:
             # the round's own INDEX tables (the fill writes these for a plan row; a round is 4*Tp tokens)
             out.update(

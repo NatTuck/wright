@@ -609,7 +609,11 @@ class DeepSeekV41GaudiRunner:
             rnd,
             self.rank,
             m.cfg.num_attention_heads,
-            qb=C4.R // C4.WIN_STAGE_SLOTS,
+            # the INDEX chain's query block, which is the step shape's own (`Shape.qb` = QUERY_BLOCK = 128
+            # for a prefill row), NOT the window staging's 64-column slot: `ds_ix_gslot` reads `blk[0, b]`/
+            # `blk[1, b]` for b in 0..`Shape.blocks` and treats block b as `qb` columns wide, so a 64-column
+            # table made blocks 1..3 claim q = pos0 + 64b and half the entries their last column can see.
+            qb=Shape(C4.R, True).qb,
             pages=m.pages,
             kmax=m.kmax,
             pair_rows=C4.PAIR_ROWS,
