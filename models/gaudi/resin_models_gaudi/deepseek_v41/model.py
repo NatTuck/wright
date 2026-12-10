@@ -2772,7 +2772,7 @@ class DeepSeekV41Gaudi:
         # the slab holds (kvis, cols) scores and kvis is kmax ROUNDED UP to whole INDEX_KEYS tiles, so sizing
         # it at kmax under-runs the selection graph's declaration by up to one tile (2047 * cols * 4 bytes);
         # size it at the ratio-1 tile count, which is the largest of the two ratios.
-        self.ix_slab_kvis = self.ix_chunks(1) * L.INDEX_KEYS
+        self.ix_slab_kvis = self.ix_chunks(1) * INDEX_KEYS
         self.ix_slab = buf(4 * self.ix_slab_kvis * self.ix_slab_cols) if IX_ROWS else 0
         # `ix_cbase` for a launch that covers a WHOLE step (the tiled chain, the sparse arm): a slot record whose
         # lane 5 is 0, so the listing's columns are unchanged there
