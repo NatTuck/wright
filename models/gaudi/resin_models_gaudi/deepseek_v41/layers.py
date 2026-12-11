@@ -2766,11 +2766,16 @@ def cp4_routed_graph(
     wts = lg.input("cp4_wts", (64, T), F32)
     psh, P, S = paged_shape(T, K, E, min_ps=min_page)
     PS = 1 << psh
-    cntm = lg.tensor((E, 24), I32)
+    # PERSISTENT, so the page allocation can be read back: a route whose expert ran out of pages is dropped
+    # silently (`moe_asg`'s `bm[k,t] = -1`), and `po`/`pe`/`cntm` are the only record of why.
+    cntm = lg.input("cp4_dbg_cntm", (E, 24), I32)
     lg.node("rg_moe_cnt_f32", [ids, lg.meta()], [cntm], struct.pack("ii", 0, K))
-    po, pe = lg.tensor((E,), I32), lg.tensor((P,), I32)
+    po, pe = lg.input("cp4_dbg_po", (E,), I32), lg.input("cp4_dbg_pe", (P,), I32)
     lg.node("rg_moe_pages_f32", [cntm], [po, pe], struct.pack("i", psh))
-    gidx, bm = lg.tensor((S,), I32), lg.tensor((64, T), I32)
+    # PERSISTENT, not graph-local: these two are the only record of which page row each (token, route) got,
+    # and a graph-local tensor cannot be read back -- which is why this sub-layer's assignment has never been
+    # inspected. Bound as outputs, the executor can dump them.
+    gidx, bm = lg.input("cp4_dbg_gidx", (S,), I32), lg.input("cp4_dbg_bm", (64, T), I32)
     lg.node(
         "rg_moe_asg_f32",
         [ids, lg.meta(), cntm, po, pe],

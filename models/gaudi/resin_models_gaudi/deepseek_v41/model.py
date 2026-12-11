@@ -986,8 +986,8 @@ class DeepSeekV41Gaudi:
             # widen it. The first version of this probe used the f32 stride (4 * H) on a bf16 buffer and read
             # a shifted window of the NEXT slice's product -- which is why |sh| came out 63.0048 at every layer
             # and in every boot.
-            b["cap_sh_l"] = buf(2 * cfg.hidden_size * self.n_layers)
-            b["cap_shs_l"] = buf(4 * self.n_layers)
+            b["cap_sh_l"] = buf(8 * cfg.hidden_size * self.n_layers)
+            b["cap_shs_l"] = buf(16 * self.n_layers)
             # the slot softmax's per-layer statistics at the owner's column: `heads` f32 a layer
             b["cap_mx_l"] = buf(4 * cfg.num_attention_heads * self.n_layers)
             b["cap_ls_l"] = buf(4 * cfg.num_attention_heads * self.n_layers)
@@ -1080,6 +1080,17 @@ class DeepSeekV41Gaudi:
         b["moe_wts"] = buf(4 * 64 * G)
         b["moe_acc"] = buf(4 * G * H)
         b["moe_send"] = buf(2 * G * H)
+        # the routed graph's assignment, made readable: which page row each (token, route) got, and the row
+        # of no token. Sizes are the graph's own `paged_shape(G, top, experts, min_ps=64)`.
+        from resin_models_gaudi.glm5_3_flash.layers import paged_shape as _ps
+
+        _psh, _P, _S = _ps(self.nranks * tp, self.cfg.num_experts_per_token,
+                           self.cfg.num_routed_experts, min_ps=64)
+        b["dbg_gidx"] = buf(4 * _S)
+        b["dbg_cntm"] = buf(4 * 24 * self.cfg.num_routed_experts)
+        b["dbg_po"] = buf(4 * self.cfg.num_routed_experts)
+        b["dbg_pe"] = buf(4 * _P)
+        b["dbg_bm"] = buf(4 * 64 * (self.nranks * tp))
         b["moe_recv"] = buf(4 * tp * H)  # f32: the reduce-scatter moves the MoE accumulation as f32
         b["sh"] = buf(2 * tp * H)
         b["sh_s"] = buf(4 * tp)
@@ -1727,13 +1738,13 @@ class DeepSeekV41Gaudi:
                     (
                         layer,
                         [("moe_l", b["moe_recv"] + 4 * cfg.hidden_size * _cc, 4 * cfg.hidden_size),
-                         ("sh_l", b["sh"] + 2 * cfg.hidden_size * _cc, 2 * cfg.hidden_size),
-                         ("shs_l", b["sh_s"] + 4 * _cc, 4),
+                         ("sh_l", b["sh"] + 2 * cfg.hidden_size * _cc, 8 * cfg.hidden_size),
+                         ("shs_l", b["sh_s"] + 4 * _cc, 16),
                          ("pf_l", sl(f"p_ffn{(layer + 1) % 2}", owner.slice, cfg.hidden_size)
                           + 4 * cfg.hidden_size * orow, 4 * cfg.hidden_size)],
                         [b["cap_moe_l"] + 4 * cfg.hidden_size * layer,
-                         b["cap_sh_l"] + 4 * cfg.hidden_size * layer,
-                         b["cap_shs_l"] + 4 * layer,
+                         b["cap_sh_l"] + 8 * cfg.hidden_size * layer,
+                         b["cap_shs_l"] + 16 * layer,
                          b["cap_pf"] + 4 * cfg.hidden_size * layer],
                     )
                 )
@@ -1779,8 +1790,8 @@ class DeepSeekV41Gaudi:
                     "cat_l": (4 * cfg.o_lora_rank * cfg.o_groups, "cap_cat_l"),
                     "q8_l": (-(-(cfg.o_lora_rank * cfg.o_groups) // 256) * 256, "cap_q8_l"),
                     "moe_l": (4 * cfg.hidden_size, "cap_moe_l"),
-                    "sh_l": (2 * cfg.hidden_size, "cap_sh_l"),
-                    "shs_l": (4, "cap_shs_l"),
+                    "sh_l": (8 * cfg.hidden_size, "cap_sh_l"),
+                    "shs_l": (16, "cap_shs_l"),
                     "pf_l": (4 * cfg.hidden_size, "cap_pf"),
                     "c0_l": (4 * COEF_LANES * C4.R, "cap_c0_l"),
                     "c1_l": (4 * COEF_LANES * C4.R, "cap_c1_l"),
@@ -1833,7 +1844,9 @@ class DeepSeekV41Gaudi:
                 self.r["cp4/routed", G], layer,
                 {"meta": b["moe_meta"], "cp4_xq": b["moe_x"], "cp4_xs": b["moe_xs"],
                  "cp4_ids": b["moe_ids"], "cp4_wts": b["moe_wts"], "cp4_moe_acc": b["moe_acc"],
-                 "cp4_zero_b": b["cp4_zero_b"], "cp4_zero": b["cp4_zero"]},
+                 "cp4_zero_b": b["cp4_zero_b"], "cp4_zero": b["cp4_zero"],
+                 "cp4_dbg_gidx": b["dbg_gidx"], "cp4_dbg_bm": b["dbg_bm"],
+                 "cp4_dbg_cntm": b["dbg_cntm"], "cp4_dbg_po": b["dbg_po"], "cp4_dbg_pe": b["dbg_pe"]},
             )  # fmt: skip
             # ONE reduce-scatter of the round's whole accumulator: Wright's (features, tokens) tensors are
             # TOKEN-major (dim0 is the contiguous one -- `mhc_pre.c` reads 64 consecutive features at {s*H+i, t},

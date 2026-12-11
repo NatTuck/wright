@@ -702,7 +702,58 @@ class DeepSeekV41GaudiRunner:
                     file=__import__("sys").stderr,
                     flush=True,
                 )
+        # THE ROUTED GRAPH'S ASSIGNMENT, and the raw addresses of the shared expert's two buffers. `bm` is the
+        # only record of which page row a (token, route) got: -1 there is a dropped route, and every route
+        # present with the sum still short points at the product instead of the assignment.
+        from resin_models_gaudi.glm5_3_flash.layers import paged_shape as _ps
+
+        _psh, _Pp, _S = _ps(m.nranks * m.cp4_tp, m.cfg.num_experts_per_token,
+                            m.cfg.num_routed_experts, min_ps=64)
+        _bm = np.asarray(dev.d2h(b["dbg_bm"], (64 * m.nranks * m.cp4_tp,), np.int32)).reshape(
+            64, m.nranks * m.cp4_tp
+        )
+        _gi = np.asarray(dev.d2h(b["dbg_gidx"], (_S,), np.int32))
+        _live = int((_bm >= 0).sum())
+        print(
+            f"[cp4asg] rank {self.rank} psh {_psh} P {_Pp} S {_S}: bm live {_live}/{64 * m.nranks * m.cp4_tp} "
+            f"gidx>=G {(int((_gi >= m.nranks * m.cp4_tp).sum()))}/{_S} gidx<0 {(int((_gi < 0).sum()))}/{_S} "
+            f"gidx head {_gi[:8].tolist()}",
+            file=__import__("sys").stderr, flush=True,
+        )
+        print(
+            f"[cp4asg] rank {self.rank} sh addr {b['sh']:#x} (bf16, {2 * m.cp4_tp * m.d.hidden} B) "
+            f"sh_s addr {b['sh_s']:#x} (f32, {4 * m.cp4_tp} B)",
+            file=__import__("sys").stderr, flush=True,
+        )
+        _E = m.cfg.num_routed_experts
+        # `cntm` is (E, 24) DIM-0-CONTIGUOUS: element (e, j) is at j*E + e, so the flat buffer reshapes to
+        # (24, E) and the total is the sum over the members. Reshaped (E, 24) it read a transposed table --
+        # which is how "expert 45 has zero routes" survived a reading.
+        _cnt = np.asarray(dev.d2h(b["dbg_cntm"], (24 * _E,), np.int32)).reshape(24, _E)
+        _tot = _cnt.sum(axis=0)
+        _po = np.asarray(dev.d2h(b["dbg_po"], (_E,), np.int32))
+        _pe = np.asarray(dev.d2h(b["dbg_pe"], (_Pp,), np.int32))
+        _pg = -(-_tot // (1 << _psh))
+        _need = int(_pg.sum())
+        _hot = np.argsort(_tot)[::-1][:6]
+        print(
+            f"[cp4page] rank {self.rank} E {_E} P {_Pp} PS {1 << _psh}: pages needed {_need} of {_Pp} "
+            f"({_need - _Pp:+d}), tot sum {int(_tot.sum())} max {int(_tot.max())} at {int(_hot[0])}, "
+            f"po[45] {int(_po[45])} tot[45] {int(_tot[45])} pg[45] {int(_pg[45])} "
+            f"lim[45] {int(min(_po[45] + _pg[45], _Pp))} | hot {[(int(e), int(_tot[e]), int(_pg[e])) for e in _hot]}",
+            file=__import__("sys").stderr, flush=True,
+        )
         _cap_col = rnd.owner.local % _L4.R + _L4.R  # this rank's slice 1, row 511 -> its own local column
+        # `bm` is (64, T) DIM-0-CONTIGUOUS: a token's 64 lanes start at `64 * t`, not at `t`. Reading
+        # `4 * column` printed token 15's lanes 63.. -- which is how "route 0 is dropped" survived a reading.
+        _bcol = np.asarray(dev.d2h(b["dbg_bm"] + 4 * 64 * _cap_col, (8,), np.int32))
+        _shs0 = np.asarray(dev.d2h(b["sh_s"], (4,), np.float32))
+        _shs1 = np.asarray(dev.d2h(b["sh_s"] + 4 * _cap_col, (4,), np.float32))
+        print(
+            f"[cp4asg] rank {self.rank} col {_cap_col}: bm[:8] {_bcol.tolist()} "
+            f"sh_s[0:4] {np.round(_shs0, 8).tolist()} sh_s[col:col+4] {np.round(_shs1, 8).tolist()}",
+            file=__import__("sys").stderr, flush=True,
+        )
         # THE ROUTE TABLES at the capture column: `cp4_ids`/`cp4_wts` are (64, tp) per rank, the router's top-K
         # with `route_scale` already in the weights. A routed product that is short with every expert valid and
         # the weights summing to the scaling factor is the tile loop; short with fewer routes than K, or with
@@ -724,10 +775,10 @@ class DeepSeekV41GaudiRunner:
         for _l in (0, 1):
             _rt = np.asarray(dev.d2h(b["cap_moe_l"] + 4 * m.d.hidden * _l,
                                      (m.d.hidden,), np.float32))
-            _shb = np.asarray(dev.d2h(b["cap_sh_l"] + 2 * m.d.hidden * _l,
+            _shb = np.asarray(dev.d2h(b["cap_sh_l"] + 8 * m.d.hidden * _l,
                                       (m.d.hidden,), np.uint16))
             _shv = (_shb.astype(np.uint32) << 16).view(np.float32)
-            _shs = float(np.asarray(dev.d2h(b["cap_shs_l"] + 4 * _l, (1,), np.float32))[0])
+            _shs = float(np.asarray(dev.d2h(b["cap_shs_l"] + 16 * _l, (1,), np.float32))[0])
             _pf = np.asarray(dev.d2h(b["cap_pf"] + 4 * m.d.hidden * _l,
                                      (m.d.hidden,), np.float32))
             print(
