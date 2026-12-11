@@ -1596,6 +1596,34 @@ def test_cp4_admits_at_512k_eight_sequences_text_only():
     assert abs(a.activations / gib - 0.7705) < 1e-3
     assert abs(a.slice_state / gib - 0.0784) < 1e-3
     assert abs(a.available / gib - 8.3469) < 1e-3  # 3.70 measured + 4.6469 reclaimed
+    # AND THE PRODUCTION CALL MUST NOT ADD THE RECLAIMS A SECOND TIME. `_cp4_attach` passes the free memory it
+    # MEASURES at that point, which is already after the bounded index slab and the compact head are allocated,
+    # so crediting `cp4.reclaimed` again presents 12.99 GiB of headroom where there are 8.35 and lets media-on
+    # (9.40 needed) and TP=4096 (8.87 needed) past the guard. The pre-reclaim arithmetic above stays for
+    # planning from the old 3.70 baseline; production passes 0.
+    import inspect
+
+    from resin_models_gaudi.deepseek_v41 import model as _m
+
+    _src = inspect.getsource(_m.DeepSeekV41Gaudi._cp4_attach)
+    assert "reclaimed=0" in _src, "production CP4 admission must not credit the reclaims a second time"
+    assert "reclaimed=C4.reclaimed(" not in _src, "production CP4 admission double-counts the reclaims"
+    # the guard therefore REFUSES both configurations that do not really fit
+    _real = cp4.admission(free=int(8.3469 * gib), reclaimed=0, cfg=CFG, layers=40, tp=4096,
+                          workspace=int(4.1 * gib))
+    assert not _real.fits, "TP=4096 text (8.87 GiB needed) must be refused at 8.35 GiB of real headroom"
+    # and TP=1024 with the vision tower: 9.40 GiB needed against the same 8.35 -- also admitted on the old code
+    # `vision_over` is the grid BEYOND the recipe workspace slot (the tower and the largest recipe share one
+    # slot), so the grid has to exceed the workspace before it adds anything: 4.1 + 2.59 = 6.7 GiB of grid is
+    # the ~2.59 GiB of real media overhead (9.3955 needed against 6.8055 for text), which clears the 1.54 GiB
+    # of slack and makes the assertion about the GUARD rather than about a tuned constant
+    _media = cp4.admission(free=int(8.3469 * gib), reclaimed=0, cfg=CFG, layers=40, tp=1024,
+                           workspace=int(4.1 * gib), vision_grid=int(6.7 * gib))
+    assert not _media.fits, "TP=1024 media (9.40 GiB needed) must be refused at 8.35 GiB of real headroom"
+    # and the serving config itself still fits, so the guard is not simply refusing everything
+    _text = cp4.admission(free=int(8.3469 * gib), reclaimed=0, cfg=CFG, layers=40, tp=1024,
+                          workspace=int(4.1 * gib))
+    assert _text.fits, "TP=1024 text (6.81 GiB needed) must fit in 8.35 GiB of real headroom"
     assert abs(a.needed / gib - 6.8052) < 1e-3
     assert a.fits, a.refusal()
     assert abs((a.available - a.needed) / gib - 1.5417) < 1e-3
