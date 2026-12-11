@@ -2217,3 +2217,36 @@ def test_the_banded_index_tables_hold_every_slice_at_every_cp4_tp():
     assert 4 * M.L.INDEX_TOP * M.C4.R * (4096 // M.C4.R) == 2 * 4 * M.L.INDEX_TOP * M.TMAX
     assert M.ix_band_bytes(M.TMAX, 4096)["ix_list"] > 4 * M.L.INDEX_TOP * M.TMAX
     assert M.ix_band_bytes(M.TMAX, 2048)["ix_list"] == 4 * M.L.INDEX_TOP * M.TMAX
+
+
+def test_an_engram_layers_ffn_reads_the_post_engram_stream_not_the_pre_gate_residual():
+    """An Engram layer's attention is `residual=False`: it READS `X_eg` (`x2`) and writes no `X_out`, so `x1`
+    keeps the Engram graph's pre-gate residual. The ffn sub-layer must therefore read `x2` there -- the
+    ordinary path's own rule, where an Engram layer sets `cur = 2` and the ffn reads `x[2]`.
+
+    The round read `x1` on every layer, so at L1 and L14 the ffn's input was the residual BEFORE the Engram's
+    gate: the gated contribution never reached it and the residual grew at roughly half the ordinary arm's
+    rate. Measured at 4k, rank 0, token 1023: L1's residual increment 2.227 against the ordinary's 4.883,
+    L2's `|p_attn|` 37.5237 against 32.4680. The partials stayed within 0.3-5 % because the collapse's
+    RMSNorm makes them insensitive to the residual's magnitude -- the residuals were 0.72-0.80 x while the
+    partials were ~1.00 x, from the first Engram layer on, with L0 (identity coefficients, no Engram) exact.
+    """
+    import inspect
+
+    from resin_models_gaudi.deepseek_v41 import model as M
+
+    eng = tuple(CFG.engram_layer_ids)
+    assert eng == (1, 14)
+    for layer in eng:
+        assert M.cp4_route_input(layer, eng) == "x2", layer
+    for layer in (0, 2, 13, 20, 39):
+        assert M.cp4_route_input(layer, eng) == "x1", layer
+    # with no Engram layers at all every layer reads the attention's residual
+    assert M.cp4_route_input(1, ()) == "x1"
+    # the rule must be what the program actually binds: the ROUTE op's own binding dict (found by its first
+    # output) must call the helper and must not carry a literal x1
+    src = inspect.getsource(M.DeepSeekV41Gaudi._cp4_program)
+    at = src.index('"cp4_xq": sl("cp4_xq"')
+    seg = src[at : at + 900]
+    assert "sl(cp4_route_input(layer, self.engram_layers)" in seg, seg[:400]
+    assert '"X": sl("x1"' not in seg, seg[:400]

@@ -357,6 +357,28 @@ def ix_band_bytes(tmax: int, cp4_tp: int | None = None) -> dict[str, int]:
     }
 
 
+def cp4_route_input(layer: int, engram_layers) -> str:
+    """The residual buffer a layer's ffn sub-layer reads: ``x2`` (the post-Engram stream) on an Engram layer,
+    ``x1`` (the attention's own residual) on every other layer.
+
+    An Engram layer's attention takes ``residual=False``: it READS ``X_eg`` (``x2``, which the Engram graph
+    wrote) instead of computing the mHC post, so it never writes ``X_out`` and ``x1`` keeps the Engram graph's
+    pre-gate residual. The ordinary path tracks exactly this with its ``cur``: on an Engram layer it sets
+    ``cur = 2`` and the ffn sub-layer reads ``x[2]``; otherwise the attention wrote ``x[cur]`` and the ffn
+    reads that one.
+
+    Reading ``x1`` on an Engram layer therefore drops the Engram's gated contribution from the ffn's input, and
+    the residual stops growing at the ordinary path's rate. Measured at 4k, rank 0, token 1023 (the only column
+    the two arms can compare token for token): L1's residual increment is **2.227 against the ordinary arm's
+    4.883**, and the deficit propagates -- L2's ``|p_attn|`` 37.5237 against 32.4680, which was being read as a
+    compressed-attention fault. The partials stay close (L1 ``|p_attn|`` 1.0028 x, ``|p_ffn|`` 1.0509 x of the
+    ordinary's) because the collapse's RMSNorm makes them insensitive to the residual's MAGNITUDE, which is
+    exactly the signature: the residuals are 0.72-0.80 x while the partials are ~1.00 x, from the first Engram
+    layer onward, with L0 (identity coefficients, no Engram) exact.
+    """
+    return "x2" if layer in engram_layers else "x1"
+
+
 def rows_arm_query_block(shape: Shape) -> int:
     """The query block the rows arm's index-score family is built with for ``shape``: the STEP's own
     ``Shape.qb``, and the only value that covers its chunk.
@@ -1715,7 +1737,11 @@ class DeepSeekV41Gaudi:
                      "cp4_wts": sl("cp4_wts", slice_, 64),
                      "cp4_sh": sl("sh", slice_, cfg.hidden_size, 2),
                      "cp4_sh_s": sl("sh_s", slice_, 1),
-                     "X": sl("x1", slice_, 4 * cfg.hidden_size),
+                     # THE FFN'S INPUT IS x2 ON AN ENGRAM LAYER, NOT x1: that layer's attention is
+                     # `residual=False`, so it reads x2 and writes no X_out, and x1 is the ENGRAM graph's
+                     # pre-gate residual -- reading it dropped the Engram's gated contribution entirely
+                     # (`cp4_route_input`; the ordinary path's own `cur = 2` rule)
+                     "X": sl(cp4_route_input(layer, self.engram_layers), slice_, 4 * cfg.hidden_size),
                      "c": sl("pre_mix0", slice_, COEF_LANES), "p": sl("p_attn0", slice_, cfg.hidden_size),
                      "X_out": sl("x0", slice_, 4 * cfg.hidden_size),
                      "c_out": sl("pre_mix1", slice_, COEF_LANES)},
