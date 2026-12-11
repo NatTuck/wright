@@ -349,6 +349,11 @@ def test_cp4_route_graph_shared_expert_matches_the_four_shards(device, recipes, 
                ["cp4_sh", "cp4_sh_s", "cp4_xq", "cp4_xs", "cp4_ids", "cp4_wts", "X_out", "c_out"])
     sh = (got["cp4_sh"].astype(np.uint32) << 16).view(np.float32).T
     shs = got["cp4_sh_s"].astype(np.float32).reshape(-1)
+    # THE RAW PRODUCT IS ROW-PERMUTED. `fp8_gemm_bf16` writes tensor row j to output row j, and the loader
+    # row-permutes `sh_w2` by `even_odd_rows`, so the product's rows are `even_odd_rows` order; the ordinary
+    # arm's `p_out` is `ds_xsum`'s OUTPUT, whose bf16 widening (the inverse of `pack_sigma`) lands them back in
+    # natural order. Undo the permutation here so the two arms are compared in the same order.
+    sh = np.ascontiguousarray(sh[np.argsort(order)])
 
     # the ordinary arm: four TP4 shards, route weights zeroed so p_out is exactly sh*shs
     tpr = replace(tp, route_scale=0.0)
@@ -361,7 +366,12 @@ def test_cp4_route_graph_shared_expert_matches_the_four_shards(device, recipes, 
         runB = Run(device, recipes, g)
         inB = {**common, "sh_w13": np.concatenate([full1.bytes[rows], full3.bytes[rows]]),
              "sh_w13.s": np.concatenate([full1.row_scales[rows], full3.row_scales[rows]]),
-             "sh_w2": w2_shards[r].bytes, "sh_w2.s": w2_shards[r].row_scales[order],
+             # THE LOADER'S OWN LAYOUT: `weights.py` row-permutes a bf16 product's weight by
+             # `even_odd_rows` so that `ds_xsum`'s widening (`v_convert_bf16_to_f32_all_b`) needs no shuffle.
+             # Handing this arm natural-order bytes while permuting its scales made the two arms disagree by a
+             # row permutation and cost five device runs to see.
+             "sh_w2": np.ascontiguousarray(w2_shards[r].bytes[order]),
+             "sh_w2.s": w2_shards[r].row_scales[order],
              "x13": np.zeros((2 * WS * H // 2, E), np.uint8),
              "x13.s": np.zeros((2 * WS * H // 32, E), np.uint8),
              "x13.k": np.full(E, -10, np.int32),
