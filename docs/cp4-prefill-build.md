@@ -230,7 +230,7 @@ reference's file:line citations are from `refs/Gaudi2-dsv41`.
 | 5 | window state as **fp8 latent + scale pages** | the reference's BF16 ring rows (`dsv41_prefill.cpp:564`'s `x_res` ring) | Wright's arena format is one 512-byte fp8 latent row plus a 129th scale row (`cache.py`), and every kernel reads fp8 pages directly | the same 176 rows a layer a slice; a different row encoding, no extra traffic |
 | 6 | a **linear 640-key staging** (5 pages of 129) instead of a 176-row ring | `dsv41_cp4_prefill.cpp:9` (rank r-1's last 128 rows into a persistent sliding-window ring) | page-addressed gathers: the seam moves whole pages and the gather is one contiguous read; the ring needs a per-position modulo the gather cannot express | 645 rows of 512 B a slice (330 KiB); the same 176-row gather a layer a slice |
 | 7 | the head **also broadcasts the ffn partial** (`p`, H floats) | `dsv41_cp4_prefill.cpp:4058-4060` broadcasts `x_res` (HC_MULT*H) and `pre_mix` (HC_MULT) only | Wright's `head_graph` takes `(X, c, p)`; the reference's lm_head applies the mhc post itself | tens of KB a round. The owner-column broadcast + all-compute IS the reference's structure |
-| 8 | attention as **one fused graph a slice**, and the ratio-0 layers as the SLOT graph over the linear staging | the reference's hand-written `pfQ64`/K6 MLA TPC chain (`dsv41_cp4_prefill.cpp:16`) | Wright's fused graph is the same math on the same fp8 window pages; the tiled stream cannot be used because it gathers its window block from the arena's positional page table, and a CP4 round's window is the linear staging (`model.py::_cp4_graphs`) | one launch a slice instead of 3 a tile; the same bytes. **Measured numerical consequence (5.1): a ratio-0 layer's residual differs from the ordinary path's by ~4% at bit-identical keys, compounding to ~2x over 40 layers, so a paired logit-EQUALITY gate cannot pass by construction** |
+| 8 | attention as **one fused graph a slice**, and the ratio-0 layers as the SLOT graph over the linear staging | the reference's hand-written `pfQ64`/K6 MLA TPC chain (`dsv41_cp4_prefill.cpp:16`) | Wright's fused graph is the same math on the same fp8 window pages; the tiled stream cannot be used because it gathers its window block from the arena's positional page table, and a CP4 round's window is the linear staging (`model.py::_cp4_graphs`) | one launch a slice instead of 3 a tile; the same bytes. **Measured (5.1): at layer 0 -- the one layer whose inputs are the same quantity on both sides -- the attention's output residual and the stored window keys agree with the ordinary path to the printed precision and byte for byte respectively, and the round's published window page is byte-identical to the ordinary path's. A whole-round logit-EQUALITY gate still cannot pass by construction, because from layer 1 on the two paths' residual buffers hold different quantities (the CP4 round defers the routed MoE's addition into the next layer's partial)** |
 | 9 | the MoE's page bucketing is **on the device** | `dsv41_cp4_prefill.cpp:2487-2495` host tiers (64/128/256/384/512) | Wright's paged prefill path already builds `rg_moe_cnt`/`rg_moe_pages`/`rg_moe_asg` with a fixed capacity, so the round holds no per-layer host table | no host round-trip a layer; the capacity is the largest tier, so a lightly routed layer launches the same work |
 | 10 | the combine's primitive | `plan_add_se_post_ffn` = `direct_bf16_add(se_out, comm_recv)` then `hc_post_res(ffn)` | Wright has no such pair; `rg_ds_xsum_b16_f32` with an identity route table sums the same two terms, and the mhc post is the next graph's `residual()` -- exactly the ordinary path's chain | the same arithmetic, one launch |
 | 11 | the compressed seam is **one** gather | `dsv41_cp4_prefill.cpp:11-13` two pools (`global_comp_kv_hbm_`, `global_idx_k_hbm_`) and two gathers | Wright's history block interleaves the latent page and its index page (`cache.py`), so the same gather moves both | one gather a KV source instead of two; the same bytes |
@@ -240,37 +240,43 @@ reference's file:line citations are from `refs/Gaudi2-dsv41`.
 | 15 | the aligner's GELU is the **tanh approximation** (`rg_gelu_tanh_b16_f32`) | the checkpoint's `F.gelu` (exact erf) | no erf intrinsic on a TPC; the approximation is one sigmoid | measured: max 4.7e-4 absolute at x = 2.7 (relative 1.8e-4, 22x below one bf16 step of the stored value); the aligner writes bf16, so the stored activation moves by at most one ulp. Held by `test_the_aligner_gelu_tanh_approximation_is_below_bf16_resolution` |
 | 16 | the window page is **published by a copy from the gathered block**, not by the store's rows table | the reference stores the tail page with `win_ring_store`/`publish_rows` | the round's store already wrote the staging, and the keys every rank needs are the OWNER's, which only the gather replicates | one 129-row copy a layer a rank (66 KB); no extra traffic a round |
 
-### 5.1 The ratio-0 attention's numerical divergence, measured
+### 5.1 The ratio-0 attention against the ordinary path, measured
 
 A CP4 round's ratio-0 layers (L0, L1) run `attention_window_graph` — the slot graph over the linear staging —
 because the fused/tiled path gathers its window block from the arena's positional page table and a round's
 window is the staging. Its ratio>0 layers run the same builders as the ordinary path.
 
-The two implementations are not numerically identical, and the size of the difference is measured rather than
-assumed (4096-token prompt, batch 1, the same token, gloo):
+**The table that used to be here is WITHDRAWN.** It reported a 4.2% divergence at L0 "at bit-identical keys"
+and a per-layer ratio series, and every number in it was wrong in one of two ways: the capture it read had a
+byte/word stride bug (`[cap]`'s counts were bytes and `native.py` still multiplied by 4, so each probe wrote
+4x its slot and layer 39's tail landed in layers 0-2), and from layer 1 on the two arms' residual buffers are
+NOT the same quantity — the CP4 round defers the routed MoE's addition into the next layer's `p` partial, so
+its `x0` is the post-attention residual plus the shared expert, while the ordinary path's `x_ffn` is the
+layer's complete output. Comparing them measures the deferral, not a divergence.
+
+What can be compared, and is (4096-token prompt, batch 1, gloo, the owner's column 1023, the fixed capture):
 
 | quantity | CP4 | ordinary |
 |---|---|---|
-| L0 `x1` (the residual entering the attention; `p = 0` there) | 11.2637 | 11.2637, bit-identical |
-| L0 `x0` (the residual after it) | 12.1686 | 12.6992 (**-4.2%**) |
-| the window keys at position 2560, layer 0 | `78 205 83 192 216 80 204 206 216 223 217 91` | the same bytes, the same e8m0 scale `0.015625` |
+| L0 the attention's output residual (`x1` against `x_attn`) | 7.0914 | 7.0914 — the same to the printed precision |
+| the window key at the round's last position (4095), layer 0 | `91 61 192 75 177 67 204 84 198 215 73 88 155 208 165 219` | the same 16 bytes, every round of both arms |
+| the page's scale at that position | `0.015625` (a pow2 scale) | the same |
 
-So the store kernel, the `stage_rows` lane table, the per-token pow2 scale, the position→page mapping and the
-fp8 codes all agree — **the keys are the same keys** — and the residual still differs by 4.2% at a layer whose
-inputs are identical. That difference compounds: the per-layer residual ratio runs 0.958, 0.994, 1.446, 1.471,
-1.352, … ~2.3x around L29-L32, 1.27 at L39, and the head's logits agree in norm to 0.5% (552.8 against 553.0)
-while their top-5 ids differ completely.
+So the store kernel, the `stage_rows` lane table, the per-token pow2 scale, the position→page mapping, the fp8
+codes, the window seam's gather and the round-ending publication all agree with the ordinary path at layer 0,
+where the inputs are the same quantity on both sides. The published page is also identical across all four
+rounds of a run and across all four ranks — the property a decode after the round depends on.
 
 **Consequences, stated so that no later reader has to rediscover them:**
 
-- A paired **logit-equality** gate between CP4 and the ordinary path cannot pass, and that is not a defect to
-  chase: the reference's own CP4 prefill is a different numerical path from its non-CP4 prefill for the same
-  reason (a hand-written TPC MLA chain against the ordinary kernels).
+- The round's **window publication is byte-exact against the ordinary path's own page** for the round's last
+  position. That is the gate for the store + seam + publication chain, and it is green.
+- A paired **logit-equality** gate between the whole CP4 round and the whole ordinary path still cannot pass by
+  construction: from layer 1 on the two paths' residual buffers hold different quantities (see above), and the
+  reference's own CP4 prefill is likewise a different numerical path from its non-CP4 prefill.
 - The gates that can pass or fail this implementation are the **behavioural** ones: needle retrieval at 40K,
-  60K, 80K and 100K (N ≥ 8 a depth, key at the end, fresh seeds, cold), and generation equality under
+  60K, 80K and 100K (N >= 8 a depth, key at the end, fresh seeds, cold), and generation equality under
   sampling.
-- The per-layer residual band above is the tolerance a diagnostic comparison should use (a factor of ~2 at
-  mid-depth, not a few percent), and the divergence's FIRST appearance is L0, where it is the only difference.
 
 Hypotheses that measurement has since cleared, listed because each was real: the Engram gather (CP4
 `|eg column|` 66.79 / 72.39 against the ordinary's 66.88 / 74.22 at token 3071 — the same embedding), the
