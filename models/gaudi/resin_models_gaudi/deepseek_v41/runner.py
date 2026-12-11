@@ -710,8 +710,9 @@ class DeepSeekV41GaudiRunner:
         for _l in (0, 1):
             _rt = np.asarray(dev.d2h(b["cap_moe_l"] + 4 * m.d.hidden * _l,
                                      (m.d.hidden,), np.float32))
-            _shv = np.asarray(dev.d2h(b["cap_sh_l"] + 4 * m.d.hidden * _l,
-                                      (m.d.hidden,), np.float32))
+            _shb = np.asarray(dev.d2h(b["cap_sh_l"] + 2 * m.d.hidden * _l,
+                                      (m.d.hidden,), np.uint16))
+            _shv = (_shb.astype(np.uint32) << 16).view(np.float32)
             _shs = float(np.asarray(dev.d2h(b["cap_shs_l"] + 4 * _l, (1,), np.float32))[0])
             _pf = np.asarray(dev.d2h(b["cap_pf"] + 4 * m.d.hidden * _l,
                                      (m.d.hidden,), np.float32))

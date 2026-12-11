@@ -982,7 +982,11 @@ class DeepSeekV41Gaudi:
             # layer, so a post-round read of them is the last layer's -- the trap that has cost this session
             # more than any other.
             b["cap_moe_l"] = buf(4 * cfg.hidden_size * self.n_layers)
-            b["cap_sh_l"] = buf(4 * cfg.hidden_size * self.n_layers)
+            # `sh` is BF16: two bytes a value, so its per-layer slot is 2 * hidden bytes and the reader must
+            # widen it. The first version of this probe used the f32 stride (4 * H) on a bf16 buffer and read
+            # a shifted window of the NEXT slice's product -- which is why |sh| came out 63.0048 at every layer
+            # and in every boot.
+            b["cap_sh_l"] = buf(2 * cfg.hidden_size * self.n_layers)
             b["cap_shs_l"] = buf(4 * self.n_layers)
             # the slot softmax's per-layer statistics at the owner's column: `heads` f32 a layer
             b["cap_mx_l"] = buf(4 * cfg.num_attention_heads * self.n_layers)
@@ -1723,7 +1727,7 @@ class DeepSeekV41Gaudi:
                     (
                         layer,
                         [("moe_l", b["moe_recv"] + 4 * cfg.hidden_size * _cc, 4 * cfg.hidden_size),
-                         ("sh_l", b["sh"] + 4 * cfg.hidden_size * _cc, 4 * cfg.hidden_size),
+                         ("sh_l", b["sh"] + 2 * cfg.hidden_size * _cc, 2 * cfg.hidden_size),
                          ("shs_l", b["sh_s"] + 4 * _cc, 4),
                          ("pf_l", sl(f"p_ffn{(layer + 1) % 2}", owner.slice, cfg.hidden_size)
                           + 4 * cfg.hidden_size * orow, 4 * cfg.hidden_size)],
@@ -1775,7 +1779,7 @@ class DeepSeekV41Gaudi:
                     "cat_l": (4 * cfg.o_lora_rank * cfg.o_groups, "cap_cat_l"),
                     "q8_l": (-(-(cfg.o_lora_rank * cfg.o_groups) // 256) * 256, "cap_q8_l"),
                     "moe_l": (4 * cfg.hidden_size, "cap_moe_l"),
-                    "sh_l": (4 * cfg.hidden_size, "cap_sh_l"),
+                    "sh_l": (2 * cfg.hidden_size, "cap_sh_l"),
                     "shs_l": (4, "cap_shs_l"),
                     "pf_l": (4 * cfg.hidden_size, "cap_pf"),
                     "c0_l": (4 * COEF_LANES * C4.R, "cap_c0_l"),

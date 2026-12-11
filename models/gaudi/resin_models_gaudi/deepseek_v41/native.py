@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import os
 
+import os as _os
+
 import numpy as np
 
 from resin_models_gaudi.deepseek_v41 import cp4 as C4
@@ -463,6 +465,14 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                 for layer, sources, dsts in prog.get("combine_capture") or []:
                     if layer != section.layer:
                         continue
+                    if layer == 0 and _os.environ.get("RESIN_DS41_CP4_DEBUG"):
+                        # the marker: this branch is what the relocated captures ride, and a capture that
+                        # silently did not run is what two boots of identical numbers looked like
+                        print(
+                            f"[cp4cc] rank {m.rank} L{layer} combine section ran {len(sources)} captures "
+                            f"({', '.join(s[0] for s in sources)})",
+                            file=__import__("sys").stderr, flush=True,
+                        )
                     for (which, src, count), dst in zip(sources, dsts):
                         native.copy_multi([src], [count], [dst])
             # the round-ending window publication rides the layer's last slice: the staging holds that
