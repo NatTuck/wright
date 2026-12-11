@@ -322,6 +322,18 @@ class DeepSeekV41GaudiRunner:
             flush=True,
         )
         dev.sync()
+        # THE PREFILL'S TOP FIVE, the quantity that decides the sampled token: `logits_all` is the round's
+        # gathered compact logits (the whole vocabulary, rank-major), so this is directly comparable with the
+        # ordinary arm's `[dump stepN] logits ... top5 ids [...]`. A different argmax here is a different
+        # round, whatever the norms say.
+        _all = np.asarray(dev.d2h(m.logits_all, (V * m.nranks,), np.float32))
+        _top5 = np.argsort(_all)[-5:][::-1]
+        print(
+            f"[cp4top] rank {self.rank} prefill top5 ids {_top5.tolist()} "
+            f"values {np.round(_all[_top5], 4).tolist()} norm {float(np.linalg.norm(_all)):.4f}",
+            file=__import__("sys").stderr,
+            flush=True,
+        )
         for name, count, shape in (
             ("head_x", 4 * H, (4, H)),
             ("head_p", H, (H,)),
@@ -576,16 +588,20 @@ class DeepSeekV41GaudiRunner:
         from resin_models_gaudi.deepseek_v41 import cp4 as _L4
 
         _top = 512
-        il = np.asarray(dev.d2h(m.io["ix_list"], (_top * 2048,), np.int32)).reshape(2048, _top)
-        ils = np.asarray(dev.d2h(m.io["ix_lslots"], (8 * 2048,), np.int32)).reshape(2048, 8)
+        # SLOT-MAJOR: `ix_list` is declared (INDEX_TOP, T) -- slot k of column t at `k * T + t` -- so a
+        # column's slots are STRIDED by T. Read as (T, INDEX_TOP) it showed five non-zero entries and
+        # garbage, which looked like a dead index chain for four boots; it was the reader recomputing the
+        # layout instead of using the writer's.
+        il = np.asarray(dev.d2h(m.io["ix_list"], (_top * 2048,), np.int32)).reshape(_top, 2048)
+        ils = np.asarray(dev.d2h(m.io["ix_lslots"], (8 * 2048,), np.int32)).reshape(8, 2048)
         _col = rnd.owner.slice * _L4.R + (rnd.owner.local % _L4.R)
-        _row = il[_col]
+        _row = il[:, _col]
         print(
             f"[cp4list] rank {self.rank} owner column {_col}: slots nonzero {int((_row != 0).sum())}/{_top} "
             f"first8 {_row[:8].tolist()} at100 {_row[100:104].tolist()} at508 {_row[508:].tolist()} "
-            f"| record {ils[_col].tolist()} "
-            f"| band0 nonzero {int((il[: _L4.R] != 0).sum())} "
-            f"band1 nonzero {int((il[_L4.R : 2 * _L4.R] != 0).sum())}",
+            f"| record {ils[:, _col].tolist()} "
+            f"| band0 nonzero {int((il[:, : _L4.R] != 0).sum())} "
+            f"band1 nonzero {int((il[:, _L4.R : 2 * _L4.R] != 0).sum())}",
             file=__import__("sys").stderr,
             flush=True,
         )
