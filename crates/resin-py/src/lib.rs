@@ -1715,6 +1715,7 @@ impl Engine {
                 max_speculative_rows: config.max_speculative_rows,
                 continuation_extension: config.continuation_extension,
                 draft_tokens: config.draft_tokens,
+                prefill_rows_per_step: config.prefill_rows_per_step,
             },
             max_running_requests,
             context_length,

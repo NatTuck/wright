@@ -1422,3 +1422,65 @@ fn a_paused_request_gives_up_its_running_slot() {
         "the paused request takes no step"
     );
 }
+
+/// A runner that serves a prefill row as a unit it cannot share declares `prefill_rows_per_step`. The
+/// DeepSeek-V4.1 CP4 runner is the live case: a round is ONE row, so a step carrying two rows cannot be a
+/// round -- and the only other answer the executor has is the ordinary full-layer path, i.e. a silent
+/// substitution of a different implementation. The engine must therefore never hand such a runner a prefill
+/// step with two rows, and the rows it does not select must stay ready (dispatched next step, in order)
+/// rather than being failed or backfilled.
+#[test]
+fn a_runner_that_cannot_carry_two_prefill_rows_is_never_handed_two() {
+    for cap in [None, Some(1u32)] {
+        let mut engine = EngineCore::new(
+            RunnerConfig {
+                cache_layout: Some(
+                    KvLayout::new(
+                        32,
+                        vec![KvGroupLayout::new(2, 1, KvRetention::FullContext).unwrap()],
+                    )
+                    .unwrap(),
+                ),
+                continuation_prefill: true,
+                prefill_rows_per_step: cap.map(|cap| NonZeroU32::new(cap).unwrap()),
+                ..Default::default()
+            },
+            4,
+            128,
+            SchedulerConfig {
+                prefill_chunk_size: NonZeroU32::new(4).unwrap(),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let mut model = Model::default();
+        let first = engine.submit(input(vec![1, 2, 3, 4, 5, 6], 1)).unwrap();
+        let second = engine
+            .submit(input(vec![11, 12, 13, 14, 15, 16], 1))
+            .unwrap();
+        while engine.has_work() {
+            engine.step(&mut model).unwrap();
+        }
+        let prefill: Vec<usize> = model
+            .plans
+            .iter()
+            .filter(|plan| plan.phase == Phase::Prefill)
+            .map(|plan| plan.context_lengths.len())
+            .collect();
+        let widest = prefill.iter().copied().max().unwrap_or(0);
+        match cap {
+            // the control: without a cap the two ready rows share one prefill step, which is the input the
+            // CP4 runner used to answer by delegating
+            None => assert_eq!(widest, 2, "the control did not pack two rows: {prefill:?}"),
+            Some(_) => assert_eq!(
+                widest, 1,
+                "a capped runner was handed {widest} rows: {prefill:?}"
+            ),
+        }
+        // and both requests still complete, so the cap reorders nothing away
+        assert_eq!(first.take_result().unwrap().len(), 1);
+        assert_eq!(second.take_result().unwrap().len(), 1);
+        engine.close(&mut model).unwrap();
+    }
+}

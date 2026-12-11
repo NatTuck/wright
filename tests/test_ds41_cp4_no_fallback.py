@@ -1,0 +1,319 @@
+"""CP4 mode has ONE prefill path: every prefill it cannot serve as a round is an immediate raise.
+
+Why this file exists: CP4 used to *delegate*. `_forward_cp4` sent a multi-row plan and any plan that was not
+exactly a round to `self.executor.forward`, i.e. to the ordinary full-layer path -- silently, with no log and
+no counter. That is how a batch 2..8 prefill measurement came to be a measurement of the ordinary path while
+the configuration said CP4, and how the odd-round fallback survived long enough to be documented three
+contradictory ways. A delegation that returns a correct-looking answer from a different implementation is
+worse than a crash, because nothing downstream can tell.
+
+The policy this file pins, which is NOT "raise on everything":
+
+  * a prefill row of at least ``CP4_MIN_TOKENS + 1`` (8,193) real tokens that is not a sub-176-token tail is
+    served by CP4, always;
+  * a row at or below ``CP4_MIN_TOKENS`` (8,192) takes the ordinary path -- SELECTION, not a fallback. The
+    threshold is a POLICY number (which implementation is faster), distinct from ``TMAX`` (2048), the
+    ordinary path's CAPABILITY width;
+  * a row shorter than the round's window ring at the end of a long prompt takes the ordinary path --
+    an ALLOWED TAIL, not a fallback (it cannot be padded, and a 176-token round is ~95% padding);
+  * a row that SHOULD have been a round and was not is an immediate raise. That is the only thing this
+    file refuses.
+
+So the tests come in three shapes: `raises` (the forbidden case), `takes the ordinary path` (the two
+allowed cases), and `is served` (the control -- without it, every refusal test could pass by refusing
+everything). `_no_fallback` is the stub that fails a test if the round delegated; `_ordinary` records that
+the ordinary path answered, which for the allowed cases is the CORRECT outcome.
+
+Decode is deliberately excluded and one test says so: CP4 is a prefill path, and a decode step is a
+different phase with a different program. Do not turn that exclusion into a refusal.
+
+Host only: the refusal happens before any device call, so no card and no recipe is needed.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from resin import BatchPhase
+from resin_models_gaudi.deepseek_v41 import cp4 as C4
+from resin_models_gaudi.deepseek_v41.model import TMAX
+from resin_models_gaudi.deepseek_v41.runner import DeepSeekV41GaudiRunner as Runner
+
+TP = 1024
+RANKS = 4
+ROUND = TP * RANKS  # 4096: one round's global tokens
+# a start position above the policy threshold, so a row there is CP4's business and not selection
+DEEP = C4.CP4_MIN_TOKENS  # 8192: a multiple of the round and of the ordinary path's bucket width
+
+
+def _no_fallback(*_args, **_kwargs):
+    raise AssertionError(
+        "the CP4 round delegated to the ordinary full-layer path (executor.forward); in a CP4 process "
+        "there is no such path"
+    )
+
+
+def plan(rows: int, starts, lengths, phase=BatchPhase.PREFILL):
+    """A BatchPlan-shaped object: `_forward_cp4` reads only these four attributes."""
+    indptr = [0]
+    for length in lengths:
+        indptr.append(indptr[-1] + length)
+    return SimpleNamespace(
+        phase=phase,
+        sequence_ids=list(range(100, 100 + rows)),
+        context_lengths=list(starts),
+        token_indptr=indptr,
+        token_ids=[0] * indptr[-1],
+    )
+
+
+def cp4_round(prompt_tokens, start_pos=0):
+    """The real ``DeepSeekV41Gaudi.cp4_round``: ``selected`` first, then ``plan_round``. A stub that called
+    ``plan_round`` alone would answer a short prompt with a round the model refuses -- the stub has to model
+    the gate, or the test measures the stub."""
+    if not C4.selected("1", TP, prompt_tokens, RANKS, TMAX):
+        return None
+    return C4.plan_round(TP, start_pos, prompt_tokens, RANKS)
+
+
+def runner(*, ordinary: bool = False):
+    """A runner with the CP4 forward bound.
+
+    `ordinary=False` (the default): the executor's forward FAILS the test if it is reached -- the forbidden
+    delegation. `ordinary=True`: it records the call, which is the CORRECT outcome for selection and for an
+    allowed tail, and the test asserts on `stub.called`.
+    """
+    stub = object.__new__(Runner)
+    stub.rank = 0
+    stub.called = []
+
+    def forward(p, *a, **k):
+        stub.called.append("ordinary")
+        if not ordinary:
+            _no_fallback()
+        return "ordinary"
+
+    stub.executor = SimpleNamespace(forward=forward, enqueue=forward)
+    stub.model = SimpleNamespace(cp4_tp=TP, nranks=RANKS, cp4_round=cp4_round)
+    return stub
+
+
+# ---------------------------------------------------------------- fallback 1: a multi-row plan
+
+
+def test_a_multi_row_prefill_raises():
+    """`if rows != 1: return self.executor.forward(plan)` -- removed.
+
+    Two same-length prompts at position 0 are one Engine step (the planner packs ready rows), and a round is
+    one row. Serving it as a round would give row 1 row 0's token; serving it on the ordinary path -- what
+    happened -- measures the wrong implementation.
+    """
+    with pytest.raises(RuntimeError) as caught:
+        Runner._forward_cp4(runner(), plan(2, [DEEP, DEEP], [ROUND, ROUND]))
+    message = str(caught.value)
+    assert "ONE row" in message and "has 2 rows" in message
+    # which rows are the rounds, with their numbers, so the crash does not just move the debugging
+    assert f"row 0 (start {DEEP}" in message and f"n_real {ROUND}" in message
+    assert "prefill_rows_per_step=1" in message
+
+
+def test_a_two_row_decode_is_not_refused():
+    """The deliberate exclusion: decode is a phase, not a fallback."""
+    reached = []
+    stub = runner()
+    stub.executor = SimpleNamespace(forward=lambda p, *a, **k: reached.append(p) or "out")
+    out = Runner._forward_cp4(stub, plan(2, [500, 500], [1, 1], phase=BatchPhase.DECODE))
+    assert out == "out" and len(reached) == 1
+
+
+# ---------------------------------------------------------------- allowed: selection
+
+
+def test_a_prompt_at_or_below_the_policy_threshold_takes_the_ordinary_path():
+    """`<= CP4_MIN_TOKENS` is SELECTION, not a fallback: the ordinary path is the cheaper one there, and the
+    policy keeps it. A raise here would be a crash on a perfectly ordinary prompt.
+
+    Both sides of the boundary are asserted, because an off-by-one here silently moves 8,192 tokens of
+    traffic onto the slower arm -- or leaves 8,193 on it.
+    """
+    assert C4.CP4_MIN_TOKENS == 8192, "the policy threshold moved; this test's boundary is now wrong"
+    assert not C4.selected("1", TP, 8192, RANKS, TMAX), "8,192 must take the ordinary path"
+    assert C4.selected("1", TP, 8193, RANKS, TMAX), "8,193 must take CP4"
+    for length in (1, 512, TMAX, 8192):
+        assert not C4.selected("1", TP, length, RANKS, TMAX), length
+        stub = runner(ordinary=True)
+        rnd, reason = C4.plan_route(TP, RANKS, TMAX, 1, [0], [length])
+        assert rnd is None and reason is None, (length, rnd, reason)
+        assert Runner._forward_cp4(stub, plan(1, [0], [length])) == "ordinary"
+        assert stub.called == ["ordinary"]
+
+
+# ---------------------------------------------------------------- allowed: the tail
+
+
+def test_a_tail_shorter_than_the_ring_takes_the_ordinary_path():
+    """An ALLOWED TAIL. A 4,100-token prompt is one 4,096 round plus a 4-token tail; the tail cannot be a
+    round (a padded round shorter than its window ring has the ring reach before the round) and a
+    176-token round would be ~95% padding. The ordinary path serves it, reading the KV and the Engram
+    Context the round before it wrote -- which is what the round's 176-row window-ring publication is for.
+    """
+    tail = C4.MIN_ROUND_TOKENS - 1
+    assert C4.plan_round(TP, DEEP, DEEP + tail, RANKS) is None
+    # the prompt END is above the policy threshold, so this is a tail and not selection
+    assert C4.selected("1", TP, DEEP + tail, RANKS, TMAX)
+    rnd, reason = C4.plan_route(TP, RANKS, TMAX, 1, [DEEP], [tail])
+    assert rnd is None and reason is None, reason
+    stub = runner(ordinary=True)
+    assert Runner._forward_cp4(stub, plan(1, [DEEP], [tail])) == "ordinary"
+    assert stub.called == ["ordinary"]
+    # and the same row BELOW the threshold is selection, not a tail: both land on the ordinary path, and
+    # the distinction matters because only the tail reads the round's published state
+    rnd, reason = C4.plan_route(TP, RANKS, TMAX, 1, [ROUND], [tail])
+    assert rnd is None and reason is None
+    assert not C4.selected("1", TP, ROUND + tail, RANKS, TMAX)
+
+
+def test_the_refusal_is_never_a_short_row():
+    """The raise must distinguish "this row should have been a round" from "this row is legitimately a
+    tail". Swept over row lengths at four starts, straddling the policy threshold: the ONLY lengths that
+    raise are rows longer than one round. A short row never raises, at any start."""
+    for start in (0, ROUND, DEEP, DEEP + ROUND):
+        for length in range(1, 2 * ROUND + 2, 7):
+            end = start + length
+            rnd, reason = C4.plan_route(TP, RANKS, TMAX, 1, [start], [length])
+            planned = (
+                C4.plan_round(TP, start, end, RANKS)
+                if C4.selected("1", TP, end, RANKS, TMAX)
+                else None
+            )
+            if planned is not None and planned.n_real != length:
+                # a row that is MORE than one round: the one refusal that is a chunking bug
+                assert reason is not None and "longer than one round" in reason, (start, length)
+                continue
+            # otherwise the row is selection (at or below the threshold), an allowed tail, or a round --
+            # and none of those may raise. This is the whole point: the refusal never fires on a short row.
+            assert reason is None, (start, length, reason)
+            assert rnd == planned, (start, length)
+            # `rnd is None` here means selection (the prompt ends at or below the threshold, so even a row
+            # longer than a round is the ordinary path's business -- the chunker splits it) or an allowed
+            # tail. Neither is a refusal, which is what this sweep is about.
+
+
+# ---------------------------------------------------------------- fallback 3: not a whole round
+
+
+def test_a_row_longer_than_a_round_raises():
+    """A row longer than one round cannot happen (the Engine caps a prefill row at the round's span) and is
+    not a short row: it is a chunking bug, and it raises."""
+    long = ROUND + 1
+    rnd = C4.plan_round(TP, DEEP, DEEP + long, RANKS)
+    assert rnd is not None and rnd.n_real == ROUND != long
+    with pytest.raises(RuntimeError) as caught:
+        Runner._forward_cp4(runner(), plan(1, [DEEP], [long]))
+    message = str(caught.value)
+    assert f"n_real={ROUND}" in message and f"is {long} tokens" in message
+
+
+def test_a_padded_round_is_served():
+    """The control: a row that IS a round is served, and the round is `plan_round`'s own.
+
+    Without this, every refusal test could pass by refusing everything.
+    """
+    # a padded round: 3000 real tokens of a 4096-token round, at a prompt end above the threshold
+    rnd, reason = C4.plan_route(TP, RANKS, TMAX, 1, [DEEP], [3000])
+    assert reason is None and rnd == C4.plan_round(TP, DEEP, DEEP + 3000, RANKS)
+    # and exactly one round
+    rnd, reason = C4.plan_route(TP, RANKS, TMAX, 1, [DEEP], [ROUND])
+    assert reason is None and rnd == C4.plan_round(TP, DEEP, DEEP + ROUND, RANKS)
+
+
+# ---------------------------------------------------------------- fallback 4: the enqueue path
+
+
+def test_an_enqueued_prefill_raises():
+    """`self.enqueue = self.executor.enqueue` in a CP4 process -- removed.
+
+    The executor's `enqueue` sends a non-decode plan to `forward_native`, so an enqueued prefill ran the
+    ordinary path without ever reaching `_forward_cp4`. The guard is new, so this test first asserts it EXISTS
+    (the wiring is what was missing) and then that it refuses.
+    """
+    guard = getattr(Runner, "_cp4_enqueue", None)
+    assert guard is not None, (
+        "CP4 mode does not guard `enqueue`: a PREFILL plan handed to it runs the executor's own step, i.e. "
+        "the ordinary full-layer path, with no round, no log and no error"
+    )
+    reached = []
+    stub = object.__new__(Runner)
+    stub.rank = 0
+    stub.model = SimpleNamespace(cp4_tp=TP, nranks=RANKS, cp4_round=cp4_round)
+    guarded = guard(stub, lambda p, *a, **k: reached.append(p) or "out")
+    with pytest.raises(RuntimeError) as caught:
+        guarded(plan(1, [DEEP], [ROUND]))
+    assert "IS a CP4 round and reached `enqueue`" in str(caught.value)
+    assert reached == []
+    # a SHORT prefill passes through: `enqueue` runs the executor's own step, and for a prompt at or below
+    # the threshold that IS the ordinary path -- the deliberate answer, not a delegation
+    assert guarded(plan(1, [0], [1000])) == "out"
+    assert len(reached) == 1
+    # and decode passes through
+    assert guarded(plan(1, [0], [1], phase=BatchPhase.DECODE)) == "out"
+    assert len(reached) == 2
+
+
+# ---------------------------------------------------------------- fallback 5: the media wrapper
+
+
+def test_the_media_wrapper_keeps_the_forward_it_wraps():
+    """`_forward_media` called `self.executor.forward`, discarding whatever forward was installed above it --
+    in a CP4 process, the round. It takes the forward it wraps as an argument now."""
+    calls = []
+    stub = object.__new__(Runner)
+    stub._prepare_media = lambda p: calls.append(("media", p))
+    # the executor's own forward, reachable but NOT the thing to call
+    stub.executor = SimpleNamespace(forward=lambda p, *a, **k: calls.append(("executor", p)) or "executor")
+    wrapped = Runner._forward_media(stub, lambda p, *a, **k: calls.append(("inner", p)) or "out")
+    assert wrapped("PLAN") == "out"
+    assert [kind for kind, _ in calls] == ["media", "inner"], (
+        f"the media wrapper called {[k for k, _ in calls]}: it must call the forward it wraps"
+    )
+
+
+# ---------------------------------------------------------------- allowed: short rows in one step
+
+
+def test_a_multi_row_plan_of_short_rows_takes_the_ordinary_path():
+    """Two rows at or below the ordinary width in one step is not a CP4 plan at all: no row is a round, so
+    the ordinary path serves the whole step. Refusing this would make batch prefill of short prompts
+    unavailable, which is a legitimate input."""
+    stub = runner(ordinary=True)
+    assert Runner._forward_cp4(stub, plan(2, [0, 0], [1000, 1000])) == "ordinary"
+    assert stub.called == ["ordinary"]
+
+
+def test_a_multi_row_plan_of_tails_takes_the_ordinary_path():
+    """Two tails of long prompts in one step: no row is a round either, so the ordinary path serves them.
+    The raise is for a plan that carries a ROUND beside another row, not for a plan of tails."""
+    stub = runner(ordinary=True)
+    assert Runner._forward_cp4(stub, plan(2, [DEEP, DEEP], [4, 4])) == "ordinary"
+    assert stub.called == ["ordinary"]
+
+
+# ---------------------------------------------------------------- one derivation
+
+
+def test_plan_route_agrees_with_the_planner():
+    """`plan_route` must not restate `selected`/`plan_round`: it calls them and returns `plan_round`'s own
+    Round. This pins the agreement over the interesting lengths, so a future change to either predicate
+    cannot leave the runner's decision disagreeing with the planner's."""
+    for length in (1, 175, 176, 2048, 4096):
+        for start in (0, 4096, DEEP):
+            rnd, reason = C4.plan_route(TP, RANKS, TMAX, 1, [start], [length])
+            assert reason is None, (length, start, reason)
+            planned = (
+                C4.plan_round(TP, start, start + length, RANKS)
+                if C4.selected("1", TP, start + length, RANKS, TMAX)
+                else None
+            )
+            assert rnd == planned, (length, start)

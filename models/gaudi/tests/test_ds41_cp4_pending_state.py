@@ -105,9 +105,20 @@ def test_an_odd_round_takes_the_round_and_the_delegation_is_gone():
         "`_forward_cp4` still branches on an odd n_real -- the delegation is back, and with it the untested "
         "path"
     )
-    # and the ordinary path must not be reachable from an odd round
-    assert "return self.executor.forward(plan)" not in body.split("rnd = rounds[0]")[-1], (
-        "an odd round still delegates to the ordinary path"
+    # and the ordinary path must not be reachable once the round is established. The anchor is the odd-round
+    # block, which starts after the routing: before it sit the TWO deliberate ordinary-path outcomes (a decode
+    # step, which is a different phase, and `plan_route`'s selection / allowed-tail cases, which are the
+    # policy and not a fallback); after it, nothing may return to the ordinary path.
+    tail = body.split("AN ODD ROUND TAKES THE ROUND")[-1]
+    assert "self.executor.forward" not in tail, (
+        "the round still delegates to the ordinary path after it is established"
+    )
+    # and the routing is the one derivation: `plan_route` decides, and a refusal raises
+    assert "C4.plan_route(" in body, (
+        "`_forward_cp4` does not ask `plan_route`, so a prefill it cannot carry would fall through"
+    )
+    assert "if rnd is None:" in body, (
+        "`_forward_cp4` has no ordinary-path branch for selection and an allowed tail"
     )
 
 

@@ -29,6 +29,7 @@ pub(crate) struct RunnerConfig {
     pub(super) max_speculative_rows: Option<u32>,
     pub(super) continuation_extension: Option<NonZeroU32>,
     pub(super) draft_tokens: u32,
+    pub(super) prefill_rows_per_step: Option<NonZeroU32>,
 }
 
 impl RunnerConfig {
@@ -45,6 +46,7 @@ impl RunnerConfig {
             max_speculative_rows: self.max_speculative_rows,
             continuation_extension: self.continuation_extension,
             draft_tokens: self.draft_tokens,
+            prefill_rows_per_step: self.prefill_rows_per_step,
         }
     }
 }
@@ -61,7 +63,8 @@ impl RunnerConfig {
         cache_layout = None,
         max_speculative_rows = None,
         continuation_extension = None,
-        draft_tokens = 0
+        draft_tokens = 0,
+        prefill_rows_per_step = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -74,6 +77,7 @@ impl RunnerConfig {
         max_speculative_rows: Option<u32>,
         continuation_extension: Option<u32>,
         draft_tokens: u32,
+        prefill_rows_per_step: Option<u32>,
     ) -> PyResult<Self> {
         if cache_write_lookahead_tokens > 0 && cache_layout.is_none() {
             return Err(PyValueError::new_err(
@@ -89,6 +93,7 @@ impl RunnerConfig {
             max_speculative_rows,
             continuation_extension: positive_u32("continuation_extension", continuation_extension)?,
             draft_tokens,
+            prefill_rows_per_step: positive_u32("prefill_rows_per_step", prefill_rows_per_step)?,
         })
     }
 
@@ -125,6 +130,18 @@ impl RunnerConfig {
         self.max_speculative_rows
     }
 
+    /// The most rows one PREFILL step may carry (None: the batch limit).
+    ///
+    /// A runner that serves a prefill row as a unit it cannot share declares one here. The DeepSeek-V4.1
+    /// CP4 runner is the live case: a round is ONE row, so a step carrying two rows cannot be a round, and
+    /// the only other answer the executor has is the ordinary full-layer path -- a silent substitution of a
+    /// different implementation. The cap therefore lives on the runner, not on a launcher: a launcher that
+    /// forgot it would reintroduce the delegation.
+    #[getter]
+    fn prefill_rows_per_step(&self) -> Option<u32> {
+        self.prefill_rows_per_step.map(NonZeroU32::get)
+    }
+
     /// Decode continuations may cross cache blocks (pages leased in place); a
     /// chain still ends where a row reaches a multiple of this many tokens, so
     /// that prefixes can be published. None: continuations stay within a block.
@@ -142,7 +159,7 @@ impl RunnerConfig {
 
     fn __repr__(&self) -> String {
         format!(
-            "RunnerConfig(max_batch_tokens={:?}, prefill_chunk_size={:?}, continuation_prefill={}, cache_write_lookahead_tokens={}, cache={}, max_speculative_rows={:?}, continuation_extension={:?})",
+            "RunnerConfig(max_batch_tokens={:?}, prefill_chunk_size={:?}, continuation_prefill={}, cache_write_lookahead_tokens={}, cache={}, max_speculative_rows={:?}, continuation_extension={:?}, prefill_rows_per_step={:?})",
             self.max_batch_tokens(),
             self.prefill_chunk_size(),
             self.continuation_prefill,
@@ -150,6 +167,7 @@ impl RunnerConfig {
             self.cache_layout.is_some(),
             self.max_speculative_rows,
             self.continuation_extension(),
+            self.prefill_rows_per_step(),
         )
     }
 }

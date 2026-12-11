@@ -182,6 +182,16 @@ pub struct RunnerConfig {
     /// Draft tokens a speculative decode step verifies for each row, for the
     /// step reports' acceptance figures. 0 when the runner does not speculate.
     pub draft_tokens: u32,
+    /// The most rows one PREFILL step may carry. None: the batch limit.
+    ///
+    /// A runner that serves a prefill row as a unit it cannot share declares one
+    /// here. The DeepSeek-V4.1 CP4 runner is the live case: a round is one row, so
+    /// a step carrying two rows cannot be a round, and the only other answer the
+    /// executor has is the ordinary full-layer path -- a silent substitution of a
+    /// different implementation. The cap belongs to the runner because the runner
+    /// is what cannot carry two rows; a launcher that forgot it would reintroduce
+    /// the delegation.
+    pub prefill_rows_per_step: Option<NonZeroU32>,
 }
 
 #[derive(
@@ -1672,6 +1682,27 @@ impl<P: Clone> EngineCore<P> {
         let target = self.contended_target(&requests);
         if target.is_some() && self.timeshare.decode_owed() {
             (requests, selection) = self.scheduler.selected_running_phase(Phase::Decode);
+        }
+        // THE RUNNER'S OWN ROW CAP, applied to a prefill cohort. A runner that cannot carry more than one
+        // row of prefill in a step declares it here, and the DeepSeek-V4.1 CP4 runner is the live case: a
+        // round is one row, so a step carrying two rows cannot be a round and the only other answer the
+        // executor has is the ordinary full-layer path -- a silent substitution of a different
+        // implementation. Truncating (rather than failing) keeps the invariant "the scheduler never hands a
+        // runner a prefill it cannot serve" without turning a packed step into an error: the unselected rows
+        // stay ready and are dispatched next step, in order.
+        //
+        // Decode is untouched: the cap is a prefill constraint, and a decode step of eight rows is what the
+        // batch ladder measures.
+        if let Some(cap) = self.runner_config.prefill_rows_per_step
+            && requests
+                .first()
+                .is_some_and(|request| request.phase() == Phase::Prefill)
+        {
+            let cap = cap.get() as usize;
+            if requests.len() > cap {
+                requests.truncate(cap);
+                selection.truncate(cap);
+            }
         }
         Ok((requests, selection, target))
     }

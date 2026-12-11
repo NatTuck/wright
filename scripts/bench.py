@@ -535,6 +535,22 @@ def _run_rank(
         else DistributedEngine(worker, **engine_options)
     )
     try:
+        # THE CP4 TAIL BOUNDARY, same shape and same reason as the needle gate below: it is a gate whose two
+        # arms are two PROCESSES (the CP4 switch is an environment variable), so it needs the harness that
+        # already owns the ranks, the model load and the card claim.
+        if os.environ.get("RESIN_TAIL_BOUNDARY_ARM"):
+            from scripts.tail_boundary import run_tail_boundary
+
+            arm = os.environ["RESIN_TAIL_BOUNDARY_ARM"]
+            if worker is not None and not groups.is_driver:
+                Path(report_path).write_text("[]")
+                raise SystemExit(0)
+            try:
+                if rank == 0:
+                    run_tail_boundary(engine, raw, spec, checkpoint, options, arm)
+            finally:
+                Path(report_path).write_text("[]")
+            raise SystemExit(0)
         # the needle gate is switched by an ENVIRONMENT variable, not an option: `run_benchmark` forwards the
         # options through three signatures and a dict, and one of them drops a key it does not know
         if os.environ.get("RESIN_NEEDLE_DEPTHS"):

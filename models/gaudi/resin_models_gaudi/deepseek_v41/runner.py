@@ -61,6 +61,35 @@ _CP4_PROGRAMS = 8
 _CP4_HOST_STEPS = 8
 
 
+def _cp4_plan(plan):
+    """``(rows, starts, lengths)`` of a plan, from the plan's own tables: the CP4 preflight's only input.
+
+    A module function, not a method, so a host test can hand `_forward_cp4` a plan-shaped object and reach the
+    refusal without a runner. The refusal is the thing under test; it must not need a device to run.
+    """
+    indptr = [int(v) for v in plan.token_indptr]
+    rows = len(plan.sequence_ids)
+    starts = [int(v) for v in plan.context_lengths]
+    lengths = [indptr[r + 1] - indptr[r] for r in range(rows)]
+    return rows, starts, lengths
+
+
+def _cp4_refuse(plan, reason: str, rank):
+    """The one refusal of a prefill a CP4 process cannot serve as a round. Always raises.
+
+    CP4 mode has ONE prefill path: the ordinary full-layer path is hard disabled, and every plan it cannot
+    carry is an immediate error naming the numbers. A raise is the whole point -- the alternative was a silent
+    delegation to a different implementation, which is how a batch 2..8 prefill measurement came to be a
+    measurement of the ordinary path while the configuration said CP4.
+    """
+    rows, starts, lengths = _cp4_plan(plan)
+    raise RuntimeError(
+        f"CP4 prefill refused on rank {rank}: {reason} "
+        f"| plan: {rows} row(s), starts {starts}, lengths {lengths}, "
+        f"phase {plan.phase}"
+    )
+
+
 def _validate_replay(replay: int | None) -> None:
     """Refuse every nonzero or malformed bounded-replay setting.
 
@@ -198,12 +227,16 @@ class DeepSeekV41GaudiRunner:
 
     # ------------------------------------------------------------------ the CP4 prefill
     def _forward_cp4(self, plan):
-        """One CP4 round when the plan is exactly one round; the ordinary path otherwise.
+        """One CP4 round. The ordinary full-layer prefill path does not exist in this process.
 
         A round is ``4 * Tp`` global tokens split into rank-owned slices, run by ONE native program
         (``native.cp4_program``). The host's part is the round's tables -- the window and compressed masks, the
         positions, the linear-window store rows and the compressor store rows -- which are plain numpy arrays
         uploaded once, and the sampler over the round's compact logits.
+
+        DECODE IS DELIBERATELY NOT A ROUND AND IS NOT REFUSED. CP4 is a prefill path; a decode step is a
+        different phase with a different program, and it runs on the executor unchanged. The absence of a
+        raise for a decode plan here is the design, not an oversight -- do not "fix" it into a refusal.
         """
         from resin._resin import ForwardOutput, GaudiProgram
 
@@ -213,11 +246,9 @@ class DeepSeekV41GaudiRunner:
 
         m = self.model
         if plan.phase != BatchPhase.PREFILL:
+            # NOT A FALLBACK: a decode step is not a round. See the docstring.
             return self.executor.forward(plan)
-        rows = len(plan.sequence_ids)
-        indptr = [int(v) for v in plan.token_indptr]
-        starts = [int(v) for v in plan.context_lengths]
-        lengths = [indptr[r + 1] - indptr[r] for r in range(rows)]
+        rows, starts, lengths = _cp4_plan(plan)
         if os.environ.get("RESIN_DS41_CP4_DEBUG"):
             print(
                 f"[cp4plan] rank {self.rank} rows={rows} "
@@ -225,18 +256,25 @@ class DeepSeekV41GaudiRunner:
                 file=__import__("sys").stderr,
                 flush=True,
             )
-        if rows != 1:
-            # ONE ROUND A STEP, and a round is one row. A multi-row plan cannot be a round: the round's
-            # program is built from ONE (start_pos, n_real) pair, so its tables, its owner and its single
-            # logit column are row 0's -- and the sampler then reads that one column for every row, giving
-            # rows 1..n row 0's token. Two same-length prompts at start 0 reach this (the Engine packs
-            # short rows into one step). The ordinary full-layer path serves the whole plan, unchanged.
+        # WHERE THIS PREFILL GOES, FROM ONE DERIVATION. `plan_route` calls `selected`/`plan_round` and
+        # returns the round itself, so the decision, the reason and the round cannot disagree.
+        #
+        # TWO OF ITS THREE OUTCOMES ARE THE ORDINARY PATH AND NEITHER IS A FALLBACK:
+        #   * SELECTION -- the row's prompt ends at or below `min_prompt` (2049 at TMAX=2048), so the
+        #     ordinary path is the cheaper one. That is a choice, and it is the whole of the <= 2048 rule.
+        #   * AN ALLOWED TAIL -- a row shorter than the round's window ring (176) at the end of a long
+        #     prompt. It cannot be padded (the round-ending ring would reach before the round), and a
+        #     176-token round is ~95% padding, so the ordinary path is the right answer, not a workaround.
+        #     It reads the KV and the Engram Context the rounds before it wrote; the round publishes its
+        #     176 real rows into every rank's window ring for exactly that.
+        # The third outcome is the one this whole change is about: a row that SHOULD have been a round and
+        # was not. That was a silent delegation to a different implementation, and it raises.
+        rnd, reason = C4.plan_route(m.cp4_tp, m.nranks, TMAX, rows, starts, lengths)
+        if reason is not None:
+            _cp4_refuse(plan, reason, self.rank)
+        if rnd is None:
             return self.executor.forward(plan)
-        rounds = [m.cp4_round(starts[r] + lengths[r], starts[r]) for r in range(rows)]
-        if any(r is None or r.n_real != lengths[i] for i, r in enumerate(rounds)):
-            # not a round: the ordinary full-layer path serves it, unchanged
-            return self.executor.forward(plan)
-        rnd = rounds[0]
+
         # AN ODD ROUND TAKES THE ROUND. It used to delegate to the ordinary path, because the ratio-2
         # compressor pairs consecutive positions and a round whose last real position is EVEN leaves a pending
         # token that the NEXT DECODE completes from the saved even position's KV and score. That record is now
@@ -1773,6 +1811,11 @@ class DeepSeekV41GaudiRunner:
             # keeps their continuations until a block's last token
             max_speculative_rows=DSPARK_ROWS if self.speculative_tokens else None,
             continuation_extension=CONTINUATION_PUBLISH_TOKENS,
+            # ONE ROW A PREFILL STEP WHEN CP4 IS ON. A round is one row, so a step that carries two rows
+            # cannot be a round -- and the runner must not be handed an input it can only answer by
+            # delegating to a different implementation. The cap lives on the runner because the runner is
+            # what cannot carry two rows; a launcher that forgot it would reintroduce the delegation.
+            prefill_rows_per_step=1 if self.model.cp4_requested else None,
         )
         from resin._resin import Ds41Context
 
@@ -1803,8 +1846,12 @@ class DeepSeekV41GaudiRunner:
             self._cp4_host_ring: list = []
             self.forward = self._forward_cp4
         if self.media:
-            # innermost, so the diagnostic wrappers below still see one call
-            self.forward = self._forward_media
+            # innermost, so the diagnostic wrappers below still see one call. It takes the forward it wraps:
+            # calling `executor.forward` here would DISCARD whatever was installed above it, and in a CP4
+            # process that is the round itself -- a media deployment would then serve every prefill on the
+            # ordinary path with no round, no log and no error. (Unreachable today only because CP4 admission
+            # refuses media by name; a silent discard one line from a refusal is not a design.)
+            self.forward = self._forward_media(self.forward)
         if __import__("os").environ.get("RESIN_DS41_TIMINGS"):
             import time as _t
             _fwd = self.forward
@@ -1875,6 +1922,13 @@ class DeepSeekV41GaudiRunner:
                 return out
             self.forward = _cap_forward
         self.enqueue = self.executor.enqueue
+        if self.model.cp4_requested:
+            # THE ENQUEUE PATH IS A PREFILL PATH TOO. `self.forward` is the CP4 round; `self.enqueue` was the
+            # executor's own, so a prefill handed to `enqueue` (the asynchronous / distributed step, whose
+            # executor-side `sync` check sends a non-decode plan to `forward_native`) ran the ordinary
+            # full-layer path with no round, no log and no error -- the CP4 switch did not reach it. In a CP4
+            # process that is now a raise. Decode is untouched: `enqueue` exists for it.
+            self.enqueue = self._cp4_enqueue(self.enqueue)
         if self.media:
             # `enqueue` is wrapped too: a distributed step (`enqueue_distributed`) never calls
             # `forward`, and an unwrapped enqueue would run its first step with whatever mask the
@@ -2115,10 +2169,49 @@ class DeepSeekV41GaudiRunner:
             at += len(f)
         self.executor.set_media_splices(table_uploads, uploads)
 
-    def _forward_media(self, plan, *args, **kwargs):
-        """``executor.forward`` with this step's mask set and its splice, if any, uploaded first."""
-        self._prepare_media(plan)
-        return self.executor.forward(plan, *args, **kwargs)
+    def _cp4_enqueue(self, enqueue):
+        """``enqueue`` that refuses the one prefill it must not serve. Decode passes through untouched: CP4 is
+        a prefill path, and `enqueue` exists for decode continuations.
+
+        It asks the SAME `plan_route` the forward does, because the answer is the same question: a prefill
+        the round must serve cannot be served here (the executor's `enqueue` sends a non-decode plan to
+        `forward_native`, i.e. the ordinary path), and a prefill that selection or an allowed tail sends to
+        the ordinary path is CORRECT here -- that is the ordinary path, reached deliberately. So this guard
+        refuses exactly one case: a plan that carries a round.
+        """
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+        def enqueue_cp4(plan, *args, **kwargs):
+            if plan is not None and plan.phase == BatchPhase.PREFILL:
+                rows, starts, lengths = _cp4_plan(plan)
+                rnd, reason = C4.plan_route(
+                    self.model.cp4_tp, self.model.nranks, TMAX, rows, starts, lengths
+                )
+                if reason is not None:
+                    _cp4_refuse(plan, reason, self.rank)
+                if rnd is not None:
+                    _cp4_refuse(
+                        plan,
+                        "this prefill IS a CP4 round and reached `enqueue`, which runs the executor's own "
+                        "step: the round can only run through `forward`, so this plan would have run the "
+                        "ordinary full-layer path instead",
+                        self.rank,
+                    )
+            return enqueue(plan, *args, **kwargs)
+
+        return enqueue_cp4
+
+    def _forward_media(self, inner):
+        """``inner`` (the executor's forward, or the CP4 round) with this step's mask set and its splice, if
+        any, uploaded first. ``inner`` is an argument, not ``self.executor.forward``: the wrapper must not
+        decide which prefill path answers a plan, and reading the executor directly made it do exactly that.
+        """
+
+        def forward_media(plan, *args, **kwargs):
+            self._prepare_media(plan)
+            return inner(plan, *args, **kwargs)
+
+        return forward_media
 
     def _wrap_enqueue(self, enqueue):
         """``executor.enqueue`` with the same preparation: the distributed path never calls

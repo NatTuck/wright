@@ -752,12 +752,14 @@ def test_cp4_is_selected_only_by_its_switch_and_only_above_one_ordinary_row():
     assert cp4.selected("1", 1024, 4097)
     with pytest.raises(cp4.Cp4GeometryError, match="not a switch"):
         cp4.selected("2", 1024, 100000)
-    # with it, a prompt the ordinary path can carry in ONE row keeps the ordinary path, and every longer
-    # prompt is a round -- so the Engine never plans a row wider than either path has a graph for
+    # with it, the floor is the POLICY threshold CP4_MIN_TOKENS (8192), not the ordinary path's capability
+    # width (TMAX = 2048): two quantities, two names. Both sides of the boundary are asserted.
+    assert cp4.CP4_MIN_TOKENS == 8192
     assert not cp4.selected("1", 1024, 2048, 4, 2048)
-    assert cp4.selected("1", 1024, 2049, 4, 2048)
-    assert cp4.selected("1", 1024, 4095, 4, 2048)
-    assert cp4.min_prompt(None, 1024, 4, 2048) == 2049
+    assert not cp4.selected("1", 1024, 4095, 4, 2048)
+    assert not cp4.selected("1", 1024, 8192, 4, 2048)
+    assert cp4.selected("1", 1024, 8193, 4, 2048)
+    assert cp4.min_prompt(None, 1024, 4, 2048) == 8193
     # a round is ranks * tp tokens, which is also the write span the cache layout must declare
     assert cp4.row_tokens(1024, 4) == 4096
     assert cp4.row_tokens(2048, 4) == 8192
@@ -868,9 +870,15 @@ def test_a_4096_token_prompt_is_one_plan_row_with_the_round_s_write_span():
     # the same prompt with the round's span: ONE row of 4096, which is exactly one round
     cp4_rows = _planner_rows(128 + cp4.row_tokens(1024) - 1, 4096)
     assert cp4_rows == [([0], [4096])]
-    # and the row is a round: the CP4 path carries it rather than the ordinary one
-    assert cp4.selected("1", 1024, 4096, 4, 2048)
+    # A 4096-TOKEN PROMPT IS ONE PLAN ROW AND ONE ROUND -- but since CP4_MIN_TOKENS it is SELECTED to the
+    # ordinary path (4096 <= 8192), so "one row" is the chunker's fact and the routing is the policy's. The
+    # two are separate questions and this test now pins both, so a change to either cannot silently move the
+    # other: the row is one round, and the routing says the ordinary path.
+    assert not cp4.selected("1", 1024, 4096, 4, 2048), "4096 is below the policy threshold"
     assert cp4.plan_round(1024, 0, 4096).n_real == 4096
+    # a prompt above the threshold is a round, and the routing says so
+    assert cp4.selected("1", 1024, 8192 + 4096, 4, 2048)
+    assert cp4.plan_round(1024, 8192, 8192 + 4096).n_real == 4096
 
 
 def test_a_prefix_cached_prompt_s_tail_rows_are_still_rounds():
@@ -888,13 +896,16 @@ def test_a_prefix_cached_prompt_s_tail_rows_are_still_rounds():
         assert rnd is not None and rnd.n_real == length and rnd.is_padded == (length < 4096)
 
 
-def test_a_multi_row_plan_takes_the_ordinary_path():
+def test_a_multi_row_plan_is_refused_not_delegated():
     """ONE ROUND A STEP, and a round is ONE row. A multi-row plan cannot be a round: the round's program is
     built from one (start_pos, n_real) pair, so its tables, its owner column and its single sampled column are
-    row 0's -- and the sampler then reads that one column for every row. Two same-length prompts at start 0
-    reach it (the Engine packs short rows into one step), and row 1 would get row 0's token with no error.
+    row 0's -- and the sampler would read that one column for every row. Two same-length prompts at start 0
+    reach it (the Engine packs ready rows into one step), and row 1 would get row 0's token.
 
-    The ordinary full-layer path serves the whole plan, unchanged, until batched CP4 exists.
+    IT USED TO TAKE THE ORDINARY FULL-LAYER PATH. That was a silent substitution of a different implementation:
+    a batch 2..8 prefill measurement was a measurement of the ordinary path while the configuration said CP4,
+    and nothing in the answer said so. CP4 mode has one prefill path, so this is now an immediate raise that
+    names the rows. See `tests/test_ds41_cp4_no_fallback.py`.
     """
     from types import SimpleNamespace
 
@@ -904,7 +915,11 @@ def test_a_multi_row_plan_takes_the_ordinary_path():
 
     ordinary = SimpleNamespace(forward=lambda plan: ("ordinary", plan))
     runner = SimpleNamespace(
-        model=SimpleNamespace(cp4_round=lambda end, start: cp4.Round(1024, start, end - start, 4)),
+        model=SimpleNamespace(
+            cp4_tp=1024,
+            nranks=4,
+            cp4_round=lambda end, start: cp4.Round(1024, start, end - start, 4),
+        ),
         executor=ordinary,
         rank=0,
     )
@@ -912,13 +927,16 @@ def test_a_multi_row_plan_takes_the_ordinary_path():
         phase=BatchPhase.PREFILL,
         sequence_ids=[7, 8],
         token_indptr=[0, 4096, 8192],
-        context_lengths=[0, 0],
+        context_lengths=[cp4.CP4_MIN_TOKENS, cp4.CP4_MIN_TOKENS],
         token_ids=list(range(8192)),
     )
-    # both rows are exactly one round at the same position, which is the case that used to run row 0 twice
-    assert runner.model.cp4_round(4096, 0) == cp4.Round(1024, 0, 4096, 4)
-    out = R.DeepSeekV41GaudiRunner._forward_cp4(runner, plan)
-    assert out == ("ordinary", plan)
+    # both rows are exactly one round at the same position, which is the case that used to run row 0 twice.
+    # The start is above CP4_MIN_TOKENS, so these rows are CP4's business and not selection.
+    deep = cp4.CP4_MIN_TOKENS
+    assert runner.model.cp4_round(deep + 4096, deep) == cp4.Round(1024, deep, 4096, 4)
+    with pytest.raises(RuntimeError) as caught:
+        R.DeepSeekV41GaudiRunner._forward_cp4(runner, plan)
+    assert "ONE row" in str(caught.value) and "has 2 rows" in str(caught.value)
 
 
 def test_the_program_cache_key_carries_the_history_mapping(monkeypatch):
