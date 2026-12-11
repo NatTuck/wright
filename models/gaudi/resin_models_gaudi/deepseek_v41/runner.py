@@ -767,18 +767,29 @@ class DeepSeekV41GaudiRunner:
             # `moe_x` is (H, G) FP8 dim-0-contiguous, `moe_xs` (G,) f32, `moe_recv` (H, tp) f32.
             _H = m.d.hidden
             _G = m.nranks * m.cp4_tp
-            np.save("/tmp/cp4-build/or_xq.npy",
-                    np.asarray(dev.d2h(b["moe_x"] + _H * _cap_col, (_H,), np.uint8)).copy())
-            np.save("/tmp/cp4-build/or_xs.npy",
-                    np.asarray(dev.d2h(b["moe_xs"] + 4 * _cap_col, (1,), np.float32)).copy())
-            np.save("/tmp/cp4-build/or_ids.npy",
-                    np.asarray(dev.d2h(b["moe_ids"] + 4 * 64 * _cap_col, (8,), np.int32)).copy())
-            np.save("/tmp/cp4-build/or_wts.npy",
-                    np.asarray(dev.d2h(b["moe_wts"] + 4 * 64 * _cap_col, (8,), np.float32)).copy())
-            np.save("/tmp/cp4-build/or_recv.npy",
-                    np.asarray(dev.d2h(b["moe_recv"] + 4 * _H * _cap_col, (_H,), np.float32)).copy())
-            np.save("/tmp/cp4-build/or_acc.npy",
-                    np.asarray(dev.d2h(b["moe_acc"] + 4 * _H * _cap_col, (_H,), np.float32)).copy())
+            # EVERY ONE OF THESE IS LAYER 0's, from the combine-section captures. They used to come straight
+            # off `moe_x`/`moe_xs`/`moe_ids`/`moe_wts`/`moe_acc`, which are one buffer each and hold the LAST
+            # layer's by the time the round ends -- comparing layer 39's activations and routes against layer
+            # 0's weights and `hq` is why the host oracle's cos(hq) was ~0 for every expert.
+            _tag = f"/tmp/cp4-build/or_rank{self.rank}"
+            np.save(f"{_tag}_xq.npy",
+                    np.asarray(dev.d2h(b["cap_moe_x"] + _H * _cap_col, (_H,), np.uint8)).copy())
+            np.save(f"{_tag}_xs.npy",
+                    np.asarray(dev.d2h(b["cap_moe_xs"] + 4 * _cap_col, (1,), np.float32)).copy())
+            np.save(f"{_tag}_ids.npy",
+                    np.asarray(dev.d2h(b["cap_moe_ids"] + 4 * 64 * _cap_col, (8,), np.int32)).copy())
+            np.save(f"{_tag}_wts.npy",
+                    np.asarray(dev.d2h(b["cap_moe_wts"] + 4 * 64 * _cap_col, (8,), np.float32)).copy())
+            np.save(f"{_tag}_acc.npy",
+                    np.asarray(dev.d2h(b["cap_moe_acc"] + 4 * _H * _cap_col, (_H,), np.float32)).copy())
+            # the reduce-scattered product exists only on the OWNER rank, at the owner's LOCAL column: on rank r
+            # `moe_recv[:, 1023]` is global token 1024*r + 1023, so only the owner's column is this token's
+            if self.rank == rnd.owner.rank:
+                np.save(f"{_tag}_recv.npy",
+                        np.asarray(dev.d2h(b["moe_recv"] + 4 * _H * rnd.owner.local,
+                                           (_H,), np.float32)).copy())
+                print(f"[cpor] recv written by the owner (rank {self.rank}, local {rnd.owner.local})",
+                      file=__import__("sys").stderr, flush=True)
             _bmc = np.asarray(dev.d2h(b["cap_bm0"] + 4 * 64 * _cap_col, (8,), np.int32))
             _wq = m.cfg.moe_intermediate_size // m.nranks
             _hq = np.asarray(dev.d2h(b["cap_hq"], (_wq * _S,), np.uint8)).reshape(_S, _wq)
@@ -822,7 +833,8 @@ class DeepSeekV41GaudiRunner:
                 f"hq nonzero {[int((_allhq[_bmc[k] * _wq : (_bmc[k] + 1) * _wq] != 0).sum()) for k in range(6)]}",
                 file=__import__("sys").stderr, flush=True,
             )
-            print(f"[cpor] wrote the oracle inputs for col {_cap_col} (H {_H}, G {_G}); hq slots "
+            print(f"[cpor] rank {self.rank} wrote the layer-0 oracle inputs for col {_cap_col} "
+                  f"(H {_H}, G {_G}); hq slots "
                   f"{_bmc[:6].tolist()} scales {np.round(_hsl[_bmc[:6]], 8).tolist()}",
                   file=__import__("sys").stderr, flush=True)
         # `bm` is (64, T) DIM-0-CONTIGUOUS: a token's 64 lanes start at `64 * t`, not at `t`. Reading
