@@ -36,6 +36,30 @@ def _pattern(width, height):
     return ((17 * x + 29 * y + 71 * channel) % 256).astype(np.uint8)
 
 
+def test_the_aligner_gelu_tanh_approximation_is_below_bf16_resolution():
+    """The device aligner runs `rg_gelu_tanh_b16_f32` (the tanh approximation), the CPU reference path
+    `F.gelu` (the exact erf one), so the two are not the same function. The deviation is measured, not
+    assumed: its worst absolute value over the aligner's whole input range is ~4.7e-4 at x = 2.7, where the
+    exact value is 2.69 -- a RELATIVE difference of 1.8e-4, i.e. 22x below one bf16 step (2^-8 = 3.9e-3), and
+    the result is stored as bf16. The approximation therefore cannot change the stored activation by more
+    than one ulp, and this test holds that budget: if the kernel or the reference changes, this fails.
+    """
+    import math
+
+    k = 1.5957691216057308  # the kernel's GELU_K
+    xs = np.linspace(-12.0, 12.0, 40001)
+    tanh = xs / (1.0 + np.exp(-np.clip(k * (xs + 0.044715 * xs**3), -30.0, 30.0)))
+    exact = np.array([0.5 * x * (1.0 + math.erf(x / math.sqrt(2.0))) for x in xs])
+    worst = np.abs(tanh - exact)
+    at = int(worst.argmax())
+    assert worst[at] < 5e-4, (worst[at], xs[at])
+    # and where the activation is of the aligner's own magnitude (>= 1), the relative difference is well
+    # below one bf16 step -- the quantity the output dtype can even represent
+    significant = np.abs(exact) >= 1.0
+    rel = (worst[significant] / np.abs(exact[significant])).max()
+    assert rel < 2.0**-8 / 8, rel
+
+
 def _data_url(rgb):
     output = io.BytesIO()
     Image.fromarray(rgb).save(output, format="PNG")

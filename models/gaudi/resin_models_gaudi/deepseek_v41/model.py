@@ -1354,20 +1354,43 @@ class DeepSeekV41Gaudi:
                         )
                     )  # fmt: skip
             tail_sl = max(0, rnd.ring_tail_end(self.rank))
+
+            def attn_in(slice_: int) -> dict[str, int]:
+                """The attention's INPUT bindings for a slice -- one definition, because the seam's tail launch
+                and the per-slice attention must read the SAME inputs or the tail launch stores different keys
+                than the slice's own store.
+
+                That drift was real and cost a session: the tail launch bound `c` to `pre_mix1` for every
+                layer, but at layer 0 NOTHING writes `pre_mix1` (the embed graph writes x0 and takes the
+                identity coefficients as an INPUT), so the tail launch normalised layer 0's key projection
+                with zero coefficients and stored a page of ZERO keys -- and the window seam gathered them,
+                and the round's window publication published them. In the first round of a process the buffer
+                was fresh (zeros); in later rounds it held the previous round's last-layer value, which is why
+                the page looked plausible and the fault hid.
+                """
+                return {
+                    # an engram layer's graph is `residual=False`: it starts from the post-engram residual
+                    # (x2), so the cross-rank window handoff on layers 1/14 must carry x2 and not pre-engram
+                    # keys
+                    "X": sl("x2" if layer in self.engram_layers else "x0", slice_, 4 * cfg.hidden_size),
+                    # LAYER 0's coefficients are the IDENTITY constant, exactly as the ordinary path binds
+                    # `c_identity[T]` there: the embed graph does not write `c`
+                    "c": sl("pre_mix1", slice_, COEF_LANES) if layer else self.c_identity[R],
+                    # and layer 0 has no previous ffn partial
+                    "p": sl(f"p_ffn{layer % 2}", slice_, cfg.hidden_size) if layer
+                    else sl("p_zero", slice_, cfg.hidden_size),
+                    "rt": sl("rt", slice_, 64),
+                    "q_all": sl("q_all", slice_, cfg.num_attention_heads * cfg.head_dim, 2),
+                }
+
             # the tail stores the LAST slice's keys before the window gather. It is the same attention graph,
             # so its side outputs go to scratch: writing them to the real coefficient/partial buffers would
             # clobber what the per-slice attention is about to produce.
             attn_io = {
-                # an engram layer's graph is `residual=False`: it starts from the post-engram residual (x2), so
-                # the cross-rank window handoff on layers 1/14 must carry x2 and not pre-engram keys
-                "X": sl("x2" if layer in self.engram_layers else "x0", tail_sl, 4 * cfg.hidden_size),
-                "c": sl("pre_mix1", tail_sl, COEF_LANES),
-                "p": sl("p_ffn0", tail_sl, cfg.hidden_size),
+                **attn_in(tail_sl),
                 "X_out": b["tail_x"],
                 "c_out": b["tail_c"],
                 "p_out": b["tail_p"],
-                "rt": sl("rt", tail_sl, 64),
-                "q_all": sl("q_all", tail_sl, cfg.num_attention_heads * cfg.head_dim, 2),
             }
             if layer in self.engram_layers:
                 # PER SLICE, and the slice's own band: the engram sub-layer reads this slice's residual and
@@ -1443,20 +1466,12 @@ class DeepSeekV41Gaudi:
                 # layers) wrote and writes the other buffer; its incoming partial is the previous ffn's, or
                 # zero at layer 0
                 io = {
-                    # an engram layer's graph starts from the post-engram residual (x2), exactly as the
-                    # ordinary path binds x[2] there
-                    "X": sl("x2" if layer in self.engram_layers else "x0", slice_, 4 * cfg.hidden_size),
-                    # LAYER 0's coefficients are the IDENTITY constant, exactly as the ordinary path binds
-                    # `c_identity[T]` there: the embed graph does not write `c`, so binding pre_mix1 left the
-                    # comb matrix zero and every residual `post(p) + comb^T X` collapsed to exactly zero
-                    "c": sl("pre_mix1", slice_, COEF_LANES) if layer else self.c_identity[R],
-                    "p": sl(f"p_ffn{layer % 2}", slice_, cfg.hidden_size) if layer
-                    else sl("p_zero", slice_, cfg.hidden_size),
+                    # the same INPUTS as the seam's tail launch (`attn_in`), so the two stores are the same
+                    # keys, and this slice's own outputs
+                    **attn_in(slice_),
                     "X_out": sl("x1", slice_, 4 * cfg.hidden_size),
                     "c_out": sl("pre_mix0", slice_, COEF_LANES),
                     "p_out": sl("p_attn0", slice_, cfg.hidden_size),
-                    "rt": sl("rt", slice_, 64),
-                    "q_all": sl("q_all", slice_, cfg.num_attention_heads * cfg.head_dim, 2),
                     "o_out": sl("o_out", slice_, cfg.num_attention_heads * cfg.head_dim),
                 }
                 ops = [

@@ -405,16 +405,16 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             for op in seam["kv"]:
                 launch(op)
             launch(seam["tail"])
+            if _probe is not None and section.layer == 0:
+                # the tail launch's store, BEFORE any collective: the staging's last page (column 384 of the
+                # tail slice) and its first stored page (column 0)
+                _p4 = m.cp4.buf["win_lin"] + (C4.WIN_STAGE_ROWS - 129) * C4.KV_ROW_BYTES
+                probe(0, _p4)
+                probe(1, m.cp4.buf["win_lin"] + 129 * C4.KV_ROW_BYTES)
             for name, payload in seam["collectives"]:
                 collective(name, payload)
             if _probe is not None and section.layer == 0:
-                # the tail launch's store (the staging's last page: column 384 of the tail slice) and, after the
-                # gather, the block every rank received for the round's owner
-                probe(0, m.cp4.buf["win_lin"] + (C4.WIN_STAGE_ROWS - 129) * C4.KV_ROW_BYTES)
-                _pub = prog.get("publish", {}).get(0) or []
-                if _pub:
-                    probe(1, {"lin": m.cp4.buf["win_lin"], "pad": m.cp4.buf["win_pad_tail"],
-                              "src": m.cp4.buf["win_src"]}[_pub[0][0]] + _pub[0][1])
+                probe(2, _p4)
             # the compressed-history scatter: this round's entries into the arena's HISTORY blocks, so that a
             # decode (or an ordinary tail row, or a prefix hit) after the round reads real entries
             for src, dst_row, rows in prog.get("hist_publish") or []:
@@ -461,6 +461,9 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             # byte, bytes) -- `lin` is the linear staging, `pad` the cross-slice pad.
             if section.slice == rnd.last_slice:
                 _pub = prog.get("publish", {}).get(section.layer, [])
+                if _probe is not None and section.layer == 0:
+                    # the staging's last page AFTER this layer's slice stores (the per-slice attention)
+                    probe(3, m.cp4.buf["win_lin"] + (C4.WIN_STAGE_ROWS - 129) * C4.KV_ROW_BYTES)
                 for _i, (kind, src, dst, nbytes) in enumerate(_pub):
                     base = {
                         "lin": m.cp4.buf["win_lin"],
@@ -468,10 +471,10 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                         "src": m.cp4.buf["win_src"],
                     }[kind]
                     if _probe is not None and section.layer == 0 and _i == 0:
-                        probe(2, base + src)  # the source, in stream order, immediately before the copy
+                        probe(4, base + src)  # the source, in stream order, immediately before the copy
                     native.copy_multi([base + src], [nbytes], [m.arena + dst])
                     if _probe is not None and section.layer == 0 and _i == 0:
-                        probe(3, m.arena + dst)  # and the destination, immediately after it
+                        probe(5, m.arena + dst)  # and the destination, immediately after it
                 # the DEBUG per-layer capture rides the same section (its copies are single-source too, so the
                 # two kinds are told apart by their buffers)
                 for layer, sources, dsts in prog.get("capture") or []:

@@ -686,14 +686,15 @@ class DeepSeekV41GaudiRunner:
         (``cp4_program``) is before the round and shows the fresh buffers, and a read after the round cannot
         tell "the copy never happened" from "something overwrote it afterwards".
 
-        Slots (16 bytes each), all for layer 0:
-        ``0`` the staging's last page (the tail launch's store), ``1`` the gathered block after the gather,
-        ``2`` the publication's source just before its copy, ``3`` its destination just after.
+        Slots (16 bytes each), all for layer 0: ``0`` the staging's last page immediately after the seam's tail
+        launch, ``1`` the staging's first stored page at the same point, ``2`` the last page again after the
+        gather, ``3`` it again after the layer's last combine launch, ``4`` the publication's source just
+        before its copy, ``5`` its destination just after.
         """
         if not os.environ.get("RESIN_DS41_CP4_PUBPROBE"):
             return None
         if getattr(self, "_cp4_probe_buf", None) is None:
-            self._cp4_probe_buf = self.device.host_buffer((64,), np.uint8)
+            self._cp4_probe_buf = self.device.host_buffer((128,), np.uint8)
         return self._cp4_probe_buf
 
     def _cp4_print_probe(self) -> None:
@@ -702,7 +703,14 @@ class DeepSeekV41GaudiRunner:
         if buf is None:
             return
         self.model.device.sync()
-        names = ("staging_last_page", "gathered_block", "publication_src", "publication_dst")
+        names = (
+            "staging_p4_after_tail_launch",
+            "staging_p1_after_tail_launch",
+            "staging_p4_after_gather",
+            "staging_p4_after_combine",
+            "publication_src",
+            "publication_dst",
+        )
         for i, name in enumerate(names):
             print(
                 f"[cp4probe] rank {self.rank} L0 {name}: {buf[16 * i : 16 * (i + 1)].tolist()}",
