@@ -447,7 +447,7 @@ def test_the_gather_shard_sizes_are_the_references():
     """The reference's own constants (``init_cp4_prefill_runtime``): 10 MiB of wq_b rows, 4 MiB a wo_a
     group, 10 MiB of wo_b columns, 2.8125 MiB a shared-expert half, 2.8125 MiB of sh_w2 columns and 64 B of
     attention sink, per layer per rank."""
-    sizes = {s.name: s.shard_bytes for s in cp4.arena_slots(CFG, 0)}
+    sizes = {s.name: s.shard_bytes for s in cp4.arena_slots(CFG, 0) if s.gather}
     assert sizes == {
         "wq_b": 10 << 20,
         "wq_b.s": 32 << 10,
@@ -461,10 +461,19 @@ def test_the_gather_shard_sizes_are_the_references():
         "sh_w13.w3": 2949120,
         "sh_w13.s1": 2304,
         "sh_w13.s3": 2304,
-        "sh_w2": 2949120,
-        "sh_w2.s": 20 << 10,
         "attn_sink": 64,
     }
+    # `sh_w2` and `sh_w2.s` are NOT in the schedule: a rank's TP4 `sh_w2` is `w2[:, r*576:(r+1)*576]` and 576
+    # is not a multiple of 256, so `mx8_rows` pads it to 768 columns before permuting K into tau order -- the
+    # shard is (5120, 768) = 3,932,160 B, and the old 2,949,120-byte gather truncated 25% of it. Four such
+    # permutations also concatenate to (5120, 3072) where the graph binds (5120, 2304), because the unsharded
+    # permutation's 256-column blocks straddle the 576-column shard boundaries. So it is uploaded unsharded.
+    assert "sh_w2" not in sizes and "sh_w2.s" not in sizes
+    # ... but both are still RESERVED in the layout, at their full size
+    reserved = {s.name: s for s in cp4.arena_slots(CFG, 0)}
+    assert reserved["sh_w2"].shard_bytes == 5120 * 2304
+    assert reserved["sh_w2.s"].shard_bytes == 5120 * 4
+    assert reserved["sh_w2"].block == 5120 * 2304  # ONE replica: the whole unsharded tensor
     # the totals are the reference's: qb_main+scales 1.5674 GiB, wo_a+wo_b+sink 2.8169 GiB, shared 1.3221 GiB
     lay = cp4.layer_layout(CFG)
     qb = 4 * (sizes["wq_b"] + sizes["wq_b.s"])
@@ -482,8 +491,10 @@ def test_the_gather_shard_sizes_are_the_references():
         + sizes["sh_w13.w3"]
         + sizes["sh_w13.s1"]
         + sizes["sh_w13.s3"]
-        + sizes["sh_w2"]
-        + sizes["sh_w2.s"]
+        # the shared expert's w2 is still replicated, just not gathered: the same 2,949,120 B and 20 KB slots
+        # exist in the layout (filled by a direct upload), so the reference totals are unchanged
+        + 2949120
+        + (20 << 10)
     )
     gib = 1 << 30
     assert abs(40 * qb / gib - 1.5674) < 1e-3
@@ -514,7 +525,8 @@ def test_the_gather_schedule_moves_each_shard_byte_for_byte():
     The oracle is built from the config directly, not from the slot list."""
     lay = cp4.layer_layout(CFG)
     calls = cp4.gather_calls(CFG, 40)
-    assert len(calls) == 40 * len(cp4.arena_slots(CFG, 0)) == 40 * 15
+    # 13 gathered slots: the two `sh_w2` ones are uploaded directly (see the size test)
+    assert len(calls) == 40 * len([x for x in cp4.arena_slots(CFG, 0) if x.gather]) == 40 * 13
     arena = np.zeros(40 * lay.layer_bytes, np.uint8)
     expect = {}
     for layer, name, dst, shard, width in calls:
@@ -529,6 +541,8 @@ def test_the_gather_schedule_moves_each_shard_byte_for_byte():
     # the four blocks of a slot are consecutive: what a graph reads as one tensor
     for layer in range(2):
         for slot in cp4.arena_slots(CFG, layer):
+            if not slot.gather:
+                continue  # uploaded directly, not gathered: no four blocks to land
             base = layer * lay.layer_bytes + slot.dst
             for r in range(4):
                 assert expect[(layer, slot.name, r)][0] == base + r * slot.shard_bytes

@@ -302,14 +302,21 @@ def test_cp4_route_graph_shared_expert_matches_the_four_shards(device, recipes, 
     # from the RAW codes and quantized with the FULL-row scale, exactly as weights.py does, and the arena's
     # tensor is the concatenation of those four (what arena_slots' gather produces).
     rs_full = row_scale_of(w2b, w2s)
+    # THE ARENA'S TENSOR IS THE UNSHARDED QUANTIZATION. It cannot be assembled from the TP4 shards: 576 is not a
+    # multiple of 256, so a shard pads to 768 columns before the tau permutation, and the unsharded
+    # permutation's 256-column blocks straddle the 576-column shard boundaries. `cp4.arena_slots` marks the
+    # slot `gather=False` and `_cp4_replicate` uploads this exact tensor, so the test builds it the same way.
+    full2 = mx8_rows(w2b, w2s, row_scale=rs_full)
+    sh_w2 = np.ascontiguousarray(full2.bytes[order])
+    sh_w2_s = full2.row_scales[order]
+    # the ordinary arm keeps its own TP4 shard, quantized as the engine does (padded 576 -> 768, read as 576)
     w2_shards = []
     for _r in range(RANKS):
         _c = slice(_r * WS, (_r + 1) * WS)
-        _m = mx8_rows(np.ascontiguousarray(w2b[:, _c]),
-                      np.ascontiguousarray(w2s[:, _c.start // 32 : _c.stop // 32]), row_scale=rs_full)
-        w2_shards.append(np.ascontiguousarray(_m.bytes[order]))
-    sh_w2 = np.concatenate(w2_shards, axis=1)
-    sh_w2_s = _m.row_scales[order]
+        w2_shards.append(
+            mx8_rows(np.ascontiguousarray(w2b[:, _c]),
+                     np.ascontiguousarray(w2s[:, _c.start // 32 : _c.stop // 32]))
+        )
 
     X = np.zeros((4 * H, T), np.float32)
     X[:H] = (0.5 * rng.standard_normal((H, T))).astype(np.float32)
@@ -354,7 +361,7 @@ def test_cp4_route_graph_shared_expert_matches_the_four_shards(device, recipes, 
         runB = Run(device, recipes, g)
         inB = {**common, "sh_w13": np.concatenate([full1.bytes[rows], full3.bytes[rows]]),
              "sh_w13.s": np.concatenate([full1.row_scales[rows], full3.row_scales[rows]]),
-             "sh_w2": w2_shards[r], "sh_w2.s": sh_w2_s,
+             "sh_w2": w2_shards[r].bytes, "sh_w2.s": w2_shards[r].row_scales[order],
              "x13": np.zeros((2 * WS * H // 2, E), np.uint8),
              "x13.s": np.zeros((2 * WS * H // 32, E), np.uint8),
              "x13.k": np.full(E, -10, np.int32),

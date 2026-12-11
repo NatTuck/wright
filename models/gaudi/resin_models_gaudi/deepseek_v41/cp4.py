@@ -90,6 +90,9 @@ def stage_row(position_offset: int) -> int:
     minus 128: page ``off // 128``, row ``off % 128``, each page 129 rows (128 keys and their scales)."""
     page, row = divmod(position_offset, 128)
     return page * 129 + row
+NEEDS_DIRECT_UPLOAD = True
+"""Whether any replicated tensor must be uploaded rather than gathered (`sh_w2`; see `arena_slots`)."""
+
 RANKS = 4
 TP_CHOICES = (1024, 2048, 4096)
 MAX_TP = TP_CHOICES[-1]
@@ -1121,6 +1124,12 @@ class Slot:
     elems: int
     width: int
     align: int = 4096
+    gather: bool = True
+    """Whether this tensor is filled by the all-gather. `sh_w2` is not: see `arena_slots`. A slot that is not
+    gathered holds the whole unsharded tensor in ONE block, so its `block` is one shard, not four."""
+    replicas: int = 4
+    """How many rank blocks the destination holds: four for a gathered slot, ONE for a slot that already
+    carries the whole unsharded tensor (`sh_w2`, uploaded directly)."""
     """the destination's alignment: 4096 for a weight block, 256 for a scale table, so the shared expert's two
     scale halves stay adjacent and a graph reads them as the one (2 * shared,) tensor it binds"""
 
@@ -1130,12 +1139,14 @@ class Slot:
 
     @property
     def block(self) -> int:
-        """the slot's four shard blocks together"""
-        return 4 * self.shard_bytes
+        """the slot's blocks together: four rank shards, or one whole tensor"""
+        return self.replicas * self.shard_bytes
 
 
 def arena_slots(cfg, layer: int, ranks: int = RANKS) -> tuple[Slot, ...]:
-    """One layer's replication schedule, in the order the gathers are issued.
+    """One layer's replication schedule, in the order the gathers are issued -- and its LAYOUT: a slot with
+    ``gather=False`` is reserved here but filled by a direct upload, so `layer_layout` (which needs every
+    destination) and `gather_calls` (which needs only the gathers) both read this list.
 
     Every size here is the reference's own per-shard constant, because it is Wright's TP4 shard:
     ``wq_b`` 10 MiB of rows, ``wo_a`` 4 MiB a group, ``wo_b`` 10 MiB of columns, ``sh_w13`` 5.625 MiB
@@ -1157,11 +1168,16 @@ def arena_slots(cfg, layer: int, ranks: int = RANKS) -> tuple[Slot, ...]:
     out: list[Slot] = []
     cursor = 0
 
-    def put(name: str, src: str, elems: int, width: int, src_off: int = 0, align: int = 4096) -> None:
+    def put(name: str, src: str, elems: int, width: int, src_off: int = 0, align: int = 4096,
+            gather: bool = True, replicas: int = 4) -> None:
         nonlocal cursor
         cursor = align_up(cursor, align)
-        out.append(Slot(name, cursor, p + src, src_off, elems, width, align))
-        cursor += 4 * elems * width
+        out.append(Slot(name, cursor, p + src, src_off, elems, width, align, gather, replicas))
+        # `gather=False` still RESERVES the destination: the graph binds the tensor there and the tensor is
+        # filled by a direct upload instead of an all-gather (see `sh_w2` below). `replicas` is how many rank
+        # blocks the destination holds: four for a gathered slot, ONE for a slot that already carries the
+        # whole unsharded tensor.
+        cursor += replicas * elems * width
 
     put("wq_b", "wq_b", head_rows * q_lora, 1)
     put("wq_b.s", "wq_b.s", head_rows, 4, align=256)
@@ -1175,8 +1191,22 @@ def arena_slots(cfg, layer: int, ranks: int = RANKS) -> tuple[Slot, ...]:
     put("sh_w13.w3", "sh_w13", shared * hidden, 1, shared * hidden)
     put("sh_w13.s1", "sh_w13.s", shared, 4, 0, align=256)
     put("sh_w13.s3", "sh_w13.s", shared, 4, 4 * shared, align=256)
-    put("sh_w2", "sh_w2", hidden * shared, 1)
-    put("sh_w2.s", "sh_w2.s", hidden, 4, align=256)
+    # `sh_w2` IS NOT GATHERED, AND IT CANNOT BE. A rank's TP4 `sh_w2` is `w2[:, r*576:(r+1)*576]` and 576 is
+    # NOT a multiple of 256, so `mx8_rows` zero-pads it to 768 columns before permuting K into tau order (one
+    # rank's shard is (5120, 768) = 3,932,160 B, not 5120*576 = 2,949,120 B -- the old `put` gathered only the
+    # prefix, truncating 25% of every rank's tensor). And even with the full 768 columns, four per-rank
+    # `tperm`s concatenate to (5120, 3072) while the graph binds (5120, 2304): the unsharded permutation works
+    # on 256-column blocks of the WHOLE 2304 columns, and the blocks at 512..767, 1280..1535 and 2048..2303
+    # straddle the 576-column shard boundaries. So the replicated tensor has to be quantized from the
+    # unsharded weight, and `_cp4_replicate` uploads it directly (measured: the four shards are not the
+    # unsharded tensor, and the old gather lost 983,040 B a rank).
+    # ONE replica at the FULL unsharded width: the graph binds (5120, 2304), so the slot must be that size,
+    # and the total the slot occupies is unchanged (one 11,796,480-byte block where four 2,949,120-byte ones
+    # were) -- which is why the reference's 5.7064 GiB still holds.
+    put("sh_w2", "sh_w2", hidden * shared * ranks, 1, gather=False, replicas=1)
+    # the scales are the same on every rank (the full-row scale), so the block keeps its four copies and the
+    # graph reads the first -- that keeps the layer block's size exactly the reference's
+    put("sh_w2.s", "sh_w2.s", hidden, 4, align=256, gather=False)
     put("attn_sink", "attn_sink", cfg.num_attention_heads // ranks, 4)
     return tuple(out)
 
@@ -1234,6 +1264,8 @@ def gather_calls(cfg, layers: int, ranks: int = RANKS):
         lay = layer_layout(cfg, layer, ranks)
         base = layer * lay.layer_bytes
         for slot in arena_slots(cfg, layer, ranks):
+            if not slot.gather:
+                continue  # uploaded directly (`sh_w2`)
             out.append((layer, slot.name, base + slot.dst, slot.shard_bytes, slot.width))
     return out
 

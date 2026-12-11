@@ -852,6 +852,8 @@ class DeepSeekV41Gaudi:
         for layer in range(self.n_layers):
             base = self.cp4_arena + layer * lay.layer_bytes
             for slot in C4.arena_slots(self.cfg, layer, self.nranks):
+                if not slot.gather:
+                    continue  # uploaded directly below (`sh_w2`)
                 source = self.w.get(slot.src)
                 if source is None:
                     raise RuntimeError(f"CP4 replication: layer {layer} has no {slot.src}")
@@ -874,6 +876,32 @@ class DeepSeekV41Gaudi:
                         f"L{layer} {slot.name}: {slot.shard_bytes} B differ at byte {first} "
                         f"({int(got[first])} vs {int(want[first])})"
                     )
+        # THE UNGATHERED TENSORS: `sh_w2` cannot be replicated by all-gathering the TP4 shards (see
+        # `cp4.arena_slots`), so every rank quantizes the UNSHARDED weight itself and uploads it. 11.8 MB and
+        # 20 KB a layer, once, at attach.
+        if C4.NEEDS_DIRECT_UPLOAD:
+            from resin_models_gaudi.deepseek_v41 import weights as _W
+
+            for layer in range(self.n_layers):
+                name = f"layers.{layer}.ffn.shared_experts.w2"
+                m = _W._mx8(
+                    self.src, name,
+                    cols=slice(0, self.cfg.moe_intermediate_size),
+                    full_row_scale=True,
+                )
+                order = _W.even_odd_rows(self.cfg.hidden_size)
+                payload = np.ascontiguousarray(m.bytes[order])
+                scales = np.ascontiguousarray(m.row_scales[order])
+                base = self.cp4_arena + layer * lay.layer_bytes
+                device.h2d(base + lay.offsets["sh_w2"], payload)
+                device.h2d(base + lay.offsets["sh_w2.s"], scales)
+                if CP4_VERIFY:
+                    got = device.d2h(base + lay.offsets["sh_w2"], (payload.nbytes,), np.uint8)
+                    if got.tobytes() != payload.tobytes():
+                        bad.append(f"L{layer} sh_w2: upload is not byte-for-byte")
+                    got_s = device.d2h(base + lay.offsets["sh_w2.s"], (scales.nbytes,), np.uint8)
+                    if got_s.tobytes() != scales.tobytes():
+                        bad.append(f"L{layer} sh_w2.s: upload is not byte-for-byte")
         if bad:
             _evidence(
                 f"ds41 CP4 rank {self.rank}: GATE FAIL " + "; ".join(bad[:8])
