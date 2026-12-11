@@ -950,14 +950,7 @@ def _compress_store(
         gate = lg.tensor((D, T), F32)
         lg.node("gemm", [h32, lg.input("cmp_wgate", (H, D), F32)], [gate], GEMM_NT)
         lat = lg.tensor((D, G), F32)
-        # THE PENDING STATE IS (RECORD, 1024), NOT (1024, RECORD). A record is [kv 512 | score 512] and there
-        # are `state_rows` of them, so a record is one CONTIGUOUS 4096-byte row. That is the whole point: the
-        # terminal pending record then has a flat address (`comp_state + 4096 * r`) and can be broadcast with
-        # `rg_ccl_broadcast`, which is what an odd round needs for the decode that follows it (see
-        # `cp4.groups_span_ranks`). In the old (1024, state_rows) layout a record was a STRIDED COLUMN and no
-        # flat broadcast could name it -- which is why the wired `broadcast:compressor_state` handler would
-        # have copied the wrong bytes. Both kernels index `state[k, r]` -> `state[r, k]` to match.
-        state = lg.input("cmp_state", (state_rows, 2 * D), F32)
+        state = lg.input("cmp_state", (2 * D, state_rows), F32)
         lg.node(
             "rg_ds_cpool_f32",
             [kvc, gate, state, lg.input("cmp_groups", (4, G), I32)],
@@ -1015,8 +1008,7 @@ def attention_pre_graph(
     store, the window part of the attention (``o1``, ``m1``, ``l1``), and
 
     - on a KV owner, the compressor: ``groups`` latents (ratio 2: pooled pairs, ``cmp_groups`` (4, G), with the
-      pending tokens in ``cmp_state`` (R, 1024) -- one contiguous row a record -- and ``cmp_rows`` (T); ratio 1:
-      one per column), normed, their
+      pending tokens in ``cmp_state`` (1024, R) and ``cmp_rows`` (T); ratio 1: one per column), normed, their
       index keys (``ix_wk``, ``ix_knorm``, RoPE, FP4) and the latents (RoPE, FP4) stored with ``cmp_store`` (8, G);
       ``cs_g`` (128, G) holds each latent's rotary table (the position of its first token);
     - on an index source, the index queries ``ix_q`` (128, 32 T) bf16 (RoPE, FP4) and head weights ``ix_w`` (32, T).

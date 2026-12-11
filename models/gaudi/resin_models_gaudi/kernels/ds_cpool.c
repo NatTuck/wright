@@ -4,13 +4,10 @@
 // their gate scores per channel:
 //   latent[:, g] = kv_a w_a + kv_b w_b,  (w_a, w_b) = softmax(score_a, score_b)
 // Token b is column groups[1, g] of this step; token a is column groups[0, g], or, when that is -1, the pending
-// token in record groups[2, g] of the state, [kv (512) | score (512)].
-// tensors: 0 kv (512, T) f32  1 score (512, T) f32  2 state (R, 1024) f32  3 groups (4, G) i32
+// token in row groups[2, g] of the state, [kv (512) | score (512)].
+// tensors: 0 kv (512, T) f32  1 score (512, T) f32  2 state (1024, R) f32  3 groups (4, G) i32
 //          | 4 latent (512, G) f32
 // index space: [G]
-//
-// THE STATE IS (RECORD, 1024): record ``ra`` is one CONTIGUOUS row, [kv 512 | score 512]. This reads the layout
-// ``ds_cstate.c`` writes and the two must change together.
 #include "common.h"
 
 void main(tensor kv, tensor score, tensor state, tensor groups, tensor latent)
@@ -34,9 +31,9 @@ void main(tensor kv, tensor score, tensor state, tensor groups, tensor latent)
                 ka = v_f32_ld_tnsr_b(ac, kv);
                 sa = v_f32_ld_tnsr_b(ac, score);
             } else {
-                int5 ac = {ra, i, 0, 0, 0};
+                int5 ac = {i, ra, 0, 0, 0};
                 ka = v_f32_ld_tnsr_b(ac, state);
-                ac[1] = 512 + i;
+                ac[0] = 512 + i;
                 sa = v_f32_ld_tnsr_b(ac, state);
             }
             const float64 m = v_f32_max_b(sa, sb);
