@@ -85,10 +85,13 @@ def test_cp4_combine_row_orders(device, recipes):
     shs = np.abs(rng.standard_normal((1, T))).astype(np.float32) * 0.01 + 0.01
     c = np.ones((H, E), np.float32)
     one_s = np.ones((1, T), np.float32)
-    ident = np.full((64, T), -1, np.int32)
-    ident[0] = np.arange(T)
-    one_w = np.zeros((64, T), np.float32)
-    one_w[0] = 1.0
+    # A (64, T) TABLE IS DIM-0-CONTIGUOUS: route 0 of token t is at flat index 64*t, so `ident[0] = arange(T)`
+    # writes flat 0..T-1, i.e. route 0 of token 0 and routes 0..T-2 of nothing. Built (T, 64) in numpy and let
+    # `Run` hand over the same bytes, exactly as `_cp4_buffers` builds `moe_identity`/`moe_one_w`.
+    ident = np.full((T, 64), -1, np.int32)
+    ident[:, 0] = np.arange(T)
+    one_w = np.zeros((T, 64), np.float32)
+    one_w[:, 0] = 1.0
 
     dims = L.Dims(hidden=H, heads=64, head_dim=512, q_lora=1536, o_lora=1024, groups=8, expert=576,
                   experts=E, top=6, vocab=16160, eps=1e-20, hc_iters=20, hc_eps=1e-6, limit=10.0,
@@ -118,7 +121,8 @@ def test_cp4_combine_row_orders(device, recipes):
                        cp4_sh=np.zeros((H, T), np.uint16))
         outs = [n for n in ("p_out", "X_out", "c_out") if n in run.recipe.persistent]
         got = run({k: v for k, v in ins.items() if k in run.recipe.persistent}, outs)["p_out"]
-        got = got.astype(np.float64)
+        # `Run` returns persistent tensors shape-reversed: p_out comes back (T, H)
+        got = got.T.astype(np.float64)
         graph.destroy()
         ref = want
         if name.endswith("ones"):
@@ -152,6 +156,7 @@ def test_cp4_combine_row_orders(device, recipes):
     # cos(p_ffn, routed + sh*shs) +1.0000, so the kernel is right. Binding this graph standalone returns a
     # |p_out| of sqrt(H) for an all-ones routed input, which no candidate output shape explains yet; until it
     # does, the assertion below is not a verdict on the kernel.
-    if out["y32"][0] <= 0.9999:
-        pytest.xfail(f"standalone bind of cp4_moe_add_graph is not yet understood: cos {out['y32'][0]:+.6f} "
-                     f"rel {out['y32'][1]:.3e} (engine + host oracle both say the kernel is correct)")
+    assert out["y32"][0] > 0.9999 and out["y32"][1] < 1e-3, (
+        f"the f32 routed read must reproduce routed + sh*shs: cos {out['y32'][0]:+.6f} "
+        f"rel {out['y32'][1]:.3e}"
+    )

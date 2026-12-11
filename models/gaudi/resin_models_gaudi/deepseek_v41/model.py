@@ -1542,8 +1542,11 @@ class DeepSeekV41Gaudi:
                          # fill runs, so the round gathers these host-side (`_cp4_upload_engram`)
                          "eg_emb": self._cp4_eg_table(layer, slice_)},
                     )  # fmt: skip
+            # THE TAIL IS `cp4/pre` FOR A COMPRESSED LAYER: it only has to STORE the tail slice's window
+            # keys (its side outputs go to scratch), and `pre` is the half of the split that stores them.
+            # `cp4/out` would gather and run wo_a/wo_b for a product nobody reads.
             seam["tail"] = self._op(
-                self.r[key], layer,
+                self.r["cp4/pre", layer] if ratio else self.r[key], layer,
                 {**common, **attn_io, **self._cp4_weights(layer),
                  # the TAIL SLICE's own slot table: `common["slots"]` is slice 0's, and a padded round's tail
                  # slice has its own `klen` (WINDOW + its real rows). The store is driven by `rows`, but the
@@ -1604,10 +1607,19 @@ class DeepSeekV41Gaudi:
                     "p_out": sl("p_attn0", slice_, cfg.hidden_size),
                     "o_out": sl("o_out", slice_, cfg.num_attention_heads * cfg.head_dim),
                 }
-                ops = [
-                    self._op(
-                        self.r[key], layer,
-                        {**common, **io, **self._cp4_weights(layer),
+                # ONE BINDING DICT FOR BOTH HALVES OF A COMPRESSED LAYER: `_op` binds every persistent name
+                # from this dict, then `self.w`/`self.io`/`self.consts`, so `pre` and `out` each take what they
+                # need (`q_all`/`o1`/`m1`/`l1`/`ix_q8`/`ix_qs`/`ix_w` come from `self.io`, the weights from
+                # `self.w`) and ignore the rest.
+                names = {**common, **io, **self._cp4_weights(layer),
+                         # THE INDEX QUERY WEIGHTS ARE THIS RANK'S TP4 SHARDS, not the replicated arena: the
+                         # round's index chain runs the ordinary rows arm's own recipes at `T = R` so that its
+                         # listing carries the ordinary `Dims` (the docstring of `_cp4_ix_ops`), and those
+                         # recipes read `ix_wq_b`/`ix_wproj` the way every ordinary index gate binds them. They
+                         # were never needed before, because the fused graph the round used to run computed the
+                         # index queries not at all (`source=False`).
+                         **{n: self.w[f"l{layer}.{n}"] for n in ("ix_wq_b", "ix_wproj")
+                            if f"l{layer}.{n}" in self.w},
                          "rows": rows_base + 4 * 8 * C4.R * slice_,
                          # the slot table of THIS slice (8 fields x 8 slots, 64 i32)
                          "slots": b["win_slots"] + 4 * 64 * slice_,
@@ -1624,20 +1636,28 @@ class DeepSeekV41Gaudi:
                          "cmp_loff": b["cp4_loff0"] if ratio else 0,
                          # this slice's band of the listing (the chain writes relative columns)
                          "ix_list": self.io["ix_list"] + 4 * L.INDEX_TOP * C4.R * slice_,
-                         "ix_lslots": self.io["ix_lslots"] + 4 * 8 * C4.R * slice_},
-                    )
-                ]  # fmt: skip
-                if source:
-                    ops.extend(
-                        self._cp4_ix_ops(
-                            s, ratio, layer, cfg.kv_owner(layer), head, slice_,
-                            # `_visb` names the prefilter's block-count table after the CANDIDATE's ratio,
-                            # not after this layer's, so normalize it to this round's own table
-                            lambda n, sl=slice_, r=ratio: sl_ix(
-                                f"ix_visb{r}" if n.startswith("ix_visb") else n, sl
-                            ),
+                         "ix_lslots": self.io["ix_lslots"] + 4 * 8 * C4.R * slice_}  # fmt: skip
+                if ratio:
+                    # PRE, THEN THE INDEX CHAIN, THEN OUT. The fused `cp4/attn` gathered its listed rows
+                    # inside the same launch, i.e. before this chain had written them, and never wrote
+                    # `ix_q8`/`ix_qs`/`ix_w` at all (`attention_graph` passes `source=False`): every
+                    # compressed layer scored the pool with the previous step's index queries and attended the
+                    # previous LAYER's listing.
+                    ops = [self._op(self.r["cp4/pre", layer], layer, names)]
+                    if source:
+                        ops.extend(
+                            self._cp4_ix_ops(
+                                s, ratio, layer, cfg.kv_owner(layer), head, slice_,
+                                # `_visb` names the prefilter's block-count table after the CANDIDATE's
+                                # ratio, not after this layer's, so normalize it to this round's own table
+                                lambda n, sl=slice_, r=ratio: sl_ix(
+                                    f"ix_visb{r}" if n.startswith("ix_visb") else n, sl
+                                ),
+                            )
                         )
-                    )
+                    ops.append(self._op(self.r["cp4/out", layer], layer, names))
+                else:
+                    ops = [self._op(self.r[key], layer, names)]
                 prog["attn"][(layer, slice_)] = ops
                 _pad = C4.tail_pad_copies(rnd, slice_, rnd.slice_real(self.rank, slice_))
                 if _pad:
@@ -2243,9 +2263,33 @@ class DeepSeekV41Gaudi:
                     kblocks=self.nranks,
                 )  # fmt: skip
                 continue
-            graphs["cp4/attn", layer] = L.attention_graph(
-                dev, attn, R, slots, C4.WIN_STAGE_KEYS, stage_blocks, self.pages,
-                ratio=ratio, residual=residual, query_block=qb,
+            # THE ROUND'S COMPRESSED LAYER IS TWO LAUNCHES, NOT ONE, BECAUSE THE INDEX CHAIN HAS TO RUN
+            # BETWEEN THEM. The fused `attention_graph` passes `source=False`, so it never writes
+            # `ix_q8`/`ix_qs`/`ix_w` -- and it gathers its LISTED compressed rows inside `after_collapse`, i.e.
+            # BEFORE the round's index chain had run. So every compressed layer scored the pool with the
+            # PREVIOUS step's index queries and attended a listing the PREVIOUS layer had produced: measured at
+            # 4K, L2's `|p_attn|` was 46.7624 against the ordinary arm's 32.4680, and the error is invisible at
+            # short context (the 640-key staging window and the sinks carry the answer, and top-512 covers
+            # 12-100% of the compressed entries) while at 40K random scores drop the needle completely (0/8,
+            # key never named, against 4/8 at 4K, 4/4 at 8K and 4/4 at 16K).
+            #
+            # `pre` with `source=True` is the ordinary path's own first launch: it computes the index queries
+            # and writes the listing's inputs, plus this slice's `q_all`, `o1`, `m1`, `l1` and the window store.
+            # `out` is the ordinary path's last launch: it gathers THIS slice's fresh `ix_list`/`ix_lslots`,
+            # merges them with the window part and the sink, and runs wo_a and the four-block wo_b.
+            graphs["cp4/pre", layer] = L.attention_pre_graph(
+                dev, attn, R, slots, C4.WIN_STAGE_KEYS, stage_blocks, ratio=ratio,
+                # `source` is the LAYER's, exactly as the ordinary path sets it: only an index-source layer
+                # has `ix_wq_b`/`ix_wproj` in its weights, and only its listing is written; a compressed layer
+                # that merely consumes a listing must not try to compute one.
+                owner=False, source=layer in cfg.index_source_layers, groups=R, residual=residual,
+                query_block=qb,
+                # NO `capture=`: the fused graph the round used to run did not pass it either, and it makes
+                # `pre` write `dsp_main`, which the round's program does not bind
+            )  # fmt: skip
+            graphs["cp4/out", layer] = L.attention_out_graph(
+                dev, attn, R, stage_blocks, self.pages, win_slots=slots,
+                win_keys=C4.WIN_STAGE_KEYS,
                 # the same four-block wo_b product the ratio-0 layers take: a round's wo_b spans all eight
                 # groups (K = 8192) and that ONE fp8 GEMM does not execute on the card
                 kblocks=self.nranks,
