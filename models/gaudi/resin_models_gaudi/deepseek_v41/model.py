@@ -856,9 +856,14 @@ class DeepSeekV41Gaudi:
             )
         want = C4.admission(
             free=left_after_arena,
-            # the two reclaims this branch implements are already out of the arena's sizing: the index slab
-            # and the logits are buffers, not the KV pool, so what they free is free at this point
-            reclaimed=C4.reclaimed(cfg, self.nranks),
+            # NO RECLAIM CREDIT HERE. `left_after_arena` is `memory_info()` read at THIS point, i.e. AFTER the
+            # KV pool, the state and the ordinary recipes' workspace are allocated -- so the bounded index slab
+            # and the compact head, which are allocations rather than KV, are already reflected in it. Passing
+            # `C4.reclaimed(...)` on top double-counted 4.6469 GiB: the true 8.35 GiB of headroom was presented
+            # as 12.99 GiB, so media-on (9.40 needed) and TP=4096 text (8.87 needed) were ADMITTED by the guard
+            # and would then have failed at allocation instead of being refused by name. `reclaimed` stays a
+            # term of the HYPOTHETICAL planning arithmetic (tests plan from the old pre-reclaim 3.70 baseline).
+            reclaimed=0,
             cfg=cfg,
             layers=self.n_layers,
             tp=self.cp4_tp,
