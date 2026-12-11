@@ -1532,6 +1532,25 @@ class DeepSeekV41GaudiRunner:
                 visb = np.minimum(((vis + 7) // 8 + 63) // 64 * 64, m.kmax // 8).astype(np.int32)
                 self._cp4_host.append(visb)
                 m.device.h2d(b[f"cp4_ix_visb{ri}"] + 4 * C4.R * sl, visb)
+                # THE LISTED GATHER'S BLOCK TABLE, and the one that decides WHICH rows a compressed entry
+                # reads. `cp4_cmp_blocks{r}` is allocated (`model.py:1226`) and bound by `sl_ix` but NOTHING
+                # writes it -- like `blk`/`ix_vis`, it is a `Ds41Fill` output and a round runs no fill, so every
+                # listed gather and every index score read a stale table. A round's pool is positional (the
+                # comment at `model.py:1203`: "the round's `cmp_blocks` rows are ABSOLUTE pool rows
+                # (`i * PAIR_ROWS`), and the gather writes at `dst_page * PAIR_ROWS`"), so column `c`'s entry
+                # `i` is pool row `i * PAIR_ROWS` while it is visible and -1 past that. The layout is the
+                # fill's: column-major, `pages` i32 a column.
+                blocks = np.full((C4.R, m.pages), -1, np.int32)
+                for c in range(C4.R):
+                    n = int(vis[c])
+                    if n:
+                        blocks[c, : min(n, m.pages)] = (
+                            np.arange(min(n, m.pages), dtype=np.int32) * C4.PAIR_ROWS
+                        )
+                self._cp4_host.append(blocks)
+                m.device.h2d(
+                    b[f"cp4_cmp_blocks{ri}"] + 4 * m.pages * C4.R * sl, blocks.reshape(-1)
+                )
         self._cp4_upload_engram(rnd, plan, row_tokens)
 
     def _cp4_upload_engram(self, rnd, plan, row_tokens) -> None:

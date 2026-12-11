@@ -1632,7 +1632,13 @@ class DeepSeekV41Gaudi:
                             "cp4_dbg_cat": b["cap_cat_full"], "cp4_dbg_q8": b["cap_q8_full"],
                             "cp4_dbg_qs": b["cap_qs_l"] + 4 * C4.R * layer}
                             if self._cp4_capture else {}),
-                         "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
+                         # THE LISTED GATHER'S BLOCK TABLE IS THE ROUND'S OWN, a slice a band. It used to be
+                         # the STEP table (`t(f"cmp_blocks{ratio}")`), which a round never fills -- `Ds41Fill`
+                         # writes it for a plan row -- so `cp4/out`'s gather read the last ordinary step's
+                         # page map: the right count of entries at the wrong pool rows. `_cp4_ix_ops` already
+                         # bound the round's own table (through `sl_ix`); this half did not.
+                         "cmp_blocks": sl_ix(f"cmp_blocks{ratio}", slice_) if ratio
+                         else t("cmp_blocks1"),
                          "cmp_loff": b["cp4_loff0"] if ratio else 0,
                          # this slice's band of the listing (the chain writes relative columns)
                          "ix_list": self.io["ix_list"] + 4 * L.INDEX_TOP * C4.R * slice_,
