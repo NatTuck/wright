@@ -721,6 +721,10 @@ class DeepSeekV41GaudiRunner:
                 f"shs {_shs:.6g} |sh*shs| {float(abs(_shs) * np.linalg.norm(_shv)):.4f} "
                 f"|routed+sh*shs| {float(np.linalg.norm(_rt + _shv * _shs)):.4f} "
                 f"|p_ffn| {float(np.linalg.norm(_pf)):.4f} "
+                f"pf_head {np.round(_pf[:8], 6).tolist()} "
+                f"rt_head {np.round(_rt[:8], 6).tolist()} "
+                f"rt_eo_head "
+                f"{np.round(_rt[__import__('resin_models_gaudi.deepseek_v41.weights', fromlist=['x']).even_odd_rows(m.d.hidden)][:8], 6).tolist()} "
                 f"cos(p_ffn, routed+sh*shs) "
                 f"{float(_pf @ (_rt + _shv * _shs) / (np.linalg.norm(_pf) * np.linalg.norm(_rt + _shv * _shs) + 1e-30)):+.4f} "
                 f"head {np.round(_rt[:4], 6).tolist()}",

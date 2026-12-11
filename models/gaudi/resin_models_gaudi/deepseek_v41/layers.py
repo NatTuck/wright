@@ -2488,6 +2488,7 @@ def attention_out_graph(
     dbg_o: str = "",
     win_dep: Tensor | None = None,
     cmp_arena_blocks: int = 0,
+    kblocks: int = 1,
 ) -> Graph:
     """A compressed layer's last launch: the listed compressed latents (``ix_list``, block rows ``cmp_blocks``
     (blocks, T), offsets ``cmp_loff``), their attention part, merged with the window part (``o1``, ``m1``,
@@ -2508,10 +2509,10 @@ def attention_out_graph(
         if win_keys:
             o_out = lg.input(dbg_o, (D, W, 1), F32) if dbg_o else None
             o = _dense_fused(lg, arena_blocks, ks, scores, win_slots, win_keys, win_dep, o_out)
-            _attention_out(lg, lg.view(o, (D, W)))
+            _attention_out(lg, lg.view(o, (D, W)), "", kblocks)
             return lg.g
         o2, m2, l2 = _dense_part(lg, ks, scores)
-        _attention_comb(lg, o2, m2, l2)
+        _attention_comb(lg, o2, m2, l2, kblocks)
         return lg.g
     K = INDEX_TOP if ks is None else ks.shape[1]
     lslots = lg.input("ix_lslots", (8, T), I32)
@@ -2523,7 +2524,7 @@ def attention_out_graph(
     if win_keys and not dense:
         o_out = lg.input(dbg_o, (D, W, 1), F32) if dbg_o else None
         o = _listed_fused(lg, arena_blocks, ks, qs, lslots, win_slots, win_keys, o_out, win_dep)
-        _attention_out(lg, lg.view(o, (D, W)))
+        _attention_out(lg, lg.view(o, (D, W)), "", kblocks)
         return lg.g
     sc = lg.tensor((K, nh, T), F32)
     lg.node("batch_gemm", [qs, ks], [sc], GEMM_NT)
@@ -2557,7 +2558,7 @@ def _slot_merge(W: int, T: int) -> str:
     return "rg_ds_slot_ml8_f32" if T <= DECODE_TOKENS else "rg_ds_slot_mld_f32"
 
 
-def _attention_comb(lg: LayerGraph, o2: Tensor, m2: Tensor, l2: Tensor) -> None:
+def _attention_comb(lg: LayerGraph, o2: Tensor, m2: Tensor, l2: Tensor, kblocks: int = 1) -> None:
     """The compressed part merged with the window part and the sink, the rotation removed, wo_a and wo_b"""
     d, T = lg.d, lg.T
     D, nh, W = d.head_dim, d.heads, d.heads * lg.T
@@ -2569,7 +2570,7 @@ def _attention_comb(lg: LayerGraph, o2: Tensor, m2: Tensor, l2: Tensor) -> None:
         [o],
         struct.pack("i", nh),
     )  # fmt: skip
-    _attention_out(lg, lg.view(o, (D, W)))
+    _attention_out(lg, lg.view(o, (D, W)), "", kblocks)
 
 
 def attention_graph(
@@ -2588,6 +2589,7 @@ def attention_graph(
     dense: int = 0,
     scores: int = 0,
     cmp_arena_blocks: int = 0,
+    kblocks: int = 1,
 ) -> Graph:
     """A compressed layer that neither owns its KV nor sources its index (it reads the index list its source
     left) as one launch: ``attention_pre_graph`` then ``attention_out_graph``, the second part reading the
@@ -2631,6 +2633,7 @@ def attention_graph(
         win_keys=keys,
         win_dep=wstored[0] if wstored else None,
         cmp_arena_blocks=cmp_arena_blocks,
+        kblocks=kblocks,
     )
     return lg.g
 
@@ -2710,7 +2713,11 @@ def cp4_route_graph(
     )
     a8, shs = lg.q8p(g13, sin=hs, swiglu=True)
     sh = lg.input("cp4_sh", (H, T), BF16)
-    lg.gemm8(a8, "sh_w2", H, s=shs, dt=BF16, out=sh)
+    # NO `s=shs` HERE, because the combine applies it: `ffn_graph`'s own shared expert is
+    # `lg.gemm8(a8, "sh_w2", H, dt=BF16)` (unscaled) and `_paged_experts`/`ds_xsum` then multiply the product by
+    # `shs`. Passing the scale here as well made the round's shared term 2^-7 of the ordinary arm's (measured
+    # |sh| 63.0048 with shs 0.0078125 -> a contribution of 0.4922 where the other arm's is order 10).
+    lg.gemm8(a8, "sh_w2", H, dt=BF16, out=sh)
     lg.keep(shs, "cp4_sh_s")
     if T > 1:  # the next sub-layer's coefficients, created last
         lg.site(X, "hcf")

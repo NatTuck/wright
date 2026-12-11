@@ -456,6 +456,15 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             collective(name, payload)
         elif kind == "combine":
             launch(prog["combine"][(section.layer, section.slice)])
+            if section.slice == rnd.last_slice:
+                # the per-layer captures that read what the ROUTE, the MoE and the COMBINE produced: those
+                # sections run after the last slice's attention, so a capture riding the attention section
+                # would read the previous layer's buffers
+                for layer, sources, dsts in prog.get("combine_capture") or []:
+                    if layer != section.layer:
+                        continue
+                    for (which, src, count), dst in zip(sources, dsts):
+                        native.copy_multi([src], [count], [dst])
             # the round-ending window publication rides the layer's last slice: the staging holds that
             # slice's keys, and the next layer's store overwrites them. A copy is (source, source byte, page
             # byte, bytes) -- `lin` is the linear staging, `pad` the cross-slice pad.

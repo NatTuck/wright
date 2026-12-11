@@ -1714,15 +1714,23 @@ class DeepSeekV41Gaudi:
                     )
                 )
                 _cc = owner.local % C4.R + C4.R  # this rank's slice 1, row 511
-                prog.setdefault("capture", []).append(
+                # THE COMBINE'S OUTPUTS ARE NOT READY AT THE ATTENTION SECTION. The per-layer captures ride
+                # the last slice's `attn` section, which is BEFORE this layer's route, MoE and combine -- so a
+                # capture of `moe_recv`/`sh`/`sh_s`/`p_ffn` there reads the PREVIOUS layer's (measured: the
+                # same |sh| 63.0048 in two boots that changed the shared expert's scaling, i.e. a value no
+                # layer of this round produced). These ride the `combine` section instead.
+                prog.setdefault("combine_capture", []).append(
                     (
                         layer,
                         [("moe_l", b["moe_recv"] + 4 * cfg.hidden_size * _cc, 4 * cfg.hidden_size),
                          ("sh_l", b["sh"] + 4 * cfg.hidden_size * _cc, 4 * cfg.hidden_size),
-                         ("shs_l", b["sh_s"] + 4 * _cc, 4)],
+                         ("shs_l", b["sh_s"] + 4 * _cc, 4),
+                         ("pf_l", sl(f"p_ffn{(layer + 1) % 2}", owner.slice, cfg.hidden_size)
+                          + 4 * cfg.hidden_size * orow, 4 * cfg.hidden_size)],
                         [b["cap_moe_l"] + 4 * cfg.hidden_size * layer,
                          b["cap_sh_l"] + 4 * cfg.hidden_size * layer,
-                         b["cap_shs_l"] + 4 * layer],
+                         b["cap_shs_l"] + 4 * layer,
+                         b["cap_pf"] + 4 * cfg.hidden_size * layer],
                     )
                 )
                 # the two coefficient tables the layer produced, whole (lane-major, so a column is strided):
@@ -1769,6 +1777,7 @@ class DeepSeekV41Gaudi:
                     "moe_l": (4 * cfg.hidden_size, "cap_moe_l"),
                     "sh_l": (4 * cfg.hidden_size, "cap_sh_l"),
                     "shs_l": (4, "cap_shs_l"),
+                    "pf_l": (4 * cfg.hidden_size, "cap_pf"),
                     "c0_l": (4 * COEF_LANES * C4.R, "cap_c0_l"),
                     "c1_l": (4 * COEF_LANES * C4.R, "cap_c1_l"),
                     "p4": (129 * 512, "cap_p4_l"),
@@ -2130,6 +2139,9 @@ class DeepSeekV41Gaudi:
             graphs["cp4/attn", layer] = L.attention_graph(
                 dev, attn, R, slots, C4.WIN_STAGE_KEYS, stage_blocks, self.pages,
                 ratio=ratio, residual=residual, query_block=qb,
+                # the same four-block wo_b product the ratio-0 layers take: a round's wo_b spans all eight
+                # groups (K = 8192) and that ONE fp8 GEMM does not execute on the card
+                kblocks=self.nranks,
                 # the LISTED gathers read the replicated compressed pool, not the window staging: one arena
                 # input cannot serve both (the listed gather read staging rows as keys, silently)
                 cmp_arena_blocks=-(-((self.kmax // 128 + 2) * C4.PAIR_ROWS) // C4.ARENA_BLOCK_ROWS),
