@@ -977,6 +977,13 @@ class DeepSeekV41Gaudi:
             b["cap_q8_full"] = buf(_kp * C4.R)
             b["cap_q8_l"] = buf(_kp * self.n_layers)
             b["cap_qs_l"] = buf(4 * C4.R * self.n_layers)
+            # THE COMBINE'S THREE TERMS at this rank's own capture column (slice 1, row 511 = global
+            # r*1024 + 1023), per layer: `moe_recv`, `sh` and `sh_s` are ONE buffer each, overwritten by every
+            # layer, so a post-round read of them is the last layer's -- the trap that has cost this session
+            # more than any other.
+            b["cap_moe_l"] = buf(4 * cfg.hidden_size * self.n_layers)
+            b["cap_sh_l"] = buf(4 * cfg.hidden_size * self.n_layers)
+            b["cap_shs_l"] = buf(4 * self.n_layers)
             # the slot softmax's per-layer statistics at the owner's column: `heads` f32 a layer
             b["cap_mx_l"] = buf(4 * cfg.num_attention_heads * self.n_layers)
             b["cap_ls_l"] = buf(4 * cfg.num_attention_heads * self.n_layers)
@@ -1706,6 +1713,18 @@ class DeepSeekV41Gaudi:
                          + (-(-(cfg.o_lora_rank * cfg.o_groups) // 256) * 256) * layer],
                     )
                 )
+                _cc = owner.local % C4.R + C4.R  # this rank's slice 1, row 511
+                prog.setdefault("capture", []).append(
+                    (
+                        layer,
+                        [("moe_l", b["moe_recv"] + 4 * cfg.hidden_size * _cc, 4 * cfg.hidden_size),
+                         ("sh_l", b["sh"] + 4 * cfg.hidden_size * _cc, 4 * cfg.hidden_size),
+                         ("shs_l", b["sh_s"] + 4 * _cc, 4)],
+                        [b["cap_moe_l"] + 4 * cfg.hidden_size * layer,
+                         b["cap_sh_l"] + 4 * cfg.hidden_size * layer,
+                         b["cap_shs_l"] + 4 * layer],
+                    )
+                )
                 # the two coefficient tables the layer produced, whole (lane-major, so a column is strided):
                 # pre_mix0 is the ATTENTION's c_out (what the route's post-mix reads) and pre_mix1 the
                 # ROUTE's (what the next layer's attention and engram read)
@@ -1747,6 +1766,9 @@ class DeepSeekV41Gaudi:
                     "ola0_l": (4 * cfg.o_lora_rank, "cap_ola0_l"),
                     "cat_l": (4 * cfg.o_lora_rank * cfg.o_groups, "cap_cat_l"),
                     "q8_l": (-(-(cfg.o_lora_rank * cfg.o_groups) // 256) * 256, "cap_q8_l"),
+                    "moe_l": (4 * cfg.hidden_size, "cap_moe_l"),
+                    "sh_l": (4 * cfg.hidden_size, "cap_sh_l"),
+                    "shs_l": (4, "cap_shs_l"),
                     "c0_l": (4 * COEF_LANES * C4.R, "cap_c0_l"),
                     "c1_l": (4 * COEF_LANES * C4.R, "cap_c1_l"),
                     "p4": (129 * 512, "cap_p4_l"),

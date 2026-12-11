@@ -702,6 +702,31 @@ class DeepSeekV41GaudiRunner:
                     file=__import__("sys").stderr,
                     flush=True,
                 )
+        # THE COMBINE'S THREE TERMS at the CAPTURE column (rank r's own row 511 of slice 1 = global
+        # r*1024 + 1023, the column the ordinary arm's `[cap]` reads): the reduce-scattered routed product,
+        # the shared expert's product and its scale, and the combine's own output. A partial that is short
+        # with the routed term short is the routed MoE; short with the routed term full is the combine.
+        _cap_col = rnd.owner.local % _L4.R + _L4.R  # this rank's slice 1, row 511 -> its own local column
+        for _l in (0, 1):
+            _rt = np.asarray(dev.d2h(b["cap_moe_l"] + 4 * m.d.hidden * _l,
+                                     (m.d.hidden,), np.float32))
+            _shv = np.asarray(dev.d2h(b["cap_sh_l"] + 4 * m.d.hidden * _l,
+                                      (m.d.hidden,), np.float32))
+            _shs = float(np.asarray(dev.d2h(b["cap_shs_l"] + 4 * _l, (1,), np.float32))[0])
+            _pf = np.asarray(dev.d2h(b["cap_pf"] + 4 * m.d.hidden * _l,
+                                     (m.d.hidden,), np.float32))
+            print(
+                f"[cp4ffn] rank {self.rank} L{_l} col {_cap_col}: |routed| "
+                f"{float(np.linalg.norm(_rt)):.4f} |sh| {float(np.linalg.norm(_shv)):.4f} "
+                f"shs {_shs:.6g} |sh*shs| {float(abs(_shs) * np.linalg.norm(_shv)):.4f} "
+                f"|routed+sh*shs| {float(np.linalg.norm(_rt + _shv * _shs)):.4f} "
+                f"|p_ffn| {float(np.linalg.norm(_pf)):.4f} "
+                f"cos(p_ffn, routed+sh*shs) "
+                f"{float(_pf @ (_rt + _shv * _shs) / (np.linalg.norm(_pf) * np.linalg.norm(_rt + _shv * _shs) + 1e-30)):+.4f} "
+                f"head {np.round(_rt[:4], 6).tolist()}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
         # THE CONCATENATION ITSELF, per group, at the owner's column: a group whose o_lora block is dead makes
         # the partial short by sqrt(kept/total) with every other quantity (q, keys, scores, `o`) identical.
         for _l in (0, 1):
