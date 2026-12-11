@@ -32,6 +32,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import numpy as np
+
 R = 512
 """tokens per local slice (the reference's ``kSliceR``)"""
 WINDOW = 128
@@ -678,7 +680,7 @@ def index_tables(
     pages: int,
     kmax: int,
     pair_rows: int,
-) -> dict[str, list[int]]:
+) -> dict[str, np.ndarray]:
     """The round's own INDEX tables, flat per slice: the four the tiled chain reads by column.
 
     The ordinary path's ``Ds41Fill`` writes these for a plan row, and the round cannot use them (the step
@@ -700,6 +702,15 @@ def index_tables(
     ``Shape.blocks`` blocks of ``qb`` columns; the staging's 64-column window slot is a different number and
     using it here made blocks 1..3 claim the wrong first position and half the visible entries. A slice is
     always at least one query block wide, so the only admitted value is ``QUERY_BLOCK``.
+
+    **THE TABLES ARE BUILT WITH NUMPY AND RETURNED AS int32 ARRAYS, and that is not a micro-optimisation.**
+    The scalar form of this function ran 8.26 M Python iterations a round a rank at the serving config
+    (`cmp_blocks` is ``R * pages = 512 * 4032`` a slice a ratio, and `pages` is the CAPACITY page count, so it
+    is the same at a 2k context and at 500k), and the runner then converted each returned LIST to an int32
+    array: measured on the host, 412 ms for the builders and 233 ms for the conversions, i.e. **0.61 s of
+    every 1.886 s round, with the device idle** -- and the flat-with-depth round cost the perf table shows is
+    exactly that signature. The vectorised builders are 35 ms and return arrays the runner uploads as they
+    are. A test pins the vectorised tables against the scalar arithmetic and the build time.
     """
     if qb != min(R, QUERY_BLOCK):
         raise Cp4GeometryError(
@@ -707,21 +718,23 @@ def index_tables(
             f"`Shape.qb`, which `ds_ix_gslot` reads it at), not {qb}: a narrower block mislabels every block "
             "after the first with the wrong first position and half the entries its last column can see"
         )
-    out: dict[str, list[int]] = {}
+    out: dict[str, np.ndarray] = {}
+    # a column's visible entries are `(pos + 1) // ratio`, and its `cmp_blocks` row is the pool's page ramp
+    # `i * pair_rows` for the pages those entries fill and -1 past them -- a per-column prefix of ONE ramp
+    ramp = (np.arange(pages, dtype=np.int64) * pair_rows).astype(np.int32)
+    page_index = np.arange(pages, dtype=np.int64)[None, :]
+    columns = np.arange(R, dtype=np.int64)
     for ratio in (1, 2):
-        vis_all: list[int] = []
-        blk_all: list[int] = []
-        visb_all: list[int] = []
-        blocks_all: list[int] = []
+        vis_all, blk_all, visb_all, blocks_all = [], [], [], []
         for sl in range(rnd.n_slices):
             pos0 = rnd.my_start(rank) + sl * R
             real = min(max(0, rnd.n_real - (rank * rnd.tp + sl * R)), R)
-            vis = [
-                (pos0 + c + 1) // ratio if c < real else 0 for c in range(R)
-            ]
-            vis_all.extend(vis)
+            vis = np.where(
+                columns < real, (pos0 + columns + 1) // ratio, 0
+            ).astype(np.int32)
+            vis_all.append(vis)
             # each query block: its first position and the entries its last column sees
-            blk = [0] * (2 * R)
+            blk = np.zeros(2 * R, np.int32)
             seen_all = (pos0 + real) // ratio
             for b0 in range(0, real, qb):
                 q = pos0 + b0
@@ -729,19 +742,22 @@ def index_tables(
                 b = b0 // qb
                 blk[2 * b] = q
                 blk[2 * b + 1] = seen
-            blk_all.extend(blk)
-            visb_all.extend(
-                min(((v + 7) // 8 + 63) // 64 * 64, kmax // 8) for v in vis
+            blk_all.append(blk)
+            visb_all.append(
+                np.minimum(
+                    ((vis.astype(np.int64) + 7) // 8 + 63) // 64 * 64, kmax // 8
+                ).astype(np.int32)
             )
-            for c in range(R):
-                pages_seen = -(-vis[c] // 128)
-                blocks_all.extend(
-                    i * pair_rows if i < pages_seen else -1 for i in range(pages)
-                )
-        out[f"ix_vis{ratio}"] = vis_all
-        out[f"blk{ratio}"] = blk_all
-        out[f"ix_visb{ratio}"] = visb_all
-        out[f"cmp_blocks{ratio}"] = blocks_all
+            pages_seen = -(-vis.astype(np.int64) // 128)
+            blocks_all.append(
+                np.where(pages_seen[:, None] > page_index, ramp[None, :], -1)
+                .astype(np.int32)
+                .reshape(-1)
+            )
+        out[f"ix_vis{ratio}"] = np.concatenate(vis_all)
+        out[f"blk{ratio}"] = np.concatenate(blk_all)
+        out[f"ix_visb{ratio}"] = np.concatenate(visb_all)
+        out[f"cmp_blocks{ratio}"] = np.concatenate(blocks_all)
     return out
 
 
@@ -755,48 +771,52 @@ def window_linear_slots(rnd: Round, rank: int, sl: int, row: int) -> tuple[int, 
 
 
 # ------------------------------------------------------------------ the masks
-def window_mask(rnd: Round, rank: int) -> list[int]:
+def window_mask(rnd: Round, rank: int) -> np.ndarray:
     """The window mask of every local row: ``WIN_BUF_CAP`` bf16 words per row, ``-inf`` where a key is not
     visible and ``0`` where it is. The reference's arithmetic, exactly (``run_prefill_cp4_round``):
 
     row ``r`` of slice ``sl`` at position ``p`` sits in query tile ``qt = r // 64``, whose key window starts
     at ``slice_start - 128 + qt*64``; key ``c`` of the tile is visible when ``c <= dr + 128`` and the
     absolute position is non-negative. A padded row admits column 0 alone, so its softmax stays finite.
+
+    Built per query tile with numpy (64 rows x ``WIN_BUF_CAP`` columns at a time): the scalar form was
+    131 k Python steps a round and 10.5 ms of the round's host time, and this is 0.4 ms.
     """
-    out = [BF16_NEG_INF] * (rnd.tp * WIN_BUF_CAP)
+    out = np.full((rnd.tp, WIN_BUF_CAP), np.uint16(BF16_NEG_INF), np.uint16)
+    key = np.arange(WIN_BUF_CAP, dtype=np.int64)[None, :]
+    dr = np.arange(64, dtype=np.int64)[:, None]
     for sl in range(rnd.n_slices):
         slice_start = rnd.my_start(rank) + sl * R
-        for r in range(R):
-            row = sl * R + r
-            g = rank * rnd.tp + row
-            base = row * WIN_BUF_CAP
-            if g >= rnd.n_real:
-                out[base] = BF16_ZERO
-                continue
-            qt, dr = divmod(r, 64)
+        for qt in range(R // 64):
             base_k = slice_start - WINDOW + qt * 64
-            for c in range(dr + 1, dr + WINDOW + 1):
-                if base_k + c >= 0:
-                    out[base + c] = BF16_ZERO
-    return out
+            visible = (key > dr) & (key <= dr + WINDOW) & (base_k + key >= 0)
+            row0 = sl * R + qt * 64
+            out[row0 : row0 + 64] = np.where(
+                visible, np.uint16(BF16_ZERO), np.uint16(BF16_NEG_INF)
+            )
+    padded = np.flatnonzero(rank * rnd.tp + np.arange(rnd.tp) >= rnd.n_real)
+    if padded.size:
+        out[padded] = np.uint16(BF16_NEG_INF)
+        out[padded, 0] = np.uint16(BF16_ZERO)
+    return out.reshape(-1)
 
 
-def compressed_mask(rnd: Round, rank: int, ratio: int) -> list[int]:
+def compressed_mask(rnd: Round, rank: int, ratio: int) -> np.ndarray:
     """The compressed mask of every local row: the entries ``0 .. (p+1)//ratio`` are visible (clamped to
     ``COMP_TILE_W``). A padded row admits nothing; the caller masks it with the window's column 0."""
-    out = [BF16_NEG_INF] * (rnd.tp * COMP_TILE_W)
+    out = np.full((rnd.tp, COMP_TILE_W), np.uint16(BF16_NEG_INF), np.uint16)
+    key = np.arange(COMP_TILE_W, dtype=np.int64)[None, :]
+    rows = np.arange(R, dtype=np.int64)
     for sl in range(rnd.n_slices):
-        for r in range(R):
-            row = sl * R + r
-            g = rank * rnd.tp + row
-            if g >= rnd.n_real:
-                continue
-            pos = rnd.position(rank, sl, r)
-            visible = min((pos + 1) // ratio, COMP_TILE_W)
-            base = row * COMP_TILE_W
-            for c in range(visible):
-                out[base + c] = BF16_ZERO
-    return out
+        position = rnd.my_start(rank) + sl * R + rows
+        visible = np.minimum((position + 1) // ratio, COMP_TILE_W)
+        real = rank * rnd.tp + sl * R + rows < rnd.n_real
+        out[sl * R : (sl + 1) * R] = np.where(
+            real[:, None] & (key < visible[:, None]),
+            np.uint16(BF16_ZERO),
+            np.uint16(BF16_NEG_INF),
+        )
+    return out.reshape(-1)
 
 
 def compressed_positions(rnd: Round, rank: int) -> list[int]:
@@ -1522,14 +1542,15 @@ class Cp4:
         rnd: Round,
         rank: int,
         heads: int = 64,
-        *,
-        qb: int = QUERY_BLOCK,
-        pages: int = 0,
-        kmax: int = 0,
-        pair_rows: int = 97,
     ) -> dict[str, list]:
         """Every host table the round's slices upload, by the name the fill writes: the per-row masks, the
-        positions, the linear-window slots, the staging's store rows per slice and the seam copies."""
+        positions, the linear-window slots, the staging's store rows per slice and the seam copies.
+
+        **The four INDEX tables are NOT here.** They are the round's STEP tables -- ``cp4.index_tables`` is
+        their one implementation and ``runner._cp4_upload_step_tables`` writes them into the round's own
+        buffers (``cp4_ix_vis{r}``/``cp4_blk{r}``/``cp4_ix_visb{r}``/``cp4_cmp_blocks{r}``), which is where
+        every graph binds them. This method used to build them too, so each round wrote the same 33 MiB twice
+        from two implementations of the same arithmetic -- and the slower of the two cost 0.43 s a round."""
         out = {
             # the staging's slot tables (the attention's mask and its klen), a slice each
             "win_slots": win_slots(rnd, rank, heads),
@@ -1549,13 +1570,6 @@ class Cp4:
             # entry repeated). Padded entries are -1, so a padded group's pooled garbage is never stored.
             for r in (1, 2):
                 out[f"comp_store_r{r}.{sl}"] = comp_store_rows(rnd, sl, r, rank)
-        if pages and kmax:
-            # the round's own INDEX tables (the fill writes these for a plan row; a round is 4*Tp tokens)
-            out.update(
-                index_tables(
-                    rnd, rank, heads=heads, qb=qb, pages=pages, kmax=kmax, pair_rows=pair_rows
-                )
-            )
         return out
 
 

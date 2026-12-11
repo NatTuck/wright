@@ -8,6 +8,7 @@ No card is needed and nothing here runs a recipe.
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -1395,15 +1396,15 @@ def test_the_rounds_index_tables_are_the_fills_arithmetic_at_its_own_columns():
     # 64-column window slot is a different number, and using it made blocks 1..3 claim q = pos0 + 64b and half
     # the entries their last column can see.
     t = cp4.index_tables(rnd, 0, heads=64, qb=cp4.QUERY_BLOCK, pages=8, kmax=8192, pair_rows=97)
-    assert t["ix_vis1"][:4] == [1, 2, 3, 4]
-    assert t["ix_vis2"][:4] == [0, 1, 1, 2]
+    assert t["ix_vis1"][:4].tolist() == [1, 2, 3, 4]
+    assert t["ix_vis2"][:4].tolist() == [0, 1, 1, 2]
     # a block's first position and the entries its last column sees (128 columns, ratio 2): 512 columns are
     # four blocks, and the last one's last column (511) sees (0 + 512) / 2 = 256 entries
-    assert t["blk2"][:8] == [0, 64, 128, 128, 256, 192, 384, 256]
+    assert t["blk2"][:8].tolist() == [0, 64, 128, 128, 256, 192, 384, 256]
     # a slice's block table is `2 * R` lanes and the round carries one a slice
     assert len(t["blk2"]) == 2 * cp4.R * rnd.n_slices
     # slice 1 starts at position 512: its first block claims q = 512, seen = (512 + 128) / 2 = 320
-    assert t["blk2"][2 * cp4.R : 2 * cp4.R + 2] == [512, 320]
+    assert t["blk2"][2 * cp4.R : 2 * cp4.R + 2].tolist() == [512, 320]
     # a query block narrower than the shape's would silently mislabel every block after the first
     for bad in (64, 96, 0, -128):
         with pytest.raises(cp4.Cp4GeometryError):
@@ -1411,11 +1412,102 @@ def test_the_rounds_index_tables_are_the_fills_arithmetic_at_its_own_columns():
     # the pages: page i is row i * pair_rows, and a column sees ceil(vis / 128) of them
     c = 300
     assert t["ix_vis2"][c] == 150
-    assert t["cmp_blocks2"][c * 8 : c * 8 + 8] == [0, 97, -1, -1, -1, -1, -1, -1]
-    assert t["cmp_blocks2"][0:8] == [-1] * 8  # column 0 sees no entry at ratio 2
+    assert t["cmp_blocks2"][c * 8 : c * 8 + 8].tolist() == [0, 97, -1, -1, -1, -1, -1, -1]
+    assert t["cmp_blocks2"][0:8].tolist() == [-1] * 8  # column 0 sees no entry at ratio 2
     # the prefilter's block count is rounded to 64 and capped at kmax / 8
     assert t["ix_visb2"][1] == 64
-    assert max(t["ix_visb1"]) <= 8192 // 8
+    assert int(t["ix_visb1"].max()) <= 8192 // 8
+    # THE TABLES ARE int32 ARRAYS the runner uploads as they are: a returned list would make every round pay
+    # a `np.ascontiguousarray(list, int32)` conversion, which was 233 ms of the round's host time.
+    for name, values in t.items():
+        assert isinstance(values, np.ndarray), name
+        assert values.dtype == np.int32, name
+        assert values.flags["C_CONTIGUOUS"], name
+
+
+def test_the_vectorised_index_tables_are_the_scalar_arithmetic_and_are_not_a_round_cost():
+    """`cp4.index_tables` against the scalar form it replaced, over every admitted geometry, and its cost.
+
+    The tables are `R * pages` a slice a ratio, and `pages` is the CAPACITY page count (`kmax / 128`), so the
+    scalar builder ran 8.26 M Python iterations a round a rank at the serving config and cost 412 ms -- 22 %
+    of a 1.886 s round, with the device idle. The vectorised builder must be the same table and must not be
+    a round's cost: the timing bound below is ~10x the measured 35 ms and ~1/10 of the scalar 412 ms, so it
+    fails on the old code and passes with a wide margin here.
+    """
+
+    def scalar(rnd, rank, pages, kmax, pair_rows):
+        out = {}
+        for ratio in (1, 2):
+            vis_all, blk_all, visb_all, blocks_all = [], [], [], []
+            for sl in range(rnd.n_slices):
+                pos0 = rnd.my_start(rank) + sl * cp4.R
+                real = min(max(0, rnd.n_real - (rank * rnd.tp + sl * cp4.R)), cp4.R)
+                vis = [(pos0 + c + 1) // ratio if c < real else 0 for c in range(cp4.R)]
+                vis_all.extend(vis)
+                blk = [0] * (2 * cp4.R)
+                seen_all = (pos0 + real) // ratio
+                for b0 in range(0, real, cp4.QUERY_BLOCK):
+                    q = pos0 + b0
+                    blk[2 * (b0 // cp4.QUERY_BLOCK)] = q
+                    blk[2 * (b0 // cp4.QUERY_BLOCK) + 1] = min(
+                        (q + cp4.QUERY_BLOCK) // ratio, seen_all
+                    )
+                blk_all.extend(blk)
+                visb_all.extend(min(((v + 7) // 8 + 63) // 64 * 64, kmax // 8) for v in vis)
+                for c in range(cp4.R):
+                    pages_seen = -(-vis[c] // 128)
+                    blocks_all.extend(
+                        i * pair_rows if i < pages_seen else -1 for i in range(pages)
+                    )
+            out[f"ix_vis{ratio}"] = vis_all
+            out[f"blk{ratio}"] = blk_all
+            out[f"ix_visb{ratio}"] = visb_all
+            out[f"cmp_blocks{ratio}"] = blocks_all
+        return out
+
+    geometries = [
+        (1024, 0, 4096, 8, 8192),
+        (1024, 0, 4096, 64, 8192),
+        (1024, 4096, 4096, 96, 65536),
+        (1024, 0, 2048, 8, 8192),      # a padded round
+        (1024, 2048, 2048, 200, 100000),
+        (2048, 0, 8192, 512, 400000),
+        (1024, 102400, 4096, 256, 131072),
+        (4096, 4096, 16384, 640, 400000),
+        (1024, 0, 4096, 1, 8192),      # one page: every column sees at most one
+    ]
+    for tp, start, nreal, pages, kmax in geometries:
+        rnd = cp4.Round(tp, start, nreal, 4)
+        for rank in range(4):
+            want = scalar(rnd, rank, pages, kmax, cp4.PAIR_ROWS)
+            got = cp4.index_tables(
+                rnd, rank, heads=64, qb=cp4.QUERY_BLOCK, pages=pages, kmax=kmax,
+                pair_rows=cp4.PAIR_ROWS,
+            )  # fmt: skip
+            for name, values in want.items():
+                assert np.array_equal(np.asarray(values, np.int32), got[name]), (
+                    tp, start, nreal, pages, rank, name
+                )
+    # the production geometry, once: the round's own cost bound
+    kmax = -(-(512000 + 2048) // 4096) * 4096
+    rnd = cp4.Round(1024, 0, 4096, 4)
+    started = time.perf_counter()
+    tables = cp4.index_tables(
+        rnd, 0, heads=64, qb=cp4.QUERY_BLOCK, pages=kmax // 128, kmax=kmax,
+        pair_rows=cp4.PAIR_ROWS,
+    )  # fmt: skip
+    elapsed = time.perf_counter() - started
+    assert tables["cmp_blocks1"].size == 2 * cp4.R * (kmax // 128)
+    assert elapsed < 0.12, f"index_tables took {elapsed * 1e3:.0f} ms a round (the bound is 120 ms)"
+    # the two masks, the same rule: they were 48 ms of a round's host time between them
+    for build in (
+        lambda: cp4.window_mask(rnd, 0),
+        lambda: cp4.compressed_mask(rnd, 0, 1),
+        lambda: cp4.compressed_mask(rnd, 0, 2),
+    ):
+        started = time.perf_counter()
+        build()
+        assert time.perf_counter() - started < 0.02
 
 
 def test_the_rounds_uploaded_tables_include_one_store_table_a_slice():
@@ -1434,13 +1526,11 @@ def test_the_rounds_uploaded_tables_include_one_store_table_a_slice():
         # a round runs no fill, so every compressed store wrote staging row 0 of its pair
         "comp_store_r1.0", "comp_store_r1.1", "comp_store_r2.0", "comp_store_r2.1",
     }
-    # with the model's page count and kmax the round also carries its own INDEX tables (the fill writes those
-    # for a plan row, and a round is 4*Tp tokens, so without them every compressed layer selected its keys out
-    # of the previous ordinary step's tables)
-    indexed = stub.slots(r, 0, qb=cp4.QUERY_BLOCK, pages=64, kmax=8192, pair_rows=cp4.PAIR_ROWS)
-    assert {"ix_vis1", "ix_vis2", "blk1", "blk2", "ix_visb1", "ix_visb2",
-            "cmp_blocks1", "cmp_blocks2"} <= set(indexed)
-    assert len(indexed["cmp_blocks1"]) == 2 * 512 * 64
+    # THE INDEX TABLES ARE NOT `slots` TABLES: they are the round's step tables, `cp4.index_tables` is their
+    # one implementation and `_cp4_upload_step_tables` writes them. `slots` used to build them too, so every
+    # round wrote the same 33 MiB twice -- and the slower of the two cost 0.43 s of the round's host time.
+    assert not {"ix_vis1", "ix_vis2", "blk1", "blk2", "ix_visb1", "ix_visb2",
+                "cmp_blocks1", "cmp_blocks2"} & set(slots)
     # a slice's table: 8 fields x 8 slots, the frame the staging's keys live in
     table = slots["win_slots"]
     assert len(table) == 2 * 64

@@ -1382,23 +1382,11 @@ class DeepSeekV41GaudiRunner:
         """Upload the round's host tables, then run the upload program (one section, no launch)."""
         from resin._resin import GaudiProgram
 
-        from resin_models_gaudi.deepseek_v41 import cp4 as C4
-        from resin_models_gaudi.deepseek_v41.model import Shape
-
         m = self.model
-        tables = m.cp4.slots(
-            rnd,
-            self.rank,
-            m.cfg.num_attention_heads,
-            # the INDEX chain's query block, which is the step shape's own (`Shape.qb` = QUERY_BLOCK = 128
-            # for a prefill row), NOT the window staging's 64-column slot: `ds_ix_gslot` reads `blk[0, b]`/
-            # `blk[1, b]` for b in 0..`Shape.blocks` and treats block b as `qb` columns wide, so a 64-column
-            # table made blocks 1..3 claim q = pos0 + 64b and half the entries their last column can see.
-            qb=Shape(C4.R, True).qb,
-            pages=m.pages,
-            kmax=m.kmax,
-            pair_rows=C4.PAIR_ROWS,
-        )
+        # THE INDEX TABLES ARE NOT HERE: they are step tables and `_cp4_upload_step_tables` writes them, once,
+        # from `cp4.index_tables` (see that method). `Cp4.slots` returns the masks, the positions and the
+        # staging's rows.
+        tables = m.cp4.slots(rnd, self.rank, m.cfg.num_attention_heads)
         for name, values in tables.items():
             address = self._cp4_table_address(name, rnd)
             if address is None:
@@ -1436,8 +1424,8 @@ class DeepSeekV41GaudiRunner:
             m.device.h2d(address, array)
 
     def _cp4_upload_step_tables(self, rnd, plan) -> None:
-        """The round's per-slice STEP tables: the tokens, the rotary tables (both ratios, and their inverses)
-        and ``meta``.
+        """The round's per-slice STEP tables: the tokens, the rotary tables (both ratios, and their inverses),
+        ``meta`` and the round's own INDEX tables.
 
         The ordinary path's ``Ds41Fill`` writes these for a plan row, and its step tables are ``TMAX`` wide --
         a round is ``4 * Tp`` tokens -- so a round cannot use them: without this the embed read the PREVIOUS
@@ -1445,6 +1433,7 @@ class DeepSeekV41GaudiRunner:
         of the round produced nothing that depended on the prompt.
         """
         from resin_models_gaudi.deepseek_v41 import cp4 as C4
+        from resin_models_gaudi.deepseek_v41.model import Shape
 
         m = self.model
         b = m.cp4.buf
@@ -1504,53 +1493,32 @@ class DeepSeekV41GaudiRunner:
             meta[0], meta[1] = pos0, real
             self._cp4_host.append(meta)
             m.device.h2d(b["cp4_meta"] + 256 * sl, meta)
-            # THE ROUND'S OWN INDEX GROUP TABLES. The `ixg` launch (`ds_ix_gslot`) derives every tile's slot
-            # records and its first key from `blk` and `ix_vis`, and BOTH are written by `Ds41Fill` -- which a
-            # round never runs. So every compressed layer built its records out of the previous ORDINARY step's
-            # tables: each query block's `q` and `seen` were at another position and every column's visible
-            # entry count was another step's. That is invisible while the live compressed set is small (the
-            # 640-key staging window and the sinks carry a short context) and fatal at 40K, where the selection
-            # is what has to find the needle. Formulas copied from the fill itself
-            # (`crates/resin-gaudi/src/ds41/mod.rs`, the `for (ri, ratio) in [(0, 1), (1, 2)]` loop).
-            from resin_models_gaudi.deepseek_v41.model import QUERY_BLOCK as _QB
-
-            qb_ = min(C4.R, _QB)
-            for ri, ratio in ((1, 1), (2, 2)):
-                vis = np.array(
-                    [(pos0 + c + 1) // ratio if c < real else 0 for c in range(C4.R)], np.int32
-                )
-                self._cp4_host.append(vis)
-                m.device.h2d(b[f"cp4_ix_vis{ri}"] + 4 * C4.R * sl, vis)
-                seen_all = (pos0 + real) // ratio
-                blk = np.zeros(2 * C4.R, np.int32)
-                for b0 in range(0, real, qb_):
-                    q = pos0 + b0
-                    blk[2 * (b0 // qb_)] = q
-                    blk[2 * (b0 // qb_) + 1] = min((q + qb_) // ratio, seen_all)
-                self._cp4_host.append(blk)
-                m.device.h2d(b[f"cp4_blk{ri}"] + 4 * 2 * C4.R * sl, blk)
-                visb = np.minimum(((vis + 7) // 8 + 63) // 64 * 64, m.kmax // 8).astype(np.int32)
-                self._cp4_host.append(visb)
-                m.device.h2d(b[f"cp4_ix_visb{ri}"] + 4 * C4.R * sl, visb)
-                # THE LISTED GATHER'S BLOCK TABLE, and the one that decides WHICH rows a compressed entry
-                # reads. `cp4_cmp_blocks{r}` is allocated (`model.py:1226`) and bound by `sl_ix` but NOTHING
-                # writes it -- like `blk`/`ix_vis`, it is a `Ds41Fill` output and a round runs no fill, so every
-                # listed gather and every index score read a stale table. A round's pool is positional (the
-                # comment at `model.py:1203`: "the round's `cmp_blocks` rows are ABSOLUTE pool rows
-                # (`i * PAIR_ROWS`), and the gather writes at `dst_page * PAIR_ROWS`"), so column `c`'s entry
-                # `i` is pool row `i * PAIR_ROWS` while it is visible and -1 past that. The layout is the
-                # fill's: column-major, `pages` i32 a column.
-                blocks = np.full((C4.R, m.pages), -1, np.int32)
-                for c in range(C4.R):
-                    n = int(vis[c])
-                    if n:
-                        blocks[c, : min(n, m.pages)] = (
-                            np.arange(min(n, m.pages), dtype=np.int32) * C4.PAIR_ROWS
-                        )
-                self._cp4_host.append(blocks)
-                m.device.h2d(
-                    b[f"cp4_cmp_blocks{ri}"] + 4 * m.pages * C4.R * sl, blocks.reshape(-1)
-                )
+        # THE ROUND'S OWN INDEX GROUP TABLES. The `ixg` launch (`ds_ix_gslot`) derives every tile's slot
+        # records and its first key from `blk` and `ix_vis`, and BOTH are written by `Ds41Fill` -- which a
+        # round never runs. So every compressed layer built its records out of the previous ORDINARY step's
+        # tables: each query block's `q` and `seen` were at another position and every column's visible
+        # entry count was another step's. That is invisible while the live compressed set is small (the
+        # 640-key staging window and the sinks carry a short context) and fatal at 40K, where the selection
+        # is what has to find the needle. Formulas copied from the fill itself
+        # (`crates/resin-gaudi/src/ds41/mod.rs`, the `for (ri, ratio) in [(0, 1), (1, 2)]` loop).
+        #
+        # ONE IMPLEMENTATION, `cp4.index_tables`, uploaded whole: this block used to carry its own copy of the
+        # arithmetic AND `_cp4_upload_tables` built the same four buffers again from `Cp4.slots`, so every
+        # round wrote 33 MiB twice. The `cp4_{table}` buffers are (n_slices * R)-wide for `ix_vis`/`ix_visb`
+        # and (n_slices * R * pages)-wide for `cmp_blocks`, which is exactly the flat table the plan returns,
+        # and each graph binds a slice's band of it (`model.sl_ix`).
+        index = C4.index_tables(
+            rnd,
+            self.rank,
+            heads=m.cfg.num_attention_heads,
+            qb=Shape(C4.R, True).qb,
+            pages=m.pages,
+            kmax=m.kmax,
+            pair_rows=C4.PAIR_ROWS,
+        )
+        for name, values in index.items():
+            self._cp4_host.append(values)
+            m.device.h2d(b["cp4_" + name], values)
         self._cp4_upload_engram(rnd, plan, row_tokens)
 
     def _cp4_upload_engram(self, rnd, plan, row_tokens) -> None:
