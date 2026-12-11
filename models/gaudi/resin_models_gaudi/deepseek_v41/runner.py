@@ -744,6 +744,26 @@ class DeepSeekV41GaudiRunner:
             file=__import__("sys").stderr, flush=True,
         )
         _cap_col = rnd.owner.local % _L4.R + _L4.R  # this rank's slice 1, row 511 -> its own local column
+        if os.environ.get("RESIN_DS41_CP4_SAVE"):
+            # THE HOST ORACLE'S INPUTS for one token's routed contribution: the activation the experts
+            # consumed (its fp8 codes and per-token scale), the six routes, and the card's own routed product.
+            # `moe_x` is (H, G) FP8 dim-0-contiguous, `moe_xs` (G,) f32, `moe_recv` (H, tp) f32.
+            _H = m.d.hidden
+            _G = m.nranks * m.cp4_tp
+            np.save("/tmp/cp4-build/or_xq.npy",
+                    np.asarray(dev.d2h(b["moe_x"] + _H * _cap_col, (_H,), np.uint8)).copy())
+            np.save("/tmp/cp4-build/or_xs.npy",
+                    np.asarray(dev.d2h(b["moe_xs"] + 4 * _cap_col, (1,), np.float32)).copy())
+            np.save("/tmp/cp4-build/or_ids.npy",
+                    np.asarray(dev.d2h(b["moe_ids"] + 4 * 64 * _cap_col, (8,), np.int32)).copy())
+            np.save("/tmp/cp4-build/or_wts.npy",
+                    np.asarray(dev.d2h(b["moe_wts"] + 4 * 64 * _cap_col, (8,), np.float32)).copy())
+            np.save("/tmp/cp4-build/or_recv.npy",
+                    np.asarray(dev.d2h(b["moe_recv"] + 4 * _H * _cap_col, (_H,), np.float32)).copy())
+            np.save("/tmp/cp4-build/or_acc.npy",
+                    np.asarray(dev.d2h(b["moe_acc"] + 4 * _H * _cap_col, (_H,), np.float32)).copy())
+            print(f"[cpor] wrote the oracle inputs for col {_cap_col} (H {_H}, G {_G})",
+                  file=__import__("sys").stderr, flush=True)
         # `bm` is (64, T) DIM-0-CONTIGUOUS: a token's 64 lanes start at `64 * t`, not at `t`. Reading
         # `4 * column` printed token 15's lanes 63.. -- which is how "route 0 is dropped" survived a reading.
         _bcol = np.asarray(dev.d2h(b["dbg_bm"] + 4 * 64 * _cap_col, (8,), np.int32))
