@@ -1504,6 +1504,34 @@ class DeepSeekV41GaudiRunner:
             meta[0], meta[1] = pos0, real
             self._cp4_host.append(meta)
             m.device.h2d(b["cp4_meta"] + 256 * sl, meta)
+            # THE ROUND'S OWN INDEX GROUP TABLES. The `ixg` launch (`ds_ix_gslot`) derives every tile's slot
+            # records and its first key from `blk` and `ix_vis`, and BOTH are written by `Ds41Fill` -- which a
+            # round never runs. So every compressed layer built its records out of the previous ORDINARY step's
+            # tables: each query block's `q` and `seen` were at another position and every column's visible
+            # entry count was another step's. That is invisible while the live compressed set is small (the
+            # 640-key staging window and the sinks carry a short context) and fatal at 40K, where the selection
+            # is what has to find the needle. Formulas copied from the fill itself
+            # (`crates/resin-gaudi/src/ds41/mod.rs`, the `for (ri, ratio) in [(0, 1), (1, 2)]` loop).
+            from resin_models_gaudi.deepseek_v41.model import QUERY_BLOCK as _QB
+
+            qb_ = min(C4.R, _QB)
+            for ri, ratio in ((1, 1), (2, 2)):
+                vis = np.array(
+                    [(pos0 + c + 1) // ratio if c < real else 0 for c in range(C4.R)], np.int32
+                )
+                self._cp4_host.append(vis)
+                m.device.h2d(b[f"cp4_ix_vis{ri}"] + 4 * C4.R * sl, vis)
+                seen_all = (pos0 + real) // ratio
+                blk = np.zeros(2 * C4.R, np.int32)
+                for b0 in range(0, real, qb_):
+                    q = pos0 + b0
+                    blk[2 * (b0 // qb_)] = q
+                    blk[2 * (b0 // qb_) + 1] = min((q + qb_) // ratio, seen_all)
+                self._cp4_host.append(blk)
+                m.device.h2d(b[f"cp4_blk{ri}"] + 4 * 2 * C4.R * sl, blk)
+                visb = np.minimum(((vis + 7) // 8 + 63) // 64 * 64, m.kmax // 8).astype(np.int32)
+                self._cp4_host.append(visb)
+                m.device.h2d(b[f"cp4_ix_visb{ri}"] + 4 * C4.R * sl, visb)
         self._cp4_upload_engram(rnd, plan, row_tokens)
 
     def _cp4_upload_engram(self, rnd, plan, row_tokens) -> None:
