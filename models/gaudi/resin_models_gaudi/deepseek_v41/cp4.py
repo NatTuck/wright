@@ -860,9 +860,12 @@ class CompSeam:
     """the pool page the gather starts at (``start_pos / ratio / 128``)"""
     state_root: int
     """the rank a ratio-2 compressor state would be broadcast from (the round's tail owner); see
-    ``groups_span_ranks`` for why a CP4 round never needs it"""
+    ``groups_span_ranks`` for why a CP4 round never needs it DURING the round"""
     broadcast_state: bool
-    """whether this layer's state is broadcast: never, and provably -- see ``groups_span_ranks``"""
+    """whether this layer's state is broadcast during the round: never, and provably -- no group straddles a
+    rank boundary (``groups_span_ranks``). NOT the same question as the round's TERMINAL pending record, which
+    an odd ``n_real`` does need and which ``runner.py``'s delegation exists to avoid: the writer is the owner
+    and the reader is the next DECODE on every rank. That broadcast is a separate item and is not this flag."""
 
     @property
     def rows_per_rank(self) -> int:
@@ -932,9 +935,17 @@ def groups_span_ranks(rnd: Round, ratio: int = 2) -> bool:
     that state from the tail owner anyway; here the geometry excludes the case, so the round makes no such
     broadcast and a test proves it for every admitted geometry.
 
-    The one dangling case is a round whose real length is odd: its last group is half-done and its state is
-    left pending. Such a round is terminal — the next round would have to start on an odd position, which
-    ``Round`` refuses — so nothing ever reads it.
+    THE DANGLING CASE IS NOT HARMLESS, AND THIS DOCSTRING USED TO SAY IT WAS. A round whose real length is
+    odd has a last group that is half-done, and its state is left pending. This used to argue that "such a
+    round is terminal -- the next round would have to start on an odd position, which ``Round`` refuses -- so
+    nothing ever reads it". That is wrong, and it checked the wrong reader: the next ROUND never reads it, but
+    the next DECODE does. The state is written only on the OWNER rank, while the decode that completes the
+    group runs on EVERY rank, so ranks 0-2 would read their own unwritten pending rows. That is why an odd
+    round delegates to the ordinary path (``runner.py``), and it is a correctness fallback, not a design choice.
+
+    What is still true, and is what this function answers: no group straddles a rank boundary, so the round
+    never needs a broadcast DURING the round. The broadcast that IS needed is the terminal pending record,
+    after the last ratio-2 KV source, for the decode that follows.
     """
     if rnd.start_pos % ratio or rnd.tp % ratio:
         return True
