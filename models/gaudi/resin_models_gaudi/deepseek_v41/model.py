@@ -1097,8 +1097,7 @@ class DeepSeekV41Gaudi:
             # and in every boot.
             b["cap_sh_l"] = buf(8 * cfg.hidden_size * self.n_layers)
             b["cap_shs_l"] = buf(16 * self.n_layers)
-            b["cap_hq"] = buf((cfg.moe_intermediate_size // self.nranks) * _S if False else
-                              (cfg.moe_intermediate_size // self.nranks) * (73728))
+            b["cap_hq"] = buf((cfg.moe_intermediate_size // self.nranks) * (73728))
             # the slot softmax's per-layer statistics at the owner's column: `heads` f32 a layer
             b["cap_mx_l"] = buf(4 * cfg.num_attention_heads * self.n_layers)
             b["cap_ls_l"] = buf(4 * cfg.num_attention_heads * self.n_layers)
@@ -2034,7 +2033,6 @@ class DeepSeekV41Gaudi:
                  "cp4_zero_b": b["cp4_zero_b"], "cp4_zero": b["cp4_zero"],
                  "cp4_dbg_gidx": b["dbg_gidx"], "cp4_dbg_bm": b["dbg_bm"],
                  "cp4_dbg_cntm": b["dbg_cntm"], "cp4_dbg_po": b["dbg_po"], "cp4_dbg_pe": b["dbg_pe"],
-                 "cp4_dbg_hq": b["dbg_hq"], "cp4_dbg_hsl": b["dbg_hsl"],
                  "cp4_dbg_hq": b["dbg_hq"], "cp4_dbg_hsl": b["dbg_hsl"]},
             )  # fmt: skip
             # ONE reduce-scatter of the round's whole accumulator: Wright's (features, tokens) tensors are

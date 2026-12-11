@@ -310,7 +310,15 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
     prog = m._cp4_program(rnd)
     native = GaudiProgram(_REGISTERS)
 
+    # How many kernels the round is: the device half of the round is ~1.08 s, and if that is ~50 us an op then
+    # the round is launch-bound rather than compute-bound and no single kernel's efficiency is the story. Counted
+    # here because this closure sees every launch the round issues, and reported with the host phases.
+    _ops = [0]
+    _recipes = set()
+
     def launch(op) -> None:
+        _ops[0] += 1
+        _recipes.add(op.recipe.handle)
         if isinstance(op, _IxMergeOp):
             native.copy_multi(op.copy[0].tolist(), op.copy[1].tolist(), op.copy[2].tolist())
         native.launch(op.recipe.handle, op.slots.tolist(), op.addresses.tolist())
@@ -512,6 +520,15 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
         else:  # a section the plan does not name is a plan bug, not a silent skip
             raise RuntimeError(f"CP4 section {section.name} has kind {kind!r}, which the program does not know")
     native.finish()
+    if os.environ.get("RESIN_DS41_CP4_HOST_PROF") not in (None, "", "0"):
+        import sys as _sys
+
+        print(
+            f"[cp4ops] start {rnd.start_pos} ops {_ops[0]} distinct_recipes {len(_recipes)} "
+            f"sections {len(native.sections)}",
+            file=_sys.stderr,
+            flush=True,
+        )
     return native
 
 
