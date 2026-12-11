@@ -236,6 +236,28 @@ class DeepSeekV41GaudiRunner:
             # not a round: the ordinary full-layer path serves it, unchanged
             return self.executor.forward(plan)
         rnd = rounds[0]
+        if rnd.n_real % 2:
+            # ODD REAL ROWS GO THE ORDINARY WAY, AND THIS IS A CORRECTNESS FALLBACK, NOT A DESIGN CHOICE.
+            #
+            # The ratio-2 compressor pairs consecutive positions: a round whose last real position is EVEN leaves
+            # a pending token that the NEXT decode at the odd position completes by reading the saved even
+            # position's KV and score. A round is always `4 * Tp` global tokens with `n_real` real, so an odd
+            # `n_real` (a PADDED round -- the global tail owner is rank 3 alone) needs that pending row saved:
+            # the owner's `cmp_rows` must name `geo.pending_row` for each ratio-2 owner, and then the 1024-f32
+            # pending record must be BROADCAST to the other ranks after each ratio-2 KV source, exactly as the
+            # reference does (`dsv41_cp4_prefill.cpp:781-790`, `:3100-3104`). `_cp4_upload_step_tables` uploads
+            # `cmp_rows = all -1`, so `ds_cstate` writes no state, and the next decode reads ZERO on the first
+            # request and STALE state after a cache reuse -- wrong state, retained into later attention.
+            #
+            # Until that write+broadcast exists, an odd round delegates. The ordinary path CAN carry the row:
+            # its own prefill row chunks internally at `tmax` (`gaudi_ds41.rs:2195-2218`), so a 4,095-token row
+            # is within its capability. The cost is throughput on odd prompts only -- the padded round's tail
+            # goes ordinary -- and even prompts, which is every benchmark we quote, are unaffected.
+            #
+            # TODO(the pending-state fix): delete this branch when `_cp4_upload_step_tables` names the owner's
+            # `pending_row` in `cmp_rows` and the pending record is broadcast after each ratio-2 KV source.
+            # Until then it is load-bearing for correctness and must not be removed for speed.
+            return self.executor.forward(plan)
         self._cp4_bind_window_page(rnd, plan)
         if os.environ.get("RESIN_DS41_CP4_DEBUG"):
             # ZERO the three residual buffers before the round: a column a graph never writes then reads 0, and

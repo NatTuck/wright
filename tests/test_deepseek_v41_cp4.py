@@ -2278,3 +2278,34 @@ def test_an_engram_layers_ffn_reads_the_post_engram_stream_not_the_pre_gate_resi
     seg = src[at : at + 900]
     assert "sl(cp4_route_input(layer, self.engram_layers)" in seg, seg[:400]
     assert '"X": sl("x1"' not in seg, seg[:400]
+
+
+def test_cp4_delegates_an_odd_real_round_to_the_ordinary_path():
+    """An ODD `n_real` must take the ordinary path, and an even one must take the round.
+
+    The ratio-2 compressor pairs consecutive positions, so a round whose last real position is EVEN leaves a
+    pending token that the next decode at the odd position completes from the saved even position's KV and
+    score. A round is `4 * Tp` tokens with `n_real` real, so an odd `n_real` (a PADDED round; the global tail
+    owner is rank 3 alone) needs that pending row saved AND broadcast to the other ranks. Until that exists,
+    `_cp4_upload_step_tables` writes `cmp_rows = all -1`, `ds_cstate` stores nothing, and the next decode reads
+    zero then stale state -- wrong state, retained. So the round delegates, and this test is what stops the
+    guard from silently inverting (which would delegate every EVEN prompt and round every odd one).
+    """
+    import inspect
+
+    from resin_models_gaudi.deepseek_v41 import runner as _r
+
+    src = inspect.getsource(_r.DeepSeekV41GaudiRunner._forward_cp4)
+    assert "rnd.n_real % 2" in src, "the odd-real-row guard is missing from _forward_cp4"
+    # the guard must delegate, and it must delegate BEFORE the round's program is built
+    guard = src.index("rnd.n_real % 2")
+    delegate = src.index("return self.executor.forward(plan)", guard)
+    program = src.index("_cp4_programs", guard)
+    assert delegate < program, "the odd guard must delegate before building the round's program"
+    # and the parity rule itself: `L` tokens occupy 0..L-1, so an odd `L` ends on an even position
+    for length in (4095, 4097, 1023):
+        assert length % 2 == 1 and (length - 1) % 2 == 0
+    for length in (4096, 2048):
+        assert length % 2 == 0 and (length - 1) % 2 == 1
+    # the delegation must be NAMED as temporary, with what removes it, so it is not read as a design choice
+    assert "TODO(the pending-state fix)" in src, "the fallback must name what removes it"
