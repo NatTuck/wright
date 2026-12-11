@@ -194,3 +194,173 @@ def test_cp4_routed_page_size_does_not_change_the_result(device, recipes, seed):
     rel = float(np.linalg.norm(big - small) / (np.linalg.norm(small) + 1e-30))
     print(f"page size: |PS64| {np.linalg.norm(small):.4f} |PS128| {np.linalg.norm(big):.4f} rel {rel:.3e}")
     assert rel < 1e-2, f"the page size changes the routed product by {rel:.3e}"
+
+
+# ------------------------------------------------------------------ the paged MoE at the round's geometry
+@pytest.mark.parametrize("expert,experts,tokens", [(576, 24, 20), (576, 384, 512), (288, 384, 512), (288, 24, 20)])
+def test_paged_moe_is_the_slots_path_at_the_rounds_geometry(device, recipes, expert, experts, tokens):
+    """`ffn_graph(paged=True)` against `ffn_graph(paged=False)` on identical inputs -- no numpy oracle.
+
+    `test_paged_experts_match_slots` pins this at (expert 288, E 24, T 20), i.e. the F32 product dtype at the
+    smallest geometry. A round runs expert 576 (BF16, the four-rank width), E 384 and T 512, and every one of
+    those three is a place the page machinery could part company. Measured: bit-identical (rel 0.0) in all four.
+    """
+    from dataclasses import replace
+
+    from resin_models_gaudi.deepseek_v41 import layers as L
+    from resin_models_gaudi.synapse.runtime import NUMPY_DTYPE
+
+    rng = np.random.default_rng(12)
+    d = L.Dims(hidden=H, heads=8, head_dim=512, q_lora=1024, o_lora=1024, groups=1, expert=expert,
+               experts=experts, top=K, vocab=16160, eps=1e-6, hc_iters=20, hc_eps=1e-6, limit=LIM,
+               route_scale=RSCALE, ranks=1)
+    graphs = [L.ffn_graph(device, d, tokens), L.ffn_graph(device, replace(d), tokens, paged=True)]
+    runs = [Run(device, recipes, g) for g in graphs]
+    inputs: dict[str, np.ndarray] = {}
+    for name, t in runs[1].recipe.persistent.items():
+        if name in inputs or name in ("p_out", "X_out", "c_out"):
+            continue
+        shape, dtype = tuple(reversed(t.shape)), NUMPY_DTYPE[t.dtype]
+        if name == "meta":
+            a = np.array([0, tokens, 0, 0], np.int32)
+        elif name.endswith(".k"):
+            a = np.full(shape, -10, np.int32)
+        elif name.endswith((".c", "one")) or name.endswith("_scale"):
+            a = np.full(shape, 2.0**-10 if name.endswith(".c") else 1.0, np.float32)
+        elif name in ("x13.s", "x2.s"):
+            a = rng.integers(118, 124, shape).astype(np.uint8)
+        elif dtype == np.uint8:
+            a = rng.integers(0, 256, shape).astype(np.uint8)
+            if name in ("sh_w13", "sh_w2"):
+                a = np.where((a & 0x78) == 0x78, 0, a).astype(np.uint8)
+        elif name == "c":
+            a = np.zeros(shape, np.float32)
+            a[0] = 1.0
+            a[8 + np.arange(4) * 5] = 1.0
+        elif name.endswith(".s"):
+            a = np.full(shape, 2.0**-8, np.float32)
+        else:
+            a = (0.1 * rng.standard_normal(shape)).astype(dtype)
+        inputs[name] = a
+    outs = [run({k: v for k, v in inputs.items() if k in run.recipe.persistent},
+                ["p_out", "X_out", "c_out"])["p_out"] for run in runs]
+    for g in graphs:
+        g.destroy()
+    rel = np.linalg.norm(outs[1] - outs[0]) / (np.linalg.norm(outs[0]) + 1e-30)
+    cos = float(outs[1].ravel() @ outs[0].ravel() /
+                (np.linalg.norm(outs[1]) * np.linalg.norm(outs[0]) + 1e-30))
+    live = int(np.count_nonzero(np.abs(outs[0]).sum(axis=1)))
+    print(f"({expert}, E={experts}, T={tokens}): rel {rel:.3e} cos {cos:+.6f} nonzero cols {live}/{tokens}")
+    assert np.linalg.norm(outs[0]) > 0
+    assert live == tokens, "the slots path produced zero for some column"
+    assert rel < 1e-5, f"paged vs slots {rel:.3e}"
+
+
+# ------------------------------------------------------------------ the shared expert at full width vs sharded
+@pytest.mark.parametrize("seed", [11])
+def test_cp4_route_graph_shared_expert_matches_the_four_shards(device, recipes, seed):
+    """`cp4_route_graph`'s shared expert at the round's FULL width (w = 2304) against the ordinary path's four
+    TP4 shards (w = 576 each) summed -- the ordinary arm's own `allreduce` arithmetic.
+
+    The weights are built through the arena's gather layout (`cp4.arena_slots`): `sh_w13` is `[w1 | w3]` with
+    each half the four ranks' row-shards concatenated, `sh_w2` is the four ranks' COLUMN shards concatenated and
+    then row-permuted by `even_odd_rows` -- so this exercises the repacking as well as the GEMM. The ordinary
+    side runs `ffn_graph(paged=True)` with `route_scale = 0`, which zeroes every route weight and leaves
+    `p_out = sh * shs` exactly, one run a shard.
+    """
+    from dataclasses import replace
+
+    from resin_models_gaudi.deepseek_v41 import layers as L
+    from resin_models_gaudi.deepseek_v41.weights import even_odd_rows, mx8_rows
+    from resin_models_gaudi.loading.convert import kperm
+
+    T, WF, RANKS = 512, 2304, 4
+    WS = WF // RANKS  # 576
+    rng = np.random.default_rng(seed)
+
+    def mxfp8(rows, cols):
+        b = rng.integers(0, 256, (rows, cols), dtype=np.uint8)
+        b[(b & 0x7F) == 0x7F] = 0
+        # |w| ~ 2^-19 .. 2^-14: the SwiGLU clamp (limit 10) stays clear, so `shs` is a real scale
+        # rather than the clamp ceiling (at 2^-7 every lane saturated and shs was 0.5 everywhere)
+        sc = rng.integers(108, 114, (rows // 32, cols // 32), dtype=np.uint8)
+        return mx8_rows(b, sc)
+
+    full1, full3, full2 = mxfp8(WF, H), mxfp8(WF, H), mxfp8(H, WF)
+    order = even_odd_rows(H)
+    # the arena's layout: [w1 four row-shards | w3 four row-shards], scales likewise; w2 four COLUMN shards,
+    # row-permuted
+    sh_w13 = np.concatenate([full1.bytes, full3.bytes])
+    sh_w13_s = np.concatenate([full1.row_scales, full3.row_scales])
+    sh_w2 = np.ascontiguousarray(full2.bytes[order])
+    sh_w2_s = full2.row_scales[order]
+
+    X = np.zeros((4 * H, T), np.float32)
+    X[:H] = (0.5 * rng.standard_normal((H, T))).astype(np.float32)
+    c = np.zeros((T, 24), np.float32)
+    c[:, 0] = 1.0
+    for j in range(4):
+        c[:, 8 + 5 * j] = 1.0
+    p = (0.1 * rng.standard_normal((H, T))).astype(np.float32)
+    ffn_norm = (1.0 + 0.02 * rng.standard_normal(H)).astype(np.float32)
+    gate = (0.02 * rng.standard_normal((E, H))).astype(np.float32)
+    bias = (0.3 * rng.standard_normal(E)).astype(np.float32)
+
+    shared = L.Dims(hidden=H, heads=64, head_dim=512, q_lora=1536, o_lora=1024, groups=8, expert=WF,
+                    experts=E, top=K, vocab=16160, eps=1e-20, hc_iters=20, hc_eps=1e-6, limit=LIM,
+                    route_scale=RSCALE, ranks=RANKS, gather_tokens=0)
+    tp = replace(shared, expert=WS)
+
+    common = {"X": X, "c": c, "p": p, "ffn_norm": ffn_norm, "router": kperm(gate),
+              "router_bias": bias, "meta": np.array([0, T, 0, 0], np.int32),
+              "one": np.ones(1, np.float32), "dep": np.zeros(64, np.float32),
+              "rt": np.zeros((64, T), np.float32),
+              "hcf_fn": np.zeros((4 * H, 32), np.float32), "hcf_base": np.zeros(24, np.float32),
+              "hcf_scale": np.ones(3, np.float32)}
+    runA = Run(device, recipes, L.cp4_route_graph(device, shared, T))
+    inA = {**common, "sh_w13": sh_w13, "sh_w13.s": sh_w13_s, "sh_w2": sh_w2, "sh_w2.s": sh_w2_s,
+           "cp4_xq": np.zeros((H, T), np.uint8), "cp4_xs": np.zeros((1, T), np.float32),
+           "cp4_ids": np.zeros((64, T), np.int32), "cp4_wts": np.zeros((64, T), np.float32),
+           "cp4_sh": np.zeros((H, T), np.uint16), "cp4_sh_s": np.zeros((1, T), np.float32)}
+    got = runA({k: v for k, v in inA.items() if k in runA.recipe.persistent},
+               ["cp4_sh", "cp4_sh_s", "cp4_xq", "cp4_xs", "cp4_ids", "cp4_wts", "X_out", "c_out"])
+    sh = (got["cp4_sh"].astype(np.uint32) << 16).view(np.float32).T
+    shs = got["cp4_sh_s"].astype(np.float32).reshape(-1)
+
+    # the ordinary arm: four TP4 shards, route weights zeroed so p_out is exactly sh*shs
+    tpr = replace(tp, route_scale=0.0)
+    total = np.zeros((H, T), np.float64)
+    for r in range(RANKS):
+        rows = slice(r * WS, (r + 1) * WS)
+        # the shard's own slice of the SAME weights the round gathers: rows of w1/w3, columns of w2 (already
+        # row-permuted above), so a wrong shard placement cannot cancel out
+        g = L.ffn_graph(device, tpr, T, paged=True)
+        runB = Run(device, recipes, g)
+        inB = {**common, "sh_w13": np.concatenate([full1.bytes[rows], full3.bytes[rows]]),
+             "sh_w13.s": np.concatenate([full1.row_scales[rows], full3.row_scales[rows]]),
+             "sh_w2": sh_w2[:, rows], "sh_w2.s": sh_w2_s,
+             "x13": np.zeros((2 * WS * H // 2, E), np.uint8),
+             "x13.s": np.zeros((2 * WS * H // 32, E), np.uint8),
+             "x13.k": np.full(E, -10, np.int32),
+             "x13.c": np.full((2 * WS, E), 2.0**-10, np.float32),
+             "x2": np.zeros((H * WS // 2, E), np.uint8),
+             "x2.s": np.zeros((H * WS // 32, E), np.uint8),
+             "x2.k": np.full(E, -10, np.int32),
+             "x2.c": np.full((H, E), 2.0**-10, np.float32)}
+        out = runB({k: v for k, v in inB.items() if k in runB.recipe.persistent},
+                   ["p_out", "X_out", "c_out"])["p_out"].astype(np.float64).T
+        total += out
+        g.destroy()
+
+    def cmp(name, a, b):
+        a, b = np.asarray(a, np.float64).ravel(), np.asarray(b, np.float64).ravel()
+        rel = float(np.linalg.norm(a - b) / (np.linalg.norm(b) + 1e-30))
+        cos = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
+        print(f"  {name:10s} |round| {np.linalg.norm(a):.4f} |ordinary| {np.linalg.norm(b):.4f} "
+              f"rel {rel:.3e} cos {cos:+.6f}")
+        return rel, cos
+
+    print(f"shared expert: |sh| {np.linalg.norm(sh):.4f} shs {shs[0]:.8g} "
+          f"|sh*shs| {np.linalg.norm(sh * shs[None, :]):.4f}")
+    rel, cos = cmp("sh*shs", sh * shs[None, :], total)
+    assert cos > 0.999 and rel < 1e-2, f"shared expert differs: rel {rel:.3e} cos {cos:+.6f}"
