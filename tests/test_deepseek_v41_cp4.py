@@ -56,7 +56,7 @@ def test_a_round_is_four_ranks_of_contiguous_owned_tokens():
 def test_the_owner_is_the_rank_holding_the_last_real_token():
     full = round_of()
     assert full.owner == cp4.Owner(rank=3, local=1023, slice=1, slice_real=512)
-    assert not full.is_padded and not full.cross_slice_tail
+    assert not full.is_padded and not full.tail_spans_slices
     # one token short of a whole round: the last token is rank 3's local 1022, still in slice 1
     tail = round_of(n_real=4095)
     assert tail.owner == cp4.Owner(rank=3, local=1022, slice=1, slice_real=511)
@@ -89,14 +89,49 @@ def test_only_the_implemented_tp_values_are_accepted():
             round_of(tp)
 
 
-def test_the_cross_slice_tail_reaches_into_the_slice_before_the_owners():
-    # rank 3's slice 0 holds 40 real rows: its 176-row ring tail needs 136 from the slice before it
+def test_a_round_s_tail_never_reaches_into_the_slice_before_the_owners():
+    """The predicate that gates the cross-slice pad: `n > owner.slice_real`, CONSTANT FALSE.
+
+    It used to be `owner.slice_real < WIN_RING` (176 rows), which is true for some padded rounds and made the
+    pad path (`tail_pad_copies`, `win_pad_tail`, a program `pad` section) look live. The real condition cannot
+    hold: `n = (real_end-1) % 128 + 1` and `slice_real = (n_real-1) % 512 + 1` share the residue
+    `(n_real-1) % 128`, and a round starts on a multiple of 256, so `slice_real >= n` for every admitted round.
+    Held over every tp, start and real length the geometry admits."""
+    cases = 0
+    for tp in cp4.TP_CHOICES:
+        for start in (0, 256, 1024, 4096, 8192):
+            for n_real in range(cp4.MIN_ROUND_TOKENS, 4 * tp + 1):
+                try:
+                    r = cp4.Round(tp, start, n_real, 4)
+                except cp4.Cp4GeometryError:
+                    continue
+                cases += 1
+                assert not r.tail_spans_slices, (tp, start, n_real)
+                # and the publication, which is what the pad would have fed, is total
+                assert r.publishable, (tp, start, n_real)
+                assert cp4.tail_pad_copies(r, r.owner.slice - 1, r.owner.slice_real) == []
+                assert {c[0] for c in cp4.publish_copies(r, 0)} == {"src"}
+    assert cases > 10000, cases
+
+
+def test_a_short_owner_slice_still_holds_its_whole_tail():
+    """The case the old 176-row predicate called a cross-slice tail: rank 3's slice 0 holding 40 real rows.
+
+    Its LAST PAGE is the 40 positions that exist, `n = (real_end-1) % 128 + 1 = 40`, so the owner's slice
+    holds all of them -- the tail never needs the slice before it, whatever the reference's 176-row ring
+    depth says.
+    """
     r = round_of(n_real=3 * 1024 + 40)
     assert r.owner == cp4.Owner(rank=3, local=39, slice=0, slice_real=40)
-    assert r.cross_slice_tail and r.need_prev_tail == 136
-    # 176 real rows in the owner's slice is exactly enough: no cross-slice tail
+    assert (r.real_end - 1) % cp4.WINDOW + 1 == 40
+    assert not r.tail_spans_slices
+    assert cp4.tail_pad_copies(r, r.owner.slice - 1, r.owner.slice_real) == []
+    # and it publishes: one latent run of 40 rows plus their scales
+    copies = cp4.publish_copies(r, 0)
+    assert [c[3] for c in copies] == [40 * cp4.KV_ROW_BYTES, 40 * 4]
+    # 176 real rows in the owner's slice is likewise no cross-slice tail
     r = round_of(n_real=3 * 1024 + cp4.WIN_RING)
-    assert r.owner.slice_real == cp4.WIN_RING and not r.cross_slice_tail
+    assert r.owner.slice_real == cp4.WIN_RING and not r.tail_spans_slices
 
 
 def test_a_tail_that_splits_a_ratio_two_group_is_the_owners_tail_not_the_ranks():
@@ -1752,7 +1787,7 @@ def test_the_window_publication_is_left_aligned_and_in_bytes():
     assert copies[1][3] == 4 * 128, copies[1]
     # a short tail: n_real = 4095 gives the owner 511 rows and n = 127, all of them its own
     short = cp4.Round(1024, 0, 4095, 4)
-    assert short.owner.slice_real == 511 and not short.cross_slice_tail
+    assert short.owner.slice_real == 511 and not short.tail_spans_slices
     sc = cp4.publish_copies(short, arena_row=20000)
     assert sc[0][2] == 20000 * cp4.KV_ROW_BYTES, sc[0]
     assert sc[0][3] == 127 * cp4.KV_ROW_BYTES, sc[0]

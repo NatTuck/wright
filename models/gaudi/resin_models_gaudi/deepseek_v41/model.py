@@ -1795,6 +1795,21 @@ class DeepSeekV41Gaudi:
                 out.extend(scores)
                 if plain_sel is not None:
                     out.append(plain_sel)
+            if os.environ.get("RESIN_DS41_CP4_DEBUG"):
+                # WHERE the chain writes, and how many launches it takes: the round's listing came back empty
+                # for four boots and every reader I wrote for it was wrong, so print the writer's own binding.
+                _sel = chunks[0][1]
+                print(
+                    f"[cp4ix] rank {self.rank} L{layer} slice {slice_} ratio {ratio}: "
+                    f"{len(out)} launches, {len(chunks)} chunks; "
+                    f"sel ix_list {_sel.addresses[_sel.index('ix_list')]:#x} "
+                    f"ix_lslots {_sel.addresses[_sel.index('ix_lslots')]:#x} "
+                    f"ix_vis {_sel.addresses[_sel.index('ix_vis')]:#x} "
+                    f"| io ix_list {self.io['ix_list']:#x} ix_lslots {self.io['ix_lslots']:#x} "
+                    f"| score {chunks[0][0][0].addresses[chunks[0][0][0].index('ix_score')]:#x}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
             return out
         return list(ops.get("ixp") or []) + ([ops["ixsel"]] if ops.get("ixsel") else [])
 

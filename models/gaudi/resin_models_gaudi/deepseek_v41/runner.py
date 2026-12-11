@@ -588,20 +588,54 @@ class DeepSeekV41GaudiRunner:
         from resin_models_gaudi.deepseek_v41 import cp4 as _L4
 
         _top = 512
-        # SLOT-MAJOR: `ix_list` is declared (INDEX_TOP, T) -- slot k of column t at `k * T + t` -- so a
-        # column's slots are STRIDED by T. Read as (T, INDEX_TOP) it showed five non-zero entries and
-        # garbage, which looked like a dead index chain for four boots; it was the reader recomputing the
-        # layout instead of using the writer's.
-        il = np.asarray(dev.d2h(m.io["ix_list"], (_top * 2048,), np.int32)).reshape(_top, 2048)
-        ils = np.asarray(dev.d2h(m.io["ix_lslots"], (8 * 2048,), np.int32)).reshape(8, 2048)
-        _col = rnd.owner.slice * _L4.R + (rnd.owner.local % _L4.R)
-        _row = il[:, _col]
+        # THE LAYOUT IS THE WRITER'S, chunk and all. The selection recipe is built at `cols = ix_cols(shape)`
+        # columns (`rows_arm_graphs`: `index_select_plain_graph(dev, d, cols, kvis)`), so `ix_list` is
+        # (INDEX_TOP, cols) a CHUNK and `row_ops` puts chunk `ci` at `4*INDEX_TOP*ci*cols`; `_ix_ops` puts slice
+        # `sl` at `4*INDEX_TOP*T*sl` on top of that. Reading it as (T, INDEX_TOP), then as (INDEX_TOP, T), then
+        # as (INDEX_TOP, R) a slice gave three different wrong answers for the same healthy buffer -- a reader
+        # that recomputes a layout is not a reader. This one calls the model's own `ix_cols`/`ix_col_chunks`.
+        from resin_models_gaudi.deepseek_v41.model import Shape
+
+        _cols = m.ix_cols(Shape(_L4.R, True))
+        _nch = m.ix_col_chunks(Shape(_L4.R, True))
+        _n = 2 * _nch * _top * _cols
+        _il = np.asarray(dev.d2h(m.io["ix_list"], (_n,), np.int32))
+        _ls = np.asarray(dev.d2h(m.io["ix_lslots"], (2 * _nch * 8 * _cols,), np.int32))
+        _c = rnd.owner.local % _L4.R
+        for _sl in range(rnd.n_slices):
+            for _col in ((_c,) if _sl == rnd.owner.slice else (0, _L4.R - 1)):
+                _ci, _within = divmod(_col, _cols)
+                _at = ((_sl * _nch) + _ci) * _top * _cols
+                _band = _il[_at : _at + _top * _cols].reshape(_top, _cols)
+                _rat = ((_sl * _nch) + _ci) * 8 * _cols
+                _rec = _ls[_rat : _rat + 8 * _cols].reshape(8, _cols)
+                _row = _band[:, _within]
+                print(
+                    f"[cp4list] rank {self.rank} slice {_sl} column {_col} (global {_sl * _L4.R + _col}) "
+                    f"chunk {_ci} of {_nch} cols {_cols}: slots nonzero {int((_row != 0).sum())}/{_top} "
+                    f"first8 {_row[:8].tolist()} at508 {_row[508:].tolist()} "
+                    f"| record {_rec[:, _within].tolist()}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
+        # THE INDEX CHAIN'S INPUTS, read at the same place the chain reads them: `blk` (per query block: its
+        # first position and the entries its last column sees) and `ix_vis` (per column: its visible entry
+        # count), then the score slab's first words. The listing came back empty with the right bindings and
+        # the right launch count, so the question is whether the chain's INPUTS are empty.
+        for _name, _words in (("cp4_blk2", 8), ("cp4_ix_vis2", 8)):
+            _addr = m.cp4.buf.get(_name)
+            if _addr is None:
+                continue
+            for _sl in range(rnd.n_slices):
+                _v = np.asarray(dev.d2h(_addr + 4 * _L4.R * _sl, (_words,), np.int32))
+                print(
+                    f"[cp4ixin] rank {self.rank} {_name} slice {_sl}: {_v.tolist()}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
+        _slab = np.asarray(dev.d2h(m.ix_slab, (8,), np.float32))
         print(
-            f"[cp4list] rank {self.rank} owner column {_col}: slots nonzero {int((_row != 0).sum())}/{_top} "
-            f"first8 {_row[:8].tolist()} at100 {_row[100:104].tolist()} at508 {_row[508:].tolist()} "
-            f"| record {ils[:, _col].tolist()} "
-            f"| band0 nonzero {int((il[:, : _L4.R] != 0).sum())} "
-            f"band1 nonzero {int((il[:, _L4.R : 2 * _L4.R] != 0).sum())}",
+            f"[cp4ixin] rank {self.rank} ix_slab head {np.round(_slab, 6).tolist()}",
             file=__import__("sys").stderr,
             flush=True,
         )
@@ -797,9 +831,16 @@ class DeepSeekV41GaudiRunner:
                         f"history block {block} is outside this row's table of {h_hi - h_lo} blocks"
                     )
                 j = block + h_lo
-                return int(hist.block_slab_ids[j]) * geo.slab_rows + int(
-                    hist.block_slotnums[j]
-                ) * geo.history_block_rows
+                try:
+                    slab, slot = int(hist.block_slab_ids[j]), int(hist.block_slotnums[j])
+                except IndexError:
+                    # a plan whose block arrays are shorter than its own `block_indptr` says. Name it here: a
+                    # raw IndexError out of the program build says nothing about which table was short.
+                    raise ValueError(
+                        f"history block {block} is inside this row's table ({h_hi - h_lo} blocks) but the "
+                        f"plan's block arrays hold {len(hist.block_slab_ids)} entries, not {j + 1}"
+                    ) from None
+                return slab * geo.slab_rows + slot * geo.history_block_rows
 
             m.cp4.hist_block_rows = _hist_row
             m.cp4.layer_rows = tuple(int(v) for v in m._layer_rows)

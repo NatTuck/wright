@@ -177,9 +177,20 @@ class Round:
         return Owner(self.ranks - 1, self.tp - 1, self.last_slice, R)
 
     @property
-    def cross_slice_tail(self) -> bool:
-        """the owner's slice holds fewer than 176 real rows, so its ring tail reaches into the slice before"""
-        return self.is_padded and self.owner.slice_real < WIN_RING
+    def tail_spans_slices(self) -> bool:
+        """Whether the round's last page needs positions from the slice BEFORE the owner's -- never.
+
+        It was ``owner.slice_real < WIN_RING`` (176 rows, the reference's ring depth), which can be true, and
+        the code behind it (``tail_pad_copies``, ``win_pad_tail``, a program ``pad`` section) then looked like a
+        live path with a missing section. The real predicate is ``n > owner.slice_real``, and it is CONSTANT
+        FALSE: ``n = (real_end - 1) % WINDOW + 1`` and ``slice_real = (n_real - 1) % R + 1`` share the residue
+        ``(n_real - 1) % WINDOW`` because ``R`` is a multiple of ``WINDOW`` and a round starts on a multiple of
+        256, so ``slice_real >= n`` always. The reference reaches the same place by refusal
+        (``dsv41_cp4_prefill.cpp:2640`` throws when a padded round's owner has fewer than 176 rows). A test
+        holds this over every admitted geometry; the pad path is fenced rather than wired, because wiring it
+        would write ``need + real = 176`` rows into a 128-row page.
+        """
+        return self.is_padded and (self.real_end - 1) % WINDOW + 1 > self.owner.slice_real
 
     @property
     def publishable(self) -> bool:
@@ -194,10 +205,6 @@ class Round:
             return True
         n = (self.real_end - 1) % WINDOW + 1
         return real - min(n, real) >= R - SEAM_PAGES * WINDOW
-
-    @property
-    def need_prev_tail(self) -> int:
-        return WIN_RING - self.owner.slice_real if self.cross_slice_tail else 0
 
     # ---- per rank
     def my_start(self, rank: int) -> int:
@@ -243,6 +250,14 @@ def plan_round(tp: int, start_pos: int, prompt_tokens: int, ranks: int = RANKS) 
     only its real rows produce state. A tail shorter than the window ring cannot be padded (the round-ending
     ring would reach before the round), so it goes back to the ordinary full-layer path -- which is also what
     serves a prompt shorter than one round, decided per prompt by ``selected``.
+
+    ``MIN_ROUND_TOKENS`` is the REFERENCE's refusal rule applied at Wright's geometry, and it is more
+    permissive there: the reference also refuses a padded round whose owner's slice holds fewer than its
+    176-row ring (``dsv41_cp4_prefill.cpp:2640``), which at tp=1024 is 525 of the 3920 admitted real lengths
+    per tp (those with ``(n_real - 1) % tp + 1 < 176``). Wright serves all of them: its publication reads the
+    tail's page out of the gathered block and needs no ring, so the refusal would only lose rounds. A planner
+    never produces one (a prefix-cache tail is a multiple of 256), so this is reachable only from a
+    non-aligned split.
     """
     remaining = prompt_tokens - start_pos
     if remaining < MIN_ROUND_TOKENS:
@@ -580,7 +595,7 @@ def tail_pad_copies(rnd: Round, sl: int, real: int) -> list[tuple[int, int, int,
     the owner's slice, and they must be saved into the pad while they are still in the staging -- the owner's
     own store overwrites them. Empty unless this slice is the one before a cross-slice owner.
     """
-    if not rnd.cross_slice_tail or sl != rnd.owner.slice - 1:
+    if not rnd.tail_spans_slices or sl != rnd.owner.slice - 1:
         return []
     n = (rnd.real_end - 1) % WINDOW + 1
     need = max(0, n - rnd.owner.slice_real)
