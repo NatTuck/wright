@@ -1379,6 +1379,14 @@ class DeepSeekV41Gaudi:
         s = Shape(R, True)
         tb, base = self.tables[s], self.table
         b = self.cp4.buf
+        # WHERE THE BUILD'S TIME GOES, because at 512k it is 640-970 ms a round against 175-203 ms at 4k and
+        # it tracks `pages = kmax/128`: something here is linear in CONTEXT. Naming it beats guessing at it --
+        # the last four guesses in this area were all wrong. Reported with the round's host phases.
+        _pp = [0.0, 0.0, 0.0]
+        if os.environ.get("RESIN_DS41_CP4_HOST_PROF") not in (None, "", "0"):
+            import time as _time
+
+            _pp[0] = _time.perf_counter()
 
         def t(name: str) -> int:
             return base + tb.off[name]
@@ -1488,6 +1496,10 @@ class DeepSeekV41Gaudi:
             if ("ixg", s, r) in self.r
         ]
         # 2. the layers
+        if _pp[0]:
+            import time as _time
+
+            _pp[1] = _time.perf_counter()
         for layer in range(self.n_layers):
             ratio = self._ratio(layer)
             owner = layer in cfg.kv_source_layers
@@ -2092,6 +2104,17 @@ class DeepSeekV41Gaudi:
         # the last round, for the per-step dump: a divergence between CP4 and the ordinary path has to be
         # localised to a layer, and the ordinary path's own dump walks `_programs`
         self._cp4_last = (rnd, prog)
+        if _pp[0]:
+            import sys as _sys
+            import time as _time
+
+            _pp[2] = _time.perf_counter()
+            print(
+                f"[cp4prog] start {rnd.start_pos} setup {1e3 * (_pp[1] - _pp[0]):7.1f} ms  "
+                f"layers {1e3 * (_pp[2] - _pp[1]):7.1f} ms  slices {rnd.n_slices}",
+                file=_sys.stderr,
+                flush=True,
+            )
         return prog
 
     def _cp4_weights(self, layer: int) -> dict[str, int]:
