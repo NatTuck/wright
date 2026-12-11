@@ -1447,12 +1447,20 @@ def activations_bytes(cfg, tp: int, ranks: int = RANKS) -> int:
 
 def slice_state_bytes(cfg, tp: int) -> int:
     """The per-slice state Wright carries that the reference does not: the pre-mix/partial/coefficient
-    tables of every slice, the indexer's row-chunked slab, and the logits of the round's last column."""
+    tables of every slice, the indexer's row-chunked slab, and the logits of the round's last column.
+
+    X IS NOT COUNTED HERE. It is ``activations_bytes``' first term (``3 * m_loc * hc * H * 4`` is X, X_out
+    and X_prev), and this function used to add a fourth ``tp * hc * H * 4`` for it under the comment "already
+    counted above; named here for the report" -- the comment was right and the addition was not. It made
+    ``Admission.needed`` overstate by 0.3125 GiB at tp=4096, which is the whole of the difference between
+    TP=4096 being REFUSED (9.61 needed against 9.70 available, 0.09 spare) and being admitted with ~0.40
+    GiB spare. An over-count on the needed side is the safe direction, so this was never a correctness bug
+    -- it was a cap on the round size, and the round size is the lever on the weight stream.
+    """
     H = cfg.hidden_size
     return align_up(
-        tp * cfg.hc_mult * H * 4  # X per slice (already counted above; named here for the report)
-        + tp * cfg.hc_mult * 4 * 4
-        + 4 * 64 * tp
+        # X / X_out / X_prev are activations_bytes' first term; the pre-mix/attn-hc tables are its fourth
+        4 * 64 * tp  # the mHC site's r, per slice
     )
 
 

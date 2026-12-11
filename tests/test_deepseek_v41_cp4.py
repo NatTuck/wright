@@ -1594,7 +1594,10 @@ def test_cp4_admits_at_512k_eight_sequences_text_only():
     assert a.weights == cp4.arena_bytes(CFG, 40)
     assert abs(a.weights / gib - 5.7063) < 1e-3
     assert abs(a.activations / gib - 0.7705) < 1e-3
-    assert abs(a.slice_state / gib - 0.0784) < 1e-3
+    # slice_state is only the mHC site's r now: X/X_out/X_prev and the pre-mix tables were a SECOND
+    # count of activations_bytes' first and fourth terms (0.0782 GiB at tp=1024), removed in the commit
+    # that freed TP=4096. `needed` is the number that must be right, and it is pinned at 1629/1675.
+    assert abs(a.slice_state / gib - 0.000244) < 1e-3
     assert abs(a.available / gib - 8.3469) < 1e-3  # 3.70 measured + 4.6469 reclaimed
     # AND THE PRODUCTION CALL MUST NOT ADD THE RECLAIMS A SECOND TIME. `_cp4_attach` passes the free memory it
     # MEASURES at that point, which is already after the bounded index slab and the compact head are allocated,
@@ -1626,9 +1629,10 @@ def test_cp4_admits_at_512k_eight_sequences_text_only():
     assert _text.fits, "TP=1024 text (6.81 GiB needed) must fit in 8.35 GiB of real headroom"
 
 
-    assert abs(a.needed / gib - 6.8052) < 1e-3
+    assert abs(a.needed / gib - 6.7273) < 1e-3
     assert a.fits, a.refusal()
-    assert abs((a.available - a.needed) / gib - 1.5417) < 1e-3
+    # the slack RISES by the 0.0779 GiB the ledger stopped double-counting
+    assert abs((a.available - a.needed) / gib - 1.6196) < 1e-3
 
 
 def test_the_admission_ledger_counts_the_compressed_pools_and_grows_with_kmax():
@@ -1656,12 +1660,16 @@ def test_the_admission_ledger_counts_the_compressed_pools_and_grows_with_kmax():
     # the ledger at 512k now shows TP=2048 is NOT comfortably fitting: 7.4925 + 0.748 = 8.24 of 9.70
     real = cp4.admission(free=int(9.70 * gib), reclaimed=0, cfg=CFG, layers=40, tp=2048,
                          workspace=int(4.1 * gib), pool=serving)
-    assert real.needed > int(8.2 * gib), "TP=2048 with the pool counted is 8.24 GiB, not 7.49"
+    assert real.needed > int(8.0 * gib), "TP=2048 with the pool counted is 8.10 GiB, not 7.49"
     assert real.fits, "TP=2048 still fits at the MEASURED 9.70 GiB, with ~1.4 GiB spare"
     # TP=4096 does not: 8.87 + 0.748 = 9.61 against 9.70 is 0.09 GiB, which is inside the margin's noise
     huge = cp4.admission(free=int(9.70 * gib), reclaimed=0, cfg=CFG, layers=40, tp=4096,
                          workspace=int(4.1 * gib), pool=serving)
-    assert (huge.needed / gib) > 9.5, "TP=4096 with the pool counted needs 9.61 GiB, not 8.87"
+    # 9.32 not 9.61: the ledger used to count X and the pre-mix tables twice (slice_state and
+    # activations). The term the test guards -- the compressed pool, absent until ba612a9 -- is still
+    # what separates this from the old 8.87, and TP=4096 is now INSIDE the 9.70 GiB available rather
+    # than 0.09 short, which is the round-size lever.
+    assert (huge.needed / gib) > 9.3, "TP=4096 with the pool counted needs 9.32 GiB, not 8.87"
 
 
 def test_cp4_is_short_with_media_on_by_the_number_the_formula_gives():
@@ -1672,13 +1680,13 @@ def test_cp4_is_short_with_media_on_by_the_number_the_formula_gives():
     gib = 1 << 30
     assert abs(a.vision_over / gib - 2.59) < 1e-2
     assert not a.fits
-    assert abs((a.needed - a.available) / gib - 1.0483) < 1e-2
+    assert abs((a.needed - a.available) / gib - 0.9702) < 1e-2
     assert "refused by name" in a.refusal()
     # and without the reclaims it is far worse, which is why they were the funding
     b = cp4.admission(
         free=int(3.70 * gib), reclaimed=0, cfg=CFG, layers=40, tp=1024, workspace=int(4.1 * gib)
     )
-    assert not b.fits and abs((b.needed - b.available) / gib - 3.1052) < 1e-2
+    assert not b.fits and abs((b.needed - b.available) / gib - 3.0273) < 1e-2
 
 
 # ------------------------------------------------------------------ the per-step dump hook
@@ -1748,7 +1756,7 @@ def test_the_cp4_arena_is_reserved_out_of_the_kv_pool():
         + cp4.slice_state_bytes(CFG, 1024)
         + cp4.SAFETY_MARGIN
     )
-    assert abs(need / gib - 6.8052) < 1e-3
+    assert abs(need / gib - 6.7273) < 1e-3
     # the same number the admission's `needed` is, so the pool cannot grow into it
     a = cp4.admission(free=0, reclaimed=0, cfg=CFG, layers=40, tp=1024, workspace=0)
     assert a.needed == need
