@@ -812,7 +812,17 @@ class DeepSeekV41GaudiRunner:
             # whose window kept mis-binding. `sh` is (H, tp) BF16 dim-0-contiguous, so a column is `H` values
             # at `2 * H * column`; `sh_s` is (1, tp) f32 at `4 * column`.
             _shb = np.asarray(dev.d2h(b["sh"] + 2 * _H * _cap_col, (_H,), np.uint16))
-            _shv = (_shb.astype(np.uint32) << 16).view(np.float32)
+            # THE SHARED PRODUCT IS IN `even_odd_rows` ORDER (`fp8_gemm_bf16` writes tensor row j to output
+            # row j and the loader row-permutes `sh_w2`'s rows); `ds_xsum` inverts that in its bf16 widening,
+            # so `p_ffn` is natural while this raw read is not. Unpermuted, `routed + sh*shs` mixed two orders
+            # and the probe reported cos +0.14 where the truth is +1.0.
+            _shv = (_shb.astype(np.uint32) << 16).view(np.float32)[
+                np.argsort(
+                    __import__("resin_models_gaudi.deepseek_v41.weights", fromlist=["x"]).even_odd_rows(
+                        m.d.hidden
+                    )
+                )
+            ]
             _shs = float(np.asarray(dev.d2h(b["sh_s"] + 4 * _cap_col, (1,), np.float32))[0])
             _rt = np.asarray(dev.d2h(b["moe_recv"] + 4 * _H * _cap_col, (_H,), np.float32))
             print(
@@ -870,7 +880,17 @@ class DeepSeekV41GaudiRunner:
                                      (m.d.hidden,), np.float32))
             _shb = np.asarray(dev.d2h(b["cap_sh_l"] + 8 * m.d.hidden * _l,
                                       (m.d.hidden,), np.uint16))
-            _shv = (_shb.astype(np.uint32) << 16).view(np.float32)
+            # THE SHARED PRODUCT IS IN `even_odd_rows` ORDER (`fp8_gemm_bf16` writes tensor row j to output
+            # row j and the loader row-permutes `sh_w2`'s rows); `ds_xsum` inverts that in its bf16 widening,
+            # so `p_ffn` is natural while this raw read is not. Unpermuted, `routed + sh*shs` mixed two orders
+            # and the probe reported cos +0.14 where the truth is +1.0.
+            _shv = (_shb.astype(np.uint32) << 16).view(np.float32)[
+                np.argsort(
+                    __import__("resin_models_gaudi.deepseek_v41.weights", fromlist=["x"]).even_odd_rows(
+                        m.d.hidden
+                    )
+                )
+            ]
             _shs = float(np.asarray(dev.d2h(b["cap_shs_l"] + 16 * _l, (1,), np.float32))[0])
             _pf = np.asarray(dev.d2h(b["cap_pf"] + 4 * m.d.hidden * _l,
                                      (m.d.hidden,), np.float32))
