@@ -1684,10 +1684,36 @@ class DeepSeekV41Gaudi:
                 # compressor's staging already holds both and the same gather moves them (the reference keeps
                 # two pools and two gathers; the rows are the same rows)
                 seam["collectives"].append(("allgather:compressed", C4.comp_seam(rnd, layer, ratio)))
-                # NO compressor-state broadcast: `cp4.groups_span_ranks` proves no ratio-2 group straddles a
-                # rank boundary (a round starts on an even position and Tp is a multiple of the ratio), and a
-                # broadcast in place from the owner would overwrite the other ranks' pending state that decode
-                # reads. The reference's own root-3 broadcast is for a geometry this round cannot have.
+                # THE PENDING RECORD, for an odd round only. Its last real position opens a ratio-2 group the
+                # round cannot close, and the record is written ONLY on the rank that owns that position while
+                # the DECODE that completes the group runs on every rank -- so it has to be carried across.
+                #
+                # ONE RECORD, NOT THE WHOLE TENSOR. A record is dim0 of `cmp_state` (1024 f32, 4096 bytes) and
+                # dim0 is the contiguous axis, so `comp_state + 4096*row` names it exactly. Broadcasting the
+                # whole tensor instead would be both pointless and destructive: it is ~13.3 GiB at a 512k
+                # geometry, and it would clobber every other row -- which is the real content of the old
+                # warning here, and the reason it was right about the whole-tensor form and wrong about this one.
+                #
+                # SAFE BECAUSE THE ROW CARRIES THE OWNER AND THE BLOCK: `cache.pending_row` is
+                # `(block_id * n_owners + owner_index) * PENDING_SLOTS + slot`, so no two owners' records
+                # share a row and this cannot overwrite a record another rank needs.
+                #
+                # The compressor's launches (`seam["kv"]`) are submitted before `seam["collectives"]` in the
+                # walk, so the owner has written the record by the time this runs.
+                if ratio > 1 and self.cp4.pending_block is not None:
+                    seam["collectives"].append(
+                        (
+                            "broadcast:compressor_state",
+                            (
+                                rnd.owner.rank,
+                                int(
+                                    self.geo.state_row(
+                                        self.cp4.pending_block, layer, rnd.real_end - 1
+                                    )
+                                ),
+                            ),
+                        )
+                    )
             seam["collectives"].append(("allgather:window", C4.window_seam(rnd, self.rank)))
             if layer == max(C4.kv_source_layers(self.cfg, self.n_layers)):
                 # AFTER the last KV source's seam every owner's pool holds this round's pages, so they can be

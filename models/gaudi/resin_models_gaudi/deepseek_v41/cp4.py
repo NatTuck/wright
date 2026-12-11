@@ -44,7 +44,12 @@ COMP_TILE_W = 512
 """compressed entries one query can see (``index_topk``)"""
 WIN_BUF_CAP = 256
 """the window mask's physical stride (the reference's ``kWindowBufCap``)"""
-COMP_STATE_LEN = 64
+COMP_STATE_LEN = 8
+"""``KV_ROW_BYTES``-sized words in one pending-state record: a record is ``[kv 512 | score 512]`` f32, i.e.
+1024 f32 = 8 x (``KV_ROW_BYTES`` / 4). It was 64, which is EIGHT RECORDS -- stale, and harmless only because
+the ``broadcast:compressor_state`` handler that consumed it had never been emitted. A constant that has never
+been executed has never been checked, which is why the count and the offset were both wrong in that handler
+and nobody had noticed."""
 CMP_PAGE_ROWS = 80
 """rows of a compressed latent page: 64 code rows (two entries a row) and 16 scale rows (eight a row)"""
 INDEX_PAGE_ROWS = 17
