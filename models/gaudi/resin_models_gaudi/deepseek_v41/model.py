@@ -1099,6 +1099,7 @@ class DeepSeekV41Gaudi:
         b["cap_hq"] = buf(_wq * _S)
         b["cap_hsl"] = buf(4 * _S)
         b["cap_bm0"] = buf(4 * 64 * (self.nranks * tp))
+        b["cap_gidx0"] = buf(4 * _S)
         # the SwiGLU'd activation the w2 GEMM consumes: (w, 1, S) fp8 and (1, S) f32, w the sharded expert width
         _wq = self.cfg.moe_intermediate_size // self.nranks
         b["dbg_hq"] = buf(_wq * _S)
@@ -1776,8 +1777,9 @@ class DeepSeekV41Gaudi:
                             # of the round belong to the LAST layer and index the wrong rows of layer 0's
                             # capture (three of six were empty, which is what a layer mismatch looks like)
                             [("hq", b["dbg_hq"], _hq_w * _hq_S), ("hsl", b["dbg_hsl"], 4 * _hq_S),
-                             ("bm0", b["dbg_bm"], 4 * 64 * self.nranks * self.cp4_tp)],
-                            [b["cap_hq"], b["cap_hsl"], b["cap_bm0"]],
+                             ("bm0", b["dbg_bm"], 4 * 64 * self.nranks * self.cp4_tp),
+                             ("gidx0", b["dbg_gidx"], 4 * _hq_S)],
+                            [b["cap_hq"], b["cap_hsl"], b["cap_bm0"], b["cap_gidx0"]],
                         )
                     )
                 # the two coefficient tables the layer produced, whole (lane-major, so a column is strided):

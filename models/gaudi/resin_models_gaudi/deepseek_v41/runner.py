@@ -786,6 +786,17 @@ class DeepSeekV41GaudiRunner:
             np.save("/tmp/cp4-build/or_hq.npy", np.stack([_hq[s] for s in _bmc[:6]]).copy())
             np.save("/tmp/cp4-build/or_hsl.npy", _hsl[_bmc[:6]].copy())
             np.save("/tmp/cp4-build/or_bm.npy", _bmc.copy())
+            # THE GATHER'S ROW -> TOKEN MAPPING: `gidx[r] = t` says page row r holds token t, and the page
+            # rows the assignment handed this token are `bm[k, col]`. If `gidx[bm[k, col]] != col` the
+            # activation the experts consumed is another token's -- which is a different failure from a wrong
+            # product and needs no host oracle to see.
+            _allg = np.asarray(dev.d2h(b["cap_gidx0"], (_S,), np.int32))
+            _rows = _bmc[:6]
+            print(
+                f"[cp4gi] rank {self.rank} col {_cap_col}: gidx at bm rows {_rows.tolist()} -> "
+                f"{_allg[_rows].tolist()} (want {_cap_col})",
+                file=__import__("sys").stderr, flush=True,
+            )
             _allhq = np.asarray(dev.d2h(b["cap_hq"], (_wq * _S,), np.uint8))
             _allsl = np.asarray(dev.d2h(b["cap_hsl"], (_S,), np.float32))
             _live = np.flatnonzero(_allsl != 0)
