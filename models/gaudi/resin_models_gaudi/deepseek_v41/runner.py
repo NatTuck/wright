@@ -797,6 +797,21 @@ class DeepSeekV41GaudiRunner:
                 f"{_allg[_rows].tolist()} (want {_cap_col})",
                 file=__import__("sys").stderr, flush=True,
             )
+            # THE SHARED EXPERT'S PRODUCT, READ DIRECTLY at the capture column -- not through the capture,
+            # whose window kept mis-binding. `sh` is (H, tp) BF16 dim-0-contiguous, so a column is `H` values
+            # at `2 * H * column`; `sh_s` is (1, tp) f32 at `4 * column`.
+            _shb = np.asarray(dev.d2h(b["sh"] + 2 * _H * _cap_col, (_H,), np.uint16))
+            _shv = (_shb.astype(np.uint32) << 16).view(np.float32)
+            _shs = float(np.asarray(dev.d2h(b["sh_s"] + 4 * _cap_col, (1,), np.float32))[0])
+            _rt = np.asarray(dev.d2h(b["moe_recv"] + 4 * _H * _cap_col, (_H,), np.float32))
+            print(
+                f"[cp4sh] rank {self.rank} col {_cap_col}: |sh| {float(np.linalg.norm(_shv)):.4f} "
+                f"shs {_shs:.8g} |sh*shs| {float(abs(_shs) * np.linalg.norm(_shv)):.4f} "
+                f"|routed| {float(np.linalg.norm(_rt)):.4f} "
+                f"|routed+sh*shs| {float(np.linalg.norm(_rt + _shv * _shs)):.4f} "
+                f"sh_head {np.round(_shv[:4], 6).tolist()}",
+                file=__import__("sys").stderr, flush=True,
+            )
             _allhq = np.asarray(dev.d2h(b["cap_hq"], (_wq * _S,), np.uint8))
             _allsl = np.asarray(dev.d2h(b["cap_hsl"], (_S,), np.float32))
             _live = np.flatnonzero(_allsl != 0)
