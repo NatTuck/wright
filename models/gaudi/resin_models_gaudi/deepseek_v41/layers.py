@@ -2823,6 +2823,11 @@ def cp4_routed_graph(
     # the weighted scatter-add over the pages, with NO shared-expert term: `zero_b` and `zero` are bound to a
     # zero bf16 row buffer and a zero f32 row buffer, so `sh * shs` contributes nothing and the reduce-scatter
     # afterwards is the identity on the shared expert
+    # THE SWIGLU'D ACTIVATION, COPIED OUT BY `keep`. `y2` is (H, PS, P) = 754 MB and cannot be kept; this
+    # is 42 MB and is the stage between the two GEMMs. A persistent `input()` bound as the node's output
+    # came back all-zero while `cp4_moe_acc` from the same launch did not, so the copy is explicit here.
+    lg.keep(hq, "cp4_dbg_hq")
+    lg.keep(hsl, "cp4_dbg_hsl")
     acc = lg.input("cp4_moe_acc", (H, T), F32)
     lg.node(
         "rg_ds_xcomb_b16_f32",

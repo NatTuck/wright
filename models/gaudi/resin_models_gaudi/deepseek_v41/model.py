@@ -988,6 +988,8 @@ class DeepSeekV41Gaudi:
             # and in every boot.
             b["cap_sh_l"] = buf(8 * cfg.hidden_size * self.n_layers)
             b["cap_shs_l"] = buf(16 * self.n_layers)
+            b["cap_hq"] = buf((cfg.moe_intermediate_size // self.nranks) * _S if False else
+                              (cfg.moe_intermediate_size // self.nranks) * (73728))
             # the slot softmax's per-layer statistics at the owner's column: `heads` f32 a layer
             b["cap_mx_l"] = buf(4 * cfg.num_attention_heads * self.n_layers)
             b["cap_ls_l"] = buf(4 * cfg.num_attention_heads * self.n_layers)
@@ -1090,6 +1092,17 @@ class DeepSeekV41Gaudi:
         b["dbg_cntm"] = buf(4 * 24 * self.cfg.num_routed_experts)
         b["dbg_po"] = buf(4 * self.cfg.num_routed_experts)
         b["dbg_pe"] = buf(4 * _P)
+        # the SwiGLU'd activation the w2 GEMM consumes: (w, 1, S) fp8 and (1, S) f32, w the sharded expert width
+        _wq = self.cfg.moe_intermediate_size // self.nranks
+        b["dbg_hq"] = buf(_wq * _S)
+        b["dbg_hsl"] = buf(4 * _S)
+        b["cap_hq"] = buf(_wq * _S)
+        b["cap_hsl"] = buf(4 * _S)
+        b["cap_bm0"] = buf(4 * 64 * (self.nranks * tp))
+        # the SwiGLU'd activation the w2 GEMM consumes: (w, 1, S) fp8 and (1, S) f32, w the sharded expert width
+        _wq = self.cfg.moe_intermediate_size // self.nranks
+        b["dbg_hq"] = buf(_wq * _S)
+        b["dbg_hsl"] = buf(4 * _S)
         b["dbg_bm"] = buf(4 * 64 * (self.nranks * tp))
         b["moe_recv"] = buf(4 * tp * H)  # f32: the reduce-scatter moves the MoE accumulation as f32
         b["sh"] = buf(2 * tp * H)
@@ -1748,6 +1761,25 @@ class DeepSeekV41Gaudi:
                          b["cap_pf"] + 4 * cfg.hidden_size * layer],
                     )
                 )
+                if layer == 0 and self._cp4_capture:
+                    # ONE layer's SwiGLU'd activation and its per-slot scales, whole: the probe indexes the
+                    # capture token's six slots out of it with `bm`. Sizes from the graph's own paged shape.
+                    from resin_models_gaudi.glm5_3_flash.layers import paged_shape as _psq
+
+                    _hq_w = cfg.moe_intermediate_size // self.nranks
+                    _hq_S = _psq(self.nranks * self.cp4_tp, cfg.num_experts_per_token,
+                                 cfg.num_routed_experts, min_ps=64)[2]
+                    prog.setdefault("combine_capture", []).append(
+                        (
+                            layer,
+                            # `bm` with them: the assignment changes per layer, so the slots read at the end
+                            # of the round belong to the LAST layer and index the wrong rows of layer 0's
+                            # capture (three of six were empty, which is what a layer mismatch looks like)
+                            [("hq", b["dbg_hq"], _hq_w * _hq_S), ("hsl", b["dbg_hsl"], 4 * _hq_S),
+                             ("bm0", b["dbg_bm"], 4 * 64 * self.nranks * self.cp4_tp)],
+                            [b["cap_hq"], b["cap_hsl"], b["cap_bm0"]],
+                        )
+                    )
                 # the two coefficient tables the layer produced, whole (lane-major, so a column is strided):
                 # pre_mix0 is the ATTENTION's c_out (what the route's post-mix reads) and pre_mix1 the
                 # ROUTE's (what the next layer's attention and engram read)
@@ -1846,7 +1878,9 @@ class DeepSeekV41Gaudi:
                  "cp4_ids": b["moe_ids"], "cp4_wts": b["moe_wts"], "cp4_moe_acc": b["moe_acc"],
                  "cp4_zero_b": b["cp4_zero_b"], "cp4_zero": b["cp4_zero"],
                  "cp4_dbg_gidx": b["dbg_gidx"], "cp4_dbg_bm": b["dbg_bm"],
-                 "cp4_dbg_cntm": b["dbg_cntm"], "cp4_dbg_po": b["dbg_po"], "cp4_dbg_pe": b["dbg_pe"]},
+                 "cp4_dbg_cntm": b["dbg_cntm"], "cp4_dbg_po": b["dbg_po"], "cp4_dbg_pe": b["dbg_pe"],
+                 "cp4_dbg_hq": b["dbg_hq"], "cp4_dbg_hsl": b["dbg_hsl"],
+                 "cp4_dbg_hq": b["dbg_hq"], "cp4_dbg_hsl": b["dbg_hsl"]},
             )  # fmt: skip
             # ONE reduce-scatter of the round's whole accumulator: Wright's (features, tokens) tensors are
             # TOKEN-major (dim0 is the contiguous one -- `mhc_pre.c` reads 64 consecutive features at {s*H+i, t},

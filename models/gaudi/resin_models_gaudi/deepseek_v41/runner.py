@@ -702,6 +702,23 @@ class DeepSeekV41GaudiRunner:
                     file=__import__("sys").stderr,
                     flush=True,
                 )
+        # THE BINDING READ (the `[embaddr]` method): for the routed recipe, what the persistent entry named
+        # `cp4_dbg_hq`/`cp4_dbg_hsl` declares and what address `_op` bound to it. If those two disagree with the
+        # buffer the capture reads, the kernel's write is landing on a different tensor.
+        _p = getattr(self, "_cp4_last", None)
+        if _p is not None:
+            _rprog = _p[1].get("moe") or {}
+            if 0 in _rprog:
+                _op0 = _rprog[0]
+                _bound = dict(zip(_op0.recipe.persistent, _op0.addresses.tolist()))
+                for _nm in ("cp4_dbg_hq", "cp4_dbg_hsl", "cp4_moe_acc", "cp4_dbg_gidx"):
+                    _t = _op0.recipe.persistent.get(_nm)
+                    print(
+                        f"[cp4bind] rank {self.rank} {_nm}: bound {_bound.get(_nm, -1):#x} "
+                        f"declared {None if _t is None else (_t.shape, _t.nbytes)} "
+                        f"buffer {b.get(_nm.replace('cp4_dbg_', 'dbg_').replace('cp4_', ''), -1):#x}",
+                        file=__import__("sys").stderr, flush=True,
+                    )
         # THE ROUTED GRAPH'S ASSIGNMENT, and the raw addresses of the shared expert's two buffers. `bm` is the
         # only record of which page row a (token, route) got: -1 there is a dropped route, and every route
         # present with the sum still short points at the product instead of the assignment.
@@ -762,7 +779,25 @@ class DeepSeekV41GaudiRunner:
                     np.asarray(dev.d2h(b["moe_recv"] + 4 * _H * _cap_col, (_H,), np.float32)).copy())
             np.save("/tmp/cp4-build/or_acc.npy",
                     np.asarray(dev.d2h(b["moe_acc"] + 4 * _H * _cap_col, (_H,), np.float32)).copy())
-            print(f"[cpor] wrote the oracle inputs for col {_cap_col} (H {_H}, G {_G})",
+            _bmc = np.asarray(dev.d2h(b["cap_bm0"] + 4 * 64 * _cap_col, (8,), np.int32))
+            _wq = m.cfg.moe_intermediate_size // m.nranks
+            _hq = np.asarray(dev.d2h(b["cap_hq"], (_wq * _S,), np.uint8)).reshape(_S, _wq)
+            _hsl = np.asarray(dev.d2h(b["cap_hsl"], (_S,), np.float32))
+            np.save("/tmp/cp4-build/or_hq.npy", np.stack([_hq[s] for s in _bmc[:6]]).copy())
+            np.save("/tmp/cp4-build/or_hsl.npy", _hsl[_bmc[:6]].copy())
+            np.save("/tmp/cp4-build/or_bm.npy", _bmc.copy())
+            _allhq = np.asarray(dev.d2h(b["cap_hq"], (_wq * _S,), np.uint8))
+            _allsl = np.asarray(dev.d2h(b["cap_hsl"], (_S,), np.float32))
+            _live = np.flatnonzero(_allsl != 0)
+            print(
+                f"[cpohq] cap_hq nonzero {int((_allhq != 0).sum())}/{_allhq.size} "
+                f"cap_hsl nonzero {int(_live.size)}/{_S} first live rows {_live[:6].tolist()} "
+                f"| at bm rows {_bmc[:6].tolist()} hsl {np.round(_allsl[_bmc[:6]], 8).tolist()} "
+                f"hq nonzero {[int((_allhq[_bmc[k] * _wq : (_bmc[k] + 1) * _wq] != 0).sum()) for k in range(6)]}",
+                file=__import__("sys").stderr, flush=True,
+            )
+            print(f"[cpor] wrote the oracle inputs for col {_cap_col} (H {_H}, G {_G}); hq slots "
+                  f"{_bmc[:6].tolist()} scales {np.round(_hsl[_bmc[:6]], 8).tolist()}",
                   file=__import__("sys").stderr, flush=True)
         # `bm` is (64, T) DIM-0-CONTIGUOUS: a token's 64 lanes start at `64 * t`, not at `t`. Reading
         # `4 * column` printed token 15's lanes 63.. -- which is how "route 0 is dropped" survived a reading.
