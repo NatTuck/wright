@@ -288,7 +288,14 @@ class Run:
         try:
             for name, array in inputs.items():
                 a = np.ascontiguousarray(array)
-                address = d.malloc(max(a.nbytes, 256))
+                # THE ALLOCATION MUST COVER THE RECIPE'S DECLARED TENSOR, not just the numpy array handed in:
+                # `synLaunchWithExternalEventsExt` validates that [addr, addr + declared_bytes) lies inside the
+                # allocation, and a scratch output passed as a small `np.zeros(1)` then fails that check with
+                # status=30 ("Sections' validation failure") before anything executes -- which reads like an
+                # aliasing bug and is not one.
+                t = self.recipe.persistent.get(name)
+                want = max(a.nbytes, 256 if t is None else t.nbytes)
+                address = d.malloc(want)
                 allocated.append(address)
                 d.h2d(address, a)
                 self.recipe.bind(name, address)
