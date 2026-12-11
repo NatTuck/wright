@@ -381,6 +381,7 @@ def attention_window_graph(
     residual: bool = True,
     query_block: int = 0,
     dbg: str = "",
+    kblocks: int = 1,
 ) -> Graph:
     """A window-only attention sub-layer (compress ratio 0): one slot launch over the step's window keys, each
     slot ``query_block`` columns (0: all T) against ``keys`` keys.
@@ -446,6 +447,11 @@ def attention_window_graph(
         # splits into "no visible keys" (sum 0) and "the output stage is dead" (sum nonzero)
         lg.keep(mx, dbg + "_mx")
         lg.keep(ls, dbg + "_ls")
+        # THE QUERIES the scores were made from, (D, heads * T) bf16. The score is q.k, so a score gap with
+        # identical keys is a q gap; without this the only per-layer q either arm has is `q_all`, which the
+        # WINDOW graph never writes (only `attention_pre_graph` does), so a "q probe" that reads `q_all` at a
+        # ratio-0 layer reads the last compressed layer's q and reports it as this layer's.
+        lg.keep(q16, dbg + "_q")
     pv = lg.tensor((D, M, S), F32)
     lg.node("batch_gemm", [P, ks], [pv], GEMM_NN)
     o = lg.tensor((D, W, 1), F32)
@@ -461,7 +467,7 @@ def attention_window_graph(
         [o],
         struct.pack("i", nh),
     )
-    _attention_out(lg, lg.rope(lg.view(o, (D, W)), cs_inv, nh))
+    _attention_out(lg, lg.rope(lg.view(o, (D, W)), cs_inv, nh), dbg, kblocks)
     if (
         T > 1
     ):  # the next sub-layer's coefficients, created last
@@ -469,9 +475,15 @@ def attention_window_graph(
     return lg.g
 
 
-def _attention_out(lg: LayerGraph, o: Tensor) -> None:
+def _attention_out(lg: LayerGraph, o: Tensor, dbg: str = "", kblocks: int = 1) -> None:
     """o (head_dim, heads T), the heads' outputs with their rotation removed -> wo_a per group (FP8, each
-    group's heads quantized together) -> wo_b -> this rank's partial ``p_out``."""
+    group's heads quantized together) -> wo_b -> this rank's partial ``p_out``.
+
+    ``dbg`` keeps group 0's ``wo_a`` product, (o_lora, T) f32. Group 0 is global heads 0..7 on EVERY rank
+    (``RankSlices.group`` is a contiguous slice), so the ordinary arm's and a CP4 round's group-0 blocks are
+    the same tensor from the same input -- the one quantity in this path that must agree byte for byte, which
+    is what splits "the output projection" into "wo_a" and "the concat / the second quantization / wo_b".
+    """
     d, T = lg.d, lg.T
     per = d.heads // d.groups * d.head_dim
     flat = lg.view(o, (d.heads * d.head_dim, T))
@@ -485,8 +497,41 @@ def _attention_out(lg: LayerGraph, o: Tensor) -> None:
         lg.node("concat", outs, [cat], struct.pack("I", 0))
     else:
         cat = outs[0]
+    if dbg:
+        # group 0's wo_a product and the CONCATENATION itself: the concat is N inputs wide here (8 for a
+        # round, 2 for the ordinary arm) and a block the kernel did not write would leave that group's
+        # o_lora rows dead, which shows up as a partial that is short by sqrt(kept/total) -- exactly the
+        # "32% too small" a complete-partial comparison reports.
+        lg.keep(outs[0], dbg + "_ola0")
+        lg.keep(cat, dbg + "_cat")
     b8, sb = lg.q8p(cat)
-    lg.gemm8(b8, "wo_b", d.hidden, sb, out=lg.p_out())
+    if dbg:
+        # THE SECOND QUANTIZATION's own tensors: the fp8 activation the wo_b GEMM consumes and its per-token
+        # scale. Without them a partial that disagrees with the host's product of the same `cat` cannot be
+        # split into "the quantization permuted the rows" and "the GEMM is wrong".
+        lg.keep(b8, dbg + "_q8")
+        lg.keep(sb, dbg + "_qs")
+    if kblocks > 1:
+        # THE PRODUCT AS `kblocks` GEMMs, summed. A round's wo_b spans the whole o_lora (8 groups, K = 8192)
+        # and that ONE fp8 GEMM does not execute: with the round's own activation codes and the checkpoint's
+        # own wo_b bytes -- both read back and multiplied on the host -- the product is 50.3537 with head
+        # [0.1499, 0.1256, -0.8062, ...], which is the ordinary arm's value to four decimals, while the card
+        # produced 32.8207 with a vector uncorrelated with it (cos 0.007) and with every K-subset and every
+        # tau permutation of it. Splitting K into the four TP4 shards (K = 2048 each, the width the ordinary
+        # arm's own wo_b GEMM has run at all along) is the same arithmetic and takes the path that works.
+        per = b8.shape[0] // kblocks
+        parts = lg.split0(b8, [per] * kblocks)
+        # sequentially, so only two of the products are live at once (`add` is not a registered recipe: it
+        # failed at synNodeCreate with status=26; `rg_add_f32` is the one the vision tower runs)
+        acc = lg.gemm8(parts[0], "wo_b.0", d.hidden, sb)
+        for r in range(1, kblocks):
+            y = lg.gemm8(parts[r], f"wo_b.{r}", d.hidden, sb)
+            z = lg.tensor((d.hidden, T), F32)
+            lg.node("rg_add_f32", [acc, y], [z])
+            acc = z
+        lg.node("memcpy", [acc], [lg.p_out()])
+    else:
+        lg.gemm8(b8, "wo_b", d.hidden, sb, out=lg.p_out())
 
 
 def expert_out_dtype(lg: LayerGraph) -> int:

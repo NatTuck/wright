@@ -15,6 +15,7 @@ blocks.
 
 from __future__ import annotations
 
+import hashlib as _hashlib
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,7 @@ from resin_models_gaudi.deepseek_v41.cache import (
     CacheGeometry,
 )
 from resin_models_gaudi.deepseek_v41.model import (
+    COEF_LANES,
     CP4_WRITE,
     DSPARK_ROWS,
     MAX_T,
@@ -613,6 +615,214 @@ class DeepSeekV41GaudiRunner:
         # no complaint. The bands are the round's two slices, `INDEX_TOP` slots a column.
         from resin_models_gaudi.deepseek_v41 import cp4 as _L4
 
+        # THE SLOT SOFTMAX'S STATISTICS at the owner's column, per layer: the max and sum the slot graph wrote
+        # for layer 0 (and layer 1), from the per-layer copies. If these agree with the ordinary arm's `m1`/`l1`
+        # at the same token, the two attentions see the same keys and scores and any output difference is the
+        # output stage; if they differ, the keys or the scores differ.
+        _s = rnd.owner.local % _L4.R
+        for _l in (0, 1, 2):
+            _mx = np.asarray(dev.d2h(b["cap_mx_l"] + 4 * m.cfg.num_attention_heads * _l,
+                                    (m.cfg.num_attention_heads,), np.float32))
+            _ls = np.asarray(dev.d2h(b["cap_ls_l"] + 4 * m.cfg.num_attention_heads * _l,
+                                    (m.cfg.num_attention_heads,), np.float32))
+            print(
+                f"[cp4mx] rank {self.rank} L{_l} owner row {_s} (slot {_s // 64} lane {( _s % 64) * 64}): "
+                f"mx[0:16] {np.round(_mx[:16], 4).tolist()} "
+                f"mx min/max {float(_mx.min()):.4f}/{float(_mx.max()):.4f} | "
+                f"ls[0:16] {np.round(_ls[:16], 4).tolist()} "
+                f"ls min/max {float(_ls.min()):.4f}/{float(_ls.max()):.4f}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+        # THE STAGING PAGES THE OWNER'S WINDOW LIVES IN, per layer: keys 503..639 are 9 keys of page 3 and all
+        # 128 of page 4, so both are captured and both are digested here. `sum` is over the bytes, so a page of
+        # zeros and a page of another layer's keys are both visible at a glance.
+        for _l in (0, 1):
+            for _nm in ("cap_p3_l", "cap_p4_l"):
+                _pg = np.asarray(
+                    dev.d2h(b[_nm] + 129 * _L4.KV_ROW_BYTES * _l,
+                            (129 * _L4.KV_ROW_BYTES,), np.uint8)
+                )
+                _lat = _pg[: 128 * _L4.KV_ROW_BYTES]
+                _sc = _pg[128 * _L4.KV_ROW_BYTES :].view(np.float32)
+                # THE BYTE IDENTITY of the page: the ordinary arm digests its arena page for the same
+                # positions in `[winpg]`, so sha1 is what turns "both pages look plausible" into "these are
+                # the same keys" or "they are not".
+                print(
+                    f"[cp4pg] rank {self.rank} L{_l} {_nm}: lat nonzero "
+                    f"{int((_lat != 0).sum())}/{_lat.size} sum {int(_lat.astype(np.int64).sum())} "
+                    f"sha1 {_hashlib.sha1(_pg.tobytes()).hexdigest()[:16]} "
+                    f"head {_lat[:8].tolist()} last {_lat[-8:].tolist()} | "
+                    f"scale finite {int(np.isfinite(_sc).sum())}/128 head {np.round(_sc[:4], 8).tolist()}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
+        # THE RAW ATTENTION OUTPUT `o` AT THE OWNER'S COLUMN, PER LAYER. `o` precedes wo_a, which the
+        # ordinary arm shards and the round does not, so it is the last quantity the two arms must agree on
+        # exactly; a difference here is the softmax-output GEMM, a difference after it is the projection.
+        for _l in (0, 1):
+            _o = np.asarray(dev.d2h(b["cap_o_l"] + 4 * m.cfg.head_dim * _l,
+                                    (m.cfg.head_dim,), np.float32))
+            print(
+                f"[cp4o_l] rank {self.rank} L{_l} owner row {_s}: |o| "
+                f"{float(np.linalg.norm(_o)):.4f} absmax {float(np.abs(_o).max()):.4f} "
+                f"head {np.round(_o[:6], 6).tolist()} "
+                f"sha1 {_hashlib.sha1(_o.tobytes()).hexdigest()[:16]}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+        # GROUP 0's wo_a PRODUCT AT THE OWNER'S COLUMN, per layer. Group 0 is global heads 0..7 on both
+        # arms and `o` is byte-identical there, so this block must agree exactly; a difference here is wo_a
+        # (or the output rope), a difference only in `p_attn` is the concat / the second quantization / wo_b.
+        for _l in (0, 1):
+            _oa = np.asarray(dev.d2h(b["cap_ola0_l"] + 4 * m.cfg.o_lora_rank * _l,
+                                    (m.cfg.o_lora_rank,), np.float32))
+            print(
+                f"[cp4ola] rank {self.rank} L{_l} owner row {_s}: |ola0| "
+                f"{float(np.linalg.norm(_oa)):.6f} absmax {float(np.abs(_oa).max()):.6f} "
+                f"head {np.round(_oa[:6], 6).tolist()} "
+                f"sha1 {_hashlib.sha1(_oa.tobytes()).hexdigest()[:16]}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+        # THE TWO PARTIALS AT THE OWNER'S COLUMN, per layer, with their head lanes: the norms alone cannot tell
+        # "a uniformly different projection" from "a few entries wrong", and the ordinary arm prints the same
+        # two quantities in `[cap]`/`[winpa]`.
+        for _l in (0, 1, 2):
+            for _nm, _dst, _h in (
+                ("p_attn", b["cap_pa"], m.d.hidden),
+                ("p_ffn", b["cap_pf"], m.d.hidden),
+            ):
+                _v = np.asarray(dev.d2h(_dst + 4 * _h * _l, (_h,), np.float32))
+                print(
+                    f"[cp4part] rank {self.rank} L{_l} {_nm}: |{_nm}| "
+                    f"{float(np.linalg.norm(_v)):.4f} absmax {float(np.abs(_v).max()):.6f} "
+                    f"nz {int((_v != 0).sum())}/{_v.size} head {np.round(_v[:6], 6).tolist()} "
+                    f"sha1 {_hashlib.sha1(_v.tobytes()).hexdigest()[:16]}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
+        # THE CONCATENATION ITSELF, per group, at the owner's column: a group whose o_lora block is dead makes
+        # the partial short by sqrt(kept/total) with every other quantity (q, keys, scores, `o`) identical.
+        for _l in (0, 1):
+            _cg = np.asarray(
+                dev.d2h(b["cap_cat_l"] + 4 * m.cfg.o_lora_rank * m.cfg.o_groups * _l,
+                        (m.cfg.o_lora_rank * m.cfg.o_groups,), np.float32)
+            ).reshape(m.cfg.o_groups, m.cfg.o_lora_rank)
+            if _l == 0 and self.rank == 0 and os.environ.get("RESIN_DS41_CP4_SAVE"):
+                # the host reference's inputs: the round's whole concatenation at the owner's column and the
+                # partial the device computed from it, so a host product can say which of the two arms'
+                # numbers is the correct one
+                np.save("/tmp/cp4-build/cp4cat_L0.npy", _cg.reshape(-1).copy())
+                _pv = np.asarray(
+                    dev.d2h(b["cap_pa"], (m.d.hidden,), np.float32)
+                )
+                np.save("/tmp/cp4-build/cp4pa_L0.npy", _pv.copy())
+                _kp = (-(-(m.cfg.o_lora_rank * m.cfg.o_groups) // 256) * 256)
+                _q8 = np.asarray(dev.d2h(b["cap_q8_l"], (_kp,), np.uint8))
+                np.save("/tmp/cp4-build/cp4q8_L0.npy", _q8.copy())
+                _qs = float(
+                    np.asarray(dev.d2h(b["cap_qs_l"] + 4 * _s, (1,), np.float32))[0]
+                )
+                np.save("/tmp/cp4-build/cp4qs_L0.npy", np.array([_qs], np.float32))
+                print(f"[cp4save] q8 {_q8.shape} scale {_qs:.10g}", file=__import__("sys").stderr,
+                      flush=True)
+                print(f"[cp4save] wrote cp4cat_L0.npy and cp4pa_L0.npy ({_pv.size} floats)",
+                      file=__import__("sys").stderr, flush=True)
+            print(
+                f"[cp4cat] rank {self.rank} L{_l} owner row {_s}: group norms "
+                f"{[round(float(np.linalg.norm(_cg[_g])), 6) for _g in range(m.cfg.o_groups)]} "
+                f"nz {[int((_cg[_g] != 0).sum()) for _g in range(m.cfg.o_groups)]}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+        # THE COEFFICIENT TABLES AT THE OWNER'S COLUMN, per layer: 24 lanes, lane-major, so lane j of column
+        # `_s` is float `j * R + _s`. The ordinary arm's `[parts] c[...]` print reads ONE ping-pong buffer at
+        # the END of the step (the last layer's), which is why no coefficient has ever been compared at layer
+        # 0 -- the sub-layer whose post-mix consumes the first non-identity table the round writes.
+        for _l in (0, 1):
+            for _nm, _dst in (("c0_l", b["cap_c0_l"]), ("c1_l", b["cap_c1_l"])):
+                _t = np.asarray(
+                    dev.d2h(_dst + 4 * COEF_LANES * _L4.R * _l,
+                            (COEF_LANES * _L4.R,), np.float32)
+                ).reshape(COEF_LANES, _L4.R)
+                _col = _t[:, _s]
+                print(
+                    f"[cp4coef] rank {self.rank} L{_l} {_nm} col {_s}: |c| "
+                    f"{float(np.linalg.norm(_col)):.6f} lanes "
+                    f"{np.round(_col, 6).tolist()}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
+        # THE OWNER'S q, per layer, as the slot graph read it: bf16, `heads` of `head_dim` at the owner's
+        # column. `cap_q` is a per-layer copy, so L0's is layer 0's own q and not the last layer's.
+        for _l in (0, 1):
+            _q = np.asarray(
+                dev.d2h(b["cap_q"] + 2 * m.cfg.num_attention_heads * m.cfg.head_dim * _l,
+                        (m.cfg.num_attention_heads * m.cfg.head_dim,), np.uint16)
+            )
+            _q = (_q.astype(np.uint32) << 16).view(np.float32)
+            print(
+                f"[cp4q] rank {self.rank} L{_l}: nz {int((_q != 0).sum())}/{_q.size} "
+                f"absmax {float(np.abs(_q).max()):.6f} "
+                f"head0[0:8] {np.round(_q[:8], 6).tolist()} "
+                f"head0[448:456] {np.round(_q[448:456], 6).tolist()} "
+                f"head1[0:8] {np.round(_q[m.cfg.head_dim:m.cfg.head_dim + 8], 6).tolist()} "
+                f"sha1 {_hashlib.sha1(_q.astype(np.float32).tobytes()).hexdigest()[:16]}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
+        # THE OWNER'S COLUMN THROUGH THE MoE, both sides of the reduce-scatter: `moe_acc`'s GLOBAL column
+        # `real_end-1` (the MoE's own output, before the scatter) and `moe_recv`'s LOCAL column `owner.local`
+        # (after it, summed over the ranks), each beside its predecessor as the control. A healthy column is
+        # ~300 by the whole-buffer RMS (9754.7/sqrt(1024)); the owner's partial measured 25, i.e. ~the
+        # shared-expert-only magnitude (~16), so one of these two reads should be the small one.
+        if rnd.start_pos == 0 or True:
+            _own = rnd.owner
+            _g = rnd.real_end - 1
+            _loc = _own.local
+            for _name, _cols in (
+                ("moe_acc", (_g - 1, _g)),
+                ("moe_recv", (_loc - 1, _loc)),
+            ):
+                _vals = []
+                for _c in _cols:
+                    if _c < 0:
+                        _vals.append(-1.0)
+                        continue
+                    _v = np.asarray(
+                        dev.d2h(b[_name] + 4 * m.d.hidden * _c, (m.d.hidden,), np.float32)
+                    )
+                    _vals.append(float(np.linalg.norm(_v)))
+                print(
+                    f"[cp4moe] rank {self.rank} {_name} columns {_cols} (owner local {_loc}, global {_g}): "
+                    f"norms {[round(v, 3) for v in _vals]}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
+        # THE COMPRESSED-HISTORY SCATTER, verified: the arena's HISTORY block for the round's FIRST page must
+        # hold, byte for byte, the pool's page 0 -- the page the prefill's listed gather reads (and which the
+        # 8/8-at-40K result on the ordinary arm validated for the pool's layout). `comp_history_copies` sends
+        # 97 contiguous rows (80 latent + 17 index, the same interleaving `ds_store_f4.c` writes and
+        # `comp_store_rows` stages) from `slot*pool_bytes + p*PAIR_ROWS*512` to
+        # `block_row(p*ratio*128//256) + owner_offset(owner) + PAIR_ROWS*(p % per_block)`; for the first owner
+        # at ratio 2 that is page p to history block p's first row, so page 0 is `hist_block_rows(0)`.
+        if getattr(m.cp4, "hist_block_rows", None) is not None and rnd.start_pos == 0:
+            _rows = _L4.PAIR_ROWS
+            _pool = np.asarray(dev.d2h(m.cp4.buf["comp_pool"], (_rows * _L4.KV_ROW_BYTES,), np.uint8))
+            _dst = m.cp4.hist_block_rows(0)
+            _arena = np.asarray(
+                dev.d2h(m.arena + _dst * _L4.KV_ROW_BYTES, (_rows * _L4.KV_ROW_BYTES,), np.uint8)
+            )
+            _bad = int((_pool != _arena).sum())
+            print(
+                f"[cp4hist] rank {self.rank} page0 pool->arena row {_dst}: {_rows} rows, "
+                f"{_bad} of {_rows * _L4.KV_ROW_BYTES} bytes differ | "
+                f"pool head {_pool[:16].tolist()} arena head {_arena[:16].tolist()} | "
+                f"pool scale row {np.asarray(dev.d2h(m.cp4.buf['comp_pool'] + 64 * _L4.KV_ROW_BYTES, (4,), np.uint8)).tolist()}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
         # THE COMPRESSED LISTING'S CONTENT, read with the KERNEL's own addressing: `ix_list` is declared
         # (INDEX_TOP, T) with dim0 contiguous, so the kernel's `int5 lc = {k, c}` is the flat word
         # `k + INDEX_TOP*c`; `row_ops` puts chunk `ci` at `4*INDEX_TOP*ci*cols` and `_ix_ops` puts slice `sl`
@@ -984,8 +1194,16 @@ class DeepSeekV41GaudiRunner:
                     f"[cp4tab] rank {self.rank} {name} -> {address:#x} "
                     f"n={array.size} real={int((array != -1).sum())} "
                     + (
-                        f"qpos0={array[16:24].tolist()} klen={array[32:40].tolist()} "
-                        f"kmin={array[48:56].tolist()} W={array[56:64].tolist()}"
+                        # EVERY slice's table, because the fields differ per slice (qpos0, klen and kmin are
+                        # the slice's own) and the round's slices are 64 i32 apart: a print of slice 0 alone
+                        # says nothing about the slice a mismatching column lives in.
+                        " ".join(
+                            f"sl{_i}[qpos0={array[64 * _i + 16:64 * _i + 24].tolist()} "
+                            f"klen={array[64 * _i + 32:64 * _i + 40].tolist()} "
+                            f"kmin={array[64 * _i + 48:64 * _i + 56].tolist()} "
+                            f"W={array[64 * _i + 56:64 * _i + 64].tolist()}]"
+                            for _i in range(array.size // 64)
+                        )
                         if name == "win_slots"
                         else f"head={array[:16].tolist()}"
                     ),
@@ -1292,6 +1510,45 @@ class DeepSeekV41GaudiRunner:
                 print(f"TIMINGS {d}", flush=True)
                 return out
             self.forward = _timed_forward
+        if __import__("os").environ.get("RESIN_DS41_RANKCAP"):
+            # EVERY RANK's copy of a per-layer capture: `dump_step` runs on rank 0 alone (the bench's followers
+            # do not reach it), so the ordinary arm's ranks 1..3 have never been readable -- and a TP4 shard's
+            # own product is exactly what a replicated (all-64-head) round has to reproduce.
+            _fwd3 = self.forward
+            _os3 = __import__("os")
+
+            def _rankcap_forward(plan, *args, **kwargs):
+                out = _fwd3(plan, *args, **kwargs)
+                if "PREFILL" in str(getattr(plan, "phase", "")).upper():
+                    m3 = self.model
+                    b3 = getattr(m3, "cp4", None)
+                    cat = getattr(m3, "_pfcat", None)
+                    if cat is not None and b3 is None:
+                        _c3 = int(_os3.environ.get("RESIN_DS41_DUMP_COL", "1023"))
+                        _H3 = m3.d.hidden
+                        _g3 = m3.d.groups
+                        _o3 = m3.d.o_lora
+                        # the copy already selected the column, so slot 0 holds L0's groups
+                        _ct = np.asarray(
+                            m3.device.d2h(cat, (_o3 * _g3,), np.float32)
+                        ).reshape(_g3, _o3)
+                        print(
+                            f"[rankcat] rank {self.rank} L0 col {_c3}: group norms "
+                            f"{[round(float(np.linalg.norm(_ct[_g])), 6) for _g in range(_g3)]}",
+                            flush=True,
+                        )
+                        _pa3 = np.asarray(
+                            m3.device.d2h(m3._pfpa + 0, (_H3,), np.float32)
+                        )
+                        print(
+                            f"[rankpa] rank {self.rank} L0 col {_c3}: |p_attn| "
+                            f"{float(np.linalg.norm(_pa3)):.4f} head "
+                            f"{np.round(_pa3[:6], 6).tolist()}",
+                            flush=True,
+                        )
+                return out
+
+            self.forward = _rankcap_forward
         if __import__("os").environ.get("RESIN_DS41_IXCAP"):
             _fwd2 = self.forward
             _os = __import__("os")

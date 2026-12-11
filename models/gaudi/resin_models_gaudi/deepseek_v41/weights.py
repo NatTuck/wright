@@ -113,8 +113,40 @@ class Mx8Rows:
     """elements that the conversion rounded"""
 
 
+def row_scale_of(w: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """The (M,) power-of-two row scale of a dense FP8 weight: the smallest power of two that puts the row's
+    largest value at or below 240.
+
+    It is a function of the row's WHOLE K axis, which is why a weight sharded along K cannot carry a
+    per-shard scale into a GEMM that spans the full K: the replicated ``wo_b`` (four shards, K = 8192) is
+    dequantized with one ``wo_b.s`` vector, and a per-shard scale made 1574 of layer 0's 5120 rows off by a
+    factor of two in three of the four blocks (measured: `log2` spread 1 on 1574 rows, and the full-row scale
+    IS the max over the shards' scales on all 5120)."""
+    M, K = w.shape
+    if M % 32 or K % 32:
+        raise ValueError(f"MXFP8 shape {w.shape}")
+    mag = w & 0x7F
+    mag[mag == 0x7F] = 0
+    blocks = OCP[mag.reshape(M, K // 32, 32).max(axis=2)]  # (M, K/32)
+    exponent = scales.astype(np.int64)
+    exponent = (exponent if scales.shape[0] == M else exponent.repeat(32, 0)) - 127
+    with np.errstate(divide="ignore"):
+        top = np.where(
+            blocks > 0, np.log2(np.where(blocks > 0, blocks, 1.0)) + exponent, -np.inf
+        )
+    row_top = top.max(axis=1)  # (M,): log2 of the row's largest value
+    return np.where(
+        np.isfinite(row_top), np.ceil(row_top - np.log2(FP8_MAX)), -100
+    ).astype(np.int64)
+
+
 def mx8_rows(
-    w: np.ndarray, scales: np.ndarray, *, tau: bool = True, count: bool = True
+    w: np.ndarray,
+    scales: np.ndarray,
+    *,
+    tau: bool = True,
+    count: bool = True,
+    row_scale: np.ndarray | None = None,
 ) -> Mx8Rows:
     """OCP E4M3 (M, K) with E8M0 scales per 32x32 block (M/32, K/32), or per 32 elements of a row (M, K/32), ->
     bias-7 bytes with one power-of-two scale per row.
@@ -128,17 +160,16 @@ def mx8_rows(
     # each row's block maxima: E4M3 magnitudes order as their bytes do (0x7F, NaN, reads as 0)
     mag = w & 0x7F
     mag[mag == 0x7F] = 0
-    blocks = OCP[mag.reshape(M, K // 32, 32).max(axis=2)]  # (M, K/32)
     exponent = scales.astype(np.int64)
     exponent = (exponent if scales.shape[0] == M else exponent.repeat(32, 0)) - 127
-    with np.errstate(divide="ignore"):
-        top = np.where(
-            blocks > 0, np.log2(np.where(blocks > 0, blocks, 1.0)) + exponent, -np.inf
-        )
-    row_top = top.max(axis=1)  # (M,): log2 of the row's largest value
-    r = np.where(
-        np.isfinite(row_top), np.ceil(row_top - np.log2(FP8_MAX)), -100
-    ).astype(np.int64)
+    # `row_scale` is a scale computed over a WIDER K axis than this slice's (a weight that will be
+    # replicated across ranks): every shard must share it or the gathered tensor is dequantized with the
+    # wrong exponent on the shards whose own row maximum is smaller.
+    r = (
+        row_scale_of(w, scales)
+        if row_scale is None
+        else np.asarray(row_scale, np.int64)
+    )
     d = np.clip(exponent - r[:, None], _SHIFT_LO, _SHIFT_HI)  # (M, K/32)
     out = np.empty((M, K), np.uint8)
     inexact = np.zeros(M // 32, np.int64)
@@ -349,14 +380,31 @@ def _f32(src: Safetensors, name: str) -> np.ndarray:
 
 
 def _mx8(
-    src: Safetensors, name: str, rows: slice | None = None, cols: slice | None = None
+    src: Safetensors,
+    name: str,
+    rows: slice | None = None,
+    cols: slice | None = None,
+    *,
+    full_row_scale: bool = False,
 ) -> Mx8Rows:
+    """One MXFP8 weight (or a slice of one).
+
+    ``full_row_scale`` computes the row scales over the weight's WHOLE K axis instead of over the slice's.
+    It is required for any weight whose COLUMN slice is replicated into a wider tensor (``wo_b``, ``sh_w2``):
+    the row scale is a function of the row's whole K, so a per-shard scale leaves the other shards' codes
+    with the wrong exponent in the full-K GEMM.
+    """
     w, s = src.read(f"{name}.weight"), src.read(f"{name}.scale")
+    scale = row_scale_of(w, s) if full_row_scale else None
     if rows is not None:
         w, s = w[rows], s[rows.start // 32 : rows.stop // 32]
+        if scale is not None:
+            scale = scale[rows]
     if cols is not None:
         w, s = w[:, cols], s[:, cols.start // 32 : cols.stop // 32]
-    return mx8_rows(np.ascontiguousarray(w), np.ascontiguousarray(s))
+    return mx8_rows(
+        np.ascontiguousarray(w), np.ascontiguousarray(s), row_scale=scale
+    )
 
 
 def _put_mx8(out: dict, name: str, parts: list[Mx8Rows]) -> None:
@@ -399,7 +447,14 @@ def prepare_layer(
     _put_mx8(
         out,
         "wo_b",
-        [_mx8(src, f"{p}.attn.wo_b", cols=scaled(sl.group, cfg.o_lora_rank))],
+        [
+            _mx8(
+                src,
+                f"{p}.attn.wo_b",
+                cols=scaled(sl.group, cfg.o_lora_rank),
+                full_row_scale=True,
+            )
+        ],
     )
     out["attn_sink"] = _f32(src, f"{p}.attn.attn_sink")[sl.heads]
     for name, key in (("q_norm", "attn.q_norm"), ("kv_norm", "attn.kv_norm"), ("attn_norm", "attn_norm"),
@@ -415,7 +470,7 @@ def prepare_layer(
         "sh_w13",
         [_mx8(src, f"{sh}.w1", rows=sl.expert), _mx8(src, f"{sh}.w3", rows=sl.expert)],
     )
-    down = _mx8(src, f"{sh}.w2", cols=sl.expert)
+    down = _mx8(src, f"{sh}.w2", cols=sl.expert, full_row_scale=True)
     order = even_odd_rows(
         down.bytes.shape[0]
     )  # the shared expert's product is read the same way as w2's

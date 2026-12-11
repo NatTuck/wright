@@ -22,6 +22,7 @@ Engram hash ids are computed on the host from each row's last tokens (``Row.befo
 
 from __future__ import annotations
 
+import hashlib as _hashlib
 import os
 import os as _os
 import time
@@ -237,6 +238,15 @@ _SAMPLED = {
 _SAMPLED_BYTES = 8 * MAX_T + 8 * TOP_MAX * MAX_T
 _SAMPLE_TABLE = 4 * PARAMS * MAX_T + 256  # the rows' parameters, then ``last``
 _SAMPLE_LAST = 4 * PARAMS * MAX_T
+
+
+def _win_dbg() -> bool:
+    """Whether the ordinary path keeps its window attention's softmax statistics (`RESIN_DS41_CP4_DEBUG`).
+
+    The stats are anonymous unless the graph asks for them (`attention_window_graph`'s `dbg`), so the ordinary
+    arm needs this switch as well as the CP4 round: it is the only way to compare the two arms' window
+    attention head-for-head at one token."""
+    return _os.environ.get("RESIN_DS41_CP4_DEBUG") not in (None, "", "0")
 
 
 def _evidence(line: str) -> None:
@@ -949,7 +959,34 @@ class DeepSeekV41Gaudi:
             # the slot graph's raw attention output (its `o`), the fused path's `o1` counterpart: one slice,
             # (D, heads * R) with D contiguous
             b["cap_slot_o"] = buf(4 * cfg.num_attention_heads * cfg.head_dim * C4.R)
+            # THE RAW ATTENTION OUTPUT `o` AT THE OWNER'S COLUMN, PER LAYER: `cap_slot_o` is one slot that
+            # every window layer's graph overwrites, so a post-step read of it is the LAST window layer's `o`
+            # -- the same trap as `win_dbg_mx`. `o` is (head_dim, heads * R) with a column's `head_dim` values
+            # contiguous, and it is the last quantity the two arms compute identically (it precedes wo_a,
+            # which IS sharded on the ordinary arm), so this is where "the output stage" stops being a guess.
+            b["cap_o_l"] = buf(4 * cfg.head_dim * self.n_layers)
+            # group 0's wo_a product, (o_lora, R) f32, and its owner column a layer
+            b["cap_ola0_full"] = buf(4 * cfg.o_lora_rank * C4.R)
+            b["cap_ola0_l"] = buf(4 * cfg.o_lora_rank * self.n_layers)
+            # the whole concatenation (o_lora * o_groups, R) f32 and its owner column a layer
+            b["cap_cat_full"] = buf(4 * cfg.o_lora_rank * cfg.o_groups * C4.R)
+            b["cap_cat_l"] = buf(4 * cfg.o_lora_rank * cfg.o_groups * self.n_layers)
+            # the fp8 activation the wo_b GEMM consumes, (Kp, R), and its per-token scale; the owner column a
+            # layer (Kp bytes) so the host can run the very product the card ran
+            _kp = -(-(cfg.o_lora_rank * cfg.o_groups) // 256) * 256
+            b["cap_q8_full"] = buf(_kp * C4.R)
+            b["cap_q8_l"] = buf(_kp * self.n_layers)
+            b["cap_qs_l"] = buf(4 * C4.R * self.n_layers)
+            # the slot softmax's per-layer statistics at the owner's column: `heads` f32 a layer
+            b["cap_mx_l"] = buf(4 * cfg.num_attention_heads * self.n_layers)
+            b["cap_ls_l"] = buf(4 * cfg.num_attention_heads * self.n_layers)
+            # the staging page the owner's window lives in, a layer: 129 rows of 512 bytes
+            b["cap_p4_l"] = buf(129 * 512 * self.n_layers)
+            b["cap_p3_l"] = buf(129 * 512 * self.n_layers)
             b["cap_q"] = buf(2 * cfg.num_attention_heads * cfg.head_dim * self.n_layers)
+            # the window graph's own q, (head_dim, heads * R) bf16 = 33.5 MB: the per-layer `cap_q` copy
+            # reads the owner's column out of it, because `q_all` is written by the COMPRESSED graph only
+            b["cap_q_full"] = buf(2 * cfg.head_dim * cfg.num_attention_heads * C4.R)
             b["cap_xq"] = buf(cfg.hidden_size * self.n_layers)
             # the discriminator: x0 and the coefficient table IMMEDIATELY after the embed launch, at the
             # OWNER's column (the column the ordinary arm's capture reads, so the two embeds compare)
@@ -963,6 +1000,13 @@ class DeepSeekV41Gaudi:
             for _n in ("cap_x0c0", "cap_x1c0", "cap_pac0", "cap_pfc0"):
                 b[_n] = buf(4 * 4 * H * self.n_layers)
             b["cap_emb_c"] = buf(4 * COEF_LANES)
+            # THE COEFFICIENT TABLES, PER LAYER, the owner's slice: a (T, 24) table is lane-major so one token's
+            # 24 lanes cannot be copied out, and the table is the ONE quantity neither arm has ever compared --
+            # the seam bug that cost a session was a coefficient binding, and every post-mix in the round reads
+            # one. A whole slice's table a layer (24 * R floats) is 49 KiB, so both ping-pong buffers are 4 MB
+            # over 40 layers and the dump can index any lane of any column.
+            b["cap_c0_l"] = buf(4 * COEF_LANES * C4.R * self.n_layers)
+            b["cap_c1_l"] = buf(4 * COEF_LANES * C4.R * self.n_layers)
         # the window-tail launch's side outputs, sized as the graph declares them: X_out is (4H, T) f32 and
         # p_out (H, T) f32 at T = R, c_out (T, 24) -- not one column. A short buffer here overruns its
         # neighbour and Synapse refuses the launch as two overlapping sections (status 30).
@@ -1425,7 +1469,10 @@ class DeepSeekV41Gaudi:
                  "slots": b["win_slots"] + 4 * 64 * tail_sl,
                  "tok": sl_tok(tail_sl), "cs": sl_cs(tail_sl, ratio),
                  "cs_inv": sl_cs(tail_sl, ratio, True), "meta": sl_meta(tail_sl),
-                 **({"cp4_dbg_mx": b["cap_mx"], "cp4_dbg_ls": b["cap_ls"]}
+                 **({"cp4_dbg_mx": b["cap_mx"], "cp4_dbg_ls": b["cap_ls"],
+                    "cp4_dbg_q": b["cap_q_full"], "cp4_dbg_ola0": b["cap_ola0_full"],
+                    "cp4_dbg_cat": b["cap_cat_full"], "cp4_dbg_q8": b["cap_q8_full"],
+                    "cp4_dbg_qs": b["cap_qs_l"] + 4 * C4.R * layer}
                     if self._cp4_capture else {}),
                  "rows": rows_base + 4 * 8 * C4.R * tail_sl,
                  "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
@@ -1485,7 +1532,10 @@ class DeepSeekV41Gaudi:
                          # names its first position and its real rows
                          "tok": sl_tok(slice_), "cs": sl_cs(slice_, ratio),
                          "cs_inv": sl_cs(slice_, ratio, True), "meta": sl_meta(slice_),
-                         **({"cp4_dbg_mx": b["cap_mx"], "cp4_dbg_ls": b["cap_ls"]}
+                         **({"cp4_dbg_mx": b["cap_mx"], "cp4_dbg_ls": b["cap_ls"],
+                            "cp4_dbg_q": b["cap_q_full"], "cp4_dbg_ola0": b["cap_ola0_full"],
+                            "cp4_dbg_cat": b["cap_cat_full"], "cp4_dbg_q8": b["cap_q8_full"],
+                            "cp4_dbg_qs": b["cap_qs_l"] + 4 * C4.R * layer}
                             if self._cp4_capture else {}),
                          "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
                          "cmp_loff": b["cp4_loff0"] if ratio else 0,
@@ -1534,15 +1584,23 @@ class DeepSeekV41Gaudi:
                 xcol = sl("x0", owner.slice, 4 * cfg.hidden_size) + 4 * 4 * cfg.hidden_size * orow
                 xcol1 = sl("x1", owner.slice, 4 * cfg.hidden_size) + 4 * 4 * cfg.hidden_size * orow
                 pcol = sl("p_attn0", owner.slice, cfg.hidden_size) + 4 * cfg.hidden_size * orow
+                # the route writes `p_ffn{(layer + 1) % 2}` (`[cp4add]`: layer 0's p_out IS p_ffn1), so a
+                # capture of `p_ffn{layer % 2}` reads the buffer this layer did NOT write -- layer 0's |p_ffn|
+                # came out 0.0000 against a real 1.5854 for exactly that reason
                 pcolf = (
-                    sl(f"p_ffn{layer % 2}", owner.slice, cfg.hidden_size)
+                    sl(f"p_ffn{(layer + 1) % 2}", owner.slice, cfg.hidden_size)
                     + 4 * cfg.hidden_size * orow
                 )
                 ocol = sl("o_out", owner.slice, cfg.num_attention_heads * cfg.head_dim) + 4 * (
                     cfg.num_attention_heads * cfg.head_dim
                 ) * orow
+                # THE WINDOW GRAPH'S OWN q, not `q_all`: only `attention_pre_graph` writes `q_all`, so a
+                # ratio-0 layer's `q_all` read here is the last COMPRESSED layer's queries -- a probe that
+                # looks alive and answers for a different layer. The window graph keeps its q as
+                # `cp4_dbg_q`, (head_dim, heads * R) bf16 with a token's `heads * head_dim` contiguous at
+                # `row * heads * head_dim`.
                 qcol = (
-                    sl("q_all", owner.slice, cfg.num_attention_heads * cfg.head_dim, 2)
+                    b["cap_q_full"]
                     + 2 * cfg.num_attention_heads * cfg.head_dim * orow
                 )
                 # cp4_xq is FP8: a byte a value, so the slice and column strides are 1-byte ones
@@ -1611,6 +1669,66 @@ class DeepSeekV41Gaudi:
                         ],
                     )
                 )
+                # THE SLOT SOFTMAX'S OWN STATISTICS, a layer a slot: `cap_mx`/`cap_ls` are the (Mp, S) max and
+                # sum the slot graph writes, and the shared buffers hold only the LAST layer's, so a per-layer
+                # copy is the only way to compare layer 0's attention against the ordinary arm's. The token at
+                # the owner's column sits in slot `row // 64` at lane `(row % 64) * heads`, `heads` lanes.
+                # THE STAGING PAGE THE OWNER'S WINDOW LIVES IN, a layer a slot: columns 384..511 are page 4,
+                # rows 516..643, plus its scale row 644 (`stage_rows`' own arithmetic). A per-layer copy is the
+                # only way to compare LAYER 0's keys -- later layers overwrite the page.
+                for _pg, _nm in ((3, "cap_p3_l"), (4, "cap_p4_l")):
+                    prog.setdefault("capture", []).append(
+                        (
+                            layer,
+                            [(_nm, b["win_lin"] + _pg * 129 * C4.KV_ROW_BYTES,
+                              129 * C4.KV_ROW_BYTES)],
+                            [b[_nm] + 129 * C4.KV_ROW_BYTES * layer],
+                        )
+                    )
+                _s = rnd.owner.local % C4.R
+                _lane = 4 * ((_s // 64) * (cfg.num_attention_heads * 64) + (_s % 64) * cfg.num_attention_heads)
+                prog.setdefault("capture", []).append(
+                    (
+                        layer,
+                        [("o_l", b["cap_slot_o"] + 4 * cfg.head_dim * cfg.num_attention_heads * orow,
+                          4 * cfg.head_dim),
+                         ("ola0_l", b["cap_ola0_full"] + 4 * cfg.o_lora_rank * orow,
+                          4 * cfg.o_lora_rank),
+                         ("cat_l", b["cap_cat_full"] + 4 * cfg.o_lora_rank * cfg.o_groups * orow,
+                          4 * cfg.o_lora_rank * cfg.o_groups),
+                         ("q8_l", b["cap_q8_full"]
+                          + (-(-(cfg.o_lora_rank * cfg.o_groups) // 256) * 256) * orow,
+                          -(-(cfg.o_lora_rank * cfg.o_groups) // 256) * 256)],
+                        [b["cap_o_l"] + 4 * cfg.head_dim * layer,
+                         b["cap_ola0_l"] + 4 * cfg.o_lora_rank * layer,
+                         b["cap_cat_l"] + 4 * cfg.o_lora_rank * cfg.o_groups * layer,
+                         b["cap_q8_l"]
+                         + (-(-(cfg.o_lora_rank * cfg.o_groups) // 256) * 256) * layer],
+                    )
+                )
+                # the two coefficient tables the layer produced, whole (lane-major, so a column is strided):
+                # pre_mix0 is the ATTENTION's c_out (what the route's post-mix reads) and pre_mix1 the
+                # ROUTE's (what the next layer's attention and engram read)
+                for _nm, _dst in (("c0_l", b["cap_c0_l"]), ("c1_l", b["cap_c1_l"])):
+                    prog.setdefault("capture", []).append(
+                        (
+                            layer,
+                            [(_nm, b["pre_mix" + _nm[1]] + 4 * COEF_LANES * C4.R * owner.slice,
+                              4 * COEF_LANES * C4.R)],
+                            [_dst + 4 * COEF_LANES * C4.R * layer],
+                        )
+                    )
+                for _which, _src, _dst in (
+                    ("mx", b["cap_mx"], b["cap_mx_l"]),
+                    ("ls", b["cap_ls"], b["cap_ls_l"]),
+                ):
+                    prog.setdefault("capture", []).append(
+                        (
+                            layer,
+                            [(_which, _src + _lane, 4 * cfg.num_attention_heads)],
+                            [_dst + 4 * cfg.num_attention_heads * layer],
+                        )
+                    )
                 # the invariant, at build time: every capture copy fills exactly one slot of its buffer, so a
                 # count and a stride that disagree (or a slot that does not fit) is named here and not on the
                 # card as an overrun into the next allocation.
@@ -1622,6 +1740,17 @@ class DeepSeekV41Gaudi:
                     # the column-0 probes: a second column of the residual and the two partials there
                     "x0c0": (probe, "cap_x0c0"), "x1c0": (probe, "cap_x1c0"),
                     "pac0": (part, "cap_pac0"), "pfc0": (part, "cap_pfc0"),
+                    # the slot softmax's per-layer statistics at the owner's column
+                    "mx": (4 * cfg.num_attention_heads, "cap_mx_l"),
+                    "ls": (4 * cfg.num_attention_heads, "cap_ls_l"),
+                    "o_l": (4 * cfg.head_dim, "cap_o_l"),
+                    "ola0_l": (4 * cfg.o_lora_rank, "cap_ola0_l"),
+                    "cat_l": (4 * cfg.o_lora_rank * cfg.o_groups, "cap_cat_l"),
+                    "q8_l": (-(-(cfg.o_lora_rank * cfg.o_groups) // 256) * 256, "cap_q8_l"),
+                    "c0_l": (4 * COEF_LANES * C4.R, "cap_c0_l"),
+                    "c1_l": (4 * COEF_LANES * C4.R, "cap_c1_l"),
+                    "p4": (129 * 512, "cap_p4_l"),
+                    "p3": (129 * 512, "cap_p3_l"),
                 }  # fmt: skip
                 for which, _src, count in prog["capture"][-1][1]:
                     stride, name = sizes[which]
@@ -1739,7 +1868,27 @@ class DeepSeekV41Gaudi:
         """
         cp4 = self.cp4
         here = cp4.bindings.offsets["wo_a.groups_here"]
+        wo_b = cp4.weight(layer, "wo_b")
+        # BYTES: the shard's rows (o_lora per group, two groups a rank) times the output width, one byte an
+        # FP8 value. (It was the row count alone, so the four blocks were bound 2048 BYTES apart and Synapse
+        # refused the launch with status 30 -- overlapping sections.)
+        wo_b_block = (
+            self.cfg.o_lora_rank
+            * (self.cfg.o_groups // self.nranks)
+            * self.cfg.hidden_size
+        )
         out = {
+            # wo_b as its four TP4 shards, so the graph can take the product in K = 2048 blocks. The row
+            # scale is one vector for the WHOLE o_lora (the loader derives it from the full row), so every
+            # block binds the same `wo_b.s`.
+            **{f"wo_b.{r}": wo_b + r * wo_b_block for r in range(self.nranks)},
+            # each block gets its OWN address for the row scales: the four are identical (the loader derives
+            # the scale from the full row, and the gather put one copy a rank), and binding four names to one
+            # address makes Synapse refuse the launch as two overlapping sections (status 30)
+            **{
+                f"wo_b.{r}.s": cp4.weight(layer, "wo_b.s") + r * 4 * self.cfg.hidden_size
+                for r in range(self.nranks)
+            },
             "wq_b": cp4.weight(layer, "wq_b"),
             "wq_b.s": cp4.weight(layer, "wq_b.s"),
             "wo_b": cp4.weight(layer, "wo_b"),
@@ -1950,6 +2099,10 @@ class DeepSeekV41Gaudi:
                 graphs["cp4/attn", layer] = L.attention_window_graph(
                     dev, attn, R, slots, C4.WIN_STAGE_KEYS, stage_blocks, residual=residual,
                     query_block=qb, dbg="cp4_dbg" if self._cp4_capture else "",
+                    # the round's wo_b spans all eight groups (K = 8192) and that single fp8 GEMM does not
+                    # execute on the card; four K = 2048 blocks, summed, is the same arithmetic on the width
+                    # the ordinary arm has always run
+                    kblocks=self.nranks,
                 )  # fmt: skip
                 continue
             graphs["cp4/attn", layer] = L.attention_graph(
@@ -2931,6 +3084,24 @@ class DeepSeekV41Gaudi:
             "ix_qs": buf(4 * L.INDEX_HEADS * T),
             "ix_w": buf(4 * L.INDEX_HEADS * T),
             "ix_thr2": buf(4 * 64 * T),
+            # the ordinary window attention's softmax statistics (Mp, S) for the debug comparison; sized for the
+            # widest window shape (heads*qb rounded up, times the window's slots)
+            # the window attention's softmax statistics and raw output, for the head-for-head comparison with
+            # the CP4 round. `o` is (head_dim, heads*T) and the widest shape the bind guard has seen declares
+            # (512, 16*T, 1), so it is sized from that: 512 lanes * heads * the largest prefill bucket.
+            "win_dbg_mx": buf(4 * 2048 * 64),
+            "win_dbg_ls": buf(4 * 2048 * 64),
+            "win_dbg_o": buf(4 * 512 * 16 * 2048),
+            # the window graph's own q, (head_dim, heads * T) bf16: `heads * T` is 32768 on BOTH arms
+            # (16 * 2048 ordinary, 64 * 512 for a round), so one width serves the pair
+            "win_dbg_q": buf(2 * D * 32768),
+            # group 0's wo_a product, (o_lora, T) f32: 8 MB at the widest prefill bucket
+            "win_dbg_ola0": buf(4 * d.o_lora * T),
+            # the whole concatenation, (o_lora * groups, T) f32
+            "win_dbg_cat": buf(4 * d.o_lora * d.groups * T),
+            # the fp8 activation the wo_b GEMM consumes and its per-token scale
+            "win_dbg_q8": buf(-(-(d.o_lora * d.groups) // 256) * 256 * T),
+            "win_dbg_qs": buf(4 * T),
             "ix_list": buf(4 * L.INDEX_TOP * T),
             "ix_lslots": buf(4 * 8 * T),
             # the sparse arm's compact scores and positions, bounded to ONE query-block batch (kc, SPARSE_BATCH):
@@ -3117,6 +3288,8 @@ class DeepSeekV41Gaudi:
                         nb,
                         residual=residual,
                         query_block=qb,
+                        # the ordinary arm's window softmax statistics, for the head-for-head comparison
+                        dbg="win_dbg" if _win_dbg() else "",
                     )
                 elif kind == "attn":
                     graphs[key] = L.attention_graph(
@@ -3616,9 +3789,19 @@ class DeepSeekV41Gaudi:
                 # the slot stride the writer uses: a column is `4 * H` f32, so a layer is `4 * (4 * H)` BYTES
                 x0 = np.asarray(dev.d2h(self._pfcap[0] + 4 * 4 * H * layer, (4 * H,), np.float32))
                 x1 = np.asarray(dev.d2h(self._pfcap[1] + 4 * 4 * H * layer, (4 * H,), np.float32))
+                # THE TWO PARTIALS at the same column, per layer: |p_attn| is what the ffn's post-mix
+                # applies and |p_ffn| is what the NEXT layer's attention applies, and both are AFTER the
+                # collective at a 2048-column step (GATHER_T is 16), so each is the complete sum -- directly
+                # comparable to the round's per-layer `cap_pa`/`cap_pf`.
+                _pa = np.asarray(dev.d2h(self._pfcap[2] + 4 * H * layer, (H,), np.float32))
+                _pf = np.asarray(dev.d2h(self._pfcap[3] + 4 * H * layer, (H,), np.float32))
                 print(
                     f"[cap] rank {self.rank} L{layer}: |x0| {float(np.linalg.norm(x0)):.4f} "
                     f"|x1| {float(np.linalg.norm(x1)):.4f} "
+                    f"|p_attn| {float(np.linalg.norm(_pa)):.4f} "
+                    f"pa_head {np.round(_pa[:8], 6).tolist()} "
+                    f"|p_ffn| {float(np.linalg.norm(_pf)):.4f} "
+                    f"pf_head {np.round(_pf[:8], 6).tolist()} "
                     f"finite {bool(np.isfinite(x0).all() and np.isfinite(x1).all())}",
                     flush=True,
                 )
@@ -3926,6 +4109,123 @@ class DeepSeekV41Gaudi:
                 _eg = dev.d2h(self.io["eg_emb"] + 4 * 256 * _w * c, (256 * _w,), np.float32)
                 print(f"[pseg {tag}] eg column {c}: |eg| {float(np.linalg.norm(_eg)):.4f} "
                       f"head8 {np.round(_eg[:8], 6).tolist()}")
+            # THE ORDINARY WINDOW ATTENTION'S SOFTMAX STATISTICS at this column, in the layout the graph
+            # declares: `mx`/`ls` are (Mp, S) with `Mp = ceil(nh*qb/64)*64`, and attn_slot_p.c's own comment
+            # says lane `r` of stats block `b` is column `64*b + r`, so a token's 16 heads are the `nh`
+            # consecutive lanes starting at `(c % qb) * nh` of block `c // qb`.
+            # THE PER-LAYER WINDOW STATISTICS AND q at this column, out of the program's per-layer copies. The
+            # CP4 arm's `[cp4mx]`/`[cp4q]` are the same two quantities at the same token, so this is the
+            # head-for-head comparison; the shared `win_dbg_mx` read below is the LAST window layer's, and
+            # `[winmx]` is kept only for continuity with earlier logs.
+            if getattr(self, "_pfmx", None) is not None:
+                _nh = self.d.heads
+                for _l in range(min(3, self.n_layers)):
+                    _mx = np.asarray(dev.d2h(self._pfmx + 4 * _nh * _l, (_nh,), np.float32))
+                    _ls = np.asarray(dev.d2h(self._pfls + 4 * _nh * _l, (_nh,), np.float32))
+                    _qq = np.asarray(
+                        dev.d2h(self._pfq + 2 * _nh * self.d.head_dim * _l,
+                                (_nh * self.d.head_dim,), np.uint16)
+                    )
+                    _qq = (_qq.astype(np.uint32) << 16).view(np.float32)
+                    print(f"[winmxL {tag}] L{_l} col {c}: mx {np.round(_mx, 4).tolist()} "
+                          f"min/max {float(_mx.min()):.4f}/{float(_mx.max()):.4f} | "
+                          f"ls {np.round(_ls, 4).tolist()} "
+                          f"min/max {float(_ls.min()):.4f}/{float(_ls.max()):.4f}")
+                    _oo = np.asarray(
+                        dev.d2h(self._pfo + 4 * self.d.head_dim * _l,
+                                (self.d.head_dim,), np.float32)
+                    )
+                    for _cb in (0, 1):
+                        _ct = np.asarray(
+                            dev.d2h(self._pfc[_cb] + 4 * COEF_LANES * T * _l,
+                                    (COEF_LANES * T,), np.float32)
+                        ).reshape(COEF_LANES, T)
+                        _cc = _ct[:, c]
+                        print(f"[wincoef {tag}] L{_l} c[{_cb}] col {c}: |c| "
+                              f"{float(np.linalg.norm(_cc)):.6f} lanes "
+                              f"{np.round(_cc, 6).tolist()}")
+                    _pa = np.asarray(
+                        dev.d2h(self._pfpa + 4 * self.d.hidden * _l,
+                                (self.d.hidden,), np.float32)
+                    )
+                    _oa = np.asarray(
+                        dev.d2h(self._pfoa + 4 * self.d.o_lora * _l,
+                                (self.d.o_lora,), np.float32)
+                    )
+                    _ct2 = np.asarray(
+                        dev.d2h(self._pfcat + 4 * self.d.o_lora * self.d.groups * _l,
+                                (self.d.o_lora * self.d.groups,), np.float32)
+                    ).reshape(self.d.groups, self.d.o_lora)
+                    print(f"[wincat {tag}] L{_l} col {c}: group norms "
+                          f"{[round(float(np.linalg.norm(_ct2[_g])), 6) for _g in range(self.d.groups)]}")
+                    print(f"[winola {tag}] L{_l} col {c}: |ola0| "
+                          f"{float(np.linalg.norm(_oa)):.6f} absmax "
+                          f"{float(np.abs(_oa).max()):.6f} head "
+                          f"{np.round(_oa[:6], 6).tolist()} "
+                          f"sha1 {_hashlib.sha1(_oa.tobytes()).hexdigest()[:16]}")
+                    print(f"[winpa {tag}] L{_l} col {c}: |p_attn| "
+                          f"{float(np.linalg.norm(_pa)):.4f} absmax "
+                          f"{float(np.abs(_pa).max()):.4f} head "
+                          f"{np.round(_pa[:6], 6).tolist()} "
+                          f"sha1 {_hashlib.sha1(_pa.tobytes()).hexdigest()[:16]}")
+                    print(f"[wino {tag}] L{_l} col {c}: |o| {float(np.linalg.norm(_oo)):.4f} "
+                          f"absmax {float(np.abs(_oo).max()):.4f} "
+                          f"head {np.round(_oo[:6], 6).tolist()} "
+                          f"sha1 {_hashlib.sha1(_oo.tobytes()).hexdigest()[:16]}")
+                    print(f"[winq {tag}] L{_l} col {c}: nz {int((_qq != 0).sum())}/{_qq.size} "
+                          f"absmax {float(np.abs(_qq).max()):.6f} "
+                          f"head0[0:8] {np.round(_qq[:8], 6).tolist()} "
+                          f"head0[448:456] {np.round(_qq[448:456], 6).tolist()} "
+                          f"sha1 {_hashlib.sha1(_qq.tobytes()).hexdigest()[:16]}")
+            # THE ARENA WINDOW PAGE holding THIS column's 128 keys: `win_pos.{layer}[pos >> 7]` is the first
+            # latent row of the 129-row page holding positions [128*pg, +127] -- the page the window store
+            # wrote (`win[c] + pos % 128`, `ds41/mod.rs`) and the page the CP4 round's staging page 4 holds
+            # for the same positions. sha1 over the whole page is the byte-identity test; a nonzero count and
+            # a byte sum are the coarse controls.
+            if "win_dbg_mx" in self.io:
+                try:
+                    _tbw = self.tables[Shape(T, True)]
+                    for _l in (0, 1):
+                        if f"win_pos.{_l}" not in _tbw.off:
+                            continue
+                        _wp = np.asarray(
+                            dev.d2h(self.table + _tbw.off[f"win_pos.{_l}"],
+                                    (self.pages,), np.int32)
+                        )
+                        _pgi = c >> 7
+                        _row = int(_wp[_pgi]) if _pgi < len(_wp) else -1
+                        if _row < 0:
+                            print(f"[winpg {tag}] L{_l}: position page {_pgi} not resident")
+                            continue
+                        _raw = dev.d2h(self.arena + _row * 512, (129 * 512,), np.uint8)
+                        _lat = _raw[: 128 * 512]
+                        print(f"[winpg {tag}] L{_l}: page {_pgi} row {_row} lat nonzero "
+                              f"{int((_lat != 0).sum())}/{_lat.size} "
+                              f"sum {int(_lat.astype(np.int64).sum())} "
+                              f"sha1 {_hashlib.sha1(_raw.tobytes()).hexdigest()[:16]} "
+                              f"head {_lat[:8].tolist()} last {_lat[-8:].tolist()}")
+                    # THE SLOT RECORD this column's attention was masked by: [group, qcol0, qpos0, key0,
+                    # klen, 0, kmin, W] (attn_slot_p.c). The visible key set is derived from these, so the
+                    # CP4 round's `[cp4tab] win_slots` record and this one have to describe the same 128
+                    # positions -- in each arm's own frame.
+                    _shp = Shape(T, True)
+                    _sl = np.asarray(
+                        dev.d2h(self.table + _tbw.off["slots"], (_shp.win_slots * 8,), np.int32)
+                    ).reshape(-1, 8)
+                    _qi = c // max(1, _shp.qb)
+                    if _qi < len(_sl):
+                        print(f"[winslot {tag}] slot {_qi} (qb {_shp.qb}, "
+                              f"win_keys {_shp.win_keys}): {_sl[_qi].tolist()}")
+                except Exception as _e:  # a missing table must not drop the rest of the dump
+                    print(f"[winpg {tag}] error {_e!r}")
+            if "win_dbg_mx" in self.io:
+                _nh, _qb = d.heads, 64
+                _Mp = -(-(_nh * _qb) // 64) * 64
+                _at = (c // _qb) * _Mp + (c % _qb) * _nh
+                _mxv = dev.d2h(self.io["win_dbg_mx"] + 4 * _at, (_nh,), np.float32)
+                _lsv = dev.d2h(self.io["win_dbg_ls"] + 4 * _at, (_nh,), np.float32)
+                print(f"[winmx {tag}] col {c} block {c // _qb} lane {_at} nh {_nh}: "
+                      f"mx {np.round(_mxv, 4).tolist()} ls {np.round(_lsv, 4).tolist()}")
             xa = dev.d2h(self.x[0] + c * 16 * H, (4 * H,), np.float32).reshape(4, H)
             print(f"[parts {tag}] X col {c}: norms {[round(float(np.linalg.norm(xa[i])), 5) for i in range(4)]} "
                   f"head16 " + " ".join(" ".join(f"{v:.5f}" for v in xa[i][:16]) for i in range(4)))
@@ -4300,7 +4600,18 @@ class DeepSeekV41Gaudi:
                 tap = cfg.dspark_target_layer_ids.index(layer)
                 common["dsp_main"] = self.io[f"dsp_main{tap}"]
             if not ratio:
-                ops["attn"] = self._op(self.r[key], layer, {**common, **attn_io})
+                # the window graph's softmax statistics, when the debug flag asked the graph for them
+                dbg_io = (
+                    {"win_dbg_mx": self.io["win_dbg_mx"], "win_dbg_ls": self.io["win_dbg_ls"],
+                     "win_dbg_o": self.io["win_dbg_o"], "win_dbg_q": self.io["win_dbg_q"],
+                     "win_dbg_ola0": self.io["win_dbg_ola0"],
+                     "win_dbg_cat": self.io["win_dbg_cat"],
+                     "win_dbg_q8": self.io["win_dbg_q8"],
+                     "win_dbg_qs": self.io["win_dbg_qs"]}
+                    if _win_dbg()
+                    else {}
+                )  # fmt: skip
+                ops["attn"] = self._op(self.r[key], layer, {**common, **attn_io, **dbg_io})
             else:
                 owner = cfg.kv_owner(layer)
                 if layer in cfg.kv_source_layers:
@@ -4557,6 +4868,39 @@ class DeepSeekV41Gaudi:
                 # block is only the first `256 * T / (4 * H)` tokens (25.6 at T = 2048, 6.4 at T = 512), and
                 # the rows it printed were 256-element slices of them.
                 self._pfemb = self._malloc(4 * PF_EMB_COLS * 4 * H)
+                # THE WINDOW ATTENTION'S STATISTICS AND q, PER LAYER. `win_dbg_mx`/`win_dbg_ls` are ONE buffer
+                # that every ratio-0 layer's graph writes, so a post-step read of them is the LAST window
+                # layer's numbers -- and comparing that against the CP4 round's per-layer `cap_mx_l` compares
+                # two different layers, which is exactly the trap that made "L0's window attention differs"
+                # look head-for-head while the CP4 side was reading layer 0. One copy a layer, at the same
+                # column and in the graph's own lane arithmetic (a token's `heads` lanes start at `c * heads`),
+                # is what makes the comparison a comparison. `q` is the other half: the slot graph's score is
+                # q.k, so a score gap is either q or k, and this is the half the two arms share.
+                self._pfmx = self._malloc(4 * self.d.heads * self.n_layers)
+                self._pfls = self._malloc(4 * self.d.heads * self.n_layers)
+                self._pfq = self._malloc(
+                    2 * self.d.heads * self.d.head_dim * self.n_layers
+                )
+                # the window graph's raw attention output at the capture column, per layer: `win_dbg_o` is
+                # shared by every ratio-0 layer, so a post-step read of it is the last window layer's
+                self._pfo = self._malloc(4 * self.d.head_dim * self.n_layers)
+                # group 0's wo_a product and the whole concatenation, at the capture column, per layer
+                self._pfoa = self._malloc(4 * self.d.o_lora * self.n_layers)
+                self._pfcat = self._malloc(
+                    4 * self.d.o_lora * self.d.groups * self.n_layers
+                )
+                # BOTH coefficient tables, per layer, whole: a (T, 24) table is lane-major, so one column's 24
+                # lanes are strided by T and no copy can extract them -- 24 * T floats a buffer a layer
+                # (196 KiB at T = 2048) is what lets the dump index any lane of the capture column.
+                self._pfc = [
+                    self._malloc(4 * COEF_LANES * T * self.n_layers),
+                    self._malloc(4 * COEF_LANES * T * self.n_layers),
+                ]
+                # THE ATTENTION'S PARTIAL at the capture column, per layer, AFTER the collective: at a 2048
+                # column step `gathered` is false (GATHER_T is 16), so `reduce` all-reduces in place and the
+                # buffer holds the SUM -- which is what the post-mix reads, and so what the round's complete
+                # partial is directly comparable to.
+                self._pfpa = self._malloc(4 * self.d.hidden * self.n_layers)
 
         def launch(op) -> None:
             if isinstance(op, _IxMergeOp):  # the group's own scores, at their rows of the merge buffer
@@ -4729,6 +5073,36 @@ class DeepSeekV41Gaudi:
                         native.allgather(self.io["eg_kv"], self.io["eg_kv_all"], self.eg_rows_r * T)
                     launch(ops["eg_gate"])
             dense_or(ops, "attn", ratio)
+            if self._pfcap is not None and not ratio:
+                # this layer's window statistics and q at the capture column, out of the shared buffers while
+                # they still hold THIS layer's attention (the next ratio-0 layer overwrites them)
+                _nh, _c = self.d.heads, PF_CAPTURE_COL if T > PF_CAPTURE_COL else T - 1
+                native.copy(
+                    self._pfmx + 4 * _nh * layer, self.io["win_dbg_mx"] + 4 * _c * _nh, 4 * _nh
+                )
+                native.copy(
+                    self._pfls + 4 * _nh * layer, self.io["win_dbg_ls"] + 4 * _c * _nh, 4 * _nh
+                )
+                native.copy(
+                    self._pfq + 2 * _nh * self.d.head_dim * layer,
+                    self.io["win_dbg_q"] + 2 * _nh * self.d.head_dim * _c,
+                    2 * _nh * self.d.head_dim,
+                )
+                native.copy(
+                    self._pfo + 4 * self.d.head_dim * layer,
+                    self.io["win_dbg_o"] + 4 * self.d.head_dim * _nh * _c,
+                    4 * self.d.head_dim,
+                )
+                native.copy(
+                    self._pfoa + 4 * self.d.o_lora * layer,
+                    self.io["win_dbg_ola0"] + 4 * self.d.o_lora * _c,
+                    4 * self.d.o_lora,
+                )
+                native.copy(
+                    self._pfcat + 4 * self.d.o_lora * self.d.groups * layer,
+                    self.io["win_dbg_cat"] + 4 * self.d.o_lora * self.d.groups * _c,
+                    4 * self.d.o_lora * self.d.groups,
+                )
             if "ixp" in ops:
                 index(ratio, ops)
                 if (_os.environ.get("RESIN_DS41_PFLIST") and s.prefill
@@ -4791,9 +5165,24 @@ class DeepSeekV41Gaudi:
                 dense_or(ops, "out", ratio)
             if ccl:
                 reduce(ops["p_attn"])
+            if self._pfcap is not None and s.prefill and not ratio:
+                native.copy(
+                    self._pfpa + 4 * self.d.hidden * layer,
+                    ops["p_attn"]
+                    + 4 * self.d.hidden * (PF_CAPTURE_COL if T > PF_CAPTURE_COL else T - 1),
+                    4 * self.d.hidden,
+                )
             launch(ops["ffn"])
             if ccl:
                 reduce(ops["p_ffn"])
+            if self._pfcap is not None and s.prefill:
+                # this layer's two coefficient tables, whole, while they are still this layer's
+                for _cb in (0, 1):
+                    native.copy(
+                        self._pfc[_cb] + 4 * COEF_LANES * T * layer,
+                        self.cbuf[_cb],
+                        4 * COEF_LANES * T,
+                    )
             if s.prefill:
                 # RESIN_DS41_CP4_DEBUG: this layer's two residuals, out of the ping-pong while it is still
                 # this layer's (nothing happens with the flag unset). At layer 0 it also prints WHICH
