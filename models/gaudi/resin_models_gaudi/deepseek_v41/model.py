@@ -1806,7 +1806,11 @@ class DeepSeekV41Gaudi:
                     f"ix_lslots {_sel.addresses[_sel.index('ix_lslots')]:#x} "
                     f"ix_vis {_sel.addresses[_sel.index('ix_vis')]:#x} "
                     f"| io ix_list {self.io['ix_list']:#x} ix_lslots {self.io['ix_lslots']:#x} "
-                    f"| score {chunks[0][0][0].addresses[chunks[0][0][0].index('ix_score')]:#x}",
+                    f"| score {chunks[0][0][0].addresses[chunks[0][0][0].index('ix_score')]:#x} "
+                    f"| recipe {_sel.recipe.name} ix_list {_sel.recipe.persistent['ix_list'].nbytes}B "
+                    f"ix_score {_sel.recipe.persistent['ix_score'].nbytes}B "
+                    f"| score recipe {chunks[0][0][0].recipe.name} "
+                    f"{chunks[0][0][0].recipe.persistent['ix_score'].nbytes}B",
                     file=__import__("sys").stderr,
                     flush=True,
                 )
