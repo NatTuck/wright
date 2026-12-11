@@ -47,6 +47,26 @@ def _prompt(recipe, tokenizer, depth: int, seed: int) -> tuple[list[int], str]:
     )
 
     def render(copies: int) -> list[int]:
+        if os.environ.get("RESIN_NEEDLE_PLAIN") not in (None, "", "0"):
+            # A SECOND TASK SHAPE: the same varied passage with NO needle and NO question, so the generation
+            # is an ordinary greedy CONTINUATION rather than a retrieval. `key` is empty, so the hit column is
+            # meaningless here BY DESIGN -- this shape is compared on the generated TOKENS, which the harness
+            # already records.
+            #
+            # EACH SEED MUST GET A DIFFERENT PASSAGE. The first version dropped the `rng` use along with the
+            # needle, so every seed rendered the SAME prompt -- and the two arms then differed at token 0 on
+            # all 16, which measured the engine's state accumulating across identical prompts rather than
+            # anything about CP4. A shape whose inputs are constant across seeds is not a sample.
+            base = rng.randint(0, 5000)
+            filler = " ".join(
+                f"Volume {base + i} of the southern basin survey records the snowfall of "
+                f"{1850 + (base + i) % 170}, the thaw dates of {(base + i) * 3 % 28 + 1} April, and the "
+                f"lake level at gauge {base + (base + i) * 17 % 941}. "
+                for i in range(max(1, copies))
+            )
+            return list(
+                recipe.render([Message(Role.USER, [Text(filler)])], options=RenderOptions()).token_ids
+            )
         # VARIED filler: a repeated paragraph is a continuation trap -- the model answers by continuing the
         # repetition ('PRO kurs Othersjs parad bags...') rather than following the instruction, which reads as a
         # retrieval failure and is not one
@@ -55,16 +75,6 @@ def _prompt(recipe, tokenizer, depth: int, seed: int) -> tuple[list[int], str]:
             f"the frost dates of {i * 7 % 28 + 1} March, and the river gauge at station {i * 13 % 977}. "
             for i in range(max(1, copies))
         )
-        if os.environ.get("RESIN_NEEDLE_PLAIN") not in (None, "", "0"):
-            # A SECOND TASK SHAPE: the same passage with NO needle and NO question, so the generation is an
-            # ordinary greedy CONTINUATION rather than a retrieval. The needle is a retrieval task with eight
-            # samples and it is doing a lot of work in our reporting; a structural attention error may cost
-            # more on tasks that depend on precise long-range copying and less on reasoning, and one task
-            # cannot tell us which. `key` is empty, so the hit column is meaningless here BY DESIGN -- this
-            # shape is compared on the generated TOKENS, which the harness already records.
-            return list(
-                recipe.render([Message(Role.USER, [Text(filler)])], options=RenderOptions()).token_ids
-            )
         # the key sits at a random position in the middle half of the passage
         at = len(filler) // 2 + rng.randint(-max(1, len(filler) // 8), max(1, len(filler) // 8))
         passage = filler[:at] + f" The vault code for the basin survey is {key}. " + filler[at:] + question
