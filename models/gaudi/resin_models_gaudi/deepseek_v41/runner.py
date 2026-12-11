@@ -328,9 +328,35 @@ class DeepSeekV41GaudiRunner:
         # round, whatever the norms say.
         _all = np.asarray(dev.d2h(m.logits_all, (V * m.nranks,), np.float32))
         _top5 = np.argsort(_all)[-5:][::-1]
+        # AND THIS RANK'S SHARD, because that is the quantity the ordinary arm's dump prints
+        # (`[dump stepN] logits: norm ... top5 ids [...]` reads `self.logits`, (V_r,)), with `slice start` its
+        # global offset. Comparing the GLOBAL top five against a SHARD top five compares different sets: a
+        # shard's argmax need not be the global one, so the two only agree when no other shard wins.
+        _shard = np.asarray(dev.d2h(m.logits, (V,), np.float32))
+        _s5 = np.argsort(_shard)[-5:][::-1]
+        _start = self.rank * V
         print(
-            f"[cp4top] rank {self.rank} prefill top5 ids {_top5.tolist()} "
-            f"values {np.round(_all[_top5], 4).tolist()} norm {float(np.linalg.norm(_all)):.4f}",
+            f"[cp4top] rank {self.rank} prefill global top5 ids {_top5.tolist()} "
+            f"values {np.round(_all[_top5], 4).tolist()} norm {float(np.linalg.norm(_all)):.4f} | "
+            f"shard (slice start {_start}) norm {float(np.linalg.norm(_shard)):.3f} "
+            f"top5 ids {_s5.tolist()} global {[int(_start + t) for t in _s5]} "
+            f"values {np.round(_shard[_s5], 3).tolist()}",
+            file=__import__("sys").stderr,
+            flush=True,
+        )
+        # THE HEAD'S THREE INPUTS, printed as VALUES and not only as norms: they are the only CP4-specific
+        # quantities between the round's residual stream and the logits (the owner's column is broadcast, the
+        # coefficient row is a strided gather, and the head runs on one column), so a wrong gather here is
+        # "right magnitude, wrong mixing" -- a small norm shift with a different ranking, which is exactly the
+        # symptom. Compare against the ordinary arm's `[parts]`/`[head-col]` at the SAME absolute column
+        # (`RESIN_DS41_DUMP_COL=<the owner's global position>`), not at 1023.
+        _hc = np.asarray(dev.d2h(b["head_c"], (24,), np.float32))
+        _hx = np.asarray(dev.d2h(b["head_x"], (4 * H,), np.float32)).reshape(4, H)
+        print(
+            f"[cp4head] rank {self.rank} owner column (global {rnd.real_end - 1}): "
+            f"c all24 {np.round(_hc, 6).tolist()} | "
+            f"X stream norms {[round(float(np.linalg.norm(_hx[i])), 5) for i in range(4)]} "
+            f"X head8 {np.round(_hx[0][:8], 6).tolist()}",
             file=__import__("sys").stderr,
             flush=True,
         )
