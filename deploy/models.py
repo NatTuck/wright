@@ -370,10 +370,19 @@ MODEL_SPECS = {
         context_length=512_000,
         max_batch_size=8,
         draft_tokens=0,
-        # One CP4 round a step: a round is 4 * Tp = 4096 tokens, so the Engine hands the runner 4096 tokens and
-        # the ORDINARY arm splits them into its own 2048-token chunks internally. Both arms therefore see the
+        # One CP4 round a step: a round is 4 * Tp tokens, so the Engine hands the runner the round's whole span
+        # and the ORDINARY arm splits it into its own 2048-token chunks internally. Both arms therefore see the
         # same prompt in one Engine step, which is what makes the paired comparison a paired one.
-        prefill_chunk_size=4096,
+        #
+        # Tp IS NOT ALWAYS 1024. This was a literal 4096, which silently pinned the round size to TP=1024 and
+        # made `bench.py` refuse any other -- the first thing a 4x round tripped was not memory and not the
+        # geometry, it was this constant. It now follows RESIN_DS41_CP4_TP exactly as the engine's own
+        # `CP4_WRITE` (model.py) does, so the harness and the engine cannot disagree about the round's span.
+        prefill_chunk_size=(
+            4 * int(os.environ.get("RESIN_DS41_CP4_TP", "1024"))
+            if os.environ.get("RESIN_DS41_CP4") not in (None, "", "0")
+            else 4096
+        ),
         media=False,
         engram="host",
         engram_gather="mmap",
