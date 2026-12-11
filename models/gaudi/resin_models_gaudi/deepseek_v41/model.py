@@ -1519,8 +1519,16 @@ class DeepSeekV41Gaudi:
         for layer in range(self.n_layers):
             ratio = self._ratio(layer)
             owner = layer in cfg.kv_source_layers
-            # the owner's index among the ratio-2 owners: the pending-state row is per owner, so the table is
-            oi = self.geo.pending_owners.index(layer) if ratio > 1 else 0
+            # the owner's index among the ratio-2 owners: the pending-state row is per owner, so the table is.
+            # GUARDED ON `owner` AS WELL AS `ratio > 1`: `_ratio` is > 1 for many layers that are not KV
+            # sources, and only a KV source is in `pending_owners` -- `pending_owners.index(layer)` raised
+            # `tuple.index(x): x not in tuple` on the first layer after L2. The host suite cannot see this
+            # (it needs the real geometry) and the boot did, which is why the boot exists.
+            oi = (
+                self.geo.pending_owners.index(layer)
+                if (owner and ratio > 1)
+                else 0
+            )
             source = layer in cfg.index_source_layers
             cs = "cs1" if ratio else "cs0"
             common = {
