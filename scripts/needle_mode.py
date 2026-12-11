@@ -16,6 +16,7 @@ generated greedily and checked for the key.
 from __future__ import annotations
 
 import json
+import os
 import random
 import sys
 from pathlib import Path
@@ -54,6 +55,16 @@ def _prompt(recipe, tokenizer, depth: int, seed: int) -> tuple[list[int], str]:
             f"the frost dates of {i * 7 % 28 + 1} March, and the river gauge at station {i * 13 % 977}. "
             for i in range(max(1, copies))
         )
+        if os.environ.get("RESIN_NEEDLE_PLAIN") not in (None, "", "0"):
+            # A SECOND TASK SHAPE: the same passage with NO needle and NO question, so the generation is an
+            # ordinary greedy CONTINUATION rather than a retrieval. The needle is a retrieval task with eight
+            # samples and it is doing a lot of work in our reporting; a structural attention error may cost
+            # more on tasks that depend on precise long-range copying and less on reasoning, and one task
+            # cannot tell us which. `key` is empty, so the hit column is meaningless here BY DESIGN -- this
+            # shape is compared on the generated TOKENS, which the harness already records.
+            return list(
+                recipe.render([Message(Role.USER, [Text(filler)])], options=RenderOptions()).token_ids
+            )
         # the key sits at a random position in the middle half of the passage
         at = len(filler) // 2 + rng.randint(-max(1, len(filler) // 8), max(1, len(filler) // 8))
         passage = filler[:at] + f" The vault code for the basin survey is {key}. " + filler[at:] + question
@@ -84,7 +95,6 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
         tokenizer_checkpoint=(options.get("text") or {}).get("tokenizer_checkpoint"),
     )
     tokenizer = recipe.tokenizer
-    import os
 
     depths = [int(v) for v in os.environ["RESIN_NEEDLE_DEPTHS"].split(",") if v.strip()]
     seeds = int(os.environ.get("RESIN_NEEDLE_SEEDS", "8"))
