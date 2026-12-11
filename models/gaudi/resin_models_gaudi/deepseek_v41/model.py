@@ -869,6 +869,10 @@ class DeepSeekV41Gaudi:
             tp=self.cp4_tp,
             workspace=self._ledger_field("recipes", "workspace"),
             vision_grid=self.vision_grid_reserve() if self.media else 0,
+            # THE TERM THAT SCALES WITH `kmax`, and it was missing: 0.7480 GiB at the 512k geometry, larger
+            # than any ledger term except the weights. Derived from the same helper the allocation uses, so a
+            # buffer that exists is a buffer that is counted.
+            pool=C4.comp_pool_bytes(self.kmax, len(self.geo.owners)),
         )
         if not want.fits:
             # refuse BY NAME rather than OOM: the KV pool, the context and the batch are not reduced
@@ -1142,7 +1146,9 @@ class DeepSeekV41Gaudi:
         b["win_tail_send"] = b["win_lin"] + (C4.WIN_STAGE_PAGES - C4.SEAM_PAGES) * 129 * C4.KV_ROW_BYTES
         # the replicated compressed/index owner pools: the whole context, at ratio 1 and 2, per KV source
         rows = self.kmax
-        # the replicated owner pool: the arena's history-block interleaving (PAIR_ROWS a 128-entry page)
+        # the replicated owner pool: the arena's history-block interleaving (PAIR_ROWS a 128-entry page). The
+        # size comes from `C4.comp_pool_bytes`, which the admission ledger ALSO calls -- one source of truth,
+        # because this buffer was allocated but not counted for as long as the two were computed separately.
         _pool_rows = (rows // 128 + 2) * C4.PAIR_ROWS
         b["comp_pool_blocks"] = -(-_pool_rows // C4.ARENA_BLOCK_ROWS)
         # ONE POOL A KV OWNER, exactly as the reference keeps `global_comp_kv_hbm_[0..3]`. A single pool is

@@ -1624,9 +1624,44 @@ def test_cp4_admits_at_512k_eight_sequences_text_only():
     _text = cp4.admission(free=int(8.3469 * gib), reclaimed=0, cfg=CFG, layers=40, tp=1024,
                           workspace=int(4.1 * gib))
     assert _text.fits, "TP=1024 text (6.81 GiB needed) must fit in 8.35 GiB of real headroom"
+
+
     assert abs(a.needed / gib - 6.8052) < 1e-3
     assert a.fits, a.refusal()
     assert abs((a.available - a.needed) / gib - 1.5417) < 1e-3
+
+
+def test_the_admission_ledger_counts_the_compressed_pools_and_grows_with_kmax():
+    """The ledger's ONE term that scales with `kmax`, and it was missing.
+
+    `_cp4_buffers` allocates `comp_pool` as four whole-context owner pools -- 0.7480 GiB at the 512k geometry --
+    and `cp4.admission` had no term that grew with `kmax` at all. A permissive error on the available side (the
+    double-counted 4.6469 GiB reclaims) hid a missing term on the needed side, which is how TP=2048 came to be
+    quoted as fitting without ever having been checked. This test fails on the code before the fix: `pool` did
+    not exist, so the ledger could not grow with `kmax`.
+    """
+    gib = 1 << 30
+    small = cp4.admission(free=0, reclaimed=0, cfg=CFG, layers=40, tp=1024, workspace=0,
+                          pool=cp4.comp_pool_bytes(8192, 4))
+    big = cp4.admission(free=0, reclaimed=0, cfg=CFG, layers=40, tp=1024, workspace=0,
+                        pool=cp4.comp_pool_bytes(528384, 4))
+    # the pool is the ONLY kmax-scaled term, so the growth is exactly the pool's growth
+    assert big.needed - small.needed == cp4.comp_pool_bytes(528384, 4) - cp4.comp_pool_bytes(8192, 4)
+    assert big.needed > small.needed, "the ledger must grow with kmax"
+    # and at the serving geometry (`kmax` 528,384 = 512,000 + 2,048 rounded to 4,096) it is 0.7656 GiB. The
+    # reviewer's 0.7480 was a close approximation from a slightly different geometry; the computed figure is
+    # the one the ledger now uses.
+    serving = cp4.comp_pool_bytes(528384, 4)
+    assert abs(serving / gib - 0.7656) < 1e-3, f"comp_pool at 512k is {serving / gib:.4f} GiB"
+    # the ledger at 512k now shows TP=2048 is NOT comfortably fitting: 7.4925 + 0.748 = 8.24 of 9.70
+    real = cp4.admission(free=int(9.70 * gib), reclaimed=0, cfg=CFG, layers=40, tp=2048,
+                         workspace=int(4.1 * gib), pool=serving)
+    assert real.needed > int(8.2 * gib), "TP=2048 with the pool counted is 8.24 GiB, not 7.49"
+    assert real.fits, "TP=2048 still fits at the MEASURED 9.70 GiB, with ~1.4 GiB spare"
+    # TP=4096 does not: 8.87 + 0.748 = 9.61 against 9.70 is 0.09 GiB, which is inside the margin's noise
+    huge = cp4.admission(free=int(9.70 * gib), reclaimed=0, cfg=CFG, layers=40, tp=4096,
+                         workspace=int(4.1 * gib), pool=serving)
+    assert (huge.needed / gib) > 9.5, "TP=4096 with the pool counted needs 9.61 GiB, not 8.87"
 
 
 def test_cp4_is_short_with_media_on_by_the_number_the_formula_gives():

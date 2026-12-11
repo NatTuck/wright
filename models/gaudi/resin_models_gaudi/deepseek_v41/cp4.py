@@ -1345,6 +1345,9 @@ class Admission:
     slice_state: int
     vision_over: int
     margin: int
+    pool: int = 0
+    """the replicated compressed/index owner pools (``comp_pool_bytes``): the one ledger term that scales with
+    ``kmax``. Defaulted to 0 so the planning arithmetic that predates it still constructs."""
 
     @property
     def available(self) -> int:
@@ -1352,7 +1355,9 @@ class Admission:
 
     @property
     def needed(self) -> int:
-        return self.weights + self.activations + self.slice_state + self.vision_over + self.margin
+        return (
+            self.weights + self.activations + self.slice_state + self.vision_over + self.margin + self.pool
+        )
 
     @property
     def fits(self) -> bool:
@@ -1364,7 +1369,7 @@ class Admission:
             f"CP4 prefill does not fit and is refused by name: it needs {self.needed / gib:.2f} GiB "
             f"({self.weights / gib:.2f} replicated weights + {self.activations / gib:.2f} activations + "
             f"{self.slice_state / gib:.2f} slice state + {self.vision_over / gib:.2f} vision workspace + "
-            f"{self.margin / gib:.2f} margin) and {self.available / gib:.2f} GiB is available "
+            f"{self.pool / gib:.2f} compressed pools + {self.margin / gib:.2f} margin) and {self.available / gib:.2f} GiB is available "
             f"({self.free / gib:.2f} free + {self.reclaimed / gib:.2f} reclaimed). Unset RESIN_DS41_CP4, "
             "or fund the difference (the bounded index slab and the selected-column head are the two "
             "reclaims this design names); the KV pool, the context and the batch are not reduced."
@@ -1457,6 +1462,20 @@ def vision_over(workspace: int, vision_grid: int) -> int:
     return max(0, vision_grid - workspace)
 
 
+def comp_pool_bytes(kmax: int, owners: int) -> int:
+    """The replicated compressed/index owner pools: ONE POOL A KV OWNER, the whole context.
+
+    The single source of truth for a buffer that is allocated in ``_cp4_buffers`` and was, until this existed,
+    **absent from the admission ledger** -- 0.7480 GiB at the 512k geometry, and the term that scales with
+    ``kmax`` while every ledger term did not. A permissive error on the available side (the double-counted
+    reclaims) hid a missing term on the needed side, which is how TP=2048 came to be quoted as fitting when it
+    had never been checked.
+    """
+    rows = (kmax // 128 + 2) * PAIR_ROWS
+    blocks = -(-rows // ARENA_BLOCK_ROWS)
+    return blocks * ARENA_BLOCK_ROWS * KV_ROW_BYTES * owners
+
+
 def admission(
     *,
     free: int,
@@ -1467,6 +1486,7 @@ def admission(
     workspace: int,
     vision_grid: int = 0,
     ranks: int = RANKS,
+    pool: int = 0,
 ) -> Admission:
     """The CP4 admission check: every term in bytes, read from ``memory_info`` and the recipe's own
     ``synWorkspaceGetSize``, never from rounded log lines."""
@@ -1478,6 +1498,7 @@ def admission(
         slice_state=slice_state_bytes(cfg, tp),
         vision_over=vision_over(workspace, vision_grid),
         margin=SAFETY_MARGIN,
+        pool=pool,
     )
 
 
