@@ -2088,3 +2088,42 @@ def test_the_score_family_refuses_a_query_block_that_leaves_columns_unscored():
     with pytest.raises(Exception) as caught:
         M.DeepSeekV41Gaudi.rows_arm_graphs(fake, None, None, s, 2, 16, M.rows_arm_query_block(s))
     assert not isinstance(caught.value, ValueError) or "query block" not in str(caught.value)
+
+
+def test_the_banded_index_tables_hold_every_slice_at_every_cp4_tp():
+    """`ix_list`/`ix_lslots`/`ix_thr`/`ix_thr2` are banded PER SLICE by `_ix_ops`'s `io()`, so their width
+    must be the round's `nsl * R` columns when that is wider than the step's `TMAX`.
+
+    Slice `sl` of a round writes `ix_list` at `io['ix_list'] + 4*INDEX_TOP*R*sl` and the threshold at
+    `+ 4*64*R*sl`. Sized from `TMAX` alone, `RESIN_DS41_CP4_TP=4096` (8 slices) needs 8 MB of a 4 MB listing
+    and 1 MB of a 512 KB threshold -- a refusal by name at launch (`_cp4_check_binds`), not corruption, but
+    `TP_CHOICES` advertises that width. `TP=2048` fits exactly; `TP=1024` has 2x headroom.
+
+    The ordinary step must be untouched: `max(TMAX, nsl*R) == TMAX` for every `cp4_tp <= TMAX`, so no
+    ordinary binding moves.
+    """
+    from resin_models_gaudi.deepseek_v41 import model as M
+
+    base = M.ix_band_bytes(M.TMAX, None)
+    # the ordinary sizes, byte for byte: the tables only ever bind a whole step's worth of columns
+    assert base == {
+        "ix_list": 4 * M.L.INDEX_TOP * M.TMAX,
+        "ix_lslots": 4 * 8 * M.TMAX,
+        "ix_thr": 4 * 64 * M.TMAX,
+        "ix_thr2": 4 * 64 * M.TMAX,
+    }
+    for tp in M.C4.TP_CHOICES:
+        nsl = tp // M.C4.R
+        band = M.ix_band_bytes(M.TMAX, tp)
+        # the LAST slice's band ends inside each table
+        assert 4 * M.L.INDEX_TOP * M.C4.R * nsl <= band["ix_list"], tp
+        assert 4 * 8 * M.C4.R * nsl <= band["ix_lslots"], tp
+        assert 4 * 64 * M.C4.R * nsl <= band["ix_thr"], tp
+        assert 4 * 64 * M.C4.R * nsl <= band["ix_thr2"], tp
+        # and no ordinary step's binding moved
+        for T in M.PREFILL_BUCKETS:
+            assert band["ix_list"] >= 4 * M.L.INDEX_TOP * T, (tp, T)
+    # the arithmetic that made TP=4096 a 2x overrun on the TMAX-only sizing (the bug this pins)
+    assert 4 * M.L.INDEX_TOP * M.C4.R * (4096 // M.C4.R) == 2 * 4 * M.L.INDEX_TOP * M.TMAX
+    assert M.ix_band_bytes(M.TMAX, 4096)["ix_list"] > 4 * M.L.INDEX_TOP * M.TMAX
+    assert M.ix_band_bytes(M.TMAX, 2048)["ix_list"] == 4 * M.L.INDEX_TOP * M.TMAX

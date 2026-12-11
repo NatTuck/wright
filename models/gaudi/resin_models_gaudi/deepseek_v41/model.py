@@ -334,6 +334,29 @@ class Shape:
         return self.T // 2 + 1 if self.prefill else self.T
 
 
+def ix_band_bytes(tmax: int, cp4_tp: int | None = None) -> dict[str, int]:
+    """The bytes of the four per-column index tables a step and a CP4 round BAND, by table name.
+
+    ``_ix_ops``'s ``io()`` gives slice ``sl`` of a round its own band of ``ix_list``/``ix_lslots``/``ix_thr``
+    (``ix_thr2`` shares the threshold's band): the chain writes each slice's RELATIVE columns, so slice ``sl``
+    starts at ``sl * 4*{INDEX_TOP, 8, 64} * R`` bytes. A round of ``nsl = cp4_tp // R`` slices therefore needs
+    ``nsl * R`` columns of table, and the step's ``TMAX`` alone is not it: at ``cp4_tp = 4096`` (8 slices) the
+    listing needed 8 MB of a 4 MB buffer and the threshold 1 MB of 512 KB, so the round refused by name
+    (``_cp4_check_binds``) instead of running -- loud, but ``TP_CHOICES`` advertises 4096. ``cp4_tp = 2048``
+    fits exactly and 1024 has 2x headroom.
+
+    ``max(tmax, nsl * R)`` is ``tmax`` for every ordinary step and for ``cp4_tp <= TMAX``, so no ordinary
+    binding moves: the tables are only ever bound at offsets a whole step's worth in.
+    """
+    cols = max(tmax, (cp4_tp // C4.R) * C4.R if cp4_tp else 0)
+    return {
+        "ix_list": 4 * L.INDEX_TOP * cols,
+        "ix_lslots": 4 * 8 * cols,
+        "ix_thr": 4 * 64 * cols,
+        "ix_thr2": 4 * 64 * cols,
+    }
+
+
 def rows_arm_query_block(shape: Shape) -> int:
     """The query block the rows arm's index-score family is built with for ``shape``: the STEP's own
     ``Shape.qb``, and the only value that covers its chunk.
@@ -3221,6 +3244,9 @@ class DeepSeekV41Gaudi:
     def _buffers(self) -> None:
         d, dev, T = self.d, self.device, TMAX
         H, D, nh = d.hidden, d.head_dim, d.heads
+        # a CP4 round bands four of the index tables per slice (`ix_band_bytes`), so at `cp4_tp = 4096` they
+        # must hold `nsl * R` columns; the step's TMAX alone refused the round by name at that width
+        _ix_band = ix_band_bytes(T, self.cp4_tp if self.cp4_requested else None)
 
         def buf(nbytes: int) -> int:
             return self._malloc(max(256, -(-nbytes // 256) * 256))
@@ -3303,7 +3329,9 @@ class DeepSeekV41Gaudi:
             "ix_q8": buf(L.INDEX_DIM * L.INDEX_HEADS * T),
             "ix_qs": buf(4 * L.INDEX_HEADS * T),
             "ix_w": buf(4 * L.INDEX_HEADS * T),
-            "ix_thr2": buf(4 * 64 * T),
+            # the per-column tables a CP4 round bands PER SLICE, so their width is the step's TMAX or the
+            # round's `nsl * R` columns, whichever is wider (`ix_band_bytes`; TMAX for every ordinary step)
+            "ix_thr2": buf(_ix_band["ix_thr2"]),
             # the ordinary window attention's softmax statistics (Mp, S) for the debug comparison; sized for the
             # widest window shape (heads*qb rounded up, times the window's slots)
             # the window attention's softmax statistics and raw output, for the head-for-head comparison with
@@ -3322,8 +3350,8 @@ class DeepSeekV41Gaudi:
             # the fp8 activation the wo_b GEMM consumes and its per-token scale
             "win_dbg_q8": buf(-(-(d.o_lora * d.groups) // 256) * 256 * T),
             "win_dbg_qs": buf(4 * T),
-            "ix_list": buf(4 * L.INDEX_TOP * T),
-            "ix_lslots": buf(4 * 8 * T),
+            "ix_list": buf(_ix_band["ix_list"]),
+            "ix_lslots": buf(_ix_band["ix_lslots"]),
             # the sparse arm's compact scores and positions, bounded to ONE query-block batch (kc, SPARSE_BATCH):
             # each batch scores only its own columns, so the staging never grows with the step's T (the OOM fix)
             "ix_score_sparse": buf(4 * max(1, self.kc) * SPARSE_BATCH),
