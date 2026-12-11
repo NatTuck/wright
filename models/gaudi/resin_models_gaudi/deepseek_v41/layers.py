@@ -2850,32 +2850,35 @@ def cp4_routed_graph(
 def cp4_moe_add_graph(device: Device, dims: Dims, tokens: int) -> Graph:
     """The CP4 combine: ``p_out = reduce_scattered routed product + shared expert``, on the owned tokens only.
 
-    The routed product comes back from the reduce-scatter as F32 (hidden, T) and is cast to BF16 here; the
-    shared expert is this rank's own (hidden, T) BF16 product and its scale. The kernel is the one ``ffn_graph`` already uses for
-    exactly this sum (``rg_ds_xsum_b16_f32``): its route table is bound to an identity (route ``0`` of column
-    ``t`` is row ``t``, weight 1) and its row factor and activation scale to ones, which leaves
-    ``routed[t] + sh[t] * shs[t]``. Nothing about the accumulation changes -- only how many routes the table
-    names.
+    The routed product comes back from the reduce-scatter as F32 (hidden, T) in NATURAL row order; the shared
+    expert is this rank's own (hidden, T) BF16 product, in ``even_odd_rows`` order, and its scale. The kernel is
+    ``ffn_graph``'s own sum with the routed product read as f32 (``rg_ds_xsum_b16y32_f32``): its route table is
+    bound to an identity (route ``0`` of column ``t`` is row ``t``, weight 1) and its row factor and activation
+    scale to ones, which leaves ``routed[t] + sh[t] * shs[t]``. Nothing about the accumulation changes -- only
+    how many routes the table names and how the routed product is loaded.
     """
     d, T = dims, tokens
     lg = LayerGraph(device, f"cp4_moe_add_T{T}", d, T)
     H = d.hidden
-    # THE ROUTED PRODUCT IS F32 AND THIS KERNEL READS IT AS BF16. Wright's reduce-scatter moves the MoE
-    # accumulation as f32 (deviation ledger row 1), and `rg_ds_xsum_b16_f32`'s Y16 branch loads `y` with
-    # `v_bf16_ld_tnsr_b` -- so binding the f32 buffer made the kernel read each f32 as TWO bf16 halves, i.e.
-    # every other 16-bit word is a mantissa fragment. Measured: `p_ffn` absmax 1e34 (a residual is ~10) and the
-    # columns it poisoned went non-finite one layer later. The cast is one launch a slice.
-    y16 = lg.tensor((H, T), BF16)
-    lg.node("cast_f32_to_bf16", [lg.input("cp4_moe_recv", (H, T), F32)], [y16])
-    # THE PRODUCT IS A 3-D TENSOR TO THE KERNEL. `rg_ds_xsum_b16_f32` indexes its product as `y (H, 1, S)`
+    # THE ROUTED PRODUCT IS F32, NATURAL, AND MUST BE READ AS F32. `ds_xcomb` stores through
+    # `v_f32_st_tnsr`, i.e. in NATURAL row order, and the reduce-scatter and any f32->bf16 cast preserve it --
+    # so `rg_ds_xsum_b16_f32`'s Y16 branch, which loads `y` with `v_bf16_ld_tnsr_b` and widens it (the inverse
+    # of `even_odd_rows`), un-permuted it a SECOND time. The two terms kept their norms and lost their cross
+    # term: measured at L0 token 1023, |routed| 6.8664 and |sh*shs| 7.5852 (both correct, and the host's own
+    # operands give 11.4159 for the sum with cos(routed, shared) +0.26) against a round `|p_ffn|` of 10.1624
+    # with cos -0.0135 -- exactly the ordinary arm's two norms with the cross term destroyed. `Y32`
+    # (`rg_ds_xsum_b16y32_f32`) loads `y` as f32 in natural order, which also drops a bf16 rounding of the
+    # routed term and the cast launch. The shared expert keeps the bf16 split load: `cp4_sh` IS
+    # `even_odd_rows` order.
+    # THE PRODUCT IS A 3-D TENSOR TO THE KERNEL. `rg_ds_xsum_b16y32_f32` indexes its product as `y (H, 1, S)`
     # (`yc = {128 * b, 0, s}`), so a tensor DECLARED (H, T) makes that third index stride by `H * T` -- every
     # column past 0 read far outside the buffer. Measured: the combine's output at the probe column was 0.005
     # against the ordinary path's 5.1, i.e. the routed product and the shared expert both vanished. The
     # ordinary path binds `y2` as (H, 1, S) for exactly this reason; a reshape gives the kernel that shape.
     lg.node(
-        "rg_ds_xsum_b16_f32",
+        "rg_ds_xsum_b16y32_f32",
         [
-            lg.view(y16, (H, 1, T)),
+            lg.view(lg.input("cp4_moe_recv", (H, T), F32), (H, 1, T)),
             lg.input("cp4_one_c", (H, d.experts), F32),
             lg.input("cp4_one_s", (1, T), F32),
             lg.input("cp4_identity", (64, T), I32),

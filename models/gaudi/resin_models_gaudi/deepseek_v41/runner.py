@@ -816,13 +816,13 @@ class DeepSeekV41GaudiRunner:
             # row j and the loader row-permutes `sh_w2`'s rows); `ds_xsum` inverts that in its bf16 widening,
             # so `p_ffn` is natural while this raw read is not. Unpermuted, `routed + sh*shs` mixed two orders
             # and the probe reported cos +0.14 where the truth is +1.0.
-            _shv = (_shb.astype(np.uint32) << 16).view(np.float32)[
-                np.argsort(
-                    __import__("resin_models_gaudi.deepseek_v41.weights", fromlist=["x"]).even_odd_rows(
-                        m.d.hidden
-                    )
+            _raw = (_shb.astype(np.uint32) << 16).view(np.float32)
+            _iv = np.argsort(
+                __import__("resin_models_gaudi.deepseek_v41.weights", fromlist=["x"]).even_odd_rows(
+                    m.d.hidden
                 )
-            ]
+            )
+            _shv = _raw[_iv]
             _shs = float(np.asarray(dev.d2h(b["sh_s"] + 4 * _cap_col, (1,), np.float32))[0])
             _rt = np.asarray(dev.d2h(b["moe_recv"] + 4 * _H * _cap_col, (_H,), np.float32))
             print(
@@ -884,16 +884,32 @@ class DeepSeekV41GaudiRunner:
             # row j and the loader row-permutes `sh_w2`'s rows); `ds_xsum` inverts that in its bf16 widening,
             # so `p_ffn` is natural while this raw read is not. Unpermuted, `routed + sh*shs` mixed two orders
             # and the probe reported cos +0.14 where the truth is +1.0.
-            _shv = (_shb.astype(np.uint32) << 16).view(np.float32)[
-                np.argsort(
-                    __import__("resin_models_gaudi.deepseek_v41.weights", fromlist=["x"]).even_odd_rows(
-                        m.d.hidden
-                    )
+            _raw = (_shb.astype(np.uint32) << 16).view(np.float32)
+            _iv = np.argsort(
+                __import__("resin_models_gaudi.deepseek_v41.weights", fromlist=["x"]).even_odd_rows(
+                    m.d.hidden
                 )
-            ]
+            )
+            _shv = _raw[_iv]
             _shs = float(np.asarray(dev.d2h(b["cap_shs_l"] + 16 * _l, (1,), np.float32))[0])
             _pf = np.asarray(dev.d2h(b["cap_pf"] + 4 * m.d.hidden * _l,
                                      (m.d.hidden,), np.float32))
+            # WHICH ROW ORDER DOES EACH TERM ARRIVE IN? A permutation leaves each term's norm intact and
+            # destroys only the CROSS term, so a combine whose parts are all correct but misaligned reads as
+            # "norms fine, sum short" -- exactly the L0 signature (|routed| 6.87, |sh*shs| 7.59, but
+            # |p_ffn| 10.16 where the ordinary arm's same two terms give 11.47). All four alignments:
+            _cands = {"nat/nat": (_rt, _shv), "nat/raw": (_rt, _raw),
+                      "raw/nat": (_rt[_iv], _shv), "raw/raw": (_rt[_iv], _raw)}
+            _cos = {k: float(_pf @ (r + s * _shs) /
+                             (np.linalg.norm(_pf) * np.linalg.norm(r + s * _shs) + 1e-30))
+                    for k, (r, s) in _cands.items()}
+            print(
+                f"[cp4align] rank {self.rank} L{_l} col {_cap_col}: "
+                + " ".join(f"{k} {v:+.4f}" for k, v in _cos.items())
+                + f" | cross(nn) {float(_rt @ _shv / (np.linalg.norm(_rt) * np.linalg.norm(_shv) + 1e-30)):+.4f}"
+                + f" cross(oo) {float(_rt[_iv] @ _shv[_iv] / (np.linalg.norm(_rt) * np.linalg.norm(_shv) + 1e-30)):+.4f}",
+                file=__import__("sys").stderr, flush=True,
+            )
             print(
                 f"[cp4ffn] rank {self.rank} L{_l} col {_cap_col}: |routed| "
                 f"{float(np.linalg.norm(_rt)):.4f} |sh| {float(np.linalg.norm(_shv)):.4f} "

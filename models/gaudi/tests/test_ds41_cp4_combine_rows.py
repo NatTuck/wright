@@ -1,0 +1,145 @@
+"""The CP4 combine's ROW ORDERS, on one card, RED on the old graph and GREEN on the f32 routed read.
+
+`cp4_moe_add_graph` adds the reduce-scattered routed product (F32, and NATURAL -- `ds_xcomb` stores through
+`v_f32_st_tnsr`) to the shared expert's product (`cp4_sh`, BF16, and in `even_odd_rows` order -- `fp8_gemm_bf16`
+writes tensor row j to output row j over a row-permuted `sh_w2`). `rg_ds_xsum_b16_f32` loads BOTH through the
+bf16 widening, which un-permutes `even_odd_rows`; on the routed term, already natural, that is a SECOND
+un-permute. The two terms keep their norms and lose only their cross term, which is why the full engine's
+`|p_ffn|` was 10.1624 where the host's own operands give 11.4159 with `cos(routed, shared) = +0.26`.
+
+This test feeds exactly that situation -- a natural f32 `moe_recv` and a sigma-order bf16 `cp4_sh` -- and
+compares both the old graph (bf16 routed read) and the new one (`rg_ds_xsum_b16y32_f32`, f32 natural routed
+read) against `moe_recv + sh_raw[argsort(even_odd_rows)] * shs`.
+"""
+
+from __future__ import annotations
+
+import os
+
+import numpy as np
+import pytest
+from test_ds41_kernels import Run, bf16_round
+
+
+@pytest.fixture(scope="module")
+def device():
+    from resin_models_gaudi.synapse.runtime import SynapseError, open_device
+
+    card = os.environ.get("RESIN_GAUDI_CARD")
+    try:
+        opened = open_device(None if card is None else int(card))
+    except SynapseError as error:
+        pytest.skip(f"no Gaudi card available: {error}")
+    yield opened
+
+
+@pytest.fixture(scope="module")
+def recipes(device, tmp_path_factory):
+    from resin_models_gaudi.synapse.graph import RecipeCache
+
+    return RecipeCache(device, tmp_path_factory.mktemp("recipes"))
+
+
+H, E, T, SEED = 5120, 384, 64, 20240611
+
+
+def _legacy_combine(device, dims, tokens):
+    """`cp4_moe_add_graph` as it was: the routed product cast to BF16 and read through the bf16 widening."""
+    import struct
+
+    from resin_models_gaudi.deepseek_v41.layers import LayerGraph
+    from resin_models_gaudi.synapse.runtime import BF16, F32, I32
+
+    d, T = dims, tokens
+    lg = LayerGraph(device, f"cp4_moe_add_legacy_T{T}", d, T)
+    H = d.hidden
+    y16 = lg.tensor((H, T), BF16)
+    lg.node("cast_f32_to_bf16", [lg.input("cp4_moe_recv", (H, T), F32)], [y16])
+    lg.node(
+        "rg_ds_xsum_b16_f32",
+        [
+            lg.view(y16, (H, 1, T)),
+            lg.input("cp4_one_c", (H, d.experts), F32),
+            lg.input("cp4_one_s", (1, T), F32),
+            lg.input("cp4_identity", (64, T), I32),
+            lg.input("cp4_one_w", (64, T), F32),
+            lg.input("cp4_sh", (H, T), BF16),
+            lg.input("cp4_sh_s", (1, T), F32),
+        ],
+        [lg.p_out()],
+        struct.pack("i", 1),
+    )
+    return lg.g
+
+
+def test_cp4_combine_row_orders(device, recipes):
+    from resin_models_gaudi.deepseek_v41 import layers as L
+    from resin_models_gaudi.deepseek_v41.weights import even_odd_rows
+
+    rng = np.random.default_rng(SEED)
+    eo = even_odd_rows(H)
+    iv = np.argsort(eo)
+    recv = rng.standard_normal((H, T)).astype(np.float32)  # NATURAL, f32
+    sh_nat = (0.5 * rng.standard_normal((H, T))).astype(np.float32)
+    sh_raw = bf16_round(sh_nat[eo])  # the buffer's layout: stored row j holds natural row eo[j]
+    shs = np.abs(rng.standard_normal((1, T))).astype(np.float32) * 0.01 + 0.01
+    c = np.ones((H, E), np.float32)
+    one_s = np.ones((1, T), np.float32)
+    ident = np.full((64, T), -1, np.int32)
+    ident[0] = np.arange(T)
+    one_w = np.zeros((64, T), np.float32)
+    one_w[0] = 1.0
+
+    dims = L.Dims(hidden=H, heads=64, head_dim=512, q_lora=1536, o_lora=1024, groups=8, expert=576,
+                  experts=E, top=6, vocab=16160, eps=1e-20, hc_iters=20, hc_eps=1e-6, limit=10.0,
+                  route_scale=1.5, ranks=4, gather_tokens=0)
+    inputs = {"cp4_moe_recv": recv, "cp4_sh": (sh_raw.view(np.uint32) >> 16).astype(np.uint16),
+              "cp4_sh_s": shs, "cp4_one_c": c, "cp4_one_s": one_s, "cp4_identity": ident,
+              "cp4_one_w": one_w}
+    want = (recv + bf16_round(sh_raw[iv]) * shs).astype(np.float64)
+
+    # THE TWO TERMS ALONE, to name which one the kernel mishandles
+    zero_sh = dict(inputs, cp4_sh=np.zeros((H, T), np.uint16))
+    zero_y = dict(inputs, cp4_moe_recv=np.zeros((H, T), np.float32))
+    out = {}
+    for name, graph in (("legacy", _legacy_combine(device, dims, T)),
+                        ("y32", L.cp4_moe_add_graph(device, dims, T)),
+                        ("y32/routed_only", L.cp4_moe_add_graph(device, dims, T)),
+                        ("y32/shared_only", L.cp4_moe_add_graph(device, dims, T)),
+                        ("y32/ones", L.cp4_moe_add_graph(device, dims, T))):
+        run = Run(device, recipes, graph)
+        ins = inputs
+        if name.endswith("routed_only"):
+            ins = zero_sh
+        elif name.endswith("shared_only"):
+            ins = zero_y
+        elif name.endswith("ones"):
+            ins = dict(inputs, cp4_moe_recv=np.ones((H, T), np.float32),
+                       cp4_sh=np.zeros((H, T), np.uint16))
+        outs = [n for n in ("p_out", "X_out", "c_out") if n in run.recipe.persistent]
+        got = run({k: v for k, v in ins.items() if k in run.recipe.persistent}, outs)["p_out"]
+        got = got.astype(np.float64)
+        graph.destroy()
+        ref = want
+        if name.endswith("ones"):
+            ref = np.ones((H, T), np.float64)
+        elif name.endswith("routed_only"):
+            ref = recv.astype(np.float64)
+        elif name.endswith("shared_only"):
+            ref = (bf16_round(sh_raw[iv]) * shs).astype(np.float64)
+        a, b = got.ravel(), ref.ravel()
+        cos = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
+        rel = float(np.linalg.norm(a - b) / (np.linalg.norm(b) + 1e-30))
+        out[name] = (cos, rel)
+        per_col = np.linalg.norm(got, axis=0)[:6]
+        if name.endswith("ones"):
+            print(f"    ones: sum {got.sum():.1f} (want {H * T}) uniq {np.unique(np.round(got, 4))[:6].tolist()} "
+                  f"corner {np.round(got[:3, :3], 4).tolist()}")
+        print(f"  {name:7s} |p_out| {np.linalg.norm(a):.4f} |want| {np.linalg.norm(b):.4f} "
+              f"rel {rel:.3e} cos {cos:+.6f} col_norms {np.round(per_col, 2).tolist()}")
+
+    assert out["legacy"][0] < 0.9, "the bf16 routed read should scramble an already-natural product"
+    assert out["y32"][0] > 0.9999 and out["y32"][1] < 1e-3, (
+        f"the f32 routed read must reproduce routed + sh*shs: cos {out['y32'][0]:+.6f} "
+        f"rel {out['y32'][1]:.3e}"
+    )

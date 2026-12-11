@@ -34,7 +34,22 @@ void main(tensor y, tensor c, tensor hs, tensor ids, tensor wts, tensor sh, tens
                 e = e < 0 ? 0 : (e >= E ? E - 1 : e);
                 const float f = s_f32_ld_g(gen_addr(ic, wts)) * s_f32_ld_g(gen_addr(hc, hs));
                 int5 yc = {128 * b, 0, s, 0, 0}, cc = {128 * b, e, 0, 0, 0};
+#ifdef Y32
+                // THE ROUTED PRODUCT IS F32 AND ALREADY IN NATURAL ROW ORDER. `ds_xcomb` writes its output
+                // through `v_f32_st_tnsr` in natural order (it un-permutes `y2`), and the reduce-scatter and
+                // the f32->bf16 cast preserve that, so the bf16 widening below would un-permute it a SECOND
+                // time and leave the routed term row-scrambled against `sh`, which still needs the split
+                // load. Measured on the round at L0 (token 1023): the host's own operands give
+                // |routed + shared| 11.4159 with cos(routed, shared) +0.26, while the round produced 10.1624
+                // with cos -0.0135 -- the same two norms, no cross term. Reading `y` as f32 also drops a
+                // bf16 rounding and the caller's cast launch.
+                float128 yv;
+                yv.v1 = v_f32_ld_tnsr_b(yc, y);
+                yc[0] += 64;
+                yv.v2 = v_f32_ld_tnsr_b(yc, y);
+#else
                 const float128 yv = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(yc, y));
+#endif
                 a0 = v_f32_mac_b(yv.v1 * f, v_f32_ld_tnsr_b(cc, c), a0);
                 cc[0] += 64;
                 a1 = v_f32_mac_b(yv.v2 * f, v_f32_ld_tnsr_b(cc, c), a1);
