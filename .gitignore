@@ -13,3 +13,7 @@ target/
 *.so
 artifacts/
 profiles/
+
+# crash dumps (a 735 MB ELF core was once committed)
+core
+core.*

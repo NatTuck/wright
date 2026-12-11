@@ -583,19 +583,19 @@ class DeepSeekV41Gaudi:
             cfg, layers=self.n_layers, max_write=CP4_WRITE, draft_layers=self.stages
         )
         # narrow decode steps all-gather the ranks' partials and sum them in the next graph
+        # DIAGNOSTIC: RESIN_DS41_NO_ROUTED=1 zeroes the router's scaling factor, so every route weight is zero
+        # and the routed experts contribute nothing. It is SYMMETRIC -- `rg_moe_route_ssp_f32` takes
+        # `route_scale` as a parameter on both arms -- so it disables the routed term identically on the
+        # ordinary path and on a CP4 round while leaving the shared expert, the window attention and the
+        # combine's arithmetic untouched. It is a probe, never a serving configuration.
+        #
+        # UNSET IT MUST NOT TOUCH `route_scale` AT ALL: `Dims.of` already carries the checkpoint's
+        # `routed_scaling_factor`, and passing `None` through `replace` put `None` into
+        # `struct.pack("iif", K, E, d.route_scale)` and made every boot raise `struct.error`.
         self.d = replace(
             L.Dims.of(cfg, nranks, self.sl.vocab.stop - self.sl.vocab.start),
             gather_tokens=GATHER_T if nranks > 1 and gather else 0,
-            # DIAGNOSTIC: RESIN_DS41_NO_ROUTED=1 zeroes the router's scaling factor, so every route weight is
-            # zero and the routed experts contribute nothing. It is SYMMETRIC -- `rg_moe_route_ssp_f32` takes
-            # `route_scale` as a parameter on both arms, so this disables the routed term identically on the
-            # ordinary path and on a CP4 round while leaving the shared expert, the window attention and the
-            # combine's arithmetic untouched. It is a probe, never a serving configuration.
-            route_scale=0.0 if os.environ.get("RESIN_DS41_NO_ROUTED") else None,
-        ) if not os.environ.get("RESIN_DS41_NO_ROUTED") else replace(
-            L.Dims.of(cfg, nranks, self.sl.vocab.stop - self.sl.vocab.start),
-            gather_tokens=GATHER_T if nranks > 1 and gather else 0,
-            route_scale=0.0,
+            **({"route_scale": 0.0} if os.environ.get("RESIN_DS41_NO_ROUTED") else {}),
         )
         self.d_draft = replace(
             self.d,
