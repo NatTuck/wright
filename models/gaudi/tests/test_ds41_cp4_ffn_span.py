@@ -271,29 +271,45 @@ def test_cp4_route_graph_shared_expert_matches_the_four_shards(device, recipes, 
     from dataclasses import replace
 
     from resin_models_gaudi.deepseek_v41 import layers as L
-    from resin_models_gaudi.deepseek_v41.weights import even_odd_rows, mx8_rows
+    from resin_models_gaudi.deepseek_v41.weights import even_odd_rows, mx8_rows, row_scale_of
     from resin_models_gaudi.loading.convert import kperm
 
     T, WF, RANKS = 512, 2304, 4
     WS = WF // RANKS  # 576
     rng = np.random.default_rng(seed)
 
-    def mxfp8(rows, cols):
+    def raw8(rows, cols):
+        """Raw MXFP8 codes and 32x32 scales, BEFORE `mx8_rows`: the loader slices the columns first and only
+        then permutes K into tau order, so a K-shard must be cut from the raw codes."""
         b = rng.integers(0, 256, (rows, cols), dtype=np.uint8)
         b[(b & 0x7F) == 0x7F] = 0
-        # |w| ~ 2^-19 .. 2^-14: the SwiGLU clamp (limit 10) stays clear, so `shs` is a real scale
-        # rather than the clamp ceiling (at 2^-7 every lane saturated and shs was 0.5 everywhere)
+        # |w| ~ 2^-19 .. 2^-14: the SwiGLU clamp (limit 10) stays clear, so `shs` is a real scale rather
+        # than the clamp ceiling (at 2^-7 every lane saturated and shs was 0.5 everywhere)
         sc = rng.integers(108, 114, (rows // 32, cols // 32), dtype=np.uint8)
-        return mx8_rows(b, sc)
+        return b, sc
 
-    full1, full3, full2 = mxfp8(WF, H), mxfp8(WF, H), mxfp8(H, WF)
+    w1b, w1s = raw8(WF, H)
+    w3b, w3s = raw8(WF, H)
+    w2b, w2s = raw8(H, WF)
     order = even_odd_rows(H)
-    # the arena's layout: [w1 four row-shards | w3 four row-shards], scales likewise; w2 four COLUMN shards,
-    # row-permuted
+    # w1/w3 are sharded by ROWS, which is safe after the tau permutation: K is the contiguous 5120 axis and
+    # 5120 = 20 * 256, so the permutation never crosses a shard boundary
+    full1, full3 = mx8_rows(w1b, w1s), mx8_rows(w3b, w3s)
     sh_w13 = np.concatenate([full1.bytes, full3.bytes])
     sh_w13_s = np.concatenate([full1.row_scales, full3.row_scales])
-    sh_w2 = np.ascontiguousarray(full2.bytes[order])
-    sh_w2_s = full2.row_scales[order]
+    # w2 is sharded by COLUMNS, i.e. along K, and 576 is NOT a multiple of 256 -- slicing after `tperm` grabs
+    # tau-interleaved columns from neighbouring 256-blocks, which is what made this test red. Each shard is cut
+    # from the RAW codes and quantized with the FULL-row scale, exactly as weights.py does, and the arena's
+    # tensor is the concatenation of those four (what arena_slots' gather produces).
+    rs_full = row_scale_of(w2b, w2s)
+    w2_shards = []
+    for _r in range(RANKS):
+        _c = slice(_r * WS, (_r + 1) * WS)
+        _m = mx8_rows(np.ascontiguousarray(w2b[:, _c]),
+                      np.ascontiguousarray(w2s[:, _c.start // 32 : _c.stop // 32]), row_scale=rs_full)
+        w2_shards.append(np.ascontiguousarray(_m.bytes[order]))
+    sh_w2 = np.concatenate(w2_shards, axis=1)
+    sh_w2_s = _m.row_scales[order]
 
     X = np.zeros((4 * H, T), np.float32)
     X[:H] = (0.5 * rng.standard_normal((H, T))).astype(np.float32)
@@ -338,7 +354,7 @@ def test_cp4_route_graph_shared_expert_matches_the_four_shards(device, recipes, 
         runB = Run(device, recipes, g)
         inB = {**common, "sh_w13": np.concatenate([full1.bytes[rows], full3.bytes[rows]]),
              "sh_w13.s": np.concatenate([full1.row_scales[rows], full3.row_scales[rows]]),
-             "sh_w2": sh_w2[:, rows], "sh_w2.s": sh_w2_s,
+             "sh_w2": w2_shards[r], "sh_w2.s": sh_w2_s,
              "x13": np.zeros((2 * WS * H // 2, E), np.uint8),
              "x13.s": np.zeros((2 * WS * H // 32, E), np.uint8),
              "x13.k": np.full(E, -10, np.int32),
