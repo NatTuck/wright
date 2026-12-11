@@ -2015,3 +2015,76 @@ def test_the_publication_reconstructs_the_page_from_the_gathered_block():
             assert page_scales[j] == np.frombuffer(
                 image[scale_row, at : at + 4].tobytes(), np.float32
             )[0], (n_real, j, page_scales[j])
+
+
+def _rows_arm_shapes(ix_slab_cols: int):
+    """A stand-in with the two shape-only methods `rows_arm_graphs`' guard calls, bound as the model's are."""
+
+    class Fake:
+        def __init__(self) -> None:
+            self.ix_slab_cols = ix_slab_cols
+
+    Fake.ix_cols = __import__(
+        "resin_models_gaudi.deepseek_v41.model", fromlist=["x"]
+    ).DeepSeekV41Gaudi.ix_cols
+    Fake.ix_arm_slots = __import__(
+        "resin_models_gaudi.deepseek_v41.model", fromlist=["x"]
+    ).DeepSeekV41Gaudi.ix_arm_slots
+    return Fake()
+
+
+def test_the_rounds_index_score_covers_every_column_of_its_chunk():
+    """The rows arm's score launch covers `ix_arm_slots(shape) * query_block` columns, and that must be the
+    chunk's `ix_cols` -- no more, no less.
+
+    `query_block` is ONE SLOT's column count, not a tile width: `ds_ix_qacc.c` documents its index space as
+    `[C / 1024, Q / 8, S]` and its accumulator reads `sq[h + NH*t]` for `t < Q`, writing each score at the
+    token's ABSOLUTE column `qtok0 + t` (the slot record's lane 5). So the family scores `S * Q` columns of
+    its `T`, and `row_ops` binds `S = ix_cols // qb` slot records the gslot built at `Shape.qb`-wide blocks.
+
+    The round passed the WINDOW STAGING's 64-column slot width (`R // WIN_STAGE_SLOTS`), so at a 40k context
+    (cols = 512, S = 4) it scored 4 x 64 = 256 of its 512 columns, and at 512k (cols = 128, S = 1) 64 of 128.
+    `ix_tile_place` copies the CHUNK's `cols` columns into the slab whatever they hold, so the unscored half
+    of every block reached the top-512 selection as unwritten memory: half of every compressed layer's columns
+    listed the wrong keys -- the measured L2 `|p_attn|` 37.8609 against the ordinary arm's 32.4680.
+
+    Every admitted geometry is checked, because the chunk width depends on `kmax` (128 columns at 512k, the
+    whole slice at a short context) and only one of them was ever looked at.
+    """
+    from resin_models_gaudi.deepseek_v41 import model as M
+
+    s = M.Shape(cp4.R, True)
+    assert s.qb == cp4.QUERY_BLOCK == 128
+    assert M.rows_arm_query_block(s) == s.qb
+    for kmax in (8192, 40960, 131072, 262144, 528384):
+        fake = _rows_arm_shapes(M.ix_slab_cols_for(kmax))
+        cols, slots = fake.ix_cols(s), fake.ix_arm_slots(s)
+        assert slots * M.rows_arm_query_block(s) == cols, (kmax, cols, slots)
+        # and the ordinary path's own shapes keep the identity, so the guard below cannot fire there
+        for T in M.PREFILL_BUCKETS:
+            step = M.Shape(T, True)
+            assert (
+                fake.ix_arm_slots(step) * M.rows_arm_query_block(step) == fake.ix_cols(step)
+            ), (kmax, T)
+
+
+def test_the_score_family_refuses_a_query_block_that_leaves_columns_unscored():
+    """`rows_arm_graphs` builds `S` slots of `Q` columns into a slab `cols` wide: a `Q` that does not cover it
+    must be a build-time refusal, not half a listing.
+
+    RED on the unfixed tree two ways: `rows_arm_query_block` does not exist, and a 64-column query block built
+    a family that scored half of every block.
+    """
+    from resin_models_gaudi.deepseek_v41 import model as M
+
+    s = M.Shape(cp4.R, True)
+    fake = _rows_arm_shapes(M.ix_slab_cols_for(40960))
+    with pytest.raises(ValueError, match="query block"):
+        M.DeepSeekV41Gaudi.rows_arm_graphs(
+            fake, None, None, s, 2, 16, cp4.R // cp4.WIN_STAGE_SLOTS
+        )
+    # the step's own block passes the guard and the build proceeds into the graph builders, which need a card:
+    # the failure is no longer the guard's
+    with pytest.raises(Exception) as caught:
+        M.DeepSeekV41Gaudi.rows_arm_graphs(fake, None, None, s, 2, 16, M.rows_arm_query_block(s))
+    assert not isinstance(caught.value, ValueError) or "query block" not in str(caught.value)

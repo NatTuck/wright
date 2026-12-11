@@ -334,6 +334,24 @@ class Shape:
         return self.T // 2 + 1 if self.prefill else self.T
 
 
+def rows_arm_query_block(shape: Shape) -> int:
+    """The query block the rows arm's index-score family is built with for ``shape``: the STEP's own
+    ``Shape.qb``, and the only value that covers its chunk.
+
+    ``index_score_g_graph``'s ``query_block`` is the COLUMN COUNT OF ONE SLOT, not a tile width: the kernel
+    documents its index space as ``[C/1024, Q/8, S]`` and its accumulator reads ``sq[h + NH*t]`` for ``t < Q``,
+    writing each score at the token's absolute column ``qtok0 + t``. So ``S`` slots of ``Q`` columns cover
+    ``S*Q`` columns of the recipe's ``T``, and the rows arm binds ``S = ix_arm_slots(shape) = ix_cols//qb``
+    slots whose records the gslot built at ``Shape.qb``-wide blocks: ``S*Q`` must be exactly the chunk's
+    ``ix_cols`` or the tail of every block is scored by nobody while `ix_tile_place` copies it into the slab
+    anyway (which is what a CP4 round did with the window staging's 64-column slot width -- half of every
+    compressed layer's columns selected their keys out of the previous recipe's bytes).
+
+    ``rows_arm_graphs`` refuses a value that does not cover the chunk, so a caller cannot reintroduce it.
+    """
+    return shape.qb
+
+
 @dataclass(frozen=True, slots=True)
 class Row:
     """One sequence of a step: its first column, first position, real tokens, and its cache blocks: WINDOW block
@@ -2224,10 +2242,13 @@ class DeepSeekV41Gaudi:
         # The ordinary recipes declare the arena's count, so the pool cannot be bound to them (a section-size
         # mismatch), and their score body reads keys from that arena -- the round's scores must read its own
         # pool or the top-512 selects rows from the wrong KV even with the listed gather fixed.
+        # The query block is the STEP's (`Shape.qb` = 128), NOT the window staging's 64-column slot: the score
+        # launch's slots are the chunk's query blocks and its `Q` is one slot's column count, so a 64-column
+        # block scored half of every block and `ix_tile_place` placed the other half out of unwritten memory.
         _pool_blocks = -(-((self.kmax // 128 + 2) * C4.PAIR_ROWS) // C4.ARENA_BLOCK_ROWS)
         for _r in (1, 2):
             for _key, _g in self.rows_arm_graphs(
-                dev, attn, s, _r, _pool_blocks, R // C4.WIN_STAGE_SLOTS
+                dev, attn, s, _r, _pool_blocks, rows_arm_query_block(s)
             ).items():
                 graphs[("cp4/", *_key)] = _g
         # the owner's coefficient row, gathered (a (T, 24) table's lanes are strided)
@@ -2575,6 +2596,19 @@ class DeepSeekV41Gaudi:
         # body still runs over all T (its qacc writes the token's ABSOLUTE column and `ix_tile_place` takes the
         # chunk's first column from the slot table), so `row_ops` can reuse ONE recipe for every chunk.
         cols = self.ix_cols(s)
+        slots = self.ix_arm_slots(s)
+        if slots * qb != cols:
+            # `query_block` is ONE SLOT's column count (the kernels' `Q`: the accumulator reads `sq[h + NH*t]`
+            # for t < Q and writes the score at the token's absolute column), so the family covers
+            # `slots * Q` of the recipe's T columns -- and `ix_tile_place` copies the CHUNK's `cols` of them
+            # into the slab whatever they hold. A narrower block leaves the tail of every block unscored and
+            # placed from unwritten memory: the listing is then the previous recipe's bytes.
+            raise ValueError(
+                f"the rows arm's score family for T={T} is built with a {qb}-column query block over "
+                f"{slots} slot(s), i.e. {slots * qb} of its {cols} columns: the other {cols - slots * qb} "
+                f"would be scored by nothing and placed into the slab from unwritten memory. The rows arm's "
+                f"query block is the step's own `Shape.qb` ({s.qb}), not a slot width from another graph."
+            )
         kvis = self.ix_chunks(r) * INDEX_KEYS
         out = {}
         for k, g in self.score_groups(r):
@@ -3519,7 +3553,7 @@ class DeepSeekV41Gaudi:
                         # its row range of the full (kvis, T) slab), then ONE candidate-pruned selection over the
                         # slab (prefilter=512: 17.45 us/col at 400k vs the plain 84.75). Launches per layer:
                         # ceil(ntiles/G) + 1 -- the chain's count. No running set, no merge, no row chunks.
-                        graphs.update(self.rows_arm_graphs(dev, d, s, r, nb, qb))
+                        graphs.update(self.rows_arm_graphs(dev, d, s, r, nb, rows_arm_query_block(s)))
                 for kind in ("plain", "bmax", "mask"):
                     for carry in (False, True):
                         graphs["ixchain", s, kind, carry] = L.index_chain_graph(
