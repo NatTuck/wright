@@ -2278,3 +2278,39 @@ def test_an_engram_layers_ffn_reads_the_post_engram_stream_not_the_pre_gate_resi
     seg = src[at : at + 900]
     assert "sl(cp4_route_input(layer, self.engram_layers)" in seg, seg[:400]
     assert '"X": sl("x1"' not in seg, seg[:400]
+
+
+def test_an_engram_kv_source_collapses_the_post_engram_stream_in_its_compressor():
+    """`cp4/cmp` must collapse the SAME X the attention does: `x2` on an Engram layer, `x0` otherwise.
+
+    L14 is the one layer that is both an Engram layer (`engram_layer_ids`) and a KV source
+    (`kv_source_layers`), so it was the one layer whose compressor wrote the pool's compressed latents and
+    index keys from the PRE-Engram residual while its attention read the post-Engram stream. Every layer that
+    reads owner 14 (L14..L19) then gathered keys that do not belong to the hidden state they were computed
+    from. The ordinary path cannot make this mistake -- `attention_pre_graph` collapses X once and the
+    compressor consumes that `h32`, with `residual=False` making X the `x2` input on an Engram layer -- and
+    `attn_in` already carried the rule; the compressor did not.
+
+    Pinned by the RULE (`cp4_route_input`, the same one the ffn sub-layer uses) and by a source scan of the
+    compressor's binding, so a literal `"X": sl("x0"` in it is the regression.
+    """
+    import inspect
+
+    from resin_models_gaudi.deepseek_v41 import model as M
+
+    eng = tuple(CFG.engram_layer_ids)
+    kv = tuple(CFG.kv_source_layers)
+    assert set(eng) & set(kv) == {14}, "the finding is about the layer that is both"
+    # the sub-layer's INPUT residual: x2 on an Engram layer, x0 otherwise -- NOT `cp4_route_input`, which is the
+    # FFN's input (the attention's OUTPUT, x1, on a plain layer)
+    assert M.cp4_attention_input(14, eng) == "x2", "an Engram layer collapses the post-Engram stream"
+    assert M.cp4_attention_input(2, eng) == "x0", "a plain KV source collapses the residual"
+    assert M.cp4_route_input(2, eng) == "x1", "and the ffn reads the attention's output, a different buffer"
+
+    # BOTH bindings use the one helper, so they cannot drift apart again
+    src = inspect.getsource(M.DeepSeekV41Gaudi._cp4_program)
+    at = src.index('self.r["cp4/cmp", R, ratio]')
+    seg = src[at : at + 1200]
+    assert "sl(cp4_attention_input(layer, self.engram_layers)" in seg, seg[:400]
+    assert '"X": sl("x0"' not in seg, seg[:400]
+    assert src.count("sl(cp4_attention_input(layer, self.engram_layers)") >= 2, "attn_in too"

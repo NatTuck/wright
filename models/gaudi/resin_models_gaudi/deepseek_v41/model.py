@@ -379,6 +379,18 @@ def cp4_route_input(layer: int, engram_layers) -> str:
     return "x2" if layer in engram_layers else "x1"
 
 
+def cp4_attention_input(layer: int, engram_layers) -> str:
+    """The residual buffer a compressed layer's sub-layer COLLAPSES: ``x2`` on an Engram layer, ``x0`` otherwise.
+
+    Distinct from `cp4_route_input`, which is the FFN's input (the attention's OUTPUT, ``x1``, on a plain
+    layer): this one is what the attention's own collapse reads, and the COMPRESSOR must read the same buffer
+    because it collapses the same ``X``. The ordinary path cannot drift here -- `attention_pre_graph` collapses
+    X once and `_compress_store` consumes that ``h32``, with ``residual=False`` making X the ``x2`` input on an
+    Engram layer -- so this helper exists only because a round splits the compressor into its own graph.
+    """
+    return "x2" if layer in engram_layers else "x0"
+
+
 def rows_arm_query_block(shape: Shape) -> int:
     """The query block the rows arm's index-score family is built with for ``shape``: the STEP's own
     ``Shape.qb``, and the only value that covers its chunk.
@@ -1520,7 +1532,15 @@ class DeepSeekV41Gaudi:
                     seam["kv"].append(
                         self._op(
                             self.r["cp4/cmp", R, ratio], layer,
-                            {"X": sl("x0", slice_, 4 * cfg.hidden_size),
+                            # THE COMPRESSOR COLLAPSES THE SAME X THE ATTENTION DOES: on an Engram layer that is
+                            # the POST-Engram stream (`x2`), not the pre-Engram residual. L14 is the one layer
+                            # that is both an Engram layer and a KV source, so it wrote its compressed keys from
+                            # pre-Engram state and every layer reading owner 14 (L14..L19) gathered them. The
+                            # ordinary path cannot make this mistake: `attention_pre_graph` collapses its X once
+                            # and the compressor consumes that h32, and on an Engram layer `residual=False` makes
+                            # X the `x2` input. `attn_in` below already had the rule; the compressor did not.
+                            {"X": sl(cp4_attention_input(layer, self.engram_layers), slice_,
+                                     4 * cfg.hidden_size),
                              "c": sl("pre_mix1", slice_, COEF_LANES),
                              "attn_norm": self.w[f"l{layer}.attn_norm"],
                              "cmp_wkv": self.w[f"l{layer}.cmp_wkv"],
@@ -1562,7 +1582,7 @@ class DeepSeekV41Gaudi:
                     # an engram layer's graph is `residual=False`: it starts from the post-engram residual
                     # (x2), so the cross-rank window handoff on layers 1/14 must carry x2 and not pre-engram
                     # keys
-                    "X": sl("x2" if layer in self.engram_layers else "x0", slice_, 4 * cfg.hidden_size),
+                    "X": sl(cp4_attention_input(layer, self.engram_layers), slice_, 4 * cfg.hidden_size),
                     # LAYER 0's coefficients are the IDENTITY constant, exactly as the ordinary path binds
                     # `c_identity[T]` there: the embed graph does not write `c`
                     "c": sl("pre_mix1", slice_, COEF_LANES) if layer else self.c_identity[R],
