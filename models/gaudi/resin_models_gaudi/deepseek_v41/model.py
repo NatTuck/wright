@@ -3918,6 +3918,14 @@ class DeepSeekV41Gaudi:
             # lanes are PLANES, so lane j of column c is at j*T + c with T = the shape's T (for example 512 or
             # 2048 for an ordinary full-layer chunk) - passed in, because guessing it is how earlier reads went wrong.
             T = int(_os.environ.get("RESIN_DS41_DUMP_T", "2048"))
+            # THE ENGRAM GATHER at the same column: `eg_emb` is the fill's layout (a column's
+            # `256 * width` f32 contiguous at `c * 256 * width`), and the CP4 arm's `[cp4eg]` prints the same
+            # quantity at its owner's row -- the one comparison of the engram between the two arms.
+            if "eg_emb" in self.io and _os.environ.get("RESIN_DS41_DUMP_EG"):
+                _w = (self.cfg.engram_max_ngram_size - 1) * self.cfg.engram_n_heads
+                _eg = dev.d2h(self.io["eg_emb"] + 4 * 256 * _w * c, (256 * _w,), np.float32)
+                print(f"[pseg {tag}] eg column {c}: |eg| {float(np.linalg.norm(_eg)):.4f} "
+                      f"head8 {np.round(_eg[:8], 6).tolist()}")
             xa = dev.d2h(self.x[0] + c * 16 * H, (4 * H,), np.float32).reshape(4, H)
             print(f"[parts {tag}] X col {c}: norms {[round(float(np.linalg.norm(xa[i])), 5) for i in range(4)]} "
                   f"head16 " + " ".join(" ".join(f"{v:.5f}" for v in xa[i][:16]) for i in range(4)))

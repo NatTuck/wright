@@ -613,6 +613,48 @@ class DeepSeekV41GaudiRunner:
         # no complaint. The bands are the round's two slices, `INDEX_TOP` slots a column.
         from resin_models_gaudi.deepseek_v41 import cp4 as _L4
 
+        # THE COMPRESSED LISTING'S CONTENT, read with the KERNEL's own addressing: `ix_list` is declared
+        # (INDEX_TOP, T) with dim0 contiguous, so the kernel's `int5 lc = {k, c}` is the flat word
+        # `k + INDEX_TOP*c`; `row_ops` puts chunk `ci` at `4*INDEX_TOP*ci*cols` and `_ix_ops` puts slice `sl`
+        # at `4*INDEX_TOP*T*sl`. The reader is VALIDATED against the memset sentinel: with PUBPROBE armed the
+        # program poisons word 0 before the source layer's selection, and the kernel must overwrite it with its
+        # no-keys marker for column 0 (vis 0 there), so word 0 reads -1 only if this reader is looking at the
+        # word the kernel wrote.
+        from resin_models_gaudi.deepseek_v41.model import Shape
+
+        _top = 512  # INDEX_TOP: the listing's slots a column
+        _cols = m.ix_cols(Shape(_L4.R, True))
+        _nch = m.ix_col_chunks(Shape(_L4.R, True))
+        _n = 2 * _nch * _top * _cols
+        _il = np.asarray(dev.d2h(m.io["ix_list"], (_n,), np.int32))
+        _ls = np.asarray(dev.d2h(m.io["ix_lslots"], (2 * _nch * 8 * _cols,), np.int32))
+        print(
+            f"[cp4list] rank {self.rank} layout: cols {_cols} chunks {_nch} words {_n} "
+            f"word0 {int(_il[0])} (the memset sentinel, overwritten by the kernel for a vis-0 column)",
+            file=__import__("sys").stderr,
+            flush=True,
+        )
+        for _sl in range(rnd.n_slices):
+            for _col in (0, _L4.R - 1):
+                _ci, _within = divmod(_col, _cols)
+                _at = ((_sl * _nch) + _ci) * _top * _cols + _within * _top
+                _row = _il[_at : _at + _top]
+                _rat = ((_sl * _nch) + _ci) * 8 * _cols + _within * 8
+                _rec = _ls[_rat : _rat + 8]
+                _vis = int(
+                    np.asarray(
+                        dev.d2h(m.cp4.buf["cp4_ix_vis2"] + 4 * (_sl * _L4.R + _col), (1,), np.int32)
+                    )[0]
+                )
+                _live = _row[_row >= 0]
+                print(
+                    f"[cp4list] rank {self.rank} slice {_sl} column {_col} vis {_vis}: "
+                    f"record {_rec.tolist()} | first8 {_row[:8].tolist()} at508 {_row[508:].tolist()} "
+                    f"| live {int(_live.size)} ascending {bool(_live.size == 0 or np.all(np.diff(_live) >= 0))} "
+                    f"max {int(_live.max()) if _live.size else -1}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
         # THE INDEX CHAIN'S INPUTS, read at the same place the chain reads them: `blk` (per query block: its
         # first position and the entries its last column sees) and `ix_vis` (per column: its visible entry
         # count), then the score slab's first words. The listing came back empty with the right bindings and
