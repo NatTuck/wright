@@ -1267,7 +1267,11 @@ class DeepSeekV41Gaudi:
         b["cp4_cs_g1"] = buf(4 * 128 * C4.R * nsl)
         b["cp4_cs_g2"] = buf(4 * 128 * (C4.R // 2) * nsl)
         b["cp4_cmp_groups"] = buf(4 * 4 * (C4.R // 2) * nsl)
-        b["cp4_cmp_rows"] = buf(4 * C4.R * nsl)
+        # PER OWNER, because the pending-state ROW differs per ratio-2 owner: `state_row(block, owner, pos)` has
+        # the owner's index among the pending owners in it, so one shared table would make all three owners
+        # write the same record. That was harmless while every entry was -1 (`ds_cstate` skips a negative row)
+        # and stops being harmless the moment a row is named.
+        b["cp4_cmp_rows"] = buf(4 * C4.R * nsl * len(self.geo.pending_owners))
         # The round's host-Engram embeddings: one (256 * J, R) f32 table a (slice, layer) pair, the layout the
         # ordinary fill writes (`eg_emb[256*j + i, c]`, a column contiguous). The step tables are TMAX wide and
         # hold ONE slice's rows, so binding `t(f"eg.{layer}")` from every slice made slice 1 read slice 0's
@@ -1515,6 +1519,8 @@ class DeepSeekV41Gaudi:
         for layer in range(self.n_layers):
             ratio = self._ratio(layer)
             owner = layer in cfg.kv_source_layers
+            # the owner's index among the ratio-2 owners: the pending-state row is per owner, so the table is
+            oi = self.geo.pending_owners.index(layer) if ratio > 1 else 0
             source = layer in cfg.index_source_layers
             cs = "cs1" if ratio else "cs0"
             common = {
@@ -1576,7 +1582,8 @@ class DeepSeekV41Gaudi:
                              "cmp_store": t(f"cp4_comp_store{ratio}") + 4 * 8 * R * slice_,
                              "cmp_sink": self.io["cmp_sink"], "cmp_stored": self.io["cmp_stored"],
                              **({"cmp_groups": b["cp4_cmp_groups"] + 4 * 4 * (C4.R // 2) * slice_,
-                                 "cmp_rows": b["cp4_cmp_rows"] + 4 * C4.R * slice_,
+                                 "cmp_rows": b["cp4_cmp_rows"]
+                                 + 4 * C4.R * (len(self.geo.pending_owners) * slice_ + oi),
                                  "cmp_state": self.state} if ratio > 1 else {})},
                         )
                     )  # fmt: skip

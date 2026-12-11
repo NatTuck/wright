@@ -1336,6 +1336,22 @@ class DeepSeekV41GaudiRunner:
             )
             # and the PUBLISH page: the one holding this round's last real position
             m.cp4.win_pub_row = page_row(rnd.real_end - 1)
+            # THE PENDING STATE'S BLOCK, for an odd round only. The last real position opens a ratio-2 group the
+            # round cannot close; its record is what the next DECODE reads to complete that group. A BLOCK ID,
+            # not `page_row`: `cache.state_row` indexes the pending state by `window_block_id`.
+            def page_block(pos: int) -> int:
+                offset = pos // C4.WINDOW - start
+                if not 0 <= offset < width:
+                    raise ValueError(
+                        f"window block {pos // C4.WINDOW} is outside this row's table "
+                        f"({start} .. {start + width - 1})"
+                    )
+                j = lo + offset
+                return int(
+                    geo.window_block_id(int(group.block_slab_ids[j]), int(group.block_slotnums[j]))
+                )
+
+            m.cp4.pending_block = page_block(rnd.real_end - 1) if rnd.n_real % 2 else None
             # and the HISTORY blocks, for the compressed-history scatter: block `b` of the row's table (the
             # index is the entry page's position over a 256-token block)
             hist = plan.cache_groups[1]
@@ -1377,6 +1393,7 @@ class DeepSeekV41GaudiRunner:
             # turning it into a None row makes the failure appear later as a wrong-key read.
             m.cp4.win_prior_row = None
             m.cp4.win_pub_row = None
+            m.cp4.pending_block = None
             if os.environ.get("RESIN_DS41_CP4_DEBUG"):
                 print(
                     f"[cp4page] rank {self.rank}: no window page bound ({error})",
@@ -1539,9 +1556,19 @@ class DeepSeekV41GaudiRunner:
                 groups[g, 1] = c if inside else 0
             self._cp4_host.append(groups)
             m.device.h2d(b["cp4_cmp_groups"] + 4 * 4 * (C4.R // 2) * sl, groups)
-            rows = np.full(C4.R, -1, np.int32)
-            self._cp4_host.append(rows)
-            m.device.h2d(b["cp4_cmp_rows"] + 4 * C4.R * sl, rows)
+            # THE PENDING ROW, PER RATIO-2 OWNER. An odd round's last real position opens a group it cannot
+            # close; `ds_cstate` writes a record only for a column whose row is >= 0, so leaving every row -1
+            # meant nothing was written and the next DECODE completed the group from ZERO state. Each owner
+            # gets its own table because `state_row` carries the owner's index among the pending owners.
+            npend = len(m.geo.pending_owners)
+            for oi, owner_layer in enumerate(m.geo.pending_owners):
+                rows = np.full(C4.R, -1, np.int32)
+                if m.cp4.pending_block is not None and real > 0 and first + real == rnd.real_end:
+                    rows[real - 1] = int(
+                        m.geo.state_row(m.cp4.pending_block, owner_layer, rnd.real_end - 1)
+                    )
+                self._cp4_host.append(rows)
+                m.device.h2d(b["cp4_cmp_rows"] + 4 * C4.R * (npend * sl + oi), rows)
             meta = np.zeros(8, np.int32)
             meta[0], meta[1] = pos0, real
             self._cp4_host.append(meta)

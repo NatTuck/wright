@@ -372,10 +372,18 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                 send, recv, count = payload
                 native.allgather(send, recv, count)
         elif kind == "broadcast:compressor_state":
-            native.broadcast(
-                m.cp4.buf["comp_state"], m.cp4.buf["comp_state"],
-                C4.COMP_STATE_LEN * C4.KV_ROW_BYTES // 4, root=payload.state_root,
-            )
+            # ONE PENDING RECORD, AT ITS OWN OFFSET. A record is [kv 512 | score 512] = 2*head_dim f32 = 4096
+            # bytes, and it is dim0 of `cmp_state (2*head_dim, state_rows)` -- and DIM0 IS THE CONTIGUOUS AXIS
+            # (see `state_load.c`: "row r is (., r % PR, r / PR)"), so the record is a contiguous run at
+            # `4096 * row` and a flat broadcast names it exactly.
+            #
+            # This handler was written as `COMP_STATE_LEN * KV_ROW_BYTES // 4` = 8192 f32 from the buffer's
+            # START, i.e. EIGHT records from record 0 -- neither the right count nor the right offset. It was
+            # harmless only because NOTHING EVER EMITTED IT: a handler that is never called is a handler that
+            # was never checked, and a constant that has never been executed has never been verified.
+            root, row = payload
+            at = m.cp4.buf["comp_state"] + 4 * 2 * m.d.head_dim * row
+            native.broadcast(at, at, 2 * m.d.head_dim, root=root)
         elif kind.startswith("broadcast:last_"):
             send, recv, count, root = payload
             native.broadcast(send, recv, count, root=root)

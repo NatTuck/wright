@@ -1468,7 +1468,6 @@ def slice_state_bytes(cfg, tp: int) -> int:
     GiB spare. An over-count on the needed side is the safe direction, so this was never a correctness bug
     -- it was a cap on the round size, and the round size is the lever on the weight stream.
     """
-    H = cfg.hidden_size
     return align_up(
         # X / X_out / X_prev are activations_bytes' first term; the pre-mix/attn-hc tables are its fourth
         4 * 64 * tp  # the mHC site's r, per slice
@@ -1543,6 +1542,13 @@ class Cp4:
     """the block base row of the page holding ``start_pos - 1`` -- what rank 0's slice 0 reads from the PREVIOUS
     round -- from the Engine's block table (``layer_rows`` is added per layer). ``None`` until the runner binds
     it, and a prior copy refuses by name rather than reading the staging."""
+    pending_block: int | None = None
+    """the WINDOW block id holding the round's LAST REAL position, set only when ``n_real`` is odd.
+
+    That position opens a ratio-2 group the round cannot close, so its pending state is left for the next
+    DECODE -- which runs on every rank while the record is written only on the owner. ``None`` means the round
+    left nothing pending (an even ``n_real``, whose last group is complete). A block ID, not an arena row:
+    the pending state is indexed by ``window_block_id``, which is what ``cache.state_row`` takes."""
     win_pub_row: int | None = None
     """the block base row of the page holding ``real_end - 1`` -- what THIS round publishes. A different page
     from ``win_prior_row`` for every round after the first; binding one for both made each continuation round
