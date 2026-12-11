@@ -702,11 +702,25 @@ class DeepSeekV41GaudiRunner:
                     file=__import__("sys").stderr,
                     flush=True,
                 )
+        _cap_col = rnd.owner.local % _L4.R + _L4.R  # this rank's slice 1, row 511 -> its own local column
+        # THE ROUTE TABLES at the capture column: `cp4_ids`/`cp4_wts` are (64, tp) per rank, the router's top-K
+        # with `route_scale` already in the weights. A routed product that is short with every expert valid and
+        # the weights summing to the scaling factor is the tile loop; short with fewer routes than K, or with
+        # weights that do not sum, is the router.
+        for _l in (0, 1):
+            _ids = np.asarray(dev.d2h(b["cp4_ids"] + 4 * 64 * _cap_col, (8,), np.int32))
+            _wts = np.asarray(dev.d2h(b["cp4_wts"] + 4 * 64 * _cap_col, (8,), np.float32))
+            print(
+                f"[cp4route] rank {self.rank} L{_l} col {_cap_col}: ids {_ids.tolist()} "
+                f"wts {np.round(_wts, 6).tolist()} sum {float(_wts.sum()):.6f} "
+                f"nz {(int((_ids >= 0).sum()))}/8",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
         # THE COMBINE'S THREE TERMS at the CAPTURE column (rank r's own row 511 of slice 1 = global
         # r*1024 + 1023, the column the ordinary arm's `[cap]` reads): the reduce-scattered routed product,
         # the shared expert's product and its scale, and the combine's own output. A partial that is short
         # with the routed term short is the routed MoE; short with the routed term full is the combine.
-        _cap_col = rnd.owner.local % _L4.R + _L4.R  # this rank's slice 1, row 511 -> its own local column
         for _l in (0, 1):
             _rt = np.asarray(dev.d2h(b["cap_moe_l"] + 4 * m.d.hidden * _l,
                                      (m.d.hidden,), np.float32))
