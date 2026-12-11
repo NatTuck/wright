@@ -978,7 +978,6 @@ class DeepSeekV41Gaudi:
             column = 4 * 4 * H * self.n_layers
             b["cap_x0"] = buf(column)
             b["cap_x1"] = buf(column)
-            b["cap_c"] = buf(4 * COEF_LANES * self.n_layers)
             # the two partials the chain feeds forward: a residual that does not move is a partial that is
             # zero, and this names which one
             b["cap_pa"] = buf(4 * H * self.n_layers)
@@ -1050,7 +1049,6 @@ class DeepSeekV41Gaudi:
             # ONE SLOT A LAYER (a shared slot printed the last layer's numbers 40 times)
             for _n in ("cap_x0c0", "cap_x1c0", "cap_pac0", "cap_pfc0"):
                 b[_n] = buf(4 * 4 * H * self.n_layers)
-            b["cap_emb_c"] = buf(4 * COEF_LANES)
             # THE COEFFICIENT TABLES, PER LAYER, the owner's slice: a (T, 24) table is lane-major so one token's
             # 24 lanes cannot be copied out, and the table is the ONE quantity neither arm has ever compared --
             # the seam bug that cost a session was a coefficient binding, and every post-mix in the round reads
@@ -1155,13 +1153,10 @@ class DeepSeekV41Gaudi:
         b["moe_recv"] = buf(4 * tp * H)  # f32: the reduce-scatter moves the MoE accumulation as f32
         b["sh"] = buf(2 * tp * H)
         b["sh_s"] = buf(4 * tp)
-        # the tile tables: one fixed-capacity slot per tile of the largest capacity, and one expert-id row each
-        caps = C4.MoeCaps.all()
-        max_tiles = max(8, G * top // 32 + 8)
-        b["moe_tile_idx"] = buf(4 * caps.largest * max_tiles)
-        b["moe_tile_wt"] = buf(4 * caps.largest * max_tiles)
-        b["moe_tile_e"] = buf(64 * 4 * max_tiles)
-        b["max_tiles"] = max_tiles
+        # NO TILE TABLES. `moe_tile_idx`/`moe_tile_wt`/`moe_tile_e` (and `max_tiles`) were allocated here and
+        # listed in `cp4.ACTIVATIONS`, but the routed MoE's tiling is device-side inside `cp4_routed_graph`:
+        # no recipe ever bound them and nothing ever wrote them. Leftovers of an earlier host-tiled design;
+        # `tests/test_ds41_cp4_buffers_bound.py` is the gate that keeps this from coming back.
         # the linear window's staging tables: one slot over all 640 keys, five 129-row pages
         # eight query slots of 64 columns, every one of them over the SAME five staging pages: slot j's keys
         # are the whole 640-key linear window (the tile's column offset is the graph's, not the table's)

@@ -1586,9 +1586,6 @@ ACTIVATIONS = (
     "moe_recv",     # (tp, hidden) bf16
     "sh",           # (tp, hidden) bf16 per slice, the shared expert's product
     "sh_s",         # (tp,) f32
-    "moe_tile_idx", # per tile: (cap,) i32
-    "moe_tile_wt",  # per tile: (cap,) f32
-    "moe_tile_e",   # per tile: (64,) i32
     "moe_identity", # (top, tp) i32, the combine's trivial route table
     "moe_one",      # (hidden, experts) f32 ones, the combine's row factor
     "moe_one_s",    # (tp,) f32 ones, the combine's activation scale

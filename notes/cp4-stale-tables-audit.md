@@ -45,7 +45,27 @@ session:
 | `cap_c`, `cap_emb_c` | small | capture buffers with **zero** references anywhere in the tree (not even a debug print) |
 
 Harmless — they cost a few hundred KiB and cannot be read wrongly — but they are the only remaining names in
-`ACTIVATIONS`/`_cp4_buffers` with no writer, so they are worth deleting to keep this audit's answer "none".
+`ACTIVATIONS`/`_cp4_buffers` with no writer.
+
+**Removed** in `tests: drop the CP4 round's dead allocations and gate the audit` (this commit):
+`moe_tile_idx`, `moe_tile_wt`, `moe_tile_e`, `max_tiles` (`model.py`, the whole tile-table block), `cap_c`,
+`cap_emb_c`, and the three `moe_tile_*` entries in `cp4.ACTIVATIONS`.
+
+### The gate: `models/gaudi/tests/test_ds41_cp4_buffers_bound.py`
+
+The audit is now a host test, so "allocated but never bound" fails a test instead of needing an audit. It
+re-scans `_cp4_buffers` and requires a writer for every device buffer, with the two dynamic constructors
+listed explicitly because a literal search cannot see through them:
+
+- **`sl_ix(name, sl)` returns `b["cp4_" + name.replace(".", "_")] + per * sl`** — the whole `cp4_` index-table
+  family (`ix_vis{r}`, `ix_visb{r}`, `blk{r}`, `cmp_blocks{r}`, `ix{r}_rec`, `ix{r}_gb`) is referenced through
+  a string. **This is the caveat that matters: `cp4_ix1_rec`/`cp4_ix1_gb` have a device writer (`prog["ixg"]`)
+  and a literal-name grep reports them as unwritten.** They are the two names this audit nearly filed as
+  suspects.
+- `sl(name, ...)` / `t(name)` band arithmetic for the `{k}`-loop allocations (`x{k}`, `p_attn{k}`, `p_ffn{k}`,
+  `pre_mix{k}`).
+
+Checked both ways: re-adding `b["cap_c"] = buf(...)` fails both the writer scan and the `REMOVED` assertion.
 
 ### Reverse direction: upload size vs declared size (the `sh_w2` truncation class)
 
