@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib as _hashlib
 import json
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -265,7 +266,22 @@ class DeepSeekV41GaudiRunner:
             # a value that is wrong (the two are indistinguishable from a dump of uninitialised memory)
             for _n in ("x0", "x1", "x2"):
                 m.device.memset32(m.cp4.buf[_n], 0, m.cp4_tp * 4 * m.d.hidden)
+        # `RESIN_DS41_CP4_HOST_PROF`: the round's HOST phases, in ms, one line a round. The round's wall is
+        # 1.63 s and its launches span 1.24 s, so ~0.39 s a round is host work between rounds -- and that host
+        # time has four candidate homes: this program build (`_cp4_programs`, whose cache key carries
+        # `start_pos`, so a 25-round request MISSES on every round), the step tables, the mask/position
+        # tables, and the sampler's wait. Which one it is decides whether the fix is a cache, a batched
+        # upload, or overlap. Off by default: the timers are `perf_counter` calls, ~1 us each.
+        _hp = os.environ.get("RESIN_DS41_CP4_HOST_PROF") not in (None, "", "0")
+        _t = {} if _hp else None
+
+        def _mark(name: str) -> None:
+            if _hp:
+                _t[name] = time.perf_counter()
+
+        _mark("a")
         program, upload = self._cp4_programs(rnd)
+        _mark("program")
         # the host tables' ring: this round gets a fresh list and the arrays of `_CP4_HOST_STEPS` rounds ago are
         # released (see the constant)
         self._cp4_host_ring.append(self._cp4_host)
@@ -273,8 +289,11 @@ class DeepSeekV41GaudiRunner:
             self._cp4_host_ring.pop(0)
         self._cp4_host = []
         self._cp4_upload_step_tables(rnd, plan)
+        _mark("step_tables")
         self._cp4_upload_tables(rnd, upload)
+        _mark("tables")
         self.executor.cp4_pass(program, upload, list(range(len(program.sections))), "cp4 round")
+        _mark("submit")
         self._cp4_print_probe()
         if os.environ.get("RESIN_DS41_CP4_DEBUG"):
             self._cp4_debug(rnd)
@@ -305,6 +324,18 @@ class DeepSeekV41GaudiRunner:
             raise
         if len(tokens) != rows:
             raise RuntimeError(f"the CP4 sampler returned {len(tokens)} tokens for {rows} rows")
+        _mark("sample")
+        if _hp:
+            print(
+                f"[cp4hprof] rank {self.rank} start {rnd.start_pos} "
+                f"program {1e3 * (_t['program'] - _t['a']):7.1f} ms  "
+                f"step_tables {1e3 * (_t['step_tables'] - _t['program']):7.1f} ms  "
+                f"tables {1e3 * (_t['tables'] - _t['step_tables']):7.1f} ms  "
+                f"submit {1e3 * (_t['submit'] - _t['tables']):7.1f} ms  "
+                f"sample {1e3 * (_t['sample'] - _t['submit']):7.1f} ms",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
         # RECORD THE ROUND'S TOKENS, exactly as the ordinary prefill does after its pass
         # (`gaudi_ds41.rs:2264` `self.seen(py, sequence, p, chunk)`). The record is what the Engram hash reads
         # for the tokens BEFORE a position, and it is also what `Context::before` restores from the window

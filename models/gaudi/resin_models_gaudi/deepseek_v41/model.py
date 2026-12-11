@@ -2387,6 +2387,15 @@ class DeepSeekV41Gaudi:
         graphs = self._cp4_graphs()
         recipes = self.recipes.compile_many(list(graphs.values()), workers=1)
         self.r.update(dict(zip(graphs.keys(), recipes, strict=True)))
+        if os.environ.get("RESIN_STEP_PROF"):
+            # THE CP4 FAMILY'S `PROF` NAMES. `RESIN_STEP_PROF` prints `PROF<TAB><recipe handle><TAB><us>` a
+            # launch (crates/resin-gaudi/src/step.rs), and `_compile` maps a handle to a graph key by its
+            # position in the compile order. The CP4 family compiles LATER, from this method, so without these
+            # lines every one of a round's 527 launches reported a handle no reader could name -- which is
+            # exactly the CP4 decomposition the perf work needs. The handle is printed from the recipe itself
+            # rather than from an index, so the mapping cannot drift.
+            for key, recipe in zip(graphs.keys(), recipes, strict=True):
+                print(f"PROFNAME\t{recipe.handle}\tcp4:{key}", flush=True)
         for g in graphs.values():
             g.destroy()
         # the attached runtime does not exist yet (it is made once the arena is), so the count is kept here
