@@ -11,9 +11,11 @@ from __future__ import annotations
 
 
 def config():
-    """The published checkpoint's geometry.
+    """The published checkpoint's geometry, field for field.
 
-    It is the DeepSeek-V4.1-Flash-1017 config's own numbers;
+    It is the DeepSeek-V4.1-Flash-1017 config's own numbers -- EVERY field of it, not the subset the guards
+    happen to read today, because a fixture that is right about ten fields and wrong about eleven is how a
+    sweep ends up reporting on a model that does not exist;
     `test_ds41_graph_reads.py::test_the_fixture_matches_the_checkpoint` checks them against the
     checkpoint's `config.json` when one is present.
     """
@@ -46,19 +48,19 @@ def config():
         candidate_topk_blocks=2048,
         candidate_block_size=8,
         engram_layer_ids=(1, 14),
-        engram_num_embeddings=(1 << 20, 1 << 20),
+        engram_num_embeddings=(384006168, 384016682),
         engram_max_ngram_size=4,
         engram_n_heads=8,
-        engram_head_dim=64,
+        engram_head_dim=256,
         dspark_block_size=5,
-        dspark_noise_token_id=0,
+        dspark_noise_token_id=128799,
         dspark_target_layer_ids=(37, 38, 39),
         dspark_markov_rank=256,
         rms_norm_eps=1e-20,
         rope_theta=10000.0,
-        compress_rope_theta=10000.0,
-        rope_factor=8.0,
-        rope_original_max_position=4096,
+        compress_rope_theta=160000.0,
+        rope_factor=16.0,
+        rope_original_max_position=65536,
         rope_beta_fast=32.0,
         rope_beta_slow=1.0,
         index_n_heads=32,
@@ -67,10 +69,10 @@ def config():
         swiglu_limit=10.0,
         hc_sinkhorn_iters=20,
         hc_eps=1e-6,
-        engram_vocab_size=1 << 20,
-        engram_pad_token_id=0,
-        engram_compressed_vocab_size=1 << 20,
+        engram_vocab_size=16000000,
+        engram_pad_token_id=2,
+        engram_compressed_vocab_size=99092,
         num_nextn_predict_layers=3,
-        dspark_n_routed_experts=384,
-        dspark_num_experts_per_tok=6,
+        dspark_n_routed_experts=128,
+        dspark_num_experts_per_tok=3,
     )

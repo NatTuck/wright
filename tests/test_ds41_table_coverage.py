@@ -130,20 +130,18 @@ def _coverage_plans(m, shape, rng):
                 positions.append(pos0)
                 column += 1
             out.append((np.asarray(positions, np.int64), rs, None, False, None))
-            if rows >= 1:
-                # A DECODE STEP CARRYING ITS OWN TOKENS is the ordinary serving path: the host supplies the
-                # batch's tokens and the fill writes `tok` for every live column. Without this plan the
-                # live-prefix assertion below never ran on a decode shape at all, and with `rows > 1` it
-                # still skipped T=1 -- the single-token decode step, which is the hot path.
-                out.append(
-                    (
-                        np.asarray(positions, np.int64),
-                        rs,
-                        rng.integers(0, m.cfg.vocab_size, len(rs)),
-                        True,
-                        None,
-                    )
+            # AND ONE CARRYING ITS OWN TOKENS, which is the ordinary serving path: the host supplies the
+            # batch's tokens and the fill writes `tok` for every live column. Unconditional on purpose --
+            # every decode shape gets it, T=1 (the single-token step, and the hot path) included.
+            out.append(
+                (
+                    np.asarray(positions, np.int64),
+                    rs,
+                    rng.integers(0, m.cfg.vocab_size, len(rs)),
+                    True,
+                    None,
                 )
+            )
         if m.stages and T >= m.block + 1:
             b = max(1, T // (m.block + 1))
             rs = [prefill_row(m, rng, 1, int(rng.integers(0, 9_000))) for _ in range(b)]

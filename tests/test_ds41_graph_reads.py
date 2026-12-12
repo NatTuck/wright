@@ -370,8 +370,16 @@ def test_the_sweep_states_which_arms_it_does_not_build():
 
 
 def test_the_fixture_matches_the_checkpoint():
-    """When the checkpoint is present, the inline fixture above must equal its geometry. Skips only for
-    want of a checkpoint -- and says so in the reason rather than passing quietly."""
+    """When a checkpoint is present, EVERY field of the shared fixture must equal its geometry.
+
+    Every field, not a chosen subset: the sweep and the coverage guard read `engram_layer_ids`,
+    `candidate_source_layer`, `candidate_topk_blocks` and `index_topk` as well as the layer counts, so a
+    comparison over ten of them would let the other six drift while this test stayed green.
+    `dataclasses.fields` is what makes that exhaustive rather than a list someone has to remember to extend.
+
+    Skips only for want of a checkpoint -- and says so in the reason rather than passing quietly.
+    """
+    import dataclasses
     import json
     import os
 
@@ -381,24 +389,17 @@ def test_the_fixture_matches_the_checkpoint():
     path = checkpoint / "config.json"
     if not path.is_file():
         pytest.skip(
-            "DS41_CHECKPOINT is not set, so the inline geometry fixture cannot be compared to the "
-            "checkpoint's; the two graph guards above still ran"
+            "DS41_CHECKPOINT is not set, so the shared geometry fixture cannot be compared to the "
+            "checkpoint's; every other test in this file and in tests/test_ds41_table_coverage.py still ran"
         )
     real = DeepSeekV41Config.from_hugging_face(json.loads(path.read_text()))
     fixture = _config()
-    for name in (
-        "num_hidden_layers",
-        "compress_ratios",
-        "kv_source_layers",
-        "index_source_layers",
-        "sliding_window",
-        "head_dim",
-        "index_head_dim",
-        "dspark_block_size",
-        "num_nextn_predict_layers",
-        "vocab_size",
-    ):
-        assert getattr(fixture, name) == getattr(real, name), (
-            f"the graph fixture's {name} is {getattr(fixture, name)!r} but the checkpoint's is "
-            f"{getattr(real, name)!r}: the guards above are sweeping a geometry that is not the model's"
-        )
+    differing = {
+        f.name: (getattr(fixture, f.name), getattr(real, f.name))
+        for f in dataclasses.fields(fixture)
+        if getattr(fixture, f.name) != getattr(real, f.name)
+    }
+    assert not differing, (
+        "the shared geometry fixture differs from the checkpoint's in these fields (fixture, checkpoint): "
+        f"{differing} -- the guards would be sweeping a geometry that is not the model's"
+    )
