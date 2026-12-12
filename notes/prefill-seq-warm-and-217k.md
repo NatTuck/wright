@@ -309,3 +309,39 @@ at 11.8489) is served correctly on an already-warm cache.
 99.5 % of A's prefix and cannot evict it. `A_after_C` is therefore "A again after a different task on a warm
 cache", not a mixed-history-in-the-strong-sense arm. A disjoint C would need its own boot, and this note does not
 claim it ran.
+
+## CP4 top-k logprobs: design confirmed, NOT shipped — one fact cannot be settled from source
+
+**Why it is not in the tree.** The patch is pure Python (`ForwardOutput` already accepts
+`top_indptr`/`top_token_ids`/`top_logprobs`, all three optional together, so no rebuild is needed), but the top-k
+must be computed from `m.logits_all` and **its layout is ambiguous in source**. Two candidates appear in the
+tree's own debug code (`model.py:4558-4570`):
+
+- **rank-slowest**, `g = r*V_r + v`, each rank's block `(V_r, C)` column-major;
+- **rank-fastest**, `g = v*R + r`, the buffer as `(C, V*R)` with the rank permuted inside each token id.
+
+The all-gather that writes it (`native.allgather((self.logits, _R_COLUMN, 4*vocab), self.logits_all, vocab)`,
+`model.py:5764`) gathers one column of `vocab` floats per rank, which is consistent with either reading depending
+on the destination offset, and the tree's own comment says **"whichever order reproduces the token the sampler
+actually emitted is the buffer's real layout"** — i.e. it is decided by a run, not by reading.
+
+**A wrong top-k is worse than the current failure.** Today a `top_logprobs > 0` request above 8,192 tokens raises
+`runner did not return requested top logprobs`: a hard, visible, unmistakable failure. A top-k computed from the
+wrong layout would return *plausible ids with plausible logprobs*, which is a number that cannot be distinguished
+from data — the exact failure mode this campaign has spent the night removing. So it is not shipped on a guess.
+
+**What is settled, for whoever picks it up:**
+
+- the API contract: `ForwardOutput` carries the three arrays, optional **together**, `top_indptr` partitioning
+  them per scored token, validated by `validate_requested_logprobs` (`crates/resin-py/src/lib.rs:2193-2235`);
+- the patch point: the single `ForwardOutput(...)` in `_forward_cp4` (`runner.py:394-399`), adding the three
+  fields **only when `top_logprobs > 0`**, so the default path is byte-identical and cannot regress these gates;
+- the cost, which is real and must be documented as a requested cost rather than a default: one column of the
+  compact logits is `V = 129,280` f32 ≈ 517 KB, plus a sync, per sampled row, **paid only when asked for**;
+- the test plan: `top_logprobs=0` leaves all three `None`; a >8,192-token request no longer raises; the returned
+  top ids **include the sampled id** and its logprob matches the sampler's to f32; `np.diff(top_indptr) == top_n`;
+  logprobs non-increasing within a row; and the same request with and without top-k produces the **same sampled
+  id** (a top-k request must not perturb the sample);
+- **the one experiment that settles the layout**, and it costs one request: run a single 20k prefill with
+  `RESIN_DS41_HEAD_DEBUG=1`, which already prints both orders for the sampled columns and the token the sampler
+  emitted. Whichever order's argmax reproduces that token is the layout, and the patch becomes mechanical.
