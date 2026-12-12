@@ -56,6 +56,15 @@ void main(tensor arena, tensor list, tensor blocks, tensor loff, tensor slots, t
             #pragma unroll
             for (int u = 0; u < KEYS; u++) {
                 // shared: one row for every column (the table is (P,)); otherwise this column's own row
+                // NO `lat0 >= 0` TEST HERE, UNLIKE `ds_gather_dense_f4` / `ds_gather_win_blk` / `ds_store_f4`
+                // -- so a `-1` page would resolve to `lat_off - 1`, i.e. the previous owner's last row, and be
+                // read as if it were this column's. It is a ROBUSTNESS GAP, not a live defect, and the reason
+                // is worth writing down so nobody re-derives it: (1) every column of the compiled bucket gets
+                // a selection record every step, because `ix_cols(shape)` sizes itself from `shape.T` and not
+                // from `n_real`, so `row_ops`' chunk loop covers all T columns and no column keeps a stale
+                // count; (2) a listed entry a live column can see has `p < seen = (pos+1)/ratio`, so
+                // `p >> 7 <= (seen-1)/128`, which the row's history block table always covers -- the page is
+                // allocated before it can be listed. Add the test if either half changes.
                 int5 bc = {p[u] >> 7, shared ? 0 : s, 0, 0, 0};
                 lat[u] = s_i32_ld_g(gen_addr(bc, blocks)) + lat_off;
             }

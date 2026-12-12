@@ -383,6 +383,21 @@ def draft_name(spec, draft_tokens: int, assistant) -> str:
     return f"{kind}{draft_tokens}"
 
 
+def _empty_report(path) -> None:
+    """Write the empty result file a follower rank leaves behind -- and never let THIS be the traceback.
+
+    A rank that dies takes the harness's temp directory with it, so the `finally` block's write raised
+    `FileNotFoundError: .../results.json` on every surviving rank and printed a second traceback after the real
+    one. Two tracebacks where the second is a cleanup artifact is how a harness failure gets read as the
+    verdict; recreate the directory and swallow only that.
+    """
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text("[]")
+    except OSError:
+        pass
+
+
 def _rank(
     rank,
     port,
@@ -548,38 +563,53 @@ def _run_rank(
             from scripts.oracle_mode import run_teacher_force
 
             if worker is not None and not groups.is_driver:
-                Path(report_path).write_text("[]")
+                _empty_report(report_path)
                 raise SystemExit(0)
             try:
                 if rank == 0:
                     run_teacher_force(engine, raw, spec, checkpoint, options)
             finally:
-                Path(report_path).write_text("[]")
+                _empty_report(report_path)
             raise SystemExit(0)
         if os.environ.get("RESIN_ORACLE_REFERENCE") or os.environ.get("RESIN_ORACLE_DUMP_NEEDLE"):
             from scripts.oracle_mode import run_oracle
 
             if worker is not None and not groups.is_driver:
-                Path(report_path).write_text("[]")
+                _empty_report(report_path)
                 raise SystemExit(0)
             try:
                 if rank == 0:
                     run_oracle(engine, raw, spec, checkpoint, options)
             finally:
-                Path(report_path).write_text("[]")
+                _empty_report(report_path)
             raise SystemExit(0)
         if os.environ.get("RESIN_TAIL_BOUNDARY_ARM"):
             from scripts.tail_boundary import run_tail_boundary
 
             arm = os.environ["RESIN_TAIL_BOUNDARY_ARM"]
             if worker is not None and not groups.is_driver:
-                Path(report_path).write_text("[]")
+                _empty_report(report_path)
                 raise SystemExit(0)
             try:
                 if rank == 0:
                     run_tail_boundary(engine, raw, spec, checkpoint, options, arm)
             finally:
-                Path(report_path).write_text("[]")
+                _empty_report(report_path)
+            raise SystemExit(0)
+        # THE 20k PREFILL GATE: solo vs batch-2 on the SAME request, plus the oracle's first token. Env-switched
+        # for the same reason as the modes below (an option is dropped through three signatures), and it needs
+        # this harness for the ranks, the model load and the card claim.
+        if os.environ.get("RESIN_PREFILL_GATE"):
+            from scripts.prefill_gate import run_prefill_gate
+
+            if worker is not None and not groups.is_driver:
+                _empty_report(report_path)
+                raise SystemExit(0)
+            try:
+                if rank == 0:
+                    run_prefill_gate(engine, raw, spec, checkpoint, options)
+            finally:
+                _empty_report(report_path)
             raise SystemExit(0)
         # the needle gate is switched by an ENVIRONMENT variable, not an option: `run_benchmark` forwards the
         # options through three signatures and a dict, and one of them drops a key it does not know
@@ -589,13 +619,13 @@ def _run_rank(
             # the followers serve the driver's requests and must not fall through to the sweep; every rank
             # leaves the harness's result file behind, because the driver reads it after the spawn
             if worker is not None and not groups.is_driver:
-                Path(report_path).write_text("[]")
+                _empty_report(report_path)
                 raise SystemExit(0)
             try:
                 if rank == 0:
                     run_needle(engine, raw, spec, checkpoint, options)
             finally:
-                Path(report_path).write_text("[]")
+                _empty_report(report_path)
             raise SystemExit(0)
         if options.get("grid"):
             _run_grid(
