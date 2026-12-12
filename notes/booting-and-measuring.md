@@ -173,3 +173,34 @@ is the authority and the script is the bug.
 
 Both are cases where a run that did not do what it claimed looks exactly like one that did. The discriminator
 in each case is outside the engine: the tool's job log for a kill, the run's own debug output for an arm.
+
+## The Engine's context capacity comes from the prefill-context ladder, not from the model
+
+`_context_capacity` (`scripts/bench.py:105`) is `max(case.context_length) + headroom`, and the cases come from
+`--prefill-context-lengths`, whose default ladder tops out at **65536**. So **every run above 64k silently needs
+a flag nobody would think to pass**, and the configured serving target is **512k** -- two orders of magnitude
+above the default.
+
+The failure mode is an **admission rejection**: `ValueError: request context length N exceeds Engine
+context_length 65565`. That reads like a policy refusal and is a harness default. Pass
+`--prefill-context-lengths <length>` when the prompt is longer than the ladder's top.
+
+## Require one line from the run stating what it actually did
+
+Five traps in two days share a property that makes them findable: **the discriminator is a line the run prints
+about itself, not anything the engine says.**
+
+| trap | the line that discriminates |
+|---|---|
+| an arm's enabling variable unset by a later line | `[cp4plan]` / `[cp4hprof]`, the row split |
+| a killed job's `-15` | the tool's job log, not the engine's |
+| `logits_all` not existing in the tree | the flag being absent, not the run failing |
+| the context ladder refusing above 64k | `exceeds Engine context_length` vs the flag passed |
+| "the round completed" | the profiler's own lines |
+
+> Before trusting a run's outcome, require one line from the run stating what it actually did -- the arm, the
+> row split, the token count, the context capacity. Runs that print what they did can be audited; runs that
+> print only their result cannot.
+
+**"It completed" is not evidence that the intended path ran.** After two days of a dead CP4 path, that
+distinction is the whole point.
