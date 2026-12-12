@@ -205,6 +205,9 @@ class DeepSeekV41GaudiRunner:
         if native_ranks is not None and nranks > 1:
             barrier = native_ranks.barrier
         elif groups is not None and nranks > 1:
+            # E731 IS ENABLED in this project's rule set, so this noqa is load-bearing. RUF100 called it
+            # unused only because it was evaluated under a narrowed `--select`, where E731 is not
+            # selected: a tool's verdict is relative to the configuration it ran under.
             barrier = lambda: ranks.barrier(groups.replica.handle)  # noqa: E731
         self._barrier = barrier
         self.geometry = geometry

@@ -227,7 +227,7 @@ def build_executor(runner):
                 _SAMPLED["top_lp"],
                 _SAMPLED_BYTES,
             ),
-        ),  # fmt: skip
+        ),
         sample=(sample, _SAMPLE_LAST),
         geometry=(g.slab_rows, g.window_block_rows, g.history_block_rows, per),
         model={

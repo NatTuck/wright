@@ -129,6 +129,13 @@ def read_write():
 
 
 @pytest.fixture(scope="module")
+def media_read_write():
+    """`_graphs()` with the IMAGE arm on -- `media=True` is in the shipped tp4 preset, so this is the
+    ordinary path as it is actually served, and both other sweeps pin it off."""
+    return _fake_model(media=True)._graphs()
+
+
+@pytest.fixture(scope="module")
 def cp4_read_write():
     """`_cp4_graphs()` built on the same stub device: the CP4 round's OWN recipes.
 
@@ -140,9 +147,10 @@ def cp4_read_write():
     return _fake_model(cp4=True)._cp4_graphs()
 
 
-def _fake_model(cp4: bool = False):
+def _fake_model(cp4: bool = False, media: bool = False):
     """An instance with only the state `_graphs`/`_cp4_graphs` and their helpers read, so the REAL builders
-    run. ``cp4`` selects the CP4 round family, whose graphs are built only when the process asked for CP4."""
+    run. ``cp4`` selects the CP4 round family, whose graphs are built only when the process asked for CP4;
+    ``media`` selects the image arm, which the SHIPPED tp4 preset turns on."""
     from collections import defaultdict
 
     from resin_models_gaudi.deepseek_v41 import cache as W
@@ -181,7 +189,10 @@ def _fake_model(cp4: bool = False):
     ]
     m._allocs, m._constants, m._spans = [], set(), []
     m.consts = {}
-    m.media = False
+    m.media = media
+    # `img_columns` (the `img` buffer's width, which the media graph declares) is
+    # `max(TMAX, max_batch_size * VISION_MAX_IMAGE_TOKENS)`, so the fixture needs a batch target
+    m.max_batch_size = 4
     m.stages = 0
     m.d_draft = None
     m.engram = None
@@ -365,6 +376,69 @@ def _config_ok_buckets():
     from resin_models_gaudi.deepseek_v41 import model as M
 
     return list(M.DECODE_BUCKETS) + list(M.PREFILL_BUCKETS)
+
+
+# --------------------------------------------------------------------------- the image arm
+def test_no_media_graph_reads_an_anonymous_tensor_it_does_not_write(media_read_write):
+    """The same predicate with the IMAGE arm on, which is how the shipped tp4 preset runs.
+
+    `deploy/models.py`'s `deepseek_v41-gaudi2-tp4` sets `media=True`, so `embed_img` is built and bound for
+    the configuration actually served -- and both other sweeps pin `media=False`. An unaudited live arm whose
+    failure mode is "answers in text" is the shape that cost this project two days.
+    """
+    bad = {}
+    for key, graph in media_read_write.items():
+        persistent = {n for n, t in graph.tensors.items() if t.persistent}
+        read, written = set(), set()
+        for _guid, ins, outs in getattr(graph, "_rw", []):
+            written.update(outs)
+            read.update(n for n in ins if n is not None)
+        orphans = sorted((read - persistent) - written)
+        if orphans:
+            bad[str(key)] = orphans
+    assert not bad, (
+        "these graphs (image arm on) read a graph-local tensor no node in them writes: " f"{bad}"
+    )
+
+
+def test_no_media_graph_reads_a_tensor_before_its_first_write(media_read_write):
+    """The ordering form, with the image arm on."""
+    bad = {}
+    for key, graph in media_read_write.items():
+        persistent = {n for n, t in graph.tensors.items() if t.persistent}
+        early = [n for n in ordering_violations(getattr(graph, "_rw", [])) if n not in persistent]
+        if early:
+            bad[str(key)] = early
+    assert not bad, f"these graphs read a graph-local tensor before any node writes it: {bad}"
+
+
+def test_the_media_arm_adds_exactly_its_own_graph(read_write, media_read_write):
+    """The image arm must add one `embed_img` a bucket and nothing else, and it must reach every bucket.
+
+    A delta assertion rather than a total: the ordinary count can move for reasons that have nothing to do
+    with the image arm, and this test is about what `media=True` costs. It also fails if the arm builds
+    nothing -- which is the way an arm silently stops existing.
+    """
+    from resin_models_gaudi.deepseek_v41 import model as M
+
+    # the SHAPES, not the bucket values: `T = 32` is a prefill bucket and a decode bucket both, and the
+    # arm builds one graph a shape
+    shapes = [M.Shape(t, False) for t in M.DECODE_BUCKETS] + [
+        M.Shape(t, True) for t in M.PREFILL_BUCKETS
+    ]
+    img = {k[1] for k in media_read_write if isinstance(k, tuple) and k[0] == "embed_img"}
+    assert img == set(shapes), (
+        f"embed_img was built for {sorted((s.T, s.prefill) for s in img)} and the ordinary path runs "
+        f"{sorted((s.T, s.prefill) for s in shapes)}: a shape with no image graph would run an image step "
+        "through the text embed"
+    )
+    assert len(media_read_write) - len(read_write) == len(shapes), (
+        f"the image arm added {len(media_read_write) - len(read_write)} graphs for {len(shapes)} shapes; "
+        "it must add exactly one `embed_img` each and nothing else"
+    )
+    assert set(read_write) <= set(media_read_write), (
+        "turning the image arm on removed a graph the ordinary path builds"
+    )
 
 
 # --------------------------------------------------------------------------- the CP4 round's own family

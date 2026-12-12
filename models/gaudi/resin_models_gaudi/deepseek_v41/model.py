@@ -1482,7 +1482,7 @@ class DeepSeekV41Gaudi:
             # the round-ending window publication, per layer: the copies that put the round's tail page into
             # the arena's window page. Empty when the block table is not bound (then nothing is published and
             # a continuation round refuses at its prior copy).
-            "publish": {},  # fmt: skip
+            "publish": {},
             "hist_publish": [],  # the compressed-history scatter, after the last KV source's seam
             "embed": [],
             "engram": {},
@@ -1535,7 +1535,7 @@ class DeepSeekV41Gaudi:
                 self.r["ixg", s, r], None,
                 {"blk": sl_ix(f"blk{r}", slice_), "ix_rec": sl_ix(f"ix{r}.rec", slice_),
                  "ix_gbase": sl_ix(f"ix{r}.gb", slice_)},
-            )  # fmt: skip
+            )
             for slice_ in range(rnd.n_slices)
             for r in (1, 2)
             if ("ixg", s, r) in self.r
@@ -1625,7 +1625,11 @@ class DeepSeekV41Gaudi:
                     )  # fmt: skip
             tail_sl = max(0, rnd.ring_tail_end(self.rank))
 
-            def attn_in(slice_: int) -> dict[str, int]:
+            # `layer` is BOUND AS A DEFAULT, not read from the enclosing scope: this closure is defined
+            # inside `for layer in range(self.n_layers)`, so an unbound reference would silently make
+            # every layer the last one the moment a call site moved out of the iteration -- which the
+            # seam's `collectives` list already does with its own closures. B023.
+            def attn_in(slice_: int, layer: int = layer) -> dict[str, int]:
                 """The attention's INPUT bindings for a slice -- one definition, because the seam's tail launch
                 and the per-slice attention must read the SAME inputs or the tail launch stores different keys
                 than the slice's own store.
@@ -5296,7 +5300,7 @@ class DeepSeekV41Gaudi:
                     "dsp_anchor": t("dsp_anchor"),
                     "dsp_out": self.io["dsp_out"],
                 },
-            )  # fmt: skip
+            )
             for b in range(1, DSPARK_ROWS + 1)
             if ("dsp_markov", s, b) in self.r
         }
