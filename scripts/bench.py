@@ -898,12 +898,26 @@ def run_benchmark(
             numa="off",
         )
         records = json.loads(output.read_text())
+        def _binding(rank: int):
+            """One rank's card binding, or None when it never wrote one.
+
+            A DIAGNOSTIC MODE EXITS FROM THE DISPATCH, and a rank that exits there still wrote its binding --
+            except when the mode's own work ended the process a different way. Reading unconditionally then
+            raised `FileNotFoundError: binding-0.json` AFTER a complete, valid gate report had been written, and
+            turned a passing run into exit code 1: the verdict and the harness's bookkeeping are different
+            facts and must not share an exit status.
+            """
+            path = output.with_name(f"binding-{rank}.json")
+            if not path.exists():
+                return None
+            try:
+                return json.loads(path.read_text())
+            except (OSError, ValueError):
+                return None
+
         placement = {
             "mode": numa,
-            "bindings": [
-                json.loads(output.with_name(f"binding-{rank}.json").read_text())
-                for rank in range(topology.world_size)
-            ],
+            "bindings": [_binding(rank) for rank in range(topology.world_size)],
         }
         for rank in range(topology.world_size):
             output.with_name(f"binding-{rank}.json").unlink(missing_ok=True)

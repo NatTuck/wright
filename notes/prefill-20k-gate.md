@@ -22,7 +22,8 @@ of a prompt are CP4 rounds, and the last row is the one whose output the first g
 | off | `CP4_DEBUG`, `SECTION_DEBUG(_DUMP)`, `ARENA_ZERO`, `SCRATCH_POISON`, `BOUNDARY_PROBE`, `IXCAP`, `DUMP_STEP` |
 
 Artifacts: `/tmp/cp4-design/pgate/report2.json` (raw boot), `report-final.json` (offline comparison against the
-completed reference), `boot2.log`, and the boot that failed first, `boot.log`.
+completed reference), **`report-tf.json`** (the teacher-forced boot, raw and separate), `boot2.log`,
+`boot-tf.log`, and the boot that failed first, `boot.log`.
 
 ## The result
 
@@ -51,9 +52,47 @@ completed reference), `boot2.log`, and the boot that failed first, `boot.log`.
 Token 0 is the argmax over the prefill's last column, so it is the prefill's own output — that is the direct
 prefill gate, and it passes on a robust decision for both prompts. Tokens 1-23 are a decode chain: they match
 the reference exactly, which is strong evidence that the whole continuation is right, but it is **not**
-evidence about the prefill on its own. Teacher forcing (forcing the reference's first K tokens as prefill, in
-solo and batch-2) is what would make positions 1..K-1 prefill-visible; it is the next targeted boot and this
-note does not claim it was done.
+evidence about the prefill on its own.
+
+### The teacher-forced confirmation: positions 0-3, all prefill, all correct
+
+A second boot walked the reference's own first four tokens as a **growing prefill** (`prompt + reference[:j]`,
+one token out) for both prompts, solo and batch-2 — 4 positions x 2 prompts x (1 solo + 1 batch of 2) = **16
+requests**, and **16 of 16 matched**:
+
+| prompt | pos | prompt tokens | steps solo/batch | reference | Wright solo | Wright batch | margin (nats) |
+|---|---|---|---|---|---|---|---|
+| `p20k_up` | 0 | 20,480 | 5 / 10 | 223 | 223 | 223 | **4.3649** |
+| `p20k_up` | 1 | 20,481 | 6 / 12 | 3712 | 3712 | 3712 | **8.0953** |
+| `p20k_up` | 2 | 20,482 | 6 / 12 | 553 | 553 | 553 | **7.6322** |
+| `p20k_up` | 3 | 20,483 | 6 / 12 | 14 | 14 | 14 | **5.3535** |
+| `p20k_down` | 0 | 20,480 | 5 / 10 | 223 | 223 | 223 | **4.7325** |
+| `p20k_down` | 1 | 20,481 | 6 / 12 | 21772 | 21772 | 21772 | **5.7870** |
+| `p20k_down` | 2 | 20,482 | 6 / 12 | 2225 | 2225 | 2225 | **7.5911** |
+| `p20k_down` | 3 | 20,483 | 6 / 12 | 14 | 14 | 14 | **6.1774** |
+
+Each position is compared against **its own** reference margin, not a prompt-level minimum. Every one of the 16
+decisions was held by the reference by at least 4.36 nats — more than twice the 2.0-nat threshold — and every
+one matched, in both arms. `cached_tokens` was 0 in all 16.
+
+**What each position actually exercises, which is not the same thing at 0 as at 1-3.** Forcing a token makes
+the prompt 20,481 / 20,482 / 20,483 tokens, and `MIN_ROUND_TOKENS` is 176, so `plan_route` returns an **allowed
+tail** for a row shorter than that (verified directly: row lengths 1-4 give `round=None, refusal=False`). So:
+
+- **position 0** (20,480 tokens, five rows) is decided by the last **CP4 round** — a recheck of the primary
+  result on the pure CP4 path;
+- **positions 1-3** (20,481-20,483 tokens, **six** rows: 5 x 4,096 plus a 1-3 token tail) are decided by an
+  **ordinary tail row reading the KV the CP4 rounds wrote** — the round-to-tail boundary, not a CP4 round.
+
+The step counts in the table are the measurement that says so: 5 steps at position 0 and **6** at positions 1-3,
+the extra step being the tail row. So a match at positions 1-3 is evidence about the tail reading the rounds'
+published state; it is **not** evidence about a CP4 round at 20,481 tokens. Both are prefill decisions, which is
+what makes positions 1-3 prefill-visible at all.
+
+The same boot re-ran the five primary arms and reproduced them exactly (both prompts 24/24 against the
+reference, solo and batch, verdict list again empty), so the primary result has now been observed in two
+independent processes.
+
 
 ## Two limits, stated with the result
 
@@ -111,6 +150,8 @@ python scripts/prefill_gate_compare.py \
   --report /tmp/cp4-design/pgate/report2.json \
   --reference /data/nat/Models/GGUF/reference/reference-20k.json \
   --out /tmp/cp4-design/pgate/report-final.json     # the offline comparison, no device
+
+RESIN_PREFILL_GATE_TF=4 /tmp/cp4-design/pgate-tf.sh   # the teacher-forced confirmation (16 requests)
 ```
 
 `tests/test_ds41_prefill_gate.py` (20 tests) pins every judgement the gate makes, including that the detector
