@@ -349,3 +349,25 @@ def test_a_key_only_retrieval_arm_does_not_crash_and_reports_truncation():
     recs = _records(x=stopped)
     _, verdicts = _judge_one(recs, [{"label": "x", "suite": "s", "prompt": "p", "kind": "single"}], notes)
     assert any(v.startswith("DEFECT") and "finished on its own" in v for v in verdicts), verdicts
+
+
+def test_a_retrieval_arm_still_reports_id_stability():
+    """Boot 1 hid a real non-determinism because the retrieval branch returned before the identity check: the
+    same prompt gave two different continuations in one process and the report said nothing about it."""
+    notes = {"p#key": "ZQ7X-4412"}
+    recs = _records(cold=_arm([7] * 24), warm=_arm([7, 8] + [0] * 22))
+    _, verdicts = _judge_one(recs, [
+        {"label": "cold", "suite": "s", "prompt": "p", "kind": "single"},
+        {"label": "warm", "suite": "s", "prompt": "p", "kind": "single", "compare_with": "cold"},
+    ], notes)
+    assert any(v.startswith("DEFECT") and "diverge at 1" in v for v in verdicts), verdicts
+
+
+def test_a_construction_miss_is_labelled_a_semantic_failure_not_an_implementation_defect():
+    """At 217k there is no independent oracle and llama.cpp failed the same design at 20k, so a full-budget miss
+    is a statement about the construction and the model's retrieval -- not proof of a Wright bug."""
+    notes = {"p#expect": [[10, 11, 12]], "p#label": "construction"}
+    recs = _records(x=_arm([7] * 24))
+    _, verdicts = _judge_one(recs, [{"label": "x", "suite": "s", "prompt": "p", "kind": "single"}], notes)
+    assert any(v.startswith("CONSTRUCTION/SEMANTIC RETRIEVAL FAIL") for v in verdicts), verdicts
+    assert not any(v.startswith("DEFECT") for v in verdicts), verdicts

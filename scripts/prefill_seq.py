@@ -85,6 +85,8 @@ def _suite_prompts(plan: dict, recipe) -> tuple[dict, dict, dict]:
             if key:
                 notes[f"{name}#key"] = str(key)
             expect = entry.get("expect_ids")
+            if entry.get("retrieval_label"):
+                notes[f"{name}#label"] = str(entry["retrieval_label"])
             if expect:
                 notes[f"{name}#expect"] = [[int(v) for v in seq] for seq in expect]
         ref_path = spec.get("reference")
@@ -188,6 +190,7 @@ def _judge(plan, records, prompt_lens, refs, notes, threshold, decode) -> tuple[
             #     running out of budget (INCONCLUSIVE), and both quote numbers instead of printing a bool.
             expect = notes.get(f"{member}#expect")
             key = notes.get(f"{member}#key")
+            label_kind = notes.get(f"{member}#label")
             if expect or key:
                 if expect:
                     hit = any(len(seq) <= len(got) and got[: len(seq)] == seq for seq in expect)
@@ -203,8 +206,28 @@ def _judge(plan, records, prompt_lens, refs, notes, threshold, decode) -> tuple[
                      "expected": detail, "generated_tokens": len(got), "n_predict": cap,
                      "short": short, "stopped_early": stopped_early, "got_prefix": got[:8]}
                 )
+                if base:
+                    want_base = ids_of(base, member)
+                    if want_base is not None:
+                        at_base = _first_divergence(got, want_base)
+                        checks.append({"label": label, "member": member, "kind": "retrieval_identity",
+                                       "against": base, "ids_equal": at_base is None,
+                                       "first_divergence": at_base, "cached_tokens": hit})
+                        verdicts.append(
+                            f"{'PASS' if at_base is None else 'DEFECT'}: {label}/{member} vs {base} ids "
+                            f"{'identical' if at_base is None else f'diverge at {at_base}'} "
+                            f"(retrieval arms are compared for IDENTITY as well as for the answer: a retrieval "
+                            f"branch that returns early hides a non-deterministic prompt)"
+                        )
                 if hit:
                     verdicts.append(f"PASS: {label}/{member} produced the answer for {detail}")
+                elif label_kind == "construction":
+                    verdicts.append(
+                        f"CONSTRUCTION/SEMANTIC RETRIEVAL FAIL: {label}/{member} produced no answer for {detail} "
+                        f"in {len(got)} tokens (cap {cap}). This is NOT proof of an implementation defect: there "
+                        f"is no independent oracle at this length, and llama.cpp failed the same far-needle "
+                        f"design at 20,480 tokens. See the same-construction short control for context"
+                    )
                 elif stopped_early:
                     verdicts.append(
                         f"DEFECT: {label}/{member} finished on its own after {len(got)} tokens without the "
