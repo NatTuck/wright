@@ -1935,6 +1935,19 @@ class DeepSeekV41GaudiRunner:
             # last step of the previous plan left in the executor. Wrapped on the runner, because
             # the executor's own attribute is read-only.
             self.enqueue = self._wrap_enqueue(self.enqueue)
+        # DIAGNOSTIC, NOT A FIX, AND IT MUST NOT BECOME ONE. `RESIN_DS41_SCRATCH_POISON=<i32>` overwrites the
+        # step program's device scratch at the first step of each new request, so two runs that differ only
+        # in the pattern differ only in the bytes the graph did NOT write. Invariant output under the pattern
+        # means the graph writes every byte it reads; output that moves with the pattern means it does not,
+        # and then the fix is whatever the mechanism demands (the graph must write what it reads, or the
+        # buffer must be initialised at allocation) -- never a memset bolted on here.
+        _poison = __import__("os").environ.get("RESIN_DS41_SCRATCH_POISON")
+        if _poison not in (None, ""):
+            # `sync` is the CONTROL ARM: a barrier with no write, which separates "the bytes matter"
+            # from "the barrier mattered".
+            _pattern = None if _poison.strip().lower() == "sync" else int(_poison)
+            self.forward = self._poisoning(self.forward, _pattern)
+            self.enqueue = self._poisoning(self.enqueue, _pattern)
         self.release = self.executor.release
         self.metrics_snapshot = self.executor.metrics_snapshot  # the Engine's metrics, no Python
         self._speculation = _NativeStats(self.executor, self._speculation)
@@ -2168,6 +2181,41 @@ class DeepSeekV41GaudiRunner:
             )
             at += len(f)
         self.executor.set_media_splices(table_uploads, uploads)
+
+    def _poisoning(self, inner, pattern):
+        """DIAGNOSTIC: poison the device scratch when the plan's rows change, i.e. once per new request.
+
+        Once per request and not once per step: the buffers are ~2 GiB together, and a per-step poison would
+        cost more than the step. Once is enough for the question, which is whether a request's first touch of
+        a bucket column reads the PREVIOUS request's bytes.
+        """
+        seen: list = []
+
+        def poisoned(plan, *args, **kwargs):
+            if plan is not None:
+                ids = list(getattr(plan, "sequence_ids", ()) or ())
+                if ids != seen:
+                    seen[:] = ids
+                    if pattern is None:
+                        # THE CONTROL ARM: a barrier with no write. If this alone restores determinism then
+                        # the poison's effect was never the bytes -- it was that ~2 GiB of memsets drained
+                        # the device queue before the next request's first read, and the mechanism is a
+                        # missing wait between one request's in-flight work and the next request's reads.
+                        self.model.device.sync()
+                        print(
+                            f"[scratch-poison] rank {self.rank} SYNC ONLY for sequences {ids}",
+                            flush=True,
+                        )
+                    else:
+                        written = self.model.scratch_poison(pattern)
+                        print(
+                            f"[scratch-poison] rank {self.rank} pattern {pattern:#x} over "
+                            f"{written / 2**30:.2f} GiB for sequences {ids}",
+                            flush=True,
+                        )
+            return inner(plan, *args, **kwargs)
+
+        return poisoned
 
     def _cp4_enqueue(self, enqueue):
         """``enqueue`` that refuses the one prefill it must not serve. Decode passes through untouched: CP4 is

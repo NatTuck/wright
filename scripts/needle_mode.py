@@ -107,11 +107,66 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
     tokenizer = recipe.tokenizer
 
     depths = [int(v) for v in os.environ["RESIN_NEEDLE_DEPTHS"].split(",") if v.strip()]
+    # THE SAME PROMPT N TIMES IN ONE PROCESS: the independence probe. A constant input is the POINT here --
+    # this is not a sample of the model, it is a test of whether request N's answer depends on request N-1.
+    # (The af10931 lesson was that a constant prompt is not a *sample*; it is still exactly the right
+    # instrument for determinism, which is why the mode is named after what it does.)
+    repeat = int(os.environ.get("RESIN_NEEDLE_REPEAT", "0"))
     seeds = int(os.environ.get("RESIN_NEEDLE_SEEDS", "8"))
     answer_tokens = int(os.environ.get("RESIN_NEEDLE_ANSWER", "16"))
     seed_base = int(os.environ.get("RESIN_NEEDLE_SEED_BASE", "0"))
+    out_path = os.environ.get("RESIN_NEEDLE_OUT")
     rows: list[dict] = []
     for depth in depths:
+        if repeat:
+            tokens, key = _prompt(recipe, tokenizer, depth, seed_base)
+            params = __import__("resin._resin", fromlist=["SamplingParams"]).SamplingParams(
+                max_output_tokens=answer_tokens, temperature=0.0
+            )
+            seen: list[list[int]] = []
+            for turn in range(repeat):
+                lease = engine.submit(tokens, sampling_params=params)
+                want = getattr(lease, "request_id", None)
+                out: list[int] = []
+                done = False
+                for _ in range(answer_tokens + 8):
+                    for event in engine.step():
+                        if want is not None and event.request_id != want:
+                            continue
+                        out.append(int(event.token_id))
+                        if event.finished:
+                            done = True
+                    if done or len(out) >= answer_tokens:
+                        break
+                if getattr(engine, "cancel", None) is not None:
+                    try:
+                        engine.cancel(lease)
+                    except Exception:  # noqa: BLE001 - a finished request has nothing to cancel
+                        pass
+                seen.append(out)
+                rows.append(
+                    {
+                        "depth": depth,
+                        "seed": turn,
+                        "key": key,
+                        "answer": tokenizer.decode(out) if out else "",
+                        "tokens": out,
+                        "hit": False,
+                    }
+                )
+                print(
+                    f"[repeat] depth {depth} turn {turn} -> {out[:8]}",
+                    flush=True,
+                )
+            distinct = len({tuple(row) for row in seen})
+            print(
+                f"[repeat] depth {depth}: {distinct} distinct continuation(s) of {repeat} identical prompts "
+                f"in ONE process",
+                flush=True,
+            )
+            if out_path:
+                Path(out_path).write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+            return 0 if distinct == 1 else 1
         for seed in range(seeds):
             tokens, key = _prompt(recipe, tokenizer, depth, seed + seed_base)
             params = __import__("resin._resin", fromlist=["SamplingParams"]).SamplingParams(
@@ -150,9 +205,6 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
                     engine.cancel(lease)
                 except Exception:
                     pass
-    out_path = os.environ.get("RESIN_NEEDLE_OUT")
-    if out_path:
-        Path(out_path).write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     for depth in depths:
         here = [r for r in rows if r["depth"] == depth]
         hits = sum(1 for r in here if r["hit"])

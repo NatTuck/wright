@@ -710,6 +710,9 @@ class DeepSeekV41Gaudi:
         )
         self._hash = None
         self._allocs: list[int] = []
+        # the allocations that hold CONSTANTS (uploaded once at attach and never rewritten): the
+        # diagnostic poison below must not touch them, and nothing else needs the distinction
+        self._constants: set[int] = set()
         self.loader: WeightLoader | None = None  # None: ``weights`` given
         t0 = time.time()
         self.w = weights if weights is not None else self._load(barrier)
@@ -2589,6 +2592,52 @@ class DeepSeekV41Gaudi:
         self.__dict__.setdefault("_spans", []).append((address, address + nbytes))
         return address
 
+    def scratch_poison(self, pattern: int) -> int:
+        """DIAGNOSTIC, NOT A FIX: overwrite every device scratch allocation with ``pattern``.
+
+        Why it exists. A prefill row of ``n`` columns runs in a ``T``-column bucket, and every table and
+        every device buffer is sized for ``T``: the columns ``n..T`` are read-and-masked by some kernels and
+        simply not read by others. The claim the engine runs on -- never written down, and until now not
+        gated -- is that a graph writes every byte it reads, so a bucket's unwritten tail can hold anything.
+        If that claim is false anywhere on the ordinary full-layer path, a request reads the PREVIOUS
+        request's bytes there, which is exactly the measured symptom: a fresh process is deterministic (its
+        arena and buffers are zero) and requests in a long-lived process are not.
+
+        So this writes a pattern over every allocation except three classes, and the experiment is a
+        comparison: if the output is invariant under the pattern, the claim holds; if it changes with the
+        pattern, the graph reads bytes it did not write and the mechanism is named.
+
+        Excluded, and the exclusions are the whole design:
+          * the KV arena and the pending-state buffer -- poisoning them destroys every request's history,
+            and they are covered by their own argument (the block table and the position bounds);
+          * ``_constants`` -- uploaded once at attach and never rewritten (``pzero``, the mHC identity
+            tables, the 1/rms values), so poisoning them breaks the model rather than testing it;
+          * the weights -- they are not in ``_allocs`` at all (``device.malloc`` directly), so they are
+            excluded by construction.
+
+        Returns the bytes written, so the caller can log what it actually did.
+        """
+        skip = {getattr(self, "arena", None), getattr(self, "state", None)}
+        skip |= self._constants
+        # `self.consts` is the OTHER family of attach-time constants: the rope tables, `one`, `ix_none`,
+        # `rope_pages` -- allocated through `_malloc` and uploaded once (`_constants` above only catches the
+        # ones `_buffers`' own `const()` helper made). Poisoning these was the first version of this
+        # instrument, and it produced a beautiful, completely wrong result: 16 identical continuations that
+        # matched none of the unpoisoned run's, because the rope tables were all 0.5f. A diagnostic whose
+        # control arm is "the model is broken" measures nothing -- so the exclusion is the instrument.
+        skip |= set(getattr(self, "consts", {}).values())
+        skip.discard(None)
+        total = 0
+        for lo, hi in getattr(self, "_spans", ()):
+            if lo in skip:
+                continue
+            words = (hi - lo) // 4
+            if words <= 0:
+                continue
+            self.device.memset32(lo, pattern, words)
+            total += words * 4
+        return total
+
     def release(self) -> None:
         """Free the cache and buffers (not the weights)."""
         for address in self._allocs:
@@ -3383,6 +3432,8 @@ class DeepSeekV41Gaudi:
             a = np.ascontiguousarray(array)
             address = buf(a.nbytes)
             dev.h2d(address, a)
+            # a constant: uploaded once here, never rewritten, so the scratch poison must skip it
+            self._constants.add(address)
             return address
 
         f = np.float32
