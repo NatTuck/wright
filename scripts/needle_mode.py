@@ -123,6 +123,53 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
             params = __import__("resin._resin", fromlist=["SamplingParams"]).SamplingParams(
                 max_output_tokens=answer_tokens, temperature=0.0
             )
+            # THE PROMPT'S IDS AND ROW SPLIT, written from the SAME process as the run -- so the dump cannot
+            # be a re-render that differs from what was executed, and it costs no extra boot. The row split is
+            # what says whether a run actually reached CP4: rows are `prefill_chunk_size` tokens (4096 in a CP4
+            # build) and routing is per row on the row's END (`end >= CP4_MIN_TOKENS + 1`), so a 9216-token
+            # prompt is rows ending 4096 / 8192 / 9216 and only the LAST is a CP4 round. That is how the path
+            # stayed dead for two days: every run sat below the threshold and never took a round at all.
+            dump_ids = os.environ.get("RESIN_NEEDLE_DUMP_IDS")
+            if dump_ids:
+                from resin_models_gaudi.deepseek_v41 import cp4 as _C4
+                from resin_models_gaudi.deepseek_v41.model import CP4_WRITE as _CHUNK
+                from resin_models_gaudi.deepseek_v41.model import TMAX as _TMAX
+
+                chunk = int(_CHUNK) or 4096
+                rows, cursor = [], 0
+                while cursor < len(tokens):
+                    length = min(chunk, len(tokens) - cursor)
+                    end = cursor + length
+                    rows.append(
+                        {
+                            "start": cursor,
+                            "length": length,
+                            "end": end,
+                            "cp4": bool(_C4.selected("1", 1024, end, 4, _TMAX)),
+                        }
+                    )
+                    cursor = end
+                Path(dump_ids).write_text(
+                    json.dumps(
+                        {
+                            "prompt_tokens": [int(t) for t in tokens],
+                            "prompt_token_count": len(tokens),
+                            "depth": depth,
+                            "seed": seed_base,
+                            "plain": True,
+                            "rows": rows,
+                            "cp4_rows": sum(1 for r in rows if r["cp4"]),
+                            "note": "ids and row split from the process that ran the prompt",
+                        },
+                        indent=1,
+                    )
+                    + "\n"
+                )
+                print(
+                    f"[repeat] ids+row split -> {dump_ids} ({len(tokens)} tokens, "
+                    f"{sum(1 for r in rows if r['cp4'])}/{len(rows)} rows CP4)",
+                    flush=True,
+                )
             seen: list[list[int]] = []
             for turn in range(repeat):
                 lease = engine.submit(tokens, sampling_params=params)

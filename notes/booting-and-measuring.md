@@ -155,3 +155,21 @@ The fix is to **sample, not hash whole**: 256 KiB at each end of every span over
 anything smaller. The arena and the pending state are expected to differ anyway -- per-block, reused by design,
 guarded by the block table -- so a sample answers "did it change" at a fraction of the cost, while the scratch
 spans, which are the question, stay exact.
+
+## An arm whose enabling variable can be unset by a later line reports the other arm's result as its own
+
+Found while arming the first CP4 round: a generated script set `RESIN_DS41_CP4=1` and then a later line in the
+same script ran `unset RESIN_DS41_CP4`, so the run would have taken the **ordinary** path and reported "CP4
+works" from the wrong arm. The check is trivial and **the failure is indistinguishable from success** -- which
+is the definition of the trap class this project has hit ten times.
+
+> Assert the arm from the RUN'S OWN OUTPUT, never from the script that launched it.
+
+Concretely: a CP4 boot should show `[cp4plan]` lines (with `RESIN_DS41_CP4_DEBUG`) or `[cp4hprof]`, and the
+row split should show at least one CP4 row. If the script's intent and the run's own evidence disagree, the run
+is the authority and the script is the bug.
+
+## The `-15` signature (see above) and this one are the same shape
+
+Both are cases where a run that did not do what it claimed looks exactly like one that did. The discriminator
+in each case is outside the engine: the tool's job log for a kill, the run's own debug output for an arm.
