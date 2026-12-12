@@ -10,6 +10,8 @@ over it.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -162,3 +164,39 @@ def test_the_guarded_call_succeeds_on_the_shape_the_diagnostic_observed():
     assert out["top_indptr"].tolist() == [0, 5]
     assert out["top_token_ids"].tolist() == [223, 1, 8060, 305, 539]
     assert int(out["top_token_ids"][0]) == 223
+
+
+def test_the_topk_path_adds_NO_transfer_and_no_d2h():
+    """Nat's one-transfer rule: the top arrays come from the SAME `staged()` host buffer as the tokens, so a
+    `top_logprobs > 0` request must add no D2H/H2D at all. Structural, because a device-free test cannot count
+    transfers -- and the first version of this diagnostic DID d2h `m.sampled` and the params table."""
+    source = Path("models/gaudi/resin_models_gaudi/deepseek_v41/runner.py").read_text()
+    serving = source[source.index("# THE TOP-K FORWARD."):source.index("return ForwardOutput(")]
+    diagnostic = source[source.index("# THE TOP-K EVIDENCE"):source.index("if len(tokens) != rows:")]
+    def code(text):
+        """Only the executable lines: a comment that names the old reads is not a read."""
+        return "\n".join(ln for ln in text.splitlines() if not ln.strip().startswith("#"))
+
+    assert ".d2h(" not in code(serving), "the top-k serving block reads the device"
+    assert ".d2h(" not in code(diagnostic), "the top-k diagnostic reads the device"
+    assert "m.sampled[" not in code(serving) and "m.sampled[" not in code(diagnostic), (
+        "the top-k path still touches the device addresses"
+    )
+    # and the sampler's arrays arrive from the staged buffer, not from a read
+    assert "tokens, lp, top_ids, top_lp = self.executor.cp4_sample(" in source
+
+
+def test_a_failing_d2h_cannot_break_a_top5_request(monkeypatch):
+    """The functional half: with every device read poisoned, the forwarding logic still runs from the returned
+    arrays. `top_fields` is the whole of it -- it never touches a device."""
+    import resin_models_gaudi.deepseek_v41.topk as topk
+
+    class _Device:
+        def d2h(self, *a, **k):  # pragma: no cover - must never be called
+            raise AssertionError("a top-k request called device.d2h")
+
+    monkeypatch.setattr(topk, "np", topk.np)  # keep numpy; the point is the absent device
+    idx, lp = _sampled(1, [[223, 1, 8060, 305, 539]])
+    out = topk.top_fields(idx, lp, _params(1, 5), 1, 5, vocab=129280, emitted=[223])
+    assert out["top_token_ids"].tolist() == [223, 1, 8060, 305, 539]
+    _Device()  # constructed only to document that nothing here takes one

@@ -360,7 +360,7 @@ class DeepSeekV41GaudiRunner:
                 flush=True,
             )
         try:
-            tokens, lp = self.executor.cp4_sample(
+            tokens, lp, top_ids, top_lp = self.executor.cp4_sample(
                 np.asarray(params, np.float32).tolist(), rows
             )
         except Exception:
@@ -379,23 +379,24 @@ class DeepSeekV41GaudiRunner:
             raise
         # THE TOP-K EVIDENCE, printed BEFORE `ForwardOutput` is built: the Engine's
         # `validate_requested_logprobs` runs after this function returns, so a `top_logprobs > 0` request raises
-        # there and this print is the only place the sampler's own top-k can be seen. `m.sampled[...]` are DEVICE
-        # ADDRESSES, not arrays -- they are d2h'd here, and read in the sampler's own (NMAX, B) order
-        # (`samp_select.c` stores row b at `{0, b}`, so the flat buffer is `j*B + b`).
+        # there and this print is the only place the sampler's own top-k can be seen.
+        # ZERO TRANSFERS: `top_ids`/`top_lp` are the arrays `cp4_sample` returned from the SAME `staged()` host
+        # buffer the tokens came from, read after `wait_stage`. Nothing here reads the device again -- the first
+        # version of this diagnostic d2h'd `m.sampled[...]` and the params table, which added three transfers to
+        # a request that must add none.
         if os.environ.get("RESIN_DS41_HEAD_DEBUG"):
-            from resin_models_gaudi.common.sampling import PARAMS, TOP_MAX
+            from resin_models_gaudi.common.sampling import TOP_MAX
+            from resin_models_gaudi.deepseek_v41.topk import row_counts
 
-            _ti = m.device.d2h(m.sampled["top_idx"], (TOP_MAX, rows), np.int32).reshape(TOP_MAX, rows).T
-            _tl = m.device.d2h(m.sampled["top_lp"], (TOP_MAX, rows), np.float32).reshape(TOP_MAX, rows).T
-            _pr = m.device.d2h(m.sample_table, (PARAMS,), np.float32)
+            _ti = np.asarray(top_ids, np.int32).reshape(TOP_MAX, rows).T
+            _tl = np.asarray(top_lp, np.float32).reshape(TOP_MAX, rows).T
+            _counts = row_counts(np.asarray(params), rows).tolist()
             print(
                 f"[cp4top] rows {rows} seqs {[int(v) for v in plan.sequence_ids]} "
                 f"starts {[int(v) for v in starts]} emitted {list(tokens)} "
                 f"top_idx0 {_ti[0][:8].tolist()} top_lp0 {np.round(_tl[0][:8], 4).tolist()} "
-                f"top1_is_emitted {bool(int(_ti[0][0]) == int(tokens[0]))} "
-                f"in_vocab {bool(all(0 <= int(t) < m.d.vocab for t in _ti[0][:8] if int(t) >= 0))} "
-                f"non_increasing {bool(np.all(np.diff(_tl[0][:8]) <= 1e-6))} "
-                f"params {np.round(_pr, 3).tolist()}",
+                f"top1_is_emitted {bool(int(_ti[0][0]) == int(tokens[0]))} counts {_counts} "
+                f"top_n {_top_n}",
                 file=__import__("sys").stderr,
                 flush=True,
             )
@@ -459,18 +460,17 @@ class DeepSeekV41GaudiRunner:
                 flush=True,
             )
         # THE TOP-K FORWARD. `top_logprobs > 0` used to fail the Engine's validation above 8,192 tokens because
-        # this path supplied none of the three `top_*` arrays, although the sampler writes them. They are read off
-        # the device here (`m.sampled[...]` are ADDRESSES, never arrays), in the sampler's own (TOP, rows) order,
-        # and only when the request actually asked: with `top_logprobs = 0` this block does nothing and the
-        # ForwardOutput below is byte-identical to before.
+        # this path supplied none of the three `top_*` arrays, although the sampler writes them. They are the
+        # arrays `cp4_sample` returns from the SAME `staged()` host buffer as the tokens -- so this adds NO
+        # transfer: with `top_logprobs = 0` the block does nothing and the ForwardOutput below is byte-identical.
         top = {}
         if wants and rows and _top_n > 0:
             from resin_models_gaudi.common.sampling import TOP_MAX
             from resin_models_gaudi.deepseek_v41.topk import top_fields
 
             try:
-                _idx = np.asarray(m.device.d2h(m.sampled["top_idx"], (TOP_MAX, rows), np.int32))
-                _lp = np.asarray(m.device.d2h(m.sampled["top_lp"], (TOP_MAX, rows), np.float32))
+                _idx = np.asarray(top_ids, np.int32).reshape(TOP_MAX, rows)
+                _lp = np.asarray(top_lp, np.float32).reshape(TOP_MAX, rows)
                 top = top_fields(
                     _idx, _lp, np.asarray(params), rows, _top_n, vocab=m.d.vocab, emitted=tokens
                 )

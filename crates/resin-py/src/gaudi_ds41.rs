@@ -2371,7 +2371,7 @@ impl Ds41Executor {
         py: Python<'_>,
         params: Vec<Vec<f32>>,
         rows: usize,
-    ) -> PyResult<(Vec<i32>, Vec<f32>)> {
+    ) -> PyResult<(Vec<i32>, Vec<f32>, Vec<i32>, Vec<f32>)> {
         let mut table = Vec::with_capacity(params.len());
         for row in &params {
             if row.len() != PARAMS {
@@ -2395,7 +2395,10 @@ impl Ds41Executor {
         // sampler declares (V_r, HEAD_COLS, ranks), whose column 0 is at r * V_r * HEAD_COLS, so it would read
         // uninitialised memory for every rank but the first (that was the NaN).
         let out = self.sample_now(py, (1, false), &table, Some(0), true)?;
-        Ok((out.tokens, out.lp))
+        // THE TOP ARRAYS COME FROM THE SAME `staged()` HOST BUFFER the tokens and logprobs do, read after
+        // `wait_stage` -- so returning them costs NO transfer. Discarding them here (the old `Ok((out.tokens,
+        // out.lp))`) is what made a `top_logprobs > 0` request fail validation above 8,192 tokens.
+        Ok((out.tokens, out.lp, out.top_ids, out.top_lp))
     }
 
     fn cp4_pass(
