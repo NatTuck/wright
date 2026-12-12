@@ -2304,9 +2304,19 @@ class DeepSeekV41GaudiRunner:
                                 continue
                             model.device.memset32(address, 0, words)
                             cleared.append(f"{name} {words * 4 / 2**30:.2f} GiB")
+                        # SYNCHRONISE, OR THE INSTRUMENT CANNOT EXONERATE ANYTHING. An unsynchronised
+                        # memset can overlap the previous request's in-flight stores and the next request's
+                        # reads, which injects variation rather than removing it -- a plausible explanation
+                        # for the count going UP when the arena was zeroed.
+                        #
+                        # The fork is decisive because the race is DETERMINISTIC: the arena-only arm and the
+                        # arena+state arm produced IDENTICAL sequences turn for turn, and a nondeterministically
+                        # racing intervention could not do that. So the sync changes everything or nothing --
+                        # there is no partially-racy middle.
+                        model.device.sync()
                         print(
                             f"[arena-zero] rank {self.rank} zeroed {' + '.join(cleared)} "
-                            f"for sequences {ids}",
+                            f"(synced) for sequences {ids}",
                             flush=True,
                         )
                     else:
