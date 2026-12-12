@@ -1731,7 +1731,6 @@ def round_sections(rnd: Round, cfg, layers: int, *, engram_layers=(), kv_sources
     kv = kv_source_layers(cfg, layers) if kv_sources is None else tuple(kv_sources)
     out: list[Section] = [Section("embed", "embed", -1, -1)]
     for li in range(layers):
-        ratio = cfg.compress_ratios[li] if li < len(cfg.compress_ratios) else 0
         if li in engram_layers:
             out.append(Section(f"layer {li} engram", "engram", li, -1))
         seam: list[str] = []

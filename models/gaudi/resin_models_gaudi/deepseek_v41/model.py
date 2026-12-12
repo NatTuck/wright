@@ -1058,7 +1058,7 @@ class DeepSeekV41Gaudi:
         """The round's activation, seam and global-MoE buffers (``cp4.ACTIVATIONS``), by name."""
         cfg, tp = self.cfg, self.cp4_tp
         H, D, hc = cfg.hidden_size, cfg.head_dim, cfg.hc_mult
-        heads, K, top = cfg.num_attention_heads, cfg.num_experts_per_token, cfg.num_experts_per_token
+        heads = cfg.num_attention_heads
         G = self.nranks * tp
         b = self.cp4.buf
         self._cp4_buf_sizes: dict[int, int] = {}
@@ -1403,7 +1403,6 @@ class DeepSeekV41Gaudi:
                 "the round runs no fill -- serve Engram with engram='host' (the -tp4-text preset's setting)"
             )
         e = self._cp4_eg_layers.index(layer)
-        nsl = self.cp4_tp // C4.R
         return self.cp4.buf["cp4_eg_emb"] + 4 * 256 * J * C4.R * (slice_ * len(self._cp4_eg_layers) + e)
 
     def _cp4_program(self, rnd: C4.Round) -> dict:
@@ -1419,7 +1418,7 @@ class DeepSeekV41Gaudi:
         rows are masked and which tiles are taken, never a shape. The tables the fill writes are per round
         (``cp4.Cp4.slots``) and are uploaded by the executor's ``upload`` section.
         """
-        tp, R, nb = self.cp4_tp, C4.R, self.arena_blocks
+        tp, R = self.cp4_tp, C4.R
         G = self.nranks * tp
         cfg = self.cfg
         s = Shape(R, True)
@@ -1589,7 +1588,6 @@ class DeepSeekV41Gaudi:
             if owner:
                 # one compressor launch a slice, writing the arena's page layout into the send staging
                 for slice_ in range(rnd.n_slices):
-                    cs_g = t("cs_g2" if ratio > 1 else "cs_g1")
                     seam["kv"].append(
                         self._op(
                             self.r["cp4/cmp", R, ratio], layer,
@@ -2013,7 +2011,9 @@ class DeepSeekV41Gaudi:
                 if layer == 0 and self._cp4_capture:
                     # ONE layer's SwiGLU'd activation and its per-slot scales, whole: the probe indexes the
                     # capture token's six slots out of it with `bm`. Sizes from the graph's own paged shape.
-                    from resin_models_gaudi.glm5_3_flash.layers import paged_shape as _psq
+                    from resin_models_gaudi.glm5_3_flash.layers import (
+                        paged_shape as _psq,
+                    )
 
                     _hq_w = cfg.moe_intermediate_size // self.nranks
                     _hq_S = _psq(self.nranks * self.cp4_tp, cfg.num_experts_per_token,
@@ -2400,7 +2400,7 @@ class DeepSeekV41Gaudi:
         holds, and its listing record carries ``d.heads``, so it must keep the ordinary ``Dims`` or the
         consumer would index the wrong column.
         """
-        dev, cfg, nb = self.device, self.cfg, self.arena_blocks
+        dev, cfg = self.device, self.cfg
         attn, shared, routed = self._cp4_dims()
         R, G = C4.R, self.nranks * self.cp4_tp
         s = Shape(R, True)

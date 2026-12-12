@@ -1,6 +1,8 @@
 """The router's parameter packing must work with RESIN_DS41_NO_ROUTED unset (it raised struct.error)."""
-import json, os, pathlib, struct
-import pytest
+import json
+import os
+import pathlib
+import struct
 
 CKPT = ("/data/nat/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/"
         "snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170")
@@ -8,6 +10,7 @@ CKPT = ("/data/nat/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Fla
 
 def test_dims_route_scale_is_a_float_without_the_flag(monkeypatch):
     from dataclasses import replace
+
     from resin.models.deepseek_v41 import DeepSeekV41Config
     from resin_models_gaudi.deepseek_v41 import layers as L
 
@@ -24,6 +27,7 @@ def test_dims_route_scale_is_a_float_without_the_flag(monkeypatch):
 
 def test_dims_route_scale_zeroes_with_the_flag(monkeypatch):
     from dataclasses import replace
+
     from resin.models.deepseek_v41 import DeepSeekV41Config
     from resin_models_gaudi.deepseek_v41 import layers as L
 

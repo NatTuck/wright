@@ -723,9 +723,9 @@ def test_the_collective_count_of_a_round_is_the_designs():
     sections = cp4.round_sections(round_of(), CFG, 40)
     collectives = cp4.section_collectives(sections)
     # Per layer: one 176-row window gather, four global MoE all-gathers and one reduce-scatter. The four KV
-    # sources add one compressed and one index gather each, and the ratio-2 owners add one state broadcast.
+    # sources add one compressed gather each. NO state broadcast: a CP4 round's ratio-2 groups never
+    # straddle a rank boundary, which the assertion below pins.
     kv = [2, 8, 14, 20]
-    ratio2 = [li for li in kv if CFG.compress_ratios[li] == 2]
     # 40 layers of one window gather + four MoE gathers + one reduce-scatter, the four KV sources' one
     # compressed gather each, and the head's three broadcasts and one logits gather
     expected = 40 * (1 + 4 + 1) + len(kv) * 1 + 4
@@ -910,7 +910,6 @@ def test_a_multi_row_plan_is_refused_not_delegated():
     from types import SimpleNamespace
 
     from resin import BatchPhase
-
     from resin_models_gaudi.deepseek_v41 import runner as R
 
     ordinary = SimpleNamespace(forward=lambda plan: ("ordinary", plan))
@@ -1000,7 +999,6 @@ class _Stub:
 
     def __init__(self, cfg, layers, tp, ranks=4):
         import itertools
-
         from types import SimpleNamespace
 
         from resin_models_gaudi.deepseek_v41 import native as N
@@ -2020,9 +2018,9 @@ def test_the_window_page_index_is_row_relative_not_global():
     end 8192) holds logical 30..63, its publication is logical 63 -> offset 33, and rank 0's prior copy reads
     logical 31 -> offset 1 -- not the clamped 31, which is logical 61.
     """
-    import numpy as np
-
     from types import SimpleNamespace
+
+    import numpy as np
 
     start, width = 30, 34
     slabs = np.array([1] * width, np.uint32)
@@ -2061,9 +2059,9 @@ def test_a_window_page_outside_the_rows_table_is_an_error_not_a_none_row():
     """`page_row` must FAIL for a position outside the row's sliding table, and that failure must not be
     swallowed: the broad `except Exception` used to turn it into `win_prior_row = None` (leaving a stale
     `win_pub_row`), so the mistake surfaced later as a wrong-key read instead of at the binding."""
-    import numpy as np
-
     from types import SimpleNamespace
+
+    import numpy as np
 
     from resin_models_gaudi.deepseek_v41.runner import DeepSeekV41GaudiRunner as R
 
@@ -2164,7 +2162,6 @@ def test_the_publication_reconstructs_the_page_from_the_gathered_block():
         n = (rnd.real_end - 1) % cp4.WINDOW + 1
         first = real - min(n, real)
         base = rnd.owner.rank * cp4.SEAM_ROWS * cp4.KV_ROW_BYTES
-        page = np.zeros(cp4.WINDOW + 1, dtype=np.uint8)
         page_bytes = np.zeros((cp4.WINDOW + 1, cp4.KV_ROW_BYTES), np.uint8)
         page_scales = np.zeros(cp4.WINDOW, np.float32)
         for kind, src, dst, nbytes in cp4.publish_copies(rnd, arena_row=0):

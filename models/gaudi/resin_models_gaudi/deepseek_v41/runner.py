@@ -238,11 +238,9 @@ class DeepSeekV41GaudiRunner:
         different phase with a different program, and it runs on the executor unchanged. The absence of a
         raise for a decode plan here is the design, not an oversight -- do not "fix" it into a refusal.
         """
-        from resin._resin import ForwardOutput, GaudiProgram
-
+        from resin._resin import ForwardOutput
         from resin_models_gaudi.common.sampling import plan_params
         from resin_models_gaudi.deepseek_v41 import cp4 as C4
-        from resin_models_gaudi.deepseek_v41 import native as N
 
         m = self.model
         if plan.phase != BatchPhase.PREFILL:
@@ -1450,8 +1448,6 @@ class DeepSeekV41GaudiRunner:
     def _cp4_programs(self, rnd):
         """The round's program and its upload program, built once a round geometry."""
         from resin._resin import GaudiProgram
-
-        from resin_models_gaudi.deepseek_v41 import cp4 as C4
         from resin_models_gaudi.deepseek_v41 import native as N
 
         # the round's geometry AND the window page the publication bakes into the program: the page's first
@@ -1479,7 +1475,6 @@ class DeepSeekV41GaudiRunner:
 
     def _cp4_upload_tables(self, rnd, upload) -> None:
         """Upload the round's host tables, then run the upload program (one section, no launch)."""
-        from resin._resin import GaudiProgram
 
         m = self.model
         # THE INDEX TABLES ARE NOT HERE: they are step tables and `_cp4_upload_step_tables` writes them, once,

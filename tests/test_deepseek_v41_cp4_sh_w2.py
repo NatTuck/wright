@@ -6,7 +6,6 @@ a 3,932,160 B shard (truncating 25%), and four per-rank permutations concatenate
 binds (5120, 2304). So the slot is filled by a direct upload of the unsharded quantization.
 """
 import numpy as np
-import pytest
 
 
 def _cfg():
