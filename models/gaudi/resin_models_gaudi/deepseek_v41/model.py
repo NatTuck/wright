@@ -2592,6 +2592,49 @@ class DeepSeekV41Gaudi:
         self.__dict__.setdefault("_spans", []).append((address, address + nbytes))
         return address
 
+    def span_hashes(self) -> list:
+        """One digest per device allocation, with the group each belongs to.
+
+        THE BOUNDARY PROBE'S PRIMITIVE. The residue a request inherits is, by definition, whatever is present
+        before it starts that was not present before request 0 -- so hash every allocation at the request
+        boundary and diff the snapshots. Three groups, and they must be reported separately because only one
+        of them is a finding:
+
+          scratch   -- the step program's buffers. A span here that differs between turn 0 and turn 1 is
+                       holding request 0's bytes when request 1 starts, which IS the question.
+          arena     -- the KV arena. It will ALWAYS differ: it is per-block and reused by design, and its
+                       reader is guarded by the block table. Expected, not a finding.
+          state     -- the pending compressor state. Also block-keyed and expected to differ.
+          constant  -- attach-time constants. Reported so a dirty one (allocation-time garbage, before
+                       anything has run) is visible as its own mechanism.
+
+        Hashing rather than retaining the bytes keeps the probe's own memory flat: 16 turns x ~2 GiB of
+        scratch would not fit, 16 x ~100 digests does.
+        """
+        import blake3 as _b3
+
+        skip = {getattr(self, "arena", None), getattr(self, "state", None)}
+        skip.discard(None)
+        constants = set(self._constants) | set(getattr(self, "consts", {}).values())
+        out = []
+        for index, (lo, hi) in enumerate(getattr(self, "_spans", ())):
+            nbytes = hi - lo
+            if nbytes <= 0:
+                continue
+            if lo == getattr(self, "arena", None):
+                group = "arena"
+            elif lo == getattr(self, "state", None):
+                group = "state"
+            elif lo in constants:
+                group = "constant"
+            else:
+                group = "scratch"
+            digest = _b3.blake3(
+                self.device.d2h(lo, (nbytes // 4,), __import__("numpy").uint32).tobytes()
+            ).hexdigest()
+            out.append({"span": index, "group": group, "nbytes": nbytes, "hash": digest})
+        return out
+
     def scratch_poison(self, pattern: int, spans: int | None = None) -> int:
         """DIAGNOSTIC, NOT A FIX: overwrite every device scratch allocation with ``pattern``.
 

@@ -61,6 +61,23 @@ _CP4_PROGRAMS = 8
 _CP4_HOST_STEPS = 8
 
 
+def _write_snapshot(runner, path, phase, sequences) -> None:
+    """Append one boundary snapshot as a JSONL record: the turn, the phase, and a digest per allocation."""
+    import json as _json
+
+    model = getattr(runner, "model", None)
+    if model is None or not hasattr(model, "span_hashes"):
+        return
+    record = {
+        "rank": getattr(runner, "rank", None),
+        "phase": phase,
+        "sequences": [int(v) for v in sequences],
+        "spans": model.span_hashes(),
+    }
+    with open(path, "a") as handle:
+        handle.write(_json.dumps(record) + "\n")
+
+
 def _cp4_plan(plan):
     """``(rows, starts, lengths)`` of a plan, from the plan's own tables: the CP4 preflight's only input.
 
@@ -1941,6 +1958,26 @@ class DeepSeekV41GaudiRunner:
         # means the graph writes every byte it reads; output that moves with the pattern means it does not,
         # and then the fix is whatever the mechanism demands (the graph must write what it reads, or the
         # buffer must be initialised at allocation) -- never a memset bolted on here.
+        # THE BOUNDARY PROBE: snapshot every device allocation at the request boundary, before the submit and
+        # after the request finishes, one JSONL record a snapshot. `scripts/boundary_report.py` diffs them.
+        #
+        # It answers TWO questions with the same data, which is why it is worth a boot:
+        #   * which spans still hold the PREVIOUS request's bytes (the residue set) -- a span whose pre-hash
+        #     differs between turn 0 and turn 1;
+        #   * whether the divergence is state at all -- if two turns start from IDENTICAL pre-hashes and still
+        #     produce different continuations, then no stale read explains it and the hunt moves to device
+        #     nondeterminism. A probe that only hashed state would answer the first and be blind to the second.
+        _probe = __import__("os").environ.get("RESIN_DS41_BOUNDARY_PROBE")
+        if _probe not in (None, ""):
+            self.forward = self._boundary_probe(self.forward, _probe)
+            self.enqueue = self._boundary_probe(self.enqueue, _probe)
+            _release = self.executor.release
+
+            def release_probed(ids):
+                _write_snapshot(self, _probe, "post", list(ids))
+                return _release(ids)
+
+            self.release = release_probed
         _poison = __import__("os").environ.get("RESIN_DS41_SCRATCH_POISON")
         if _poison not in (None, ""):
             # `sync` is the CONTROL ARM: a barrier with no write, which separates "the bytes matter"
@@ -2191,6 +2228,20 @@ class DeepSeekV41GaudiRunner:
             )
             at += len(f)
         self.executor.set_media_splices(table_uploads, uploads)
+
+    def _boundary_probe(self, inner, path):
+        """Snapshot before each new request's first step, and (via the release hook) after it finishes."""
+        seen: list = []
+
+        def probed(plan, *args, **kwargs):
+            if plan is not None:
+                ids = list(getattr(plan, "sequence_ids", ()) or ())
+                if ids != seen:
+                    seen[:] = ids
+                    _write_snapshot(self, path, "pre", ids)
+            return inner(plan, *args, **kwargs)
+
+        return probed
 
     def _poisoning(self, inner, pattern, spans=None):
         """DIAGNOSTIC: poison the device scratch when the plan's rows change, i.e. once per new request.
