@@ -18,7 +18,6 @@ from __future__ import annotations
 import json
 import os
 import random
-import sys
 from pathlib import Path
 
 KEY_LO, KEY_HI = 100000, 999999
@@ -92,6 +91,36 @@ def _prompt(recipe, tokenizer, depth: int, seed: int) -> tuple[list[int], str]:
         copies = max(1, int(copies * depth / max(1, len(tokens))))
         tokens = render(copies)
     return tokens, str(key)
+
+
+
+def _step_budget(prompt_tokens: int, answer_tokens: int) -> int:
+    """How many `engine.step()` calls a run needs: one a prefill ROW, then one a generated token.
+
+    The budget used to be `answer_tokens + 8`, sized for the decode length and never for the prefill's round
+    count. A 102,400-token prompt is 25 rows of 4096, so a 24-step budget ran out BEFORE the last prefill
+    round: `out` stayed empty, the continuation was `[]`, and the run read as "the engine said nothing" when
+    the truth was "the harness stopped listening". Same defect as a swallowed per-request failure.
+    """
+    chunk = 4096
+    try:
+        from resin_models_gaudi.deepseek_v41.model import CP4_WRITE as _CHUNK
+
+        chunk = int(_CHUNK) or 4096
+    except Exception:  # noqa: BLE001 - the budget must not fail the run
+        pass
+    rounds = -(-prompt_tokens // max(1, chunk))
+    return rounds + answer_tokens + 8
+
+
+def _exhausted(prompt_tokens: int, answer_tokens: int, out: list, steps: int) -> None:
+    """A budget that ran out is an ERROR, never an empty continuation."""
+    if not out:
+        raise RuntimeError(
+            f"the step budget ({steps}) ran out with no token sampled after {prompt_tokens} prompt tokens: "
+            f"the prefill needs {-(-prompt_tokens // 4096)} rows and the budget allowed {steps}. "
+            f"An empty continuation here means the harness stopped listening, not that the engine said nothing"
+        )
 
 
 def run_needle(engine, raw, spec, checkpoint, options) -> int:
@@ -170,13 +199,14 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
                     f"{sum(1 for r in rows if r['cp4'])}/{len(rows)} rows CP4)",
                     flush=True,
                 )
+            budget = _step_budget(len(tokens), answer_tokens)
             seen: list[list[int]] = []
             for turn in range(repeat):
                 lease = engine.submit(tokens, sampling_params=params)
                 want = getattr(lease, "request_id", None)
                 out: list[int] = []
                 done = False
-                for _ in range(answer_tokens + 8):
+                for _ in range(budget):
                     for event in engine.step():
                         if want is not None and event.request_id != want:
                             continue
@@ -185,6 +215,7 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
                             done = True
                     if done or len(out) >= answer_tokens:
                         break
+                _exhausted(len(tokens), answer_tokens, out, budget)
                 if getattr(engine, "cancel", None) is not None:
                     try:
                         engine.cancel(lease)
