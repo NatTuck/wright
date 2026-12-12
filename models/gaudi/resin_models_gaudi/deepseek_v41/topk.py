@@ -45,35 +45,44 @@ def row_counts(params: np.ndarray, rows: int) -> np.ndarray:
     return out
 
 
-def top_fields(sampled, params: np.ndarray, rows: int, top_logprobs: int) -> dict:
+def top_fields(idx, lp, params, rows: int, top_logprobs: int, *, vocab=None, emitted=None) -> dict:
     """`{}` when nothing is requested, else the three arrays `ForwardOutput` takes together.
 
-    `sampled` is the model's sampled dict (`model.py:232-238`) whose `top_idx`/`top_lp` are the sampler's own
-    output. `top_logprobs` is the request's ask; when it is 0 the sampler writes `-1`/`0.0` and this returns `{}`,
-    which is what keeps the default path byte-identical to today's behaviour.
+    `idx`/`lp` are the sampler's own `top_idx`/`top_lp` **read off the device** as (TOP, rows) -- the sampler
+    stores row `b` at `{0, b}` (`samp_select.c`), so the flat buffer is `j*B + b` and the per-row slice is
+    `flat[j*rows + r]`. Passing `m.sampled` itself would be passing device ADDRESSES; the caller d2h's first.
+
+    `vocab` and `emitted` turn on the padding guard: an unfilled entry is `-1`, and casting that to `uint32` gives
+    4294967295 -- an id the Engine's validator does NOT check (it validates the COUNT, not the ids,
+    `lib.rs:2221-2233`), so a mis-filled row would be served as data. With both given, every requested entry must
+    be a real id and the sampled row's top-1 must be the token that was emitted; otherwise this raises.
     """
     if top_logprobs <= 0:
         return {}
-    counts = row_counts(params, rows)
+    counts = row_counts(np.asarray(params), rows)
     if not counts.any():
         return {}
-    # (NMAX, B) row-major, i.e. `flat[j * rows + r]` -- reshape as (TOP, rows) and transpose, NEVER (rows, TOP)
-    idx = (
-        np.asarray(sampled["top_idx"], dtype=np.int32).reshape(TOP, rows).T
-        if rows
-        else np.zeros((0, TOP), np.int32)
-    )
-    lp = (
-        np.asarray(sampled["top_lp"], dtype=np.float32).reshape(TOP, rows).T
-        if rows
-        else np.zeros((0, TOP), np.float32)
-    )
+    idx = np.asarray(idx, dtype=np.int64)
+    lp = np.asarray(lp, dtype=np.float32)
+    if idx.shape != (TOP, rows) or lp.shape != (TOP, rows):
+        raise ValueError(f"top buffers are {idx.shape}/{lp.shape}, not {(TOP, rows)} in (TOP, rows) order")
+    if vocab is not None and emitted is not None:
+        for r in range(rows):
+            if counts[r] <= 0:
+                continue
+            ids = idx[: counts[r], r]
+            if not np.all((ids >= 0) & (ids < int(vocab))):
+                raise ValueError(
+                    f"row {r} asks for {counts[r]} top ids but the sampler filled {ids.tolist()}: an unfilled "
+                    f"entry is -1 and would be forwarded as {2**32 - 1}"
+                )
+        if counts[0] > 0 and int(idx[0, 0]) != int(emitted[0]):
+            raise ValueError(
+                f"the sampler's own top-1 is {int(idx[0, 0])} but it emitted {int(emitted[0])}: refusing to "
+                f"forward a top list that disagrees with the sampled token"
+            )
     keep = counts > 0
-    if not keep.any():
-        return {}
-    # uint32, because `ForwardOutput` stores these as PyArray1<u32> and REJECTS int32/int64 with a
-    # TypeError -- a real rejection, reproduced before wiring, not a shape nicety
-    ids = np.concatenate([idx[r, : counts[r]] for r in range(rows) if keep[r]]).astype(np.uint32)
-    vals = np.concatenate([lp[r, : counts[r]] for r in range(rows) if keep[r]]).astype(np.float32)
+    ids = np.concatenate([idx[: counts[r], r] for r in range(rows) if keep[r]]).astype(np.uint32)
+    vals = np.concatenate([lp[: counts[r], r] for r in range(rows) if keep[r]]).astype(np.float32)
     indptr = np.concatenate(([0], np.cumsum(counts[keep]))).astype(np.uint32)
     return {"top_indptr": indptr, "top_token_ids": ids, "top_logprobs": vals}

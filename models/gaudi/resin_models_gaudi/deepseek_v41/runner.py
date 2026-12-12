@@ -351,6 +351,7 @@ class DeepSeekV41GaudiRunner:
             m._last_seqs = [int(v) for v in plan.sequence_ids]
             m._last_starts = [int(v) for v in starts]
             m._last_rows = int(rows)
+        _top_n = max((int(getattr(p, "top_logprobs", 0) or 0) for p in plan.sampling_params), default=0)
         params = plan_params(plan, m.d.vocab)
         if os.environ.get("RESIN_DS41_CP4_DEBUG"):
             print(
@@ -457,11 +458,38 @@ class DeepSeekV41GaudiRunner:
                 file=__import__("sys").stderr,
                 flush=True,
             )
+        # THE TOP-K FORWARD. `top_logprobs > 0` used to fail the Engine's validation above 8,192 tokens because
+        # this path supplied none of the three `top_*` arrays, although the sampler writes them. They are read off
+        # the device here (`m.sampled[...]` are ADDRESSES, never arrays), in the sampler's own (TOP, rows) order,
+        # and only when the request actually asked: with `top_logprobs = 0` this block does nothing and the
+        # ForwardOutput below is byte-identical to before.
+        top = {}
+        if wants and rows and _top_n > 0:
+            from resin_models_gaudi.common.sampling import TOP_MAX
+            from resin_models_gaudi.deepseek_v41.topk import top_fields
+
+            try:
+                _idx = np.asarray(m.device.d2h(m.sampled["top_idx"], (TOP_MAX, rows), np.int32))
+                _lp = np.asarray(m.device.d2h(m.sampled["top_lp"], (TOP_MAX, rows), np.float32))
+                top = top_fields(
+                    _idx, _lp, np.asarray(params), rows, _top_n, vocab=m.d.vocab, emitted=tokens
+                )
+            except Exception as error:  # noqa: BLE001 - a broken top list must be VISIBLE, never served
+                # DO NOT FORWARD A LIST THAT FAILED ITS GUARD. Passing nothing lets the Engine raise its own
+                # "runner did not return requested top logprobs", which is a loud, correct failure; passing a
+                # list with `-1` cast to 4294967295 would be served as data.
+                print(
+                    f"[cp4top-fail] rank {self.rank} rows {rows} top_n {_top_n}: {error}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
+                top = {}
         return ForwardOutput(
             token_ids=np.asarray(tokens, np.uint32),
             token_indptr=np.arange(rows + 1, dtype=np.uint32),
             logprobs=np.asarray(lp, np.float32) if wants else None,
             logprob_indptr=np.arange(rows + 1, dtype=np.uint32) if wants else None,
+            **top,
         )
 
     def _cp4_debug(self, rnd) -> None:
