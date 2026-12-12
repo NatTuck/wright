@@ -215,3 +215,59 @@ boot-2 hits (2,816 / 20,224 / 6,912, all exact multiples of 256) look like.
 nominally cold and must be reported INCONCLUSIVE when it shows a hit — which the gate does, marking them INVALID
 with "the clear did not take". The warm arms are unaffected because they never clear, and `A_cold` = request #1 /
 `A_warm` = request #2 is the ordering that produced the 2,816 / 20,224 results.
+
+## The fix, verified at 217,000 tokens (`job-15570`, exit 0)
+
+```
+route 217k/p217k_needle: 217000 tokens | rows 53, CP4 rows 51, refusals [], last row 4008 tok cp4 True
+217k_cold  217000 tok | cached      0 | steps 64 | ids [16208, 2642, 15, 26393, 856, 15] | eos 9
+217k_warm  217000 tok | cached 216832 | steps 12 | ids [16208, 2642, 15, 26393, 856, 15] | eos 9
+```
+
+- **The crash is gone.** The warm request resumed at 216,832, its 168-token row fell back to the ORDINARY path,
+  and `before` -> `restore` found the tail the CP4 rounds had written. Before the fix that call raised
+  `sequence 9 starts at position 216832 after a block with no recorded tokens`.
+- **The hit is exactly the floor: 216,832** -> `PASS: reused 216832 cached prefix tokens (floor 216832)`, ids
+  identical to the cold run.
+- **The execution evidence is the strongest part**: the cold request ran **64 steps** and the warm request **12**,
+  and the profiler counted **204 CP4 round lines = 51 rounds x 4 ranks for the COLD request only**. The warm
+  request took **zero CP4 rounds** — its single prefill row was the 168-token ordinary tail, which is exactly the
+  path that crashed.
+
+The 217k retrieval classification is unchanged: `CONSTRUCTION/SEMANTIC RETRIEVAL FAIL` on both arms (10 tokens
+then EOS), because there is no oracle at that length, llama.cpp failed the same far-needle design at 20,480, and
+the same-construction 3k control failed. It is not evidence of an implementation defect.
+
+## The final broad-20k gate (`job-15578`, exit 0) — a real margin-gated 20k arm
+
+| arm | cached | steps | verdict |
+|---|---|---|---|
+| `seq_cold` (`p20k_seq`, ref min margin **4.98951**) | 0 | 30 | **PASS: matches the reference on all 24 ids** |
+| `seq_warm` | **20,224** (98.75 % of the prompt) | 25 | **PASS: matched cold on all 24 ids with 20,224 cached; PASS against the reference** |
+| `rep_cold` (`p20k_rep`, ID-only, 0.77556) | 20,224 | 25 | **INVALID**: the clear did not take, so it is not a cold baseline |
+| `rep_warm` | **20,224** | 25 | **PASS: identity** and **PASS: reused 20,224 (floor 20,224)** and **PASS: produced `KX40-P7`** |
+
+**`p20k_seq` is the first margin-gated 20k arm that is not a numeric-run shape** — a numbered-assignment pattern,
+reference minimum **4.98951 nats at step 19**, and Wright matches all 24 ids both cold and warm. The broad-20k
+coverage item is closed with a real gate rather than an id-stability arm.
+
+`p20k_rep` did what it was predicted to do: it **retrieved `KX40-P7` correctly** while its reference margin
+(**0.77556**) cannot adjudicate a divergence, so it is ID-stability only and is reported as such. Together with
+`p20k_needle` (instruction form, reference missed) it makes the pair worth quoting: at the same 20,480 tokens,
+**declarative repetition retrieved and the instruction form did not** — evidence that the form, not the distance,
+is what broke the needle prompt.
+
+`rep_cold` is INVALID for the known reason: a prefix still leased by the previous request is pinned and cannot be
+evicted, so `clear_prefix_cache()` left it matching. That is the pinned-prefix semantics, not a cache bug, and the
+gate correctly refused to call that arm cold.
+
+## What is now gate-tested at 20k
+
+| prompt | reference margin | class | Wright |
+|---|---|---|---|
+| `p3k_up` / `p3k_down` (3,072) | 3.63001 / 4.69172 | GATE | 24/24, every arm |
+| `p20k_up` / `p20k_down` (20,480) | 4.3649 / 4.7325 | GATE | 24/24, every arm incl. batch-2 |
+| **`p20k_seq` (20,480)** | **4.98951** | **GATE** | **24/24 cold and warm** |
+| `p20k_rep` (20,480) | 0.77556 | ID-only | retrieved `KX40-P7`, ids stable warm |
+| `p20k_code` / `p20k_needle` (20,480) | 0.083 / 0.091 | ID-only | UNCLASSIFIED; the needle is a reference miss |
+| 217,000 | none | construction/semantic | prefill runs, warm resume fixed, retrieval inconclusive |
