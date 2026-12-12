@@ -480,3 +480,44 @@ def test_the_cmp_groups_table_is_written_whole():
             for g in range(len(odd), dims[0]):
                 assert groups[g].tolist() == [-1, 0, 0, 0], (t, name, g, groups[g].tolist())
 
+
+
+def test_a_draft_step_is_media_INDEPENDENT():
+    """The guard that replaces a retracted defect. v41-mechanisms first reported that `fill_draft` wrote real
+    token ids where `fill_impl` writes the pad token, so a draft anchor inside an image span would hash a
+    different Engram row than the target. That chain is broken at its second link: the Engram launches exist only
+    at the backbone's `engram_layers` ([1, 14], `model.py:3849-3854`) and the DSpark stages are layers 40-42, so
+    **no draft-stage graph reads `tables.engram`** and the draft never hashes.
+
+    So the claim to pin is the opposite of the one that was retracted: a draft step's table image must be
+    IDENTICAL whether or not a media span covers its positions. If this ever differs, some draft input IS
+    image-sensitive and the mask question is live again -- which is exactly when someone must come back here
+    rather than rediscover it in a serving number.
+    """
+    from resin_models_gaudi.deepseek_v41.model import Shape, _native_rows, bucket
+
+    m = model()
+    K = m.block
+    tb = m.tables[Shape(bucket(K, False), False)]
+    rng = np.random.default_rng(23)
+    rows = [prefill_row(m, rng, 1, 0)]
+    anchors = np.array([4242], np.int64)
+    _, pos0, _, first, windptr, window, *_ = _native_rows(rows)
+
+    def fill(media):
+        for h in m.host:
+            h[: tb.nbytes] = 0
+        m._native.fill_draft(
+            tb.shape.T, m.host[0], pos0, first, windptr, window, anchors, K,
+            m.cfg.dspark_noise_token_id, m.stages, media,
+        )  # fmt: skip
+        return m.host[0][: tb.nbytes].copy()
+
+    empty = fill(None)
+    # a span covering the row's own position: if any draft input were image-sensitive this changes the image
+    span = np.array([0, int(pos0[0]), int(pos0[0]) + 1], np.int64)
+    covered = fill(span)
+    assert np.array_equal(empty, covered), (
+        "a draft step's table image changed when a media span covered its position: some draft input is "
+        "image-sensitive, so the media mask question is live again"
+    )
