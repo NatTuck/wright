@@ -60,9 +60,20 @@ REFERENCE = {
 }
 
 
-def _arm(ids, cached=0, steps=13):
-    return {"arm": "x", "cached_tokens": cached, "failure": None, "steps": steps,
-            "generated": list(ids), "top5": {}, "top5_steps": 0, "finished_at": None}
+def _arm(ids, cached=0, steps=13, failure=None, finished_at=None, n_predict=None):
+    """An arm record with the terminal facts `_invalid` reads. `finished_at` defaults to the last index, i.e.
+    a complete arm; `terminal`/`complete` are derived the way `_arm_record` derives them."""
+    ids = list(ids)
+    n = len(ids) if n_predict is None else n_predict
+    return {
+        "arm": "x", "cached_tokens": cached, "failure": failure, "steps": steps,
+        "generated": ids, "n": len(ids), "n_predict": n,
+        "top5": {}, "top5_steps": 0,
+        "finished_at": len(ids) - 1 if finished_at is None and ids else finished_at,
+        "eos_at": None,
+        "terminal": bool(len(ids) >= n or finished_at is not None),
+        "complete": bool(len(ids) >= n),
+    }
 
 
 def _compare(a_ids, b_ids):
@@ -71,8 +82,11 @@ def _compare(a_ids, b_ids):
 
 
 def _stable():
-    """A solo-repeat control that PASSED: the same request twice in one process agrees."""
-    return _same(_arm([50010, 50011]), _arm([50010, 50011]), "solo", "solo2")
+    """A per-prompt repeat control that PASSED: each request twice in one process agrees."""
+    return {
+        "p20k_up": _same(_arm([50010, 50011]), _arm([50010, 50011]), "solo", "solo2"),
+        "p20k_down": _same(_arm([50010, 50011]), _arm([50010, 50011]), "solo", "solo2"),
+    }
 
 
 # ------------------------------------------------------------------ the id comparison
@@ -159,7 +173,7 @@ def test_reference_ids_absent_is_none_so_the_case_is_reported_unclassified():
 def test_the_verdict_fires_on_a_synthetic_solo_vs_batch_mismatch_at_a_robust_decision():
     """RED, and the acceptance-critical one: a mismatch where the reference held the decision by 6.0 nats."""
     verdicts = _verdicts(_compare([50010, 50011], [50077, 50011]), _stable(), None, REFERENCE, 2.0)
-    assert any(v.startswith("DEFECT") and "first token" in v for v in verdicts), verdicts
+    assert any(v.startswith("DEFECT") and "FIRST token" in v for v in verdicts), verdicts
 
 
 def test_a_mismatch_with_no_reference_margin_is_unclassified_not_a_defect():
@@ -179,11 +193,11 @@ def test_the_verdict_is_quiet_when_everything_agrees():
 
 def test_a_non_reproducible_solo_arm_makes_the_comparison_inconclusive_not_a_defect():
     """Without this control, the known cross-request contamination would be read as a batching defect."""
-    unstable = _same(_arm([50010]), _arm([50099]), "solo", "solo2")
+    unstable = {"p20k_up": _same(_arm([50010]), _arm([50099]), "solo", "solo2")}
     verdicts = _verdicts(_compare([50010], [50077]), unstable, None, REFERENCE, 2.0)
     assert any(v.startswith("INCONCLUSIVE") for v in verdicts), verdicts
     assert not any(v.startswith("DEFECT") for v in verdicts), verdicts
-    assert any(v.startswith("CONTAMINATION PRESENT") for v in verdicts), verdicts
+    assert any("not attributable to batching" in v for v in verdicts), verdicts
 
 
 def test_the_verdict_classifies_an_oracle_divergence_by_the_predeclared_margin():
@@ -195,9 +209,12 @@ def test_the_verdict_classifies_an_oracle_divergence_by_the_predeclared_margin()
 
     robust = _verdicts(_compare([1], [1]), _stable(), entry([50010, 50077]), REFERENCE, 2.0)
     assert any(v.startswith("DEFECT") for v in robust), robust
+    # SUB-THRESHOLD IS UNCLASSIFIED, NOT "ALLOWED": the indifference band has not been calibrated on this
+    # workload, so excusing a divergence inside it would be a claim nobody has measured
     indifferent = _verdicts(_compare([1], [1]), _stable(), entry([50010, 50011, 50077]), REFERENCE, 2.0)
-    assert any(v.startswith("ALLOWED") for v in indifferent), indifferent
+    assert any(v.startswith("UNCLASSIFIED") and "not calibrated" in v for v in indifferent), indifferent
     assert not any(v.startswith("DEFECT") for v in indifferent), indifferent
+    assert not any(v.startswith("ALLOWED") for v in indifferent), indifferent
 
 
 # ------------------------------------------------------------------ the harness's own guards
@@ -315,3 +332,78 @@ def test_the_row_split_records_a_failure_instead_of_claiming_a_path(monkeypatch)
     split = _row_split(_Model(), [0] * 4096)
     assert split["cp4_rows"] == 0
     assert "no rounds here" in split["rows"][0]["error"]
+
+
+# ------------------------------------------------------------------ the false-pass guards (RED for each)
+
+def test_two_equally_truncated_arms_are_invalid_not_a_match():
+    """THE FALSE PASS THIS REPLACED: two arms cut off at 3 of 24 tokens share a prefix, so they compared EQUAL
+    and read as agreement. A cut-off arm is not a short answer."""
+    cut = dict(n_predict=24, finished_at=None)
+    a = _arm([50010, 50011, 50012], **cut)
+    b = _arm([50010, 50011, 50012], **cut)
+    pair = _same(a, b, "solo", "batch")
+    assert pair["valid"] is False
+    assert pair["ok"] is False
+    assert "cut-off" in pair["invalid_reason"]
+    # and the verdict says INVALID rather than silence
+    verdicts = _verdicts({"solo_vs_batch": {"p20k_up": pair}}, _stable(), None, REFERENCE, 2.0)
+    assert any(v.startswith("INVALID") for v in verdicts), verdicts
+
+
+def test_a_failed_arm_is_invalid_not_a_match():
+    a = _arm([50010, 50011])
+    b = _arm([50010, 50011], failure="runner did not return requested top logprobs")
+    pair = _same(a, b, "solo", "batch")
+    assert pair["valid"] is False
+    assert "request failed" in pair["invalid_reason"]
+
+
+def test_arms_that_stopped_at_different_points_do_not_pass_on_their_shared_prefix():
+    """An EOS at token 3 against a run to 24 is a divergence at 3, not a match over the three they share."""
+    short = _arm([50010, 50011, 50012], finished_at=2)
+    long = _arm([50010, 50011, 50012, 50013, 50014])
+    pair = _same(short, long, "solo", "batch")
+    assert pair["ok"] is False
+    assert pair["first_divergence"] == 3
+    assert pair["n_a"] == 3 and pair["n_b"] == 5
+
+
+def test_a_prompt_with_no_repeat_control_is_invalid_rather_than_excused():
+    """A single global control would have excused prompt B with prompt A's reproducibility."""
+    compare = {"solo_vs_batch": {
+        "p20k_up": _same(_arm([1]), _arm([1]), "solo", "batch"),
+        "p20k_down": _same(_arm([2]), _arm([3]), "solo", "batch"),
+    }}
+    repeats = {"p20k_up": _same(_arm([1]), _arm([1]), "solo", "solo2")}  # B has none
+    verdicts = _verdicts(compare, repeats, None, REFERENCE, 2.0)
+    assert any(v.startswith("INVALID") and "p20k_down" in v for v in verdicts), verdicts
+
+
+def test_a_decode_divergence_is_labelled_decode_not_prefill():
+    """A divergence at token 7 says nothing about the prefill on its own, and the report must say so."""
+    got = [50010, 50011, 50012, 50013, 50014, 50015, 50016, 50099]
+    want = [50010, 50011, 50012, 50013, 50014, 50015, 50016, 50017]
+    out = _classify(got, want, "p20k_up", REFERENCE, 2.0)
+    assert out["first_divergence"] == 7
+    assert out["attribution"].startswith("decode")
+    assert "NOT prefill evidence" in out["attribution"]
+    first = _classify([50099, 1], [50010, 1], "p20k_up", REFERENCE, 2.0)
+    assert first["attribution"] == "prefill"
+
+
+def test_a_missing_arm_does_not_crash_the_comparator():
+    """An offline comparison of a report with an arm missing must REPORT the gap, not raise on it."""
+    from scripts.prefill_gate_compare import compare
+
+    report = {
+        "margin_threshold_nats": 2.0,
+        "paths": {"p20k_up": {"rows": []}},
+        "arms": {"p20k_up_solo": _arm([50010, 50011])},  # no batch arm, no repeat arm
+        "compare": {},
+    }
+    reference = {"results": [{"id": "p20k_up", "generated_tokens": [50010, 50011],
+                              "per_step_top5": [{"step": 0, "margin_nats": 6.0}]}]}
+    result = compare(report, reference, 2.0)
+    assert "error" in result["oracle"]["p20k_up"]["batch"]
+    assert any("no arm p20k_up_batch" in v for v in result["verdicts"]), result["verdicts"]

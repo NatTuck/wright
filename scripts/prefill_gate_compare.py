@@ -35,6 +35,8 @@ def compare(report: dict, reference: dict, threshold: float) -> dict:
         for arm_name in ("solo", "batch"):
             arm = arms.get(f"{name}_{arm_name}")
             if arm is None:
+                # `_verdicts` turns an "error" entry into UNCLASSIFIED and keeps going: a missing arm is a
+                # harness gap, and it must not be able to crash the comparator that is supposed to report it
                 entry[arm_name] = {"error": f"the report has no arm {name}_{arm_name}"}
                 continue
             entry[arm_name] = _classify(list(arm.get("generated") or []), want, name, reference, threshold)
@@ -46,18 +48,20 @@ def compare(report: dict, reference: dict, threshold: float) -> dict:
         oracle[name] = entry
 
     compare_section = report.get("compare") or {}
-    repeat = (compare_section.get("solo_vs_solo_repeat") or {})
-    repeat_pair = next(iter(repeat.values()), None)
-    if repeat_pair is None:
-        # the report carries the repeat arm's ids, so the control can be rebuilt if the section is absent
-        first = next(iter(paths), None)
-        if first is not None and f"{first}_solo2" in arms:
-            from scripts.prefill_gate import _same
+    # THE REPEAT CONTROL IS PER PROMPT. It is rebuilt from the arms when the section is missing, so an older
+    # report can still be judged -- and a prompt with no repeat gets NO entry, which `_verdicts` reports as
+    # INVALID rather than excusing it with another prompt's reproducibility.
+    from scripts.prefill_gate import _same
 
-            repeat_pair = _same(arms[f"{first}_solo"], arms[f"{first}_solo2"], "solo", "solo2")
-    verdicts = _verdicts(compare_section, repeat_pair or {"ok": False, "first_divergence": None}, oracle,
-                         reference, threshold)
-    return {"oracle": oracle, "verdicts": verdicts}
+    repeats = dict(compare_section.get("solo_vs_solo_repeat") or {})
+    for name in paths:
+        if name in repeats:
+            continue
+        solo, solo2 = arms.get(f"{name}_solo"), arms.get(f"{name}_solo2")
+        if solo is not None and solo2 is not None:
+            repeats[name] = _same(solo, solo2, f"{name}_solo", f"{name}_solo2")
+    verdicts = _verdicts(compare_section, repeats, oracle, reference, threshold)
+    return {"oracle": oracle, "verdicts": verdicts, "repeats": repeats}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -76,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
 
     result = compare(report, reference, threshold)
     report["oracle"] = result["oracle"]
+    report["compare"]["solo_vs_solo_repeat"] = result["repeats"]
     report["verdicts"] = result["verdicts"]
     raw = args.reference.read_bytes()
     covers = [str(c.get("id")) for c in reference["results"] if c.get("generated_tokens")]

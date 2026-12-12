@@ -141,16 +141,46 @@ def _run_one(engine, name: str, prompt_ids, n_predict: int, eos: int | None = EO
             engine.cancel(lease)
         except Exception:  # noqa: BLE001 - a finished request has nothing to cancel
             pass
+    return _arm_record(name, lease, steps, out, tops, finished_at, n_predict)
+
+
+def _arm_record(name, lease, steps, out, tops, finished_at, n_predict) -> dict:
+    """One arm's record, WITH the terminal facts a comparison needs to refuse a false pass.
+
+    `terminal` is the important one. An arm that stopped without a `finished` event and produced fewer than
+    `n_predict` tokens did not answer the question -- it was cut off -- and two cut-off arms with the same
+    prefix would otherwise compare EQUAL and read as agreement. `failure` is the other half: a failed request's
+    short answer is not a shorter answer.
+    """
+    eos_at = out.index(EOS) if EOS in out else None
     return {
         "arm": name,
         "cached_tokens": int(getattr(lease, "cached_tokens", 0)),
         "failure": getattr(lease, "failure", None),
         "steps": steps,
         "generated": out,
+        "n": len(out),
+        "n_predict": n_predict,
         "top5": {str(k): v for k, v in tops.items()},
         "top5_steps": sum(1 for v in tops.values() if v),
         "finished_at": finished_at,
+        "eos_at": eos_at,
+        "terminal": bool(len(out) >= n_predict or finished_at is not None),
+        "complete": bool(len(out) >= n_predict),
     }
+
+
+def _invalid(arm: dict) -> str | None:
+    """Why this arm cannot be compared at all, or None. A precondition failure is INCONCLUSIVE, never a
+    negative: the opt manual's rule, and the reason two equally-truncated arms must not read as a match."""
+    if arm.get("failure"):
+        return f"the request failed: {arm['failure']}"
+    if not arm.get("terminal"):
+        return (
+            f"the arm stopped after {arm.get('n')} of {arm.get('n_predict')} tokens with no finished event: "
+            f"a cut-off arm is not a short answer"
+        )
+    return None
 
 
 def _run_batch(engine, names: list[str], prompts: dict[str, list[int]], n_predict: int,
@@ -197,16 +227,10 @@ def _run_batch(engine, names: list[str], prompts: dict[str, list[int]], n_predic
             except Exception:  # noqa: BLE001
                 pass
     return {
-        name: {
-            "arm": f"{'+'.join(names)}_batch",
-            "cached_tokens": int(getattr(leases[name], "cached_tokens", 0)),
-            "failure": getattr(leases[name], "failure", None),
-            "steps": steps,
-            "generated": out[name],
-            "top5": {str(k): v for k, v in tops[name].items()},
-            "top5_steps": sum(1 for v in tops[name].values() if v),
-            "finished_at": finished_at[name],
-        }
+        name: _arm_record(
+            f"{'+'.join(names)}_batch", leases[name], steps, out[name], tops[name], finished_at[name],
+            n_predict,
+        )
         for name in names
     }
 
@@ -354,7 +378,18 @@ def _classify(got: list[int], want: list[int], name: str, reference: dict, thres
     Wright's, because Wright's margins are the thing under test.
     """
     at = _first_divergence(got, want)
-    out = {"first_divergence": at, "ok": at is None, "threshold_nats": threshold, "steps": []}
+    out = {
+        "first_divergence": at,
+        "ok": at is None,
+        "threshold_nats": threshold,
+        # WHICH PATH DECIDED IT. Index 0 is the prefill's own last-column argmax; every later index is a decode
+        # step and a divergence there says nothing about the prefill on its own. Kept as its own field so a
+        # report can never read a token-7 divergence as a prefill finding.
+        "attribution": (
+            None if at is None else "prefill" if at == 0 else f"decode (index {at}): NOT prefill evidence"
+        ),
+        "steps": [],
+    }
     if at is None:
         return out
     for index in range(at, min(at + 4, max(len(got), len(want)))):
@@ -382,20 +417,58 @@ def _classify(got: list[int], want: list[int], name: str, reference: dict, thres
 
 
 def _same(a: dict, b: dict, label_a: str, label_b: str) -> dict:
-    """Two arms of the same request: the first token on its own, then the rest."""
+    """Two arms of the same request: the first token on its own, then the rest.
+
+    THREE WAYS THIS MUST NOT SAY "MATCH", all of which it used to:
+      * either arm failed -- a failed request's answer is not a shorter answer;
+      * either arm was cut off (no `finished`, fewer than `n_predict` tokens) -- two equally truncated arms
+        share a prefix and used to compare EQUAL, which is the false pass this guard exists for;
+      * the arms stopped at different points -- an EOS at token 3 against a run to 24 is a divergence at 3,
+        not a match over the 3 they share. `_first_divergence` already reports a length mismatch at the shorter
+        length; `eos` records where each side stopped so a reader can see which case it is.
+    """
     got, want = a["generated"], b["generated"]
     at = _first_divergence(got, want)
+    why = _invalid(a) or _invalid(b)
     return {
         "pair": [label_a, label_b],
+        "valid": why is None,
+        "invalid_reason": why,
         "first_token": {"a": got[0] if got else None, "b": want[0] if want else None,
                         "ok": bool(got) and bool(want) and got[0] == want[0]},
         "first_divergence": at,
-        "ok": at is None,
+        "ok": why is None and at is None,
+        "n_a": len(got),
+        "n_b": len(want),
+        "eos_a": a.get("eos_at"),
+        "eos_b": b.get("eos_at"),
         "a_cached_tokens": a["cached_tokens"],
         "b_cached_tokens": b["cached_tokens"],
         "a_steps": a["steps"],
         "b_steps": b["steps"],
     }
+
+
+def _checkpoint_fingerprint(path: str | None) -> dict:
+    """Which WEIGHTS the ids came from, identified by more than a directory name.
+
+    Two snapshots of this model exist on this box and they are NOT the same weights: `config.json` and
+    `model.safetensors.index.json` are byte-identical between them while the tensors differ (98 % of a bf16
+    tensor's elements, 40-47 % of the int8 expert codes). So a report that names only a path cannot be told
+    apart from one where the comparison crossed artifacts. Hashing the config and the shard index gives a cheap
+    identity that is stable across re-downloads and that distinguishes these two.
+    """
+    import hashlib
+
+    info: dict = {"path": path}
+    if not path:
+        return info
+    base = Path(path)
+    for name, key in (("config.json", "config_sha256"), ("model.safetensors.index.json", "index_sha256")):
+        file = base / name
+        if file.exists():
+            info[key] = hashlib.sha256(file.read_bytes()).hexdigest()
+    return info
 
 
 def _reference_fingerprint(path: str | None, reference: dict | None, wanted: list[str]) -> dict:
@@ -430,89 +503,102 @@ def _reference_fingerprint(path: str | None, reference: dict | None, wanted: lis
     return info
 
 
-def _verdicts(compare: dict, repeat: dict, oracle: dict | None, reference: dict | None,
+def _verdicts(compare: dict, repeats: dict, oracle: dict | None, reference: dict | None,
               threshold: float) -> list[str]:
-    """The gate's judgement, as a pure function, because this is the part that must be shown to be able to
-    say the OTHER thing.
+    """The gate's judgement, as a pure function, because this is the part that must be shown able to say the
+    OTHER thing.
 
-    A solo-vs-batch first-token difference is NOT automatically a defect: the goal grants near-tie flips, and a
-    decision the reference itself held by less than the threshold is exactly where a different row layout may
-    legitimately land on the other side. So the same criterion is applied to both questions -- the reference's
-    own margin at that step -- and the three outcomes stay distinct:
+    FOUR OUTCOMES, and none of them is a default:
+      INVALID      an arm failed or was cut off, so there is nothing to compare. A precondition failure is
+                   INCONCLUSIVE, never a negative -- and two equally truncated arms sharing a prefix is exactly
+                   the false pass this replaced.
+      DEFECT       the reference held the decision by >= threshold, or (with no reference at all) a
+                   contradiction that cannot be explained as a near tie.
+      UNCLASSIFIED sub-threshold, or no reference margin. NOT "allowed": the indifference band has not been
+                   calibrated on this workload, so calling a sub-2-nat divergence "allowed" would be a claim
+                   nobody has measured. It is reported with its margin and left unclassified.
+      (quiet)      agreement on a valid pair.
 
-      * the reference held it by >= threshold      -> DEFECT
-      * the reference held it by <  threshold      -> ALLOWED (indifference band)
-      * no reference margin (or no reference)      -> UNCLASSIFIED, stated as a serving non-determinism
-                                                      finding and NOT as a proven prefill defect
-
-    The solo-repeat control gates the first question too: if the same request is not reproducible in one
-    process, a solo-vs-batch difference cannot be attributed to batching, so it is INCONCLUSIVE rather than a
-    defect. That contamination is known to exist here, which is why the control is not optional.
+    The repeat control is PER PROMPT: a solo-vs-batch difference on prompt B cannot be excused by prompt A's
+    reproducibility, which is what a single global control would have done.
     """
     verdicts = []
-    for name, pair in compare["solo_vs_batch"].items():
-        if pair["first_token"]["ok"] and pair["ok"]:
+    # `.get(...) or {}`: an older or partial report may have no comparison section at all, and the
+    # comparator that is supposed to REPORT a missing arm must not raise on the first one
+    for name, pair in (compare.get("solo_vs_batch") or {}).items():
+        repeat = repeats.get(name)
+        if not pair.get("valid", True):
+            verdicts.append(f"INVALID: {name} cannot be compared -- {pair.get('invalid_reason')}")
+            continue
+        if pair["ok"]:
+            continue
+        if repeat is None:
+            verdicts.append(
+                f"INVALID: {name} differs solo vs batch-2 but has NO repeat control, so the difference cannot "
+                f"be attributed to batching rather than to the known cross-request contamination"
+            )
+            continue
+        if not repeat.get("valid", True):
+            verdicts.append(f"INVALID: {name} repeat control -- {repeat.get('invalid_reason')}")
             continue
         if not repeat["ok"]:
-            ids = "match" if pair["ok"] else f"diverge at {pair['first_divergence']}"
             verdicts.append(
-                f"INCONCLUSIVE: {name} differs solo vs batch-2 (first token "
-                f"{pair['first_token']['a']} vs {pair['first_token']['b']}, ids {ids}), but the same request "
-                f"is not reproducible in one process (solo vs solo-again diverge at "
-                f"{repeat['first_divergence']}) -- so this is not attributable to batching"
+                f"INCONCLUSIVE: {name} differs solo vs batch-2, but the same request twice in one process also "
+                f"differs (at {repeat['first_divergence']}) -- not attributable to batching"
             )
             continue
         at = 0 if not pair["first_token"]["ok"] else pair["first_divergence"]
+        where = "the FIRST token (a prefill decision)" if at == 0 else (
+            f"ids at {at}, which is DECODE and not prefill evidence on its own"
+        )
         margin = _reference_margin(reference, name, at) if reference is not None else None
-        where = "first token" if not pair["first_token"]["ok"] else f"ids at {at}"
-        if margin is not None and margin >= threshold:
+        if margin is None:
             verdicts.append(
-                f"DEFECT: {name} differs solo vs batch-2 on the {where}, a decision the reference held by "
-                f"{margin} nats >= {threshold}, and the request is reproducible solo"
+                f"UNCLASSIFIED: {name} differs solo vs batch-2 on {where} with no reference margin there. A "
+                f"serving non-determinism finding (the same request, a different answer), NOT a proven defect"
             )
-        elif margin is not None:
+        elif margin >= threshold:
             verdicts.append(
-                f"ALLOWED: {name} differs solo vs batch-2 on the {where} in the indifference band "
-                f"(reference margin {margin} < {threshold} nats)"
+                f"DEFECT: {name} differs solo vs batch-2 on {where}, a decision the reference held by {margin} "
+                f"nats >= {threshold}, and the request is reproducible solo"
             )
         else:
             verdicts.append(
-                f"UNCLASSIFIED: {name} differs solo vs batch-2 on the {where} with no reference margin at "
-                f"that step. This is a serving non-determinism finding (the same request, a different "
-                f"answer), NOT a proven prefill defect -- a robust decision needs the oracle to call it one"
+                f"UNCLASSIFIED: {name} differs solo vs batch-2 on {where}; the reference held it by {margin} "
+                f"nats, below the {threshold}-nat threshold. The indifference band is NOT calibrated on this "
+                f"workload, so this is reported with its margin and not excused"
             )
-    if not repeat["ok"]:
-        verdicts.append(
-            f"CONTAMINATION PRESENT: the same request twice in one process diverges at "
-            f"{repeat['first_divergence']}, so this gate is measuring the known cross-request contamination "
-            f"as well as batching"
-        )
     if oracle is None:
         verdicts.append("ORACLE SKIPPED: no reference file, so no id comparison was made")
         return verdicts
     for name, entry in oracle.items():
         if "error" in entry:
-            verdicts.append(f"UNCLASSIFIED: {name} has no reference ids ({entry['error']})")
+            verdicts.append(f"UNCLASSIFIED: {name} -- {entry['error']}")
             continue
         for arm_name in ("solo", "batch"):
-            res = entry[arm_name]
+            res = entry.get(arm_name) or {}
+            if "error" in res:
+                verdicts.append(f"UNCLASSIFIED: {name} {arm_name} -- {res['error']}")
+                continue
             if res["ok"]:
                 continue
             first = res["steps"][0] if res["steps"] else {}
+            at = res["first_divergence"]
+            where = "the FIRST token (prefill)" if at == 0 else f"ids at {at} (decode, not prefill evidence)"
             if first.get("robust"):
                 verdicts.append(
-                    f"DEFECT: {name} {arm_name} diverges from the reference at {res['first_divergence']} "
-                    f"on a decision the reference held by {first['reference_margin_nats']} nats"
+                    f"DEFECT: {name} {arm_name} diverges from the reference at {where} on a decision the "
+                    f"reference held by {first['reference_margin_nats']} nats"
                 )
             elif first.get("robust") is False:
                 verdicts.append(
-                    f"ALLOWED: {name} {arm_name} diverges at {res['first_divergence']} in the indifference "
-                    f"band (reference margin {first['reference_margin_nats']} < {threshold} nats)"
+                    f"UNCLASSIFIED: {name} {arm_name} diverges at {where}; reference margin "
+                    f"{first['reference_margin_nats']} nats is below {threshold} and the indifference band is "
+                    f"not calibrated here"
                 )
             else:
                 verdicts.append(
-                    f"UNCLASSIFIED: {name} {arm_name} diverges at {res['first_divergence']} with no "
-                    f"reference margin at that step"
+                    f"UNCLASSIFIED: {name} {arm_name} diverges at {where} with no reference margin at that step"
                 )
     return verdicts
 
@@ -594,10 +680,13 @@ def run_prefill_gate(engine, raw, spec, checkpoint, options) -> int:
     arms[f"{A}_solo"] = _run_one(engine, f"{A}_solo", prompts[A], n_predict, top5=top5)
     _clear(engine)
     arms[f"{B}_solo"] = _run_one(engine, f"{B}_solo", prompts[B], n_predict, top5=top5)
-    # THE CONTROL ARM: the same request a second time in the same process. Without it, a solo-vs-batch
-    # difference cannot be told apart from the cross-request contamination this engine is known to have.
+    # THE CONTROL ARMS: each request a second time in the same process. PER PROMPT, because a solo-vs-batch
+    # difference on B cannot be excused by A's reproducibility -- one global control would have done exactly
+    # that.
     _clear(engine)
     arms[f"{A}_solo2"] = _run_one(engine, f"{A}_solo2", prompts[A], n_predict, top5=top5)
+    _clear(engine)
+    arms[f"{B}_solo2"] = _run_one(engine, f"{B}_solo2", prompts[B], n_predict, top5=top5)
     _clear(engine)
     batch = _run_batch(engine, [A, B], prompts, n_predict, top5=top5)
     arms[f"{A}_batch"] = batch[A]
@@ -611,28 +700,33 @@ def run_prefill_gate(engine, raw, spec, checkpoint, options) -> int:
             flush=True,
         )
 
+    repeats = {
+        A: _same(arms[f"{A}_solo"], arms[f"{A}_solo2"], f"{A}_solo", f"{A}_solo2"),
+        B: _same(arms[f"{B}_solo"], arms[f"{B}_solo2"], f"{B}_solo", f"{B}_solo2"),
+    }
     compare = {
         "solo_vs_batch": {
             A: _same(arms[f"{A}_solo"], arms[f"{A}_batch"], f"{A}_solo", f"{A}_batch"),
             B: _same(arms[f"{B}_solo"], arms[f"{B}_batch"], f"{B}_solo", f"{B}_batch"),
         },
-        "solo_vs_solo_repeat": {
-            A: _same(arms[f"{A}_solo"], arms[f"{A}_solo2"], f"{A}_solo", f"{A}_solo2"),
-        },
+        "solo_vs_solo_repeat": repeats,
     }
-    for name, pair in compare["solo_vs_batch"].items():
+    # `.get(...) or {}`: an older or partial report may have no comparison section at all, and the
+    # comparator that is supposed to REPORT a missing arm must not raise on the first one
+    for name, pair in (compare.get("solo_vs_batch") or {}).items():
         ids = "MATCH" if pair["ok"] else f"diverge at {pair['first_divergence']}"
         print(
             f"[pgate] {name}: solo vs batch-2 first token {pair['first_token']} | ids {ids}"
             f" | cached solo/batch {pair['a_cached_tokens']}/{pair['b_cached_tokens']}",
             flush=True,
         )
-    repeat = compare["solo_vs_solo_repeat"][A]
-    ids = "MATCH" if repeat["ok"] else f"diverge at {repeat['first_divergence']}"
-    print(
-        f"[pgate] {A}: solo vs solo-again first token {repeat['first_token']} | ids {ids}",
-        flush=True,
-    )
+    for name, repeat in repeats.items():
+        ids = "MATCH" if repeat["ok"] else f"diverge at {repeat['first_divergence']}"
+        print(
+            f"[pgate] {name}: solo vs solo-again first token {repeat['first_token']} | ids {ids}"
+            f" | valid {repeat['valid']}",
+            flush=True,
+        )
 
     oracle = None
     if reference is not None:
@@ -659,11 +753,12 @@ def run_prefill_gate(engine, raw, spec, checkpoint, options) -> int:
 
     tf = None
     if reference is not None and tf_k > 0:
-        tf = _teacher_forced(engine, names, prompts, reference, tf_k, n_predict)
+        tf = _teacher_forced(engine, names, prompts, reference, tf_k, n_predict, model)
 
     report = {
         "gate": "prefill-20k",
         "prompts_file": str(prompts_path),
+        "checkpoint": _checkpoint_fingerprint(str(checkpoint) if checkpoint else None),
         "reference_file": reference_path,
         "reference_present": reference is not None,
         "reference": _reference_fingerprint(reference_path, reference, names),
@@ -685,7 +780,7 @@ def run_prefill_gate(engine, raw, spec, checkpoint, options) -> int:
     # THE VERDICT. Two independent questions, never collapsed into one:
     #   * solo-vs-batch on the first token (a defect regardless of any reference);
     #   * the oracle's first token on robust decisions (a defect only where the reference held it).
-    verdicts = _verdicts(compare, repeat, oracle, reference, threshold)
+    verdicts = _verdicts(compare, repeats, oracle, reference, threshold)
 
     report["verdicts"] = verdicts
     print("[pgate] VERDICT", flush=True)
@@ -701,7 +796,7 @@ def run_prefill_gate(engine, raw, spec, checkpoint, options) -> int:
     return 0
 
 
-def _teacher_forced(engine, names, prompts, reference, k: int, n_predict: int) -> dict:
+def _teacher_forced(engine, names, prompts, reference, k: int, n_predict: int, model=None) -> dict:
     """Positions 1..k-1 decided by a 20k PREFILL, not by a decode chain.
 
     Each position is a fresh submission of `prompt + reference[:j]` asking for one token, so the decision at
@@ -728,9 +823,28 @@ def _teacher_forced(engine, names, prompts, reference, k: int, n_predict: int) -
         for name in live:
             want = _reference_ids(reference, name)[j]
             out.setdefault(name, {"positions": []})
+            # WHAT DECIDED THIS POSITION. Forcing a token makes the prompt 20,480 + j tokens, and the last row
+            # of that prompt is a TAIL (shorter than MIN_ROUND_TOKENS) unless j is large enough to fill a row --
+            # so at j=1..3 the deciding row is an ordinary tail reading the CP4 rounds' KV, not a CP4 round. A
+            # report that called all four positions "CP4" would be wrong about three of them, so the route is
+            # recorded per position from the model's own router.
+            route = _row_split(model, live[name]) if model is not None else None
+            last = route["rows"][-1] if route and route["rows"] else None
             row = {
                 "position": j,
                 "prompt_tokens": len(live[name]),
+                "route": None if route is None else {
+                    "rows": len(route["rows"]),
+                    "cp4_rows": route["cp4_rows"],
+                    "refusals": route["refusals"],
+                    "last_row": last,
+                    "decided_by": (
+                        "a CP4 round (the last row is a round)" if last and last.get("cp4")
+                        else "an ORDINARY TAIL row reading the CP4 rounds' state (not a CP4 round)"
+                        if last and not last.get("cp4")
+                        else "unknown"
+                    ),
+                },
                 "reference": want,
                 "solo": solo[name]["generated"][:1],
                 "batch": batch[name]["generated"][:1],
@@ -745,8 +859,10 @@ def _teacher_forced(engine, names, prompts, reference, k: int, n_predict: int) -
             }
             out[name]["positions"].append(row)
             print(
-                f"[tf20k] {name} pos {j} ref {want} solo {row['solo']} batch {row['batch']} "
-                f"margin {row['reference_margin_nats']}",
+                f"[tf20k] {name} pos {j} prompt {row['prompt_tokens']} ref {want} solo {row['solo']} "
+                f"batch {row['batch']} margin {row['reference_margin_nats']} "
+                f"rows {row['route']['rows'] if row['route'] else '?'} "
+                f"decided_by {row['route']['decided_by'] if row['route'] else '?'}",
                 flush=True,
             )
     return out

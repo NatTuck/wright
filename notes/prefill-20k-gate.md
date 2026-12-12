@@ -1,28 +1,46 @@
-# The 20k prefill gate: CP4 agrees with the oracle on 48/48 robust decisions — and the checkpoints are NOT the same weights
+# The 20k prefill gate: CP4's prefill is correct at 20,480 tokens on the SAME WEIGHTS, solo and batch-2
 
-**Result: 48 of 48 reference decisions were held by >= 2.0 nats and all 48 matched, id for id, on both prompts,
-in both arms, in a 24-token continuation — not only at token 0.** The same boot reproduced it, and a
-teacher-forced boot added 16/16 prefill positions.
+**Result: PASS on every acceptance criterion, against an independent llama.cpp oracle built from the same
+snapshot Wright loaded.** 48 of 48 reference decisions were held by >= 2.0 nats and all 48 matched, id for id,
+on both prompts, in both arms, over a 24-token continuation — not only at token 0. A teacher-forced boot added
+16/16 prefill positions. Both boots' verdict lists are **empty**: no defect, no unclassified, no invalid arm.
 
-**But this is a CROSS-ARTIFACT comparison, not a same-weights one, and that must be read before the numbers.**
-The boots loaded `DeepSeek-V4.1-Flash/snapshots/dba1be0a…`; the llama.cpp oracle was built from
-`DeepSeek-V4.1-Flash-1017/snapshots/1bae0e10…`. Measured directly on the two snapshots:
+## Provenance, which had to be fixed before this number meant anything
 
-| | 1017 `@1bae0e10…` (the oracle's source) | `DeepSeek-V4.1-Flash@dba1be0a…` (what these boots loaded) |
+The first two boots loaded `DeepSeek-V4.1-Flash/snapshots/dba1be0a…` while the oracle's GGUF was converted from
+`DeepSeek-V4.1-Flash-1017/snapshots/1bae0e10…`. Those are **not the same weights**, measured directly:
+
+| | 1017 `@1bae0e10…` (the oracle's source) | `DeepSeek-V4.1-Flash@dba1be0a…` |
 |---|---|---|
 | `config.json` | blob `09917a9139b2…` | **same blob** — identical config |
 | `model.safetensors.index.json` | md5 `d6c52eae…` | **identical** — same tensor names, shards, offsets |
 | shard 1 size | 970,533,624 B | identical size |
-| shard 1 values | — | **different**: `aligner.w1.weight` bf16 differs on **98.07 %** of elements (max abs diff 0.0099 against a mean magnitude of 0.0132); expert weights are `int8` in both and differ on **40-47 %** of elements (mean 8 code steps, max 170) |
+| values | — | `aligner.w1.weight` bf16 differs on **98.07 %** of elements; expert `w1.weight` is int8 in both and differs on **40-47 %** of codes (mean 8 steps, max 170 on a ±128 range) |
 
-So they are one architecture in two **different numeric artifacts**, not one weight set in two containers. The
-expert-code differences are far too large to be a rounding of the same values. **A same-weights verification
-requires Wright to load the 1017 snapshot, and that boot has not been run** — it is the next action, pending a
-confirmation of the target. Until then the honest statement of this result is: *two different quantizations of
-DSv4.1-Flash agree on every one of 48 robust decisions at 20,480 tokens, solo and batch-2.* That is worth
-having — the robust-margin criterion is exactly what makes a cross-artifact comparison meaningful, since a
-4.36-nat decision cannot be flipped by quantization noise — but it is not the same claim as "Wright reproduces
-the reference on the same weights".
+So the earlier 48/48 was a **cross-artifact** result: two different numeric artifacts of one architecture. It is
+kept on disk and labelled as such (`report2.json`, `report-final.json`, `report-tf.json`), because "two
+quantizations of DSv4.1-Flash agree on 48/48 robust decisions" is a real observation — but it is not the same
+claim as a same-weights pass.
+
+**The final boot closes that.** `DS41_CHECKPOINT` was set to the 1017 snapshot, recorded in the report with its
+own identity:
+
+```
+checkpoint.path          …/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170
+checkpoint.config_sha256 8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879
+checkpoint.index_sha256  74b0686a3d2891980d5e303251b075a3bccae2c2ff650747db2620a649b98fa8
+reference.sha256         ba101838a8573c93576ce28d78e3e5b1791089722428f6ede92f8d0188296fe6  (242,455 B, both prompts)
+```
+
+The oracle's provenance is independently established, not assumed: the GGUF's `general.name` **is** the snapshot
+hash `1bae0e10…`, and 75,224,320 bytes of routed-expert data from the GGUF matched the 1017 shards **bit for
+bit** — a check that could not have passed against the Flash snapshot, whose codes differ on 40-47 % of elements.
+
+**A correction to the earlier note, which said the GGUF's experts were dequantized.** They are not. `-bf16` in
+the filename describes the dense weights and the Engram PLE table only; the routed experts are stored as
+**MXFP4 with `raw_dtype`** straight from `repack_mxfp4_blocks` and never pass through a float. The GGUF census is
+F32 571 · BF16 352 · **MXFP4 120** (= 40 layers x 3 projections). So the cross-artifact comparison was 1017's
+exact fp4 codes against Wright's quantization of the Flash snapshot, and the expert-code term dominated it.
 
 The shape that ships had never been gated. Every earlier gate ran at 64 tokens (the alignment check) or on
 prompts under 8192 (the whole oracle set), i.e. on the ordinary full-layer path only. Above 8192 the last rows
@@ -41,9 +59,12 @@ of a prompt are CP4 rounds, and the last row is the one whose output the first g
 | engine | CP4 on, TP 1024, prefix caching on, capacity 24,576, `prefill_rows_per_step=1` |
 | off | `CP4_DEBUG`, `SECTION_DEBUG(_DUMP)`, `ARENA_ZERO`, `SCRATCH_POISON`, `BOUNDARY_PROBE`, `IXCAP`, `DUMP_STEP` |
 
-Artifacts: `/tmp/cp4-design/pgate/report2.json` (raw boot), `report-final.json` (offline comparison against the
-completed reference), **`report-tf.json`** (the teacher-forced boot, raw and separate), `boot2.log`,
-`boot-tf.log`, and the boot that failed first, `boot.log`.
+**Same-weights artifacts (the result above):** `/tmp/cp4-design/pgate/report-1017.json` (raw boot, primary arms
++ teacher forcing in one process) and `report-1017-final.json` (the offline comparison, carrying the reference
+sha256 and the robust-step counts), with `boot-1017.log`.
+
+**Cross-artifact artifacts, kept and labelled as such:** `report2.json`, `report-final.json`, `report-tf.json`,
+`boot2.log`, `boot-tf.log`, and `boot.log` (the boot that died on the CP4 top-logprob gap).
 
 ## The result
 
@@ -51,6 +72,11 @@ completed reference), **`report-tf.json`** (the teacher-forced boot, raw and sep
 |---|---|---|---|---|---|
 | `p20k_up` | 223 | **4.3649 nats** | **24/24 ids match** | **24/24 ids match** | **24/24 identical** |
 | `p20k_down` | 223 | **4.7325 nats** | **24/24 ids match** | **24/24 ids match** | **24/24 identical** |
+
+Both prompts were also run twice solo (`solo2`), and the repeat control is per prompt: **both repeats matched
+24/24**. Every one of the six primary arms reported `terminal: true`, `n 24/24`, `eos_at: null`, `failure: null`
+and `cached_tokens: 0` — recorded per arm, because a cut-off or failed arm sharing a prefix with another used to
+compare equal and read as agreement.
 
 - **Every** one of the 48 reference decisions was held by >= 2.0 nats (both prompts' minimum is their own step
   0: 4.3649 and 4.7325, so the first-token decision is also each prompt's *least* robust one and still clears
@@ -104,10 +130,19 @@ tail** for a row shorter than that (verified directly: row lengths 1-4 give `rou
 - **positions 1-3** (20,481-20,483 tokens, **six** rows: 5 x 4,096 plus a 1-3 token tail) are decided by an
   **ordinary tail row reading the KV the CP4 rounds wrote** — the round-to-tail boundary, not a CP4 round.
 
-The step counts in the table are the measurement that says so: 5 steps at position 0 and **6** at positions 1-3,
-the extra step being the tail row. So a match at positions 1-3 is evidence about the tail reading the rounds'
-published state; it is **not** evidence about a CP4 round at 20,481 tokens. Both are prefill decisions, which is
-what makes positions 1-3 prefill-visible at all.
+The gate now records this **per position, from the model's own router**, so the report cannot be read as
+claiming otherwise:
+
+```
+pos 0  prompt 20480  rows 5  cp4_rows 3  last_row length 4096  cp4 true   -> decided by a CP4 round
+pos 1  prompt 20481  rows 6  cp4_rows 3  last_row length    1  cp4 false  -> decided by an ORDINARY TAIL row
+pos 2  prompt 20482  rows 6  cp4_rows 3  last_row length    2  cp4 false  -> decided by an ORDINARY TAIL row
+pos 3  prompt 20483  rows 6  cp4_rows 3  last_row length    3  cp4 false  -> decided by an ORDINARY TAIL row
+```
+
+So a match at positions 1-3 is evidence about the tail reading the rounds' published state; it is **not**
+evidence about a CP4 round at 20,481 tokens. Both are prefill decisions, which is what makes positions 1-3
+prefill-visible at all. The 5-vs-6 step count is the same fact measured a second way.
 
 The same boot re-ran the five primary arms and reproduced them exactly (both prompts 24/24 against the
 reference, solo and batch, verdict list again empty), so the primary result has now been observed in two
@@ -174,7 +209,13 @@ python scripts/prefill_gate_compare.py \
   --reference /data/nat/Models/GGUF/reference/reference-20k.json \
   --out /tmp/cp4-design/pgate/report-final.json     # the offline comparison, no device
 
-RESIN_PREFILL_GATE_TF=4 /tmp/cp4-design/pgate-tf.sh   # the teacher-forced confirmation (16 requests)
+RESIN_PREFILL_GATE_TF=4 /tmp/cp4-design/pgate-tf.sh   # the CROSS-ARTIFACT teacher-forced boot (superseded)
+
+/tmp/cp4-design/pgate-1017.sh                 # THE same-weights boot: 1017 checkpoint, primary + TF together
+python scripts/prefill_gate_compare.py \
+  --report /tmp/cp4-design/pgate/report-1017.json \
+  --reference /data/nat/Models/GGUF/reference/reference-20k.json \
+  --out /tmp/cp4-design/pgate/report-1017-final.json
 ```
 
 `tests/test_ds41_prefill_gate.py` (20 tests) pins every judgement the gate makes, including that the detector
