@@ -2404,3 +2404,58 @@ def test_an_engram_kv_source_collapses_the_post_engram_stream_in_its_compressor(
     assert "sl(cp4_attention_input(layer, self.engram_layers)" in seg, seg[:400]
     assert '"X": sl("x0"' not in seg, seg[:400]
     assert src.count("sl(cp4_attention_input(layer, self.engram_layers)") >= 2, "attn_in too"
+
+
+def test_the_rounds_index_tables_are_written_whole_for_a_partial_slice():
+    """The `blk` property on the CP4 side: every block `ds_ix_gslot` reads must hold THIS round's record.
+
+    `ds_ix_gslot` bakes `nblk = Shape.blocks` into its recipe and reads `blk[0,b]`/`blk[1,b]` for EVERY
+    `b < nblk`, deriving each slot's `len` from that record's `seen` -- the same reader that made a partial
+    write a history-dependent residue on the ordinary path (`27e9829`). A round's last slice is partial
+    whenever `n_real` does not fill it, so this pins the two halves of the contract on that case:
+
+    * the blocks the slice covers hold their own (first position, entries seen);
+    * the blocks it does NOT cover hold the PADDING record -- `np.zeros`, so `q = 0, seen = 0` -- which is
+      what makes the kernel emit its own "no keys" slot rather than the previous round's positions;
+    * and `ix_vis` / `ix_visb` / `cmp_blocks` cover every column of every slice, with the padding columns
+      reading zero entries and no pages rather than a stale count.
+    """
+    # 1280 real tokens over 4 slices of 512: slices 0 and 1 are full, slice 2 has 256, slice 3 has none
+    rnd = round_of(n_real=1280)
+    qb = cp4.QUERY_BLOCK
+    t = cp4.index_tables(rnd, 0, heads=64, qb=qb, pages=8, kmax=8192, pair_rows=97)
+    blocks = cp4.R // qb  # what `Shape(R, prefill=True).blocks` is, and what the recipe bakes
+    assert blocks == 4
+    for ratio in (1, 2):
+        blk = t[f"blk{ratio}"]
+        assert len(blk) == 2 * cp4.R * rnd.n_slices
+        for sl in range(rnd.n_slices):
+            pos0 = rnd.my_start(0) + sl * cp4.R
+            real = min(max(0, rnd.n_real - sl * cp4.R), cp4.R)
+            covered = -(-real // qb)
+            band = blk[2 * cp4.R * sl : 2 * cp4.R * (sl + 1)]
+            for b in range(covered):
+                q = pos0 + b * qb
+                seen = min((q + qb) // ratio, (pos0 + real) // ratio)
+                assert band[2 * b : 2 * b + 2].tolist() == [q, seen], (ratio, sl, b)
+            for b in range(covered, blocks):
+                assert band[2 * b : 2 * b + 2].tolist() == [0, 0], (
+                    f"ratio {ratio} slice {sl} block {b}: a block this slice does not cover must hold the "
+                    "padding record (q = 0, seen = 0); anything else is the previous round's position, and "
+                    "ds_ix_gslot reads every block"
+                )
+            # and nothing past the shape's own blocks is claimed
+            assert not band[2 * blocks :].any(), (ratio, sl)
+        # the per-column tables cover every column of every slice
+        vis = t[f"ix_vis{ratio}"]
+        visb = t[f"ix_visb{ratio}"]
+        pages = t[f"cmp_blocks{ratio}"]
+        assert len(vis) == cp4.R * rnd.n_slices and len(visb) == len(vis)
+        assert len(pages) == cp4.R * 8 * rnd.n_slices
+        for sl in range(rnd.n_slices):
+            real = min(max(0, rnd.n_real - sl * cp4.R), cp4.R)
+            band = vis[cp4.R * sl : cp4.R * (sl + 1)]
+            # a padding column sees nothing: the count is 0 and every page is -1, not a stale count
+            assert not band[real:].any(), (ratio, sl)
+            pband = pages[cp4.R * 8 * sl : cp4.R * 8 * (sl + 1)]
+            assert (pband[real * 8 :] == -1).all(), (ratio, sl)
