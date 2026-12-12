@@ -16,6 +16,13 @@ from deploy.models import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _allow_debug_presets(monkeypatch):
+    """These tests construct DEBUG presets on purpose (cache adoption, geometry). The production gate refuses
+    them without this env; the gate's own test deletes it again to exercise the refusal."""
+    monkeypatch.setenv("ENABLE_DEBUG_ONLY_CONFIGS", "1")
+
+
 @pytest.mark.parametrize("device, card", [(None, None), ("hpu", None), ("hpu:3", 3)])
 def test_gaudi_factory_arguments_match_runner(monkeypatch, tmp_path, device, card):
     module = pytest.importorskip("resin_models_gaudi.qwen3_5.runner")
@@ -309,3 +316,44 @@ def test_the_production_4_hpu_presets_carry_dspark_and_a_legal_chunk():
     assert production.media is True, "the production preset must carry the vision tower"
     assert production.prefill_chunk_size == 4096, "the production preset's chunk is not a CP4 round"
     assert production.prefill_chunk_size % 4096 == 0
+
+
+def test_a_debug_only_dsv41_configuration_is_refused_without_the_env(monkeypatch):
+    """PRODUCTION POLICY: for the DSv4.1 family, a text-only preset or DSpark-off is DEBUG-ONLY and must crash
+    unless `ENABLE_DEBUG_ONLY_CONFIGS` is set. CP4 prefill correctness NEVER required media off, and this campaign
+    has already paid twice for the confusion -- a cold artifact whose decode column was non-speculative because
+    the preset defaulted to 0, and a CP4 arm that was text-only while the product carries the vision tower."""
+    from dataclasses import replace
+
+    from deploy.models import MODEL_SPECS, reject_debug_only
+
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    # the production preset is accepted: media on, DSpark on
+    reject_debug_only(MODEL_SPECS["deepseek_v41-gaudi2-tp4"])
+
+    # text-only is refused, and the message names the field
+    with pytest.raises(ValueError, match="media=False"):
+        reject_debug_only(MODEL_SPECS["deepseek_v41-gaudi2-tp4-text"])
+    # DSpark-off is refused, and the message names that instead -- the two are different pipelines
+    with pytest.raises(ValueError, match="draft_tokens=0"):
+        reject_debug_only(replace(MODEL_SPECS["deepseek_v41-gaudi2-tp4"], draft_tokens=0))
+
+    # the env makes both deliberate
+    monkeypatch.setenv("ENABLE_DEBUG_ONLY_CONFIGS", "1")
+    reject_debug_only(MODEL_SPECS["deepseek_v41-gaudi2-tp4-text"])
+    reject_debug_only(replace(MODEL_SPECS["deepseek_v41-gaudi2-tp4"], draft_tokens=0))
+
+
+def test_the_debug_only_gate_runs_before_any_card_is_claimed():
+    """A structural guard: `create_runner` must ask the gate immediately after it resolves the spec, which is
+    before `_runner`/`claim_card` can touch a device -- otherwise a wrong configuration costs a load."""
+    from pathlib import Path
+
+    source = Path("deploy/models.py").read_text()
+    source = source[source.index("def create_runner("):]
+    spec_at = source.index("spec = get_model(model)")
+    gate_at = source.index("reject_debug_only(spec)")
+    # the gate sits immediately after the spec is resolved ...
+    assert spec_at < gate_at and gate_at - spec_at < 200, "the gate is not next to the spec resolution"
+    # ... and no device work precedes it
+    assert "claim_card" not in source[:gate_at], "a card is claimed before the debug-only gate"

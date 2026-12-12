@@ -475,6 +475,8 @@ def download_checkpoint(model: str | ModelSpec, *, metadata_only: bool = False) 
     The caller owns Modal volume reload/commit, so this also works on local paths.
     """
     spec = get_model(model)
+    # BEFORE ANY CARD IS CLAIMED: a debug-only configuration must cost nothing.
+    reject_debug_only(spec)
     started, inventory, cache_hit = time.perf_counter(), {}, True
     for checkpoint, path in checkpoint_parts(spec):
         try:
@@ -655,6 +657,40 @@ def check_cache_types(
     return (k or kinds[0], v or kinds[0])
 
 
+DEBUG_ONLY_ENV = "ENABLE_DEBUG_ONLY_CONFIGS"
+
+
+def reject_debug_only(spec: "ModelSpec") -> None:
+    """Refuse a DEBUG-ONLY DSv4.1 configuration unless the environment says it is deliberate.
+
+    THE PRODUCTION CONFIGURATION IS THE MEDIA PRESET WITH DSPARK. A text-only preset (`media=False`) or
+    `draft_tokens=0` is not a cheaper production: it is a different pipeline (no vision tower, non-speculative
+    decode), and this campaign has already paid for the confusion twice -- a whole cold artifact whose decode
+    column was non-speculative because the preset defaulted to 0, and a CP4 arm that was text-only while the
+    product carries the vision tower. CP4 prefill correctness NEVER required media off.
+
+    The refusal names which condition tripped, because "debug-only" alone would hide the difference between a
+    text-only preset and a DSpark-off one. It runs BEFORE any card is claimed or model loaded, so a wrong
+    configuration costs nothing.
+    """
+    if spec.family != "deepseek_v41":
+        return
+    if os.environ.get(DEBUG_ONLY_ENV, "").strip().lower() in ("1", "true", "yes", "on"):
+        return
+    problems = []
+    if not spec.media:
+        problems.append("media=False (text-only: no vision tower)")
+    if not spec.draft_tokens:
+        problems.append("draft_tokens=0 (DSpark off: non-speculative decode)")
+    if problems:
+        raise ValueError(
+            f"{spec.name} is a DEBUG-ONLY configuration for the DSv4.1 production family: "
+            + "; ".join(problems)
+            + f". Set {DEBUG_ONLY_ENV}=1 to run it deliberately. A debug configuration may never be used for "
+            "CP4 correctness or production claims."
+        )
+
+
 def create_runner(
     model: str | ModelSpec,
     checkpoint: str | Path | None = None,
@@ -682,6 +718,8 @@ def create_runner(
     ``cache_types``: the types of the K and V cache pages (``kv_cache_types``; None: the model's).
     ``engram``/``engram_gather``/``engram_prewarm``: DeepSeek-V4.1 Engram overrides (None: the preset's)."""
     spec = get_model(model)
+    # BEFORE ANY CARD IS CLAIMED: a debug-only configuration must cost nothing.
+    reject_debug_only(spec)
     checkpoint = spec.path if checkpoint is None else Path(checkpoint)
     return _create_gaudi_runner(
         spec,
