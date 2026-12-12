@@ -28,16 +28,19 @@ pytestmark = [
 ]
 
 
-def model(max_seq_len: int = 40_000):
+def model(max_seq_len: int = 40_000, cfg=None):
+    """The reference model with every bucket's tables. ``cfg`` lets a caller pass the geometry itself, which
+    is how `tests/test_ds41_table_coverage.py` runs this fixture with no checkpoint on the box."""
     from resin.models.deepseek_v41 import DeepSeekV41Config
     from resin.models.deepseek_v41.engram import EngramHash
     from resin_models_gaudi.deepseek_v41 import model as M
     from resin_models_gaudi.deepseek_v41.cache import PAGE_TOKENS, CacheGeometry
     from resin_models_gaudi.deepseek_v41.rope import cs_table, layer_frequencies
 
-    cfg = DeepSeekV41Config.from_hugging_face(
-        json.loads((CHECKPOINT / "config.json").read_text())
-    )
+    if cfg is None:
+        cfg = DeepSeekV41Config.from_hugging_face(
+            json.loads((CHECKPOINT / "config.json").read_text())
+        )
     from ds41_reference import ReferenceModel
 
     m = object.__new__(ReferenceModel)
@@ -352,20 +355,6 @@ def _poisoned_fill(m, tb, plan, poison):
     return m.host[0][: tb.nbytes].copy()
 
 
-def _device_written(tb, layers: int) -> np.ndarray:
-    """The tables the device writes itself, so the fill's leaving them untouched is by design: the
-    compressed-page tables, the index chain's per-group records and group bases (`ds_ix_gslot`), and the
-    window slots' key counts. Everything else the fill leaves untouched must be inside ``zero``."""
-    mask = np.zeros(tb.nbytes, bool)
-    names = ["cmp_blocks1", "cmp_blocks2", "ix1.rec", "ix2.rec", "ix1.gb", "ix2.gb"]
-    names += [f"win_pos.{layer}" for layer in range(layers)]
-    for n in names:
-        if n in tb.off:
-            off = tb.off[n]
-            mask[off : off + 4 * int(np.prod(tb.spec[n][1]))] = True
-    return mask
-
-
 def test_the_zero_ranges_are_never_written():
     """The invariant a device-side clear rests on: **no byte of `Tables::zero` is ever written by the fill.**
 
@@ -377,6 +366,14 @@ def test_the_zero_ranges_are_never_written():
 
     Two poisons, so a written byte cannot be mistaken for an untouched one: a byte is untouched iff it still
     holds poison A after the A run and poison B after the B run (a written byte holds the same value in both).
+
+    WHAT IT COVERS TODAY: NOTHING. `_Tables.zero` is `[]` (the fill writes every byte the device reads), so
+    the loop below `continue`s for every shape and this test passes without measuring anything. It stays
+    because the invariant it states is the one a non-empty `zero` list would rest on -- it would fire on a
+    `zero` range the fill writes, which is what `f07d5dc` shipped -- and deleting it would leave that
+    unguarded for the day a range comes back. The coverage that replaces it while the list is empty is
+    `tests/test_ds41_table_coverage.py`, which is CHECKPOINT-FREE and therefore runs in CI; this file is
+    skipped there by its module-level `pytestmark`.
     """
     from resin_models_gaudi.deepseek_v41.model import (
         DECODE_BUCKETS,
@@ -482,3 +479,4 @@ def test_the_cmp_groups_table_is_written_whole():
             odd = [c for c, position in enumerate(cases[0][0]) if int(position) % 2 == 1]
             for g in range(len(odd), dims[0]):
                 assert groups[g].tolist() == [-1, 0, 0, 0], (t, name, g, groups[g].tolist())
+

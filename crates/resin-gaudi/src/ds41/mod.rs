@@ -874,9 +874,20 @@ fn fill_impl(
         };
         for (g, j, k) in entries {
             let p = j / page;
-            let lat0 = padded(history(k), history_width, p / owner.pages, -1)?
-                + owner.offset
-                + PAIR_ROWS * (p % owner.pages);
+            // THE BLOCK IS THE SENTINEL'S OWN: a -1 (unallocated) block must STAY -1 after the owner's
+            // offset and page are added, or it names a row that belongs to somebody else. `owner.offset`
+            // is the distance to this owner's first latent page inside the block, so an unallocated
+            // block of owner 8/14/20 lands on the PREVIOUS owner's index scale row (96/193/290/387) and
+            // `ds_store_f4.c` -- which skips only `lat0 < 0` -- writes a whole page of another owner's
+            // rows instead of skipping. The reader of the same table guards (`cmp_blocks`, `if value >=
+            // 0` below); the writer did not, and that asymmetry is the defect. `34238e9` fixed the same
+            // class by making the write own its guard; this is the same fix for the store rows.
+            let block = padded(history(k), history_width, p / owner.pages, -1)?;
+            let lat0 = if block < 0 {
+                -1
+            } else {
+                block + owner.offset + PAIR_ROWS * (p % owner.pages)
+            };
             let e = j % page;
             // fp4 store (ds_store_f4): lane 0 = the latent page's first row, lane 1 = the entry index;
             // the kernel derives the code/scale rows for the latent and the index page (lat0 + PAGE_ROWS).
@@ -913,8 +924,15 @@ fn fill_impl(
         // each query block: its first column's position and the entries its last column sees. ds_ix_gslot turns
         // these into every group's slot records on the device.
         let mut chunks = 0i64;
-        // zero the whole table first: the kernel reads every block the recipe names, not just the live ones
         w.fill(tables.blk[ri], 2 * t, 0);
+        // THE WHOLE TABLE, not only the blocks this step's rows cover. `ds_ix_gslot` bakes `nblk` into the
+        // recipe and reads `blk[0, b]` / `blk[1, b]` for EVERY `b` in `0..nblk-1`, deriving each slot's
+        // `len` from that record's `seen` (`ds_ix_gslot.c:39-48`). Writing only `ceil(live/qb)` blocks
+        // left the rest holding the PREVIOUS step's positions: a T=64 decode step with one live column left
+        // 63 of 64 records stale in each ratio's table, and the kernel reads all 64. `seen = 0` makes the
+        // kernel emit its own padding record (lane 0 = -1, "no keys"), which is the same idiom as the
+        // `wslots` fill below, and it costs one fill of 2*T words. Same principle as `34238e9` and as the
+        // store-row sentinel: the writer owns every byte of the table it declared.
         for k in 0..r_count {
             let (pos0, real) = (rows.pos0[k], rows.real[k]);
             let seen_all = (pos0 + real) / ratio;
@@ -924,13 +942,6 @@ fn fill_impl(
                 // the block is the one its columns fall in: b0 / qb inside a prefill chunk's single row, and
                 // the column itself in a decode step (where every row is one column)
                 let b = ((rows.column[k] + b0) / qb as i64) as usize;
-                // EVERY BLOCK THE RECIPE READS IS WRITTEN. `index_gslot_graph` bakes `nblk = s.blocks` into
-                // the recipe and `ds_ix_gslot.c` reads `blk[b]` for every b in 0..nblk-1, while this loop
-                // writes only the blocks the live columns fall in. A decode step with one live column in a
-                // T=64 bucket therefore left 126 of 128 `blk1`/`blk2` records holding the PREVIOUS step's
-                // `seen`, and the kernel reads all 64 of both. `seen = 0` makes it emit its own padding
-                // record (`len = 0 - first`, clamped to 0), so a zeroed block lists nothing -- and the fill
-                // costs the same as the `wslots` fill one line away.
                 w.set(tables.blk[ri], 2 * b, q);
                 w.set(tables.blk[ri], 2 * b + 1, seen);
                 chunks = chunks.max((seen + INDEX_KEYS - 1) / INDEX_KEYS);
@@ -2119,6 +2130,317 @@ mod tests {
         assert_eq!(word(tables.blk[0] + 4), 32); // ratio 1: (0 + 32) / 1
         assert_eq!(word(tables.blk[1]), 0);
         assert_eq!(word(tables.blk[1] + 4), 16); // ratio 2: (0 + 32) / 2
+    }
+
+    #[test]
+    fn an_unallocated_history_block_never_names_another_owners_row() {
+        // `ds_store_f4.c` skips an entry only when `lat0 < 0`, and the fill used to add `owner.offset`
+        // to a -1 block table entry BEFORE that check. An unallocated block of owner 8/14/20 therefore
+        // named the PREVIOUS owner's index scale row (96/193/290/387) and the store wrote a page of
+        // another owner's rows instead of skipping. The reader of the same table guards (`cmp_blocks`,
+        // `if value >= 0`); the writer did not -- the same asymmetry `34238e9` fixed for `cmp_groups`
+        // by making the write own its guard.
+        //
+        // THE GEOMETRY IS THE SHIPPED ONE: owners 2/8/14 at ratio 2 (one latent page a HISTORY block, so
+        // they take the `odd.iter()` branch) and owner 20 at ratio 1 (two pages, so its
+        // `PAIR_ROWS * (p % owner.pages)` term is exercised). Offsets 0/97/194/291, one 80-row latent
+        // page + one 17-row index page each.
+        let model = Model {
+            heads: 8,
+            index_heads: 32,
+            sliding_window: 128,
+            layer_rows: vec![0],
+            owners: vec![
+                Owner { ratio: 2, pages: 1, offset: 0 },
+                Owner { ratio: 2, pages: 1, offset: 97 },
+                Owner { ratio: 2, pages: 1, offset: 194 },
+                Owner { ratio: 1, pages: 2, offset: 291 },
+            ],
+            // owner 2 is the ratio-2 owner with a pending token, so the `odd` branch has its table
+            pending: vec![0],
+            pages: 2,
+            kmax: 4096,
+            kc: 0,
+            candidate: None,
+            engram: None,
+            radix_min: 20480,
+            prefilter_blocks: 0,
+            prefilter_min: 0,
+            dense_keys: 0,
+        };
+        let tables = Tables {
+            t: 8,
+            prefill: false,
+            qb: 1,
+            win_slots: 8,
+            win_pages: 3,
+            groups2: 4,
+            ix_slots: 8,
+            ix_slot_stride: IX_SLOT_STRIDE,
+            ix_tp: 1,
+            ix_lpg: 1,
+            ix_chain_g: 8,
+            ix_rows: 2048,
+            nbytes: 200000,
+            meta: 256,
+            head_cols: 512,
+            cs: [1000, 20000],
+            cs_inv: [40000, 60000],
+            cs_g1: 70000,
+            cs_g2: 75000,
+            tok: 76000,
+            slots: 80000,
+            ix_vis: [81000, 82000],
+            ix_visb: 83000,
+            ix_visb2: 84000,
+            cmp_blocks: [85000, 86000],
+            blk: [90000, 91000],
+            cmp_store: vec![92000, 93000, 94000, 95000],
+            cmp_groups: vec![96000],
+            cmp_rows: vec![97000],
+            wslots: 140000,
+            rows: vec![150000],
+            lat: vec![155000],
+            win_pos: vec![160000],
+            ..Tables::default()
+        };
+        let column = [0i64];
+        let real = [1i64];
+        let first = [0i64];
+        let cs = vec![0f32; 6000 * 128];
+        let word = |host: &[u8], off: usize| i32::from_le_bytes(host[off..off + 4].try_into().unwrap());
+
+        // One decode column at `pos0`. An ODD position is what puts the column in the ratio-2 owners'
+        // `odd` list, which is the branch the shipped owners 2/8/14 take.
+        let run = |pos0: i64, history: &[i64]| {
+            let pos = [pos0];
+            let rows = Rows {
+                column: &column,
+                pos0: &pos,
+                real: &real,
+                window_first: &first,
+                // four WINDOW blocks from logical block 0, so a position up to 511 is covered
+                window_indptr: &[0, 4],
+                window: &[0, 0, 0, 0],
+                window_ids: &[1, 2, 3, 4],
+                history_indptr: &[0, history.len() as i64],
+                history,
+                before_indptr: &[0, 0],
+                before: &[],
+            };
+            let mut host = vec![0u8; 200000];
+            fill(&model, &tables, &mut host, &rows, &pos, None, false, [&cs, &cs], &[], &[])
+                .unwrap();
+            host
+        };
+
+        // (1) THE UNALLOCATED BLOCK: the column's HISTORY row is -1, so the store must write nothing --
+        //     lane 0 = -1 -- for EVERY owner, at both ratios and with the ratio-1 owner's page term live.
+        let host = run(1, &[-1]);
+        for (i, &store) in tables.cmp_store.iter().enumerate() {
+            assert_eq!(
+                word(&host, store),
+                -1,
+                "owner {} (offset {}): an unallocated block must stay -1 after the owner's offset is \
+                 added -- 96/193/290/387 would be the PREVIOUS owner's index scale row",
+                i,
+                model.owners[i].offset
+            );
+        }
+
+        // (2) AND AN ALLOCATED BLOCK STILL GETS ITS OWN ROW. At position 1 the ratio-2 owners read
+        //     compressed entry 0 (page 0) and the ratio-1 owner entry 1 (page 0): block 5 + the offset.
+        let host = run(1, &[5]);
+        let want = [5, 102, 199, 296];
+        for (i, &store) in tables.cmp_store.iter().enumerate() {
+            assert_eq!(
+                word(&host, store),
+                want[i],
+                "owner {} (offset {}): block 5 + the owner's offset",
+                i,
+                model.owners[i].offset
+            );
+        }
+
+        // (3) THE PAGE TERM. At position 129 the ratio-1 owner's compressed index is 129, i.e. page 1 of
+        //     its 2-page HISTORY block, so its row is block 5 + 291 + PAIR_ROWS -- the term `pages: 1`
+        //     would have left at zero.
+        let host = run(129, &[5]);
+        assert_eq!(
+            word(&host, tables.cmp_store[3]),
+            (5 + 291 + PAIR_ROWS) as i32,
+            "owner 20: page 1 of 2"
+        );
+        for (i, &store) in tables.cmp_store[..3].iter().enumerate() {
+            assert_eq!(
+                word(&host, store),
+                want[i],
+                "owner {} is ratio 2: one page a block, so position 129 is still page 0",
+                i
+            );
+        }
+    }
+
+    #[test]
+    fn a_step_writes_every_block_of_blk_not_only_its_own() {
+        // `ds_ix_gslot` bakes `nblk = s.blocks` into the recipe and reads `blk[0,b]` / `blk[1,b]` for
+        // EVERY b < nblk, deriving each slot's `len` from that record's `seen`. The fill used to write
+        // only the blocks its own rows covered, so the rest held the PREVIOUS step's positions: a T=32
+        // decode step with one live column left 31 of 32 records stale in each ratio's table, and the
+        // kernel reads all 32. A stale `seen` is a history-dependent residue in the index chain.
+        //
+        // Two decode steps on one host copy, as a real sequence runs them: step 1 fills the bucket, step 2
+        // has one column. Every block of both tables must end up holding STEP 2's value -- block 0 its own
+        // record, blocks 1.. the padding record (`seen = 0`, lane 0 = -1) -- and never step 1's.
+        let model = Model {
+            heads: 8,
+            index_heads: 32,
+            sliding_window: 128,
+            layer_rows: vec![0],
+            // a ratio-1 owner's HISTORY span is 2 latent pages (256 tokens / 1 / 128), so `pages: 2` --
+            // with `pages: 1` the `p % owner.pages` term is always 0 and half the arithmetic is untested
+            owners: vec![Owner { ratio: 1, pages: 2, offset: 0 }],
+            pending: vec![],
+            pages: 2,
+            kmax: 4096,
+            kc: 0,
+            candidate: None,
+            engram: None,
+            radix_min: 20480,
+            prefilter_blocks: 0,
+            prefilter_min: 0,
+            dense_keys: 0,
+        };
+        let tables = Tables {
+            t: 32,
+            prefill: false,
+            qb: 1,
+            win_slots: 32,
+            win_pages: 3,
+            groups2: 32,
+            ix_slots: 8,
+            ix_slot_stride: IX_SLOT_STRIDE,
+            ix_tp: 1,
+            ix_lpg: 1,
+            ix_chain_g: 8,
+            ix_rows: 2048,
+            nbytes: 200000,
+            meta: 256,
+            head_cols: 512,
+            cs: [1000, 20000],
+            cs_inv: [40000, 60000],
+            cs_g1: 70000,
+            cs_g2: 75000,
+            tok: 76000,
+            slots: 80000,
+            ix_vis: [81000, 82000],
+            ix_visb: 83000,
+            ix_visb2: 84000,
+            cmp_blocks: [85000, 86000],
+            blk: [90000, 91000],
+            cmp_store: vec![92000],
+            wslots: 140000,
+            rows: vec![150000],
+            lat: vec![155000],
+            win_pos: vec![160000],
+            ..Tables::default()
+        };
+        // the rotation tables are indexed by POSITION, not by column, so they must reach the last one
+        let cs = vec![0f32; 6000 * 128];
+        let word = |host: &[u8], off: usize| i32::from_le_bytes(host[off..off + 4].try_into().unwrap());
+
+        // a decode step of `rows` columns, each row one column at its own position
+        let step = |first_pos: i64, rows: usize| {
+            let column: Vec<i64> = (0..rows as i64).collect();
+            let pos0: Vec<i64> = (0..rows as i64).map(|k| first_pos + k).collect();
+            let real = vec![1i64; rows];
+            let window_first: Vec<i64> = pos0.iter().map(|p| p / 128).collect();
+            let window = vec![0i64; rows];
+            let ids = vec![1i64; rows];
+            // 24 HISTORY blocks a row: position 5000 needs block 5000/128/2 = 19
+            let history = vec![0i64; rows * 24];
+            let histptr: Vec<i64> = (0..=rows as i64).map(|k| k * 24).collect();
+            let windptr: Vec<i64> = (0..=rows as i64).collect();
+            let before_indptr = vec![0i64; rows + 1];
+            (
+                column, pos0, real, window_first, windptr, window, ids, histptr, history,
+                before_indptr,
+            )
+        };
+        let mut host = vec![0u8; 200000];
+
+        // step 1: the bucket is full, so every block holds a real record
+        let (column, pos0, real, wf, windptr, window, ids, histptr, history, bptr) = step(1000, 32);
+        let rows1 = Rows {
+            column: &column,
+            pos0: &pos0,
+            real: &real,
+            window_first: &wf,
+            window_indptr: &windptr,
+            window: &window,
+            window_ids: &ids,
+            history_indptr: &histptr,
+            history: &history,
+            before_indptr: &bptr,
+            before: &[],
+        };
+        let positions1: Vec<i64> = pos0.clone();
+        fill(&model, &tables, &mut host, &rows1, &positions1, None, false, [&cs, &cs], &[], &[])
+            .unwrap();
+        // block 31: its first position (1031) and the entries its last column sees, per ratio
+        for (ri, &table) in tables.blk.iter().enumerate() {
+            let ratio = ri as i64 + 1;
+            assert_eq!(word(&host, table + 4 * 2 * 31), 1031, "step 1 wrote block 31");
+            assert_eq!(
+                word(&host, table + 4 * (2 * 31 + 1)),
+                ((1031 + 1) / ratio) as i32,
+                "step 1 wrote block 31's seen, ratio {ratio}"
+            );
+        }
+
+        // step 2: one column, far past step 1 -- only block 0 is this step's own
+        let (column, pos0, real, wf, windptr, window, ids, histptr, history, bptr) = step(5000, 1);
+        let rows2 = Rows {
+            column: &column,
+            pos0: &pos0,
+            real: &real,
+            window_first: &wf,
+            window_indptr: &windptr,
+            window: &window,
+            window_ids: &ids,
+            history_indptr: &histptr,
+            history: &history,
+            before_indptr: &bptr,
+            before: &[],
+        };
+        fill(&model, &tables, &mut host, &rows2, &[5000], None, false, [&cs, &cs], &[], &[])
+            .unwrap();
+        for (ri, &table) in tables.blk.iter().enumerate() {
+            let ratio = ri as i64 + 1;
+            assert_eq!(word(&host, table), 5000, "ratio {ratio}: block 0 is this step's");
+            assert_eq!(
+                word(&host, table + 4),
+                ((5000 + 1) / ratio) as i32,
+                "ratio {ratio}: block 0's seen"
+            );
+            for b in 1..32 {
+                assert_eq!(
+                    word(&host, table + 4 * 2 * b),
+                    0,
+                    "ratio {}: block {b} is not this step's, so it must hold the padding record (q = 0), \
+                     not step 1's position {} -- ds_ix_gslot reads every block and derives the slot's len \
+                     from its `seen`, so a stale record is a history-dependent residue",
+                    ri + 1,
+                    1000 + b,
+                );
+                assert_eq!(
+                    word(&host, table + 4 * (2 * b + 1)),
+                    0,
+                    "ratio {}: block {b}'s stale `seen` is what the kernel reads",
+                    ri + 1
+                );
+            }
+        }
     }
 
     #[test]

@@ -216,12 +216,24 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
 
     needle_out = os.environ.get("RESIN_ORACLE_DUMP_NEEDLE")
     if needle_out and os.environ.get("RESIN_ORACLE_DUMP_ONLY") not in (None, "", "0"):
+        # ONE FILE A PROMPT. `gguf-oracle`'s `make-oracle-prompt.py` finds the longest integer list >= 8000
+        # structurally, so two prompts in one file would be picked up as one. `RESIN_ORACLE_DUMP_MORE` takes
+        # `<depth>:<path>` entries, comma separated, so one boot can dump several lengths into separate files.
+        seed = int(os.environ.get("RESIN_ORACLE_NEEDLE_SEED", "0"))
         payload = dump_needle_ids(
-            recipe,
-            Path(needle_out),
-            int(os.environ.get("RESIN_ORACLE_NEEDLE_DEPTH", "4096")),
-            int(os.environ.get("RESIN_ORACLE_NEEDLE_SEED", "0")),
+            recipe, Path(needle_out), int(os.environ.get("RESIN_ORACLE_NEEDLE_DEPTH", "4096")), seed
         )
+        for spec in os.environ.get("RESIN_ORACLE_DUMP_MORE", "").split(","):
+            spec = spec.strip()
+            if not spec:
+                continue
+            depth_text, _, path_text = spec.partition(":")
+            extra = dump_needle_ids(recipe, Path(path_text), int(depth_text), seed)
+            print(
+                f"[oracle] extra dump: depth {depth_text} -> {path_text} "
+                f"({extra['prompt_token_count']} tokens)",
+                flush=True,
+            )
         # WHICH ARM WILL SERVE IT. The prompt is one Engine *step* only if it fits `prefill_chunk_size`, and in
         # a CP4 build that is `4 * Tp` (4096). So a prompt of N tokens is served as rows of 4096 and the
         # routing is per ROW, on the row's END: `selected(end)` is `end >= CP4_MIN_TOKENS + 1`. A 9216-token
