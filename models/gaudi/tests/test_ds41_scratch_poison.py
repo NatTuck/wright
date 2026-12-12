@@ -77,6 +77,19 @@ def test_the_poison_survives_a_model_with_no_arena_or_state():
     assert stub.calls == [(0x1000, 0x11, 0x400)]
 
 
+def test_the_bisection_limits_the_write_to_the_first_n_allocations():
+    """`<pattern>:<n>` poisons only the first n spans, so a bisection costs log2(n) runs rather than one run a
+    buffer. The spans are made in a fixed order, so "the first half" is a stable region."""
+    stub = _model(
+        spans=[(0x1000, 0x1100), (0x2000, 0x2100), (0x3000, 0x3100)],
+        arena=None,
+        state=None,
+        constants=set(),
+    )
+    assert DeepSeekV41Gaudi.scratch_poison(stub, 0x5A, 2) == 0x200
+    assert stub.calls == [(0x1000, 0x5A, 0x40), (0x2000, 0x5A, 0x40)], stub.calls
+
+
 def test_the_wrapper_poisons_once_per_new_request_and_never_per_step():
     """Once per request, not once per step: the buffers are gigabytes, and the question is whether a
     request's first touch of a bucket column reads the PREVIOUS request's bytes."""
@@ -85,14 +98,16 @@ def test_the_wrapper_poisons_once_per_new_request_and_never_per_step():
     poisoned: list[int] = []
     stub = object.__new__(Runner)
     stub.rank = 0
-    stub.model = SimpleNamespace(scratch_poison=lambda pattern: poisoned.append(pattern) or 1 << 30)
+    stub.model = SimpleNamespace(
+        scratch_poison=lambda pattern, spans=None: poisoned.append((pattern, spans)) or 1 << 30
+    )
     inner = lambda plan, *a, **k: plan  # noqa: E731
 
     wrapped = Runner._poisoning(stub, inner, 0x5A)
     plan = SimpleNamespace(sequence_ids=[7])
     assert wrapped(plan) is plan
-    assert poisoned == [0x5A], "the first step of a request must poison"
+    assert poisoned == [(0x5A, None)], "the first step of a request must poison"
     wrapped(plan)
-    assert poisoned == [0x5A], "a later step of the same request must not"
+    assert poisoned == [(0x5A, None)], "a later step of the same request must not"
     wrapped(SimpleNamespace(sequence_ids=[8]))
-    assert poisoned == [0x5A, 0x5A], "a new request must poison again"
+    assert poisoned == [(0x5A, None), (0x5A, None)], "a new request must poison again"

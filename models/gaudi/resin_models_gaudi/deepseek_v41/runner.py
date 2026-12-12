@@ -1945,9 +1945,19 @@ class DeepSeekV41GaudiRunner:
         if _poison not in (None, ""):
             # `sync` is the CONTROL ARM: a barrier with no write, which separates "the bytes matter"
             # from "the barrier mattered".
-            _pattern = None if _poison.strip().lower() == "sync" else int(_poison)
-            self.forward = self._poisoning(self.forward, _pattern)
-            self.enqueue = self._poisoning(self.enqueue, _pattern)
+            # `sync` is the barrier control; `<pattern>` poisons everything; `<pattern>:<n>` poisons only the
+            # first n allocations (the bisection), which is what turns "somewhere in the scratch" into a
+            # buffer name in log2(n) runs.
+            _spec = _poison.strip().lower()
+            if _spec == "sync":
+                _pattern, _spans = None, None
+            elif ":" in _spec:
+                _head, _tail = _spec.split(":", 1)
+                _pattern, _spans = int(_head, 0), int(_tail)
+            else:
+                _pattern, _spans = int(_poison, 0), None
+            self.forward = self._poisoning(self.forward, _pattern, _spans)
+            self.enqueue = self._poisoning(self.enqueue, _pattern, _spans)
         self.release = self.executor.release
         self.metrics_snapshot = self.executor.metrics_snapshot  # the Engine's metrics, no Python
         self._speculation = _NativeStats(self.executor, self._speculation)
@@ -2182,7 +2192,7 @@ class DeepSeekV41GaudiRunner:
             at += len(f)
         self.executor.set_media_splices(table_uploads, uploads)
 
-    def _poisoning(self, inner, pattern):
+    def _poisoning(self, inner, pattern, spans=None):
         """DIAGNOSTIC: poison the device scratch when the plan's rows change, i.e. once per new request.
 
         Once per request and not once per step: the buffers are ~2 GiB together, and a per-step poison would
@@ -2207,9 +2217,10 @@ class DeepSeekV41GaudiRunner:
                             flush=True,
                         )
                     else:
-                        written = self.model.scratch_poison(pattern)
+                        written = self.model.scratch_poison(pattern, spans)
                         print(
-                            f"[scratch-poison] rank {self.rank} pattern {pattern:#x} over "
+                            f"[scratch-poison] rank {self.rank} pattern {pattern:#x} "
+                            f"spans {spans if spans is not None else 'all'} over "
                             f"{written / 2**30:.2f} GiB for sequences {ids}",
                             flush=True,
                         )

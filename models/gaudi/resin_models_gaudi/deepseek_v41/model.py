@@ -2592,7 +2592,7 @@ class DeepSeekV41Gaudi:
         self.__dict__.setdefault("_spans", []).append((address, address + nbytes))
         return address
 
-    def scratch_poison(self, pattern: int) -> int:
+    def scratch_poison(self, pattern: int, spans: int | None = None) -> int:
         """DIAGNOSTIC, NOT A FIX: overwrite every device scratch allocation with ``pattern``.
 
         Why it exists. A prefill row of ``n`` columns runs in a ``T``-column bucket, and every table and
@@ -2615,6 +2615,9 @@ class DeepSeekV41Gaudi:
           * the weights -- they are not in ``_allocs`` at all (``device.malloc`` directly), so they are
             excluded by construction.
 
+        ``spans`` limits the write to the FIRST n allocations, so a bisection costs log2(n) runs instead of
+        one run a buffer: the allocations are made in a fixed order, so "the first half" is a stable region.
+
         Returns the bytes written, so the caller can log what it actually did.
         """
         skip = {getattr(self, "arena", None), getattr(self, "state", None)}
@@ -2628,7 +2631,8 @@ class DeepSeekV41Gaudi:
         skip |= set(getattr(self, "consts", {}).values())
         skip.discard(None)
         total = 0
-        for lo, hi in getattr(self, "_spans", ()):
+        spans = getattr(self, "_spans", ()) if spans is None else list(getattr(self, "_spans", ()))[:spans]
+        for lo, hi in spans:
             if lo in skip:
                 continue
             words = (hi - lo) // 4

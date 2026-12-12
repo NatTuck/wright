@@ -164,6 +164,17 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
                 f"in ONE process",
                 flush=True,
             )
+            # TURN 0 IS A DIFFERENT QUESTION FROM TURN 1+. Turn 0 is the first request in a fresh process: it
+            # has no previous request to inherit from, so anything it reads that it did not write came from
+            # allocation or from WITHIN the request. Turn 1+ can inherit. A change that moves turn 0 is a
+            # within-request read; one that moves only turns 1+ is cross-request accumulation.
+            rest = seen[1:]
+            print(
+                f"[repeat] depth {depth}: turn 0 {seen[0]} | turns 1+ {len({tuple(r) for r in rest})} "
+                f"distinct of {len(rest)} | turn 0 among turns 1+: "
+                f"{tuple(seen[0]) in {tuple(r) for r in rest}}",
+                flush=True,
+            )
             if out_path:
                 Path(out_path).write_text("\n".join(json.dumps(r) for r in rows) + "\n")
             return 0 if distinct == 1 else 1

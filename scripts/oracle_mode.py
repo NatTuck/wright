@@ -197,9 +197,14 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
             for event in engine.step():
                 if want_id is not None and event.request_id != want_id:
                     continue
+                # `TokenEvent.top_logprobs` DOES NOT EXIST: the top list is `event.logprobs.top_logprobs`.
+                # Reading the wrong attribute returns None, which this mode silently recorded as "no top-5"
+                # -- so the first run answered every id question and none of the near-tie ones, which is the
+                # allowance GOAL.md actually grants. A missing diagnostic must be visible, not empty.
+                _lp = getattr(event, "logprobs", None)
                 tops[len(out)] = [
                     [int(pair[0]), float(pair[1])]
-                    for pair in (getattr(event, "top_logprobs", None) or [])
+                    for pair in (getattr(_lp, "top_logprobs", None) or [])
                 ]
                 out.append(int(event.token_id))
                 if getattr(event, "finished", False) and finished_at is None:
@@ -239,6 +244,12 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
         if generation["top5_at_divergence"]:
             print(
                 f"[oracle] {case['id']:<8} top5 at the divergence: {generation['top5_at_divergence']}",
+                flush=True,
+            )
+        elif not generation["ok"]:
+            print(
+                f"[oracle] {case['id']:<8} NO top5 at the divergence: the near-tie question is UNANSWERED "
+                f"for this case (ask for logprobs and read event.logprobs.top_logprobs)",
                 flush=True,
             )
 

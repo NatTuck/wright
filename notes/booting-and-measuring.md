@@ -1,0 +1,89 @@
+# Booting the 4-HPU box for a measurement: the things that cost a boot when rediscovered
+
+Operational notes for whoever runs the next device job on this box. Nothing here is about the model; it is
+about the harness, the cards, and the ways a run can produce a number that means something other than what it
+says.
+
+## Killing a job: kill the PIDs, never a pattern
+
+`scripts/bench.py` spawns one worker process a rank (`multiprocessing.spawn`). **Killing the parent leaves the
+four ranks alive, holding all four cards at ~97 GiB each**, and the next boot then fails with
+`RuntimeError: rank N found no free Gaudi card` — from every rank, which reads like a card fault and is not.
+
+* Kill the specific PIDs (`kill <pid> <pid> ...`), which is also what the shared-box rule requires.
+* `hl-smi`'s `Compute Processes` table is the authority on whether the cards are free; it shows `N/A` for all
+  four once they are.
+* Never `pkill -f` anything: this box runs other agents' work (a multi-hour GGUF conversion, CPU-only labs).
+* A killed boot costs a full reload (~180 s) plus the queue drain. Prefer letting a short run finish: a
+  16-request probe is about four minutes end to end, and killing it to save two is a loss.
+
+## Choosing the harness mode: the switch is the ENVIRONMENT, not the flag
+
+`scripts/bench.py` forwards `--needle-depths` and friends into `options`, but the mode is chosen from the
+**environment**:
+
+| mode | switch | module |
+|---|---|---|
+| needle / repeat | `RESIN_NEEDLE_DEPTHS` | `scripts/needle_mode.py` |
+| independent oracle | `RESIN_ORACLE_REFERENCE` or `RESIN_ORACLE_DUMP_NEEDLE` | `scripts/oracle_mode.py` |
+| CP4 tail boundary | `RESIN_TAIL_BOUNDARY_ARM` | `scripts/tail_boundary.py` |
+
+Passing only the CLI flag silently runs the **timing sweep** instead — a full prefill/decode ladder, which is
+minutes of work that answers a different question. One boot was spent learning that.
+
+## CPU-only work: clear `PYTHONPATH`
+
+The shell exports `PYTHONPATH` including `/usr/lib/habanalabs/`, so **any** Python run imports
+`habana_frameworks.torch`. For a host test or a numpy comparison that is unstated machinery; set
+`PYTHONPATH=<the tree's paths>` explicitly (which *replaces* the inherited value) for CPU-only runs and keep
+the full path for device runs. The host-test scripts in `/tmp/cp4-design/` do this.
+
+## Comparing tokens: whole lists, never "diverges at token N"
+
+The contamination this session hunted **moves where it diverges**: the same prompt, same process, produced
+`43, 611, 1733…`, `43, 611, 270…`, `43, 5270, 1733…` and `43, 588, 1762…` across turns — divergence at token 1
+*or* 2, varying by turn, against 3–6 in the earlier 40k measurement. A gate phrased "diverges at token N"
+therefore tests nothing stable. **Every gate compares whole token lists**, and a summary statistic ("11/16
+distinct") is a count of a comparison, not the comparison.
+
+## Determinism is history-determined, not timing-determined
+
+Two independent processes (one plain, one with a `device.sync()` before each request) produced the **same 16
+continuations in the same order**, 7 distinct out of 16. So the residue a request inherits is a deterministic
+function of the requests before it: it is **state accumulation, replayable**, not a race. Consequences:
+timing knobs cannot fix it, a race-hunting frame is wrong, and any fix must **own or clear the state at request
+start**. It also means a probe's turn index is a stable input, so a one-turn run is a reproducible datum.
+
+## `RESIN_DS41_SCRATCH_POISON`: a diagnostic, and the exclusions are the instrument
+
+`<i32>` poisons every device scratch allocation at each new request; `<pattern>:<n>` poisons only the first `n`
+allocations (bisection); `sync` issues only a barrier (the control arm). Excluded: the KV arena, the pending
+state, `_constants` (from `_buffers`' `const()`), `self.consts` (the rope tables, `one`, `ix_none`), and the
+weights (not in `_allocs` at all).
+
+The first version skipped only the first three and so poisoned `self.consts` — and produced 16 identical
+continuations matching none of the unpoisoned run's. A diagnostic whose control arm is "the model is broken"
+measures nothing. `models/gaudi/tests/test_ds41_scratch_poison.py` pins the exclusion set for that reason.
+
+## Bisecting with `<pattern>:<n>`
+
+`self._spans` is appended in a fixed allocation order, so "the first n" is a stable region and a bisection is
+`log2(allocations)` boots. **A prefix search assumes one span matters.** If two do, the prefix search finds the
+last one it needs and reports it as *the* one, so: run to the smallest prefix that changes the answer, then
+verify by poisoning that span **alone**. If a single-span poison does not reproduce the change, there are at
+least two and the search must be over subsets — stop and redesign rather than extend.
+
+## A slow boot is usually host contention: check `uptime` and the top RSS first
+
+Before believing that a boot has regressed, look at the box. Measured example: a boot well past its usual
+~180 s while `uptime` read load average ~50 on 128 cores (not CPU saturation — the four ranks were ~14 cores
+total) and another agent's GGUF repack held ~100 GiB of RAM and climbing. The repack evicts this process's
+mmap'd weights from the page cache, so the weight load re-reads from disk. **That is the cause of a slow boot
+and not an engine regression; do not chase it in the code.**
+
+* `uptime` for load, `free -g` and `ps -o rss=` sorted for the top memory consumer, before concluding anything.
+* Heavy jobs on this box are coordinated: one agent holds the box for the duration of a heavy run. Do not start
+  a second device boot while another agent's heavy job is in flight — two boots on four cards is also how a
+  measurement gets attributed to contention rather than to the code.
+* If a boot is slow, let it finish. Killing it costs the whole reload and, if the ranks are orphaned, the next
+  boot's cards too (see the kill semantics above).
