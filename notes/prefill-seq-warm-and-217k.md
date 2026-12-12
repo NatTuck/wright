@@ -168,3 +168,50 @@ INCONCLUSIVE when it shows a hit — which is what the gate does (it marks them 
 The warm arms are unaffected, because they never ask for a clear: `A_cold` = request #1, `A_warm` = request #2 is
 the one ordering that survives a broken clear, and it is exactly the ordering that produced the 2,816 / 20,224
 results above.
+
+## ROOT CAUSE of the 217k warm-resume crash (confirmed by source, fix not yet applied)
+
+`_forward_cp4` calls `self._context.seen(sequence, start, tokens)` per row and **never calls `before`**
+(`runner.py:386-400`). `Context::seen` writes its per-window-block tails only when
+`self.windows.get(&sequence)` exists, and `windows` is populated **only by `Context::before`**
+(`crates/resin-gaudi/src/ds41/context.rs:199-237`, mirrored at `tests/ds41_reference.py:745+`). Every other path
+calls `before` first — the ordinary forward, the decode fill and the verify fill all go through
+`gaudi_ds41.rs:1846/2184/2252`.
+
+**So every CP4 round records its tokens and writes NO tails.** Nothing fails at the time: a CP4 round never reads
+a tail. The failure needs a later request that resumes from the prefix and lands on the ORDINARY path, whose
+first action is `before` -> `restore`, which reads the tail of the block before `pos0`:
+
+- **20,000-token warm repeat**: resumed at 20,224, a 256-token row, `>= MIN_ROUND_TOKENS` (176), so it stayed on
+  CP4 and never read a tail — it passed, and that is why the bug looked 217k-specific.
+- **217,000-token warm repeat**: resumed at 216,832, a **168-token row, below 176**, so it fell back to the
+  ordinary path; `restore` read block 1693's tail, which no CP4 round had ever written, and raised
+  `sequence 9 starts at position 216832 after a block with no recorded tokens`.
+
+**The invariant, and the real fix.** Recording a row is ONE operation: install the window mapping, then write the
+tokens. The fix is a shared `record_row` on the executor that does `blocks(plan, r)` ->
+`before(sequence, start, &blocks)` -> `seen(sequence, start, tokens)`, called by `_forward_cp4` instead of a bare
+`seen`, so no path can record without installing and the order cannot be got wrong. That is a real fix, not a
+fallback: it restores the producer contract that `Context::seen` documents.
+
+**Why it is NOT in the tree yet.** I wrote it (`record_rows` on the ds41 executor, plus the call site) and then
+could not verify it: `cargo check -p resin-py` reports "Finished" in 0.1 s even with a deliberate
+`compile_error!` appended to `gaudi_ds41.rs`, because that module is behind the `gaudi` feature and the default
+feature set does not compile it. **The correct verification is `cargo check -p resin-py --features gaudi`** (and
+`maturin develop --release --features gaudi` for the extension). Rather than commit an unverified change to the
+model's hot path, I reverted both edits; the tree is exactly as it was at `36637bb`, and this note carries the
+diagnosis and the patch shape.
+
+## ROOT CAUSE of the incomplete clear (confirmed by the crate's own test)
+
+`Engine::clear_prefix_cache` -> `PagedKvResources::clear_prefix_cache` (`paged_kv.rs:1150-1154`) evicts every
+cached prefix of this tenant from the shared pool. **But a prefix still leased by the previous request is PINNED
+and cannot be evicted** — the crate's own test asserts exactly that shape: after `clear_prefix_cache()` it checks
+`cached_blocks == 0` while `pinned_blocks == 4` (`paged_kv.rs`, the eviction test). So a harness that clears and
+then immediately submits can find the previous request's prefix still pinned and matching, which is what the
+boot-2 hits (2,816 / 20,224 / 6,912, all exact multiples of 256) look like.
+
+**Consequence, and the only guaranteed cold baseline:** the FIRST request after attach. Every later "cold" arm is
+nominally cold and must be reported INCONCLUSIVE when it shows a hit — which the gate does, marking them INVALID
+with "the clear did not take". The warm arms are unaffected because they never clear, and `A_cold` = request #1 /
+`A_warm` = request #2 is the ordering that produced the 2,816 / 20,224 results.
