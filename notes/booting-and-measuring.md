@@ -117,3 +117,25 @@ the scratch.
 before the first write, over 606 graphs). So an empty (a) is a **confirmed prediction, not a failure to find
 anything** — and if it is empty in both arms, the next instrument is the host-side table audit and the
 bisection should not be run at all.
+
+## A four-rank boot must be launched with `background: true`
+
+The `shell-cmd` default wall-clock limit is **10 s**, and a bench boot is ~180 s plus the run. Launch it with
+`background: true` (the tracked form, no wall-clock limit) or an explicit generous `timeout`; the project rule
+against timeouts has an exception here, because a four-rank boot is exactly a run that legitimately expects one.
+
+**What it looks like when it goes wrong**, and why it costs a boot to diagnose: SIGTERM reaches the four ranks
+and the log reads `worker rank N (pid ...) exited with code -15` for all four, with *no failure report written*
+(the scratch directory is removed in the parent's cleanup path) and a `FileNotFoundError` on `results.json`
+afterwards. That is **indistinguishable from an engine crash during the weight load**, which has taken real
+debugging before; the only thing that separates them is the tool's own log line for the killed call.
+
+**The same symptom has a second cause, and it is worse because it is deliberate:** killing the job on purpose
+(`shell-kill`, to yield the box to another agent) produces *exactly* the same `-15` + missing-report + missing-
+results signature. So before diagnosing "the engine died at load", check whether the job was killed -- by the
+wall-clock limit or by hand -- and read the tool's job log, not the engine's.
+
+**And the kill does not take the ranks with it.** After any kill, `pgrep -af spawn_main` still lists four
+processes holding ~97 GiB each on all four cards, and the next boot fails with `RuntimeError: rank N found no
+free Gaudi card` from every rank. Kill those specific PIDs (never a pattern), then confirm `hl-smi` shows `N/A`
+on all four.
