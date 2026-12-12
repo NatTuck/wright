@@ -193,16 +193,16 @@ def _judge(plan, records, prompt_lens, refs, notes, threshold, decode) -> tuple[
             label_kind = notes.get(f"{member}#label")
             if expect or key:
                 if expect:
-                    hit = any(len(seq) <= len(got) and got[: len(seq)] == seq for seq in expect)
+                    answered = any(len(seq) <= len(got) and got[: len(seq)] == seq for seq in expect)
                     prefix_ok = any(len(seq) >= 2 and got[:2] == seq[:2] for seq in expect)
                     detail = f"expected {[seq for seq in expect]}"
                 else:
                     flat = decode(got).replace(",", "").replace(" ", "")
-                    hit = str(key) in flat
+                    answered = str(key) in flat
                     prefix_ok = False
                     detail = f"key {key!r}"
                 checks.append(
-                    {"label": label, "member": member, "kind": "retrieval", "hit": hit,
+                    {"label": label, "member": member, "kind": "retrieval", "answered": answered,
                      "expected": detail, "generated_tokens": len(got), "n_predict": cap,
                      "short": short, "stopped_early": stopped_early, "got_prefix": got[:8]}
                 )
@@ -219,7 +219,40 @@ def _judge(plan, records, prompt_lens, refs, notes, threshold, decode) -> tuple[
                             f"(retrieval arms are compared for IDENTITY as well as for the answer: a retrieval "
                             f"branch that returns early hides a non-deterministic prompt)"
                         )
-                if hit:
+                # (3) THE CACHE CLAIM, for a warm-like retrieval arm. A retrieval verdict answers "did the
+                # model produce the answer" and says NOTHING about whether the prefix was reused, so a zero
+                # hit or a sub-floor hit must still be reported here -- `continue`-ing past this let a
+                # 217k warm arm pass with cached_tokens=0.
+                if kind in ("warm", "shared", "batch_warm", "mixed", "mixed_cleared"):
+                    expected = int(entry.get("expect_hit_min") or 0)
+                    if expected <= 0 and kind in ("warm", "mixed", "batch_warm", "mixed_cleared"):
+                        expected = (prompt_len - 1) // HIT_GRANULE * HIT_GRANULE
+                    checks.append({"label": label, "member": member, "kind": "retrieval_cache",
+                                   "cached_tokens": hit, "expected_hit_min": expected,
+                                   "prompt_tokens": prompt_len,
+                                   "hit_block_aligned": hit % HIT_GRANULE == 0,
+                                   "hit_leaves_a_token": 0 <= hit < prompt_len})
+                    if prompt_len <= 0 or hit % HIT_GRANULE or not (0 <= hit < prompt_len):
+                        verdicts.append(
+                            f"INVALID: {label}/{member} reports cached_tokens={hit} against a {prompt_len}-token "
+                            f"prompt: a hit must be a multiple of {HIT_GRANULE} and must leave a token to "
+                            f"prefill, so this cannot be a prefix reuse"
+                        )
+                    elif hit <= 0:
+                        verdicts.append(
+                            f"INCONCLUSIVE: {label}/{member} produced its answer but cached_tokens was 0, so the "
+                            f"prefix was NOT reused and this is not evidence about a warm prefix"
+                        )
+                    elif expected and hit < expected:
+                        verdicts.append(
+                            f"INCONCLUSIVE: {label}/{member} cached_tokens={hit} is below the {expected} the arm "
+                            f"must reuse, so the PREFIX was not substantially reused"
+                        )
+                    else:
+                        verdicts.append(
+                            f"PASS: {label}/{member} reused {hit} cached prefix tokens (floor {expected})"
+                        )
+                if answered:
                     verdicts.append(f"PASS: {label}/{member} produced the answer for {detail}")
                 elif label_kind == "construction":
                     verdicts.append(

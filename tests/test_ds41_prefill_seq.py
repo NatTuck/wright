@@ -371,3 +371,32 @@ def test_a_construction_miss_is_labelled_a_semantic_failure_not_an_implementatio
     _, verdicts = _judge_one(recs, [{"label": "x", "suite": "s", "prompt": "p", "kind": "single"}], notes)
     assert any(v.startswith("CONSTRUCTION/SEMANTIC RETRIEVAL FAIL") for v in verdicts), verdicts
     assert not any(v.startswith("DEFECT") for v in verdicts), verdicts
+
+
+def test_a_warm_RETRIEVAL_arm_is_still_gated_on_its_cache_hit():
+    """The 217k verification arm is a retrieval arm, and the retrieval branch used to `continue` past the cache
+    validation -- so `expect_hit_min` was enforced for every arm EXCEPT the one the boot was built on. A
+    retrieval verdict answers "did the model produce the answer"; it says nothing about prefix reuse."""
+    notes = {"p#expect": [[10, 11, 12]]}
+    for cached, expect_inconclusive in ((0, "cached_tokens was 0"), (256, "below the")):
+        recs = _records(cold=_arm([10, 11, 12] + [0] * 21),
+                        warm=_arm([10, 11, 12] + [0] * 21, cached=cached))
+        _, verdicts = _judge_one(recs, [
+            {"label": "cold", "suite": "s", "prompt": "p", "kind": "cold"},
+            {"label": "warm", "suite": "s", "prompt": "p", "kind": "warm", "compare_with": "cold",
+             "expect_hit_min": 20224},
+        ], notes)
+        assert any(v.startswith("INCONCLUSIVE") and expect_inconclusive in v for v in verdicts), (cached, verdicts)
+        assert not any(v.startswith("PASS:") and "reused" in v for v in verdicts), (cached, verdicts)
+
+
+def test_a_warm_RETRIEVAL_arm_at_or_above_its_floor_passes_the_cache_claim():
+    notes = {"p#expect": [[10, 11, 12]]}
+    recs = _records(cold=_arm([10, 11, 12] + [0] * 21),
+                    warm=_arm([10, 11, 12] + [0] * 21, cached=20224))
+    _, verdicts = _judge_one(recs, [
+        {"label": "cold", "suite": "s", "prompt": "p", "kind": "cold"},
+        {"label": "warm", "suite": "s", "prompt": "p", "kind": "warm", "compare_with": "cold",
+         "expect_hit_min": 20224},
+    ], notes)
+    assert any(v.startswith("PASS") and "reused 20224" in v for v in verdicts), verdicts
