@@ -440,4 +440,8 @@ def run_teacher_force(engine, raw, spec, checkpoint, options) -> int:
     out_path = os.environ.get("RESIN_TF_OUT")
     if out_path:
         Path(out_path).write_text(_json.dumps(rows, indent=1) + "\n")
-    return 0 if agree == len(rows) else 1
+    # ALWAYS 0. A diagnostic mode's verdict belongs in its REPORT, never in its exit status: a non-zero exit is
+    # how a HARNESS failure is signalled, so returning one here made a complete, valid result look like a
+    # crashed worker (`ProcessError: worker rank 0 exited with code 1`, then `FileNotFoundError:
+    # results.json`) and the results file was never written. The verdict is the TOTAL line and `tf.json`.
+    return 0
