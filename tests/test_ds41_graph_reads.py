@@ -10,6 +10,11 @@ handle calls, so a stub device that returns an integer for every `rg_*` call is 
 graphs. `Graph.node` is wrapped to record each node's input and output tensor names, which gives every
 graph's read set and write set. No compilation happens, no recipe is built, no device is opened.
 
+WHAT THIS SWEEP DOES NOT BUILD, and therefore says nothing about: the dense compressor arm, a hashing
+Engram, DSpark (the draft attention/markov/inject graphs), CP4, and media. The fixture pins each of them
+off (`test_the_sweep_states_which_arms_it_does_not_build`), so a change that makes one of them active is
+visible here rather than silently passing as "covered".
+
 The audit is in two halves:
 
 * **anonymous tensors** (graph-local, no persistent binding): a read of one with no writer in the same
@@ -78,11 +83,16 @@ class StubDevice:
         return None
 
 
-@pytest.fixture(scope="module")
-def read_write():
-    """`_graphs()` built on a stub device, as {key: (read set, write set)} per graph."""
+def _install_recorder() -> None:
+    """Make every `Graph.node` record (guid, input names, output names) on the graph object, once.
+
+    Installed at import, not for the duration of a fixture, so a graph built by any test in this module is
+    inspectable -- including the two-node probe the ordering check's own test builds.
+    """
     from resin_models_gaudi.synapse import graph as G
 
+    if getattr(G.Graph, "_records_nodes", False):
+        return
     original = G.Graph.node
 
     def node(self, guid, inputs, outputs, params=b"", name=None):
@@ -99,12 +109,16 @@ def read_write():
         return original(self, guid, inputs, outputs, params, name)
 
     G.Graph.node = node
-    try:
-        model = _fake_model()
-        graphs = model._graphs()
-    finally:
-        G.Graph.node = original
-    return graphs
+    G.Graph._records_nodes = True
+
+
+_install_recorder()
+
+
+@pytest.fixture(scope="module")
+def read_write():
+    """`_graphs()` built on a stub device, as {key: graph}."""
+    return _fake_model()._graphs()
 
 
 def _fake_model():
@@ -270,24 +284,69 @@ def test_no_graph_reads_an_anonymous_tensor_it_does_not_write(read_write):
     )
 
 
+def ordering_violations(nodes) -> list[str]:
+    """Graph-local tensors a node reads before ANY earlier node has written them.
+
+    `nodes` is `[(guid, input names, output names)]` in construction order, which is the graph's execution
+    order unless a `dep` reorders it. Walking the list once and carrying the set written so far is the only
+    way to answer this: comparing against the union of every write in the graph answers a different
+    question ("is it never written"), which the test above already asks.
+
+    Split out so it can be tested on a graph built to break it -- see `test_the_ordering_check_sees_a_read_
+    before_the_write`, which is what keeps this from being a check that cannot fire.
+    """
+    written: set[str] = set()
+    out = []
+    for _guid, ins, outs in nodes:
+        for n in ins:
+            if n is not None and n not in written and n not in out:
+                out.append(n)
+        written.update(outs)
+    return out
+
+
 def test_no_graph_reads_a_tensor_before_its_first_write(read_write):
-    """The ordering form of the same defect: a node reading a scratch tensor an earlier node has not
-    written yet. Node construction order is the graph's execution order unless a `dep` reorders it, and no
-    `dep` here moves a write after its reader -- so a read that precedes every write is a defect."""
+    """The ordering form of the same defect: a node reading a scratch tensor no EARLIER node has written
+    yet, even if a later one does. Distinct from the test above -- that one asks "is it never written", this
+    one asks "is it written in time" -- and it is checked against the write set accumulated up to each read,
+    not against the graph's total."""
     bad = {}
     for key, graph in read_write.items():
         persistent = {n for n, t in graph.tensors.items() if t.persistent}
-        first_read, seen = [], set()
-        for _guid, ins, outs in getattr(graph, "_rw", []):
-            for n in ins:
-                if n is not None and n not in seen and n not in first_read:
-                    first_read.append(n)
-            seen.update(outs)
-        early = [n for n in first_read if n not in persistent and n not in seen]
+        early = [
+            n
+            for n in ordering_violations(getattr(graph, "_rw", []))
+            if n not in persistent
+        ]
         if early:
             bad[str(key)] = early
     assert not bad, (
         f"these graphs read a graph-local tensor before any node writes it: {bad}"
+    )
+
+
+def test_the_ordering_check_sees_a_read_before_the_write():
+    """A check that cannot fire is decoration. Build a two-node graph whose node 0 reads `scratch` and whose
+    node 1 writes it: the ordering check must name `scratch`, and the "never written" test must NOT (it is
+    written, just too late) -- which is exactly the difference between the two tests, and the reason the
+    earlier version of this file had a duplicate."""
+    from resin_models_gaudi.synapse.graph import Graph
+
+    g = Graph(StubDevice(), "ordering_probe")
+    scratch = g.tensor((4,), 0, "scratch")
+    out = g.tensor((4,), 0, "out")
+    g.node("rg_probe_read", [scratch], [out])
+    g.node("rg_probe_write", [out], [scratch])
+    nodes = [(guid, list(ins), list(outs)) for guid, ins, outs in g._rw]
+    assert ordering_violations(nodes) == ["scratch"], (
+        "the ordering check does not see a read that precedes the write, so the test above it cannot fail"
+    )
+    persistent = {n for n, t in g.tensors.items() if t.persistent}
+    read = {n for _g, ins, _o in nodes for n in ins if n is not None}
+    written = {n for _g, _i, outs in nodes for n in outs}
+    assert not ((read - persistent) - written), (
+        "the `never written` test must not flag a tensor that IS written, only late -- otherwise the two "
+        "tests are the same test"
     )
 
 
@@ -347,6 +406,26 @@ def _config_ok_buckets():
     from resin_models_gaudi.deepseek_v41 import model as M
 
     return list(M.DECODE_BUCKETS) + list(M.PREFILL_BUCKETS)
+
+
+def test_the_sweep_states_which_arms_it_does_not_build():
+    """The counts above are the ORDINARY path. Five arms build no graphs in this fixture, so the sweep is
+    silent about them -- and silence read as coverage is how a guard stops being one. Pin the exclusions,
+    so a change that makes an arm active fails here (and says which one) instead of passing universally."""
+    from resin_models_gaudi.deepseek_v41 import model as M
+
+    m = _fake_model()
+    assert m.stages == 0, "DSpark's draft graphs are not in the sweep"
+    assert m.media is False, "the media/image graphs are not in the sweep"
+    assert m.cp4_requested is False, "the CP4 round graphs are not in the sweep"
+    assert m.engram is None, "the engram-card gather is not in the sweep"
+    assert not any(m.dense(s) for s in m.shapes), (
+        "the dense compressor arm is not in the sweep"
+    )
+    assert not any(m.hashed(s) for s in m.shapes), (
+        "a hashing Engram's graphs are not in the sweep"
+    )
+    assert len(m.shapes) == len(M.DECODE_BUCKETS) + len(M.PREFILL_BUCKETS)
 
 
 def test_the_fixture_matches_the_checkpoint():
