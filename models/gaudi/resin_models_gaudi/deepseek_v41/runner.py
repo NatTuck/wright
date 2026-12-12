@@ -2276,11 +2276,37 @@ class DeepSeekV41GaudiRunner:
                     self._arena_zero_ids = ids
                     if getattr(self, "_arena_zero_seen", False):
                         model = self.model
-                        words = model.arena_blocks * 1024 * 128
-                        model.device.memset32(model.arena, 0, words)
+                        # THE TWO BUFFERS WITH A ONCE-PER-PROCESS MEMSET, and nothing else: the arena
+                        # (model.py:841) and the pending compressor state (:845). Both are block-keyed and
+                        # recycled, and both are written once at allocation and never again on recycle.
+                        #
+                        # The arena alone was a PARTIAL result: zeroing it moved turn 0's continuation from
+                        # never-recurring to recurring three times in 16, which proves the arena carries
+                        # residue that reaches the logits AND that at least one more carrier exists. So this
+                        # arm clears both, and prints a byte count for each so the run asserts from its own
+                        # output what it actually cleared.
+                        spans = {lo: hi for lo, hi in getattr(model, "_spans", ())}
+                        cleared = []
+                        for name, address in (
+                            ("arena", getattr(model, "arena", None)),
+                            ("state", getattr(model, "state", None)),
+                        ):
+                            if address is None:
+                                continue
+                            if name == "arena":
+                                words = model.arena_blocks * 1024 * 128
+                            else:
+                                hi = spans.get(address)
+                                if hi is None:
+                                    continue
+                                words = (hi - address) // 4
+                            if words <= 0:
+                                continue
+                            model.device.memset32(address, 0, words)
+                            cleared.append(f"{name} {words * 4 / 2**30:.2f} GiB")
                         print(
-                            f"[arena-zero] rank {self.rank} zeroed the arena "
-                            f"({words * 4 / 2**30:.2f} GiB) for sequences {ids}",
+                            f"[arena-zero] rank {self.rank} zeroed {' + '.join(cleared)} "
+                            f"for sequences {ids}",
                             flush=True,
                         )
                     else:
