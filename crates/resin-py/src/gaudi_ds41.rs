@@ -446,6 +446,43 @@ fn section_debug(
             );
             continue;
         }
+        // THE FILE DUMP, because a comparison needs a TENSOR and not a summary. Without it this instrument
+        // prints forty correct-looking lines with a monotone norm progression and a finite check on every
+        // layer -- and none of it can be compared to anything. That is the trap: an instrument that prints a
+        // summary where a comparison needs a tensor looks exactly like an instrument that worked.
+        //
+        // `RESIN_DS41_SECTION_DEBUG_DUMP=<dir>` writes each layer's full residual as raw little-endian f32
+        // plus a manifest line, which is what an offline comparison (shape, dtype and axes in the manifest)
+        // can read. The summary below is still printed: the two answer different questions, and a dump with no
+        // summary loses the finite/monotone check that makes a silent corruption visible.
+        if let Some(dir) = std::env::var_os("RESIN_DS41_SECTION_DEBUG_DUMP") {
+            let dir = std::path::PathBuf::from(dir);
+            let path = dir.join(format!("x_ffn_L{layer}.bin"));
+            let mut raw = Vec::with_capacity(floats.len() * 4);
+            for value in &floats {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+            match std::fs::write(&path, &raw) {
+                Ok(()) => {
+                    use std::io::Write as _;
+                    if let Ok(mut manifest) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(dir.join("manifest.txt"))
+                    {
+                        let _ = writeln!(
+                            manifest,
+                            "x_ffn_L{layer}.bin name=x_ffn layer={layer} dtype=float32le \
+shape=({},) axes=(stream_major,) column={column}",
+                            floats.len()
+                        );
+                    }
+                }
+                // An instrument must never be the reason a run dies, and a failed write has to look like a
+                // failed write rather than like the model's fault.
+                Err(error) => println!("[sections] {}: dump failed: {error}", named.name),
+            }
+        }
         let streams: Vec<f64> = floats
             .chunks_exact(hidden)
             .map(|stream| {
