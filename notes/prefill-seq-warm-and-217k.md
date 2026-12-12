@@ -345,3 +345,49 @@ from data — the exact failure mode this campaign has spent the night removing.
 - **the one experiment that settles the layout**, and it costs one request: run a single 20k prefill with
   `RESIN_DS41_HEAD_DEBUG=1`, which already prints both orders for the sampled columns and the token the sampler
   emitted. Whichever order's argmax reproduces that token is the layout, and the patch becomes mechanical.
+
+## The layout experiment: ran it, and the answer is NO-GO — the evidence is ambiguous and one leg fails
+
+`job-15646`: one 20k CP4 prefill, `RESIN_DS41_DUMP_STEP=0` + `RESIN_DS41_HEAD_DEBUG=1`, no other job. The
+predeclared rule was *"whichever order's argmax reproduces the token the sampler actually emitted is the buffer's
+real layout"*. Raw result, five steps:
+
+| step | sampler's emitted token | rank-slowest (`r*V_r+v`) col-0 argmax | rank-fastest (`v*R+r`) col-0 argmax |
+|---|---|---|---|
+| 1 | **1088** | **1088** ✅ | 4353 ❌ |
+| 2 | **201** | **201** ✅ | 804 ❌ |
+| 3 | 91153 | 22552 ❌ | 106054 ❌ |
+| 4 | 57265 | 2808 ❌ | 99781 ❌ |
+| 5 | 58898 | 4489 ❌ | 106313 ❌ |
+
+**So the predeclared test does not settle it: rank-fastest never matches (0 of 5), rank-slowest matches twice and
+fails three times, and at steps 3-5 NEITHER candidate reproduces the emitted token.** Per the instruction I am
+reporting NO-GO with the raw evidence rather than shipping a top-k on it.
+
+**Two things the run does establish, which are worth having:**
+
+1. **`rank-slowest` reproduces the per-rank `logits` buffer's own top-5 exactly, at every step.** Step 5:
+   `logits` top5 `[4489, 8290, 2468, 8901, 95]`; `logits_all` rank-slowest col 0 top5
+   `[4489, 8290, 2468, 8901, 95]`. That is the all-gather agreeing with the buffer it gathered from, which is a
+   stronger structural check than the sampler leg and points at `r*V_r + v`.
+2. **A NEW defect, and it is bigger than the layout question.** At steps 3-5 the sampler's emitted token
+   (**91153, 57265, 58898**) is the argmax of **neither** order of the column the dump reads. The emitted ids are
+   far outside the top of any column dumped, so either the dump reads a different column/step than the sampler
+   sampled from, or **the sampler is not returning the argmax of these logits at all**. The block's own comment
+   calls this "the corruption question": *"whether these three agree: the head's own column, the gathered copy,
+   and the sampled token."* At 3 of 5 steps they do not. That has to be understood before a top-k is built on top
+   of the same buffer, because a top-k computed from a buffer the sampler disagrees with would be a number that
+   looks like data and is not.
+
+**Consequence for the CP4 top-k task: not shipped, and it should not be attempted until the step 3-5
+disagreement is explained.** The design, the patch point, the cost and the five-part test plan are recorded above
+and are unchanged; the missing input is a trustworthy mapping from the buffer to the sampler's decision, not a
+guess about an ordering.
+
+### What would settle it next, cheaply
+
+`dump_step` already prints the sampler's selector (`sampler last 0`) and the emitted token. The next step is to
+print, for the **same** step, the argmax of the column that selector names in **both** orders and the row's
+last-real-column index — i.e. close the loop between `last`, the column, and the token — rather than comparing
+against column 0 on the assumption that they coincide. That is a diagnostic change in `dump_step` (not in the
+serving path), and it costs one more single-request boot.
