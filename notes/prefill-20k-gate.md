@@ -1,8 +1,28 @@
-# The 20k prefill gate: CP4's prefill is correct at 20,480 tokens, solo and batch-2
+# The 20k prefill gate: CP4 agrees with the oracle on 48/48 robust decisions — and the checkpoints are NOT the same weights
 
-**Result: PASS on every acceptance criterion, against an independent llama.cpp oracle, on both prompts, in both
-arms.** 48 of 48 reference decisions were held by >= 2.0 nats and all 48 matched, id for id, in a 24-token
-continuation — not only at token 0.
+**Result: 48 of 48 reference decisions were held by >= 2.0 nats and all 48 matched, id for id, on both prompts,
+in both arms, in a 24-token continuation — not only at token 0.** The same boot reproduced it, and a
+teacher-forced boot added 16/16 prefill positions.
+
+**But this is a CROSS-ARTIFACT comparison, not a same-weights one, and that must be read before the numbers.**
+The boots loaded `DeepSeek-V4.1-Flash/snapshots/dba1be0a…`; the llama.cpp oracle was built from
+`DeepSeek-V4.1-Flash-1017/snapshots/1bae0e10…`. Measured directly on the two snapshots:
+
+| | 1017 `@1bae0e10…` (the oracle's source) | `DeepSeek-V4.1-Flash@dba1be0a…` (what these boots loaded) |
+|---|---|---|
+| `config.json` | blob `09917a9139b2…` | **same blob** — identical config |
+| `model.safetensors.index.json` | md5 `d6c52eae…` | **identical** — same tensor names, shards, offsets |
+| shard 1 size | 970,533,624 B | identical size |
+| shard 1 values | — | **different**: `aligner.w1.weight` bf16 differs on **98.07 %** of elements (max abs diff 0.0099 against a mean magnitude of 0.0132); expert weights are `int8` in both and differ on **40-47 %** of elements (mean 8 code steps, max 170) |
+
+So they are one architecture in two **different numeric artifacts**, not one weight set in two containers. The
+expert-code differences are far too large to be a rounding of the same values. **A same-weights verification
+requires Wright to load the 1017 snapshot, and that boot has not been run** — it is the next action, pending a
+confirmation of the target. Until then the honest statement of this result is: *two different quantizations of
+DSv4.1-Flash agree on every one of 48 robust decisions at 20,480 tokens, solo and batch-2.* That is worth
+having — the robust-margin criterion is exactly what makes a cross-artifact comparison meaningful, since a
+4.36-nat decision cannot be flipped by quantization noise — but it is not the same claim as "Wright reproduces
+the reference on the same weights".
 
 The shape that ships had never been gated. Every earlier gate ran at 64 tokens (the alignment check) or on
 prompts under 8192 (the whole oracle set), i.e. on the ordinary full-layer path only. Above 8192 the last rows
@@ -146,6 +166,9 @@ gap is left as a separate finding; nothing in the model was changed to make the 
 
 ```
 /tmp/cp4-design/pgate.sh                       # the boot (production config, ID-only)
+                                               # NOTE: it loads DS41_CHECKPOINT=dba1be0a, i.e. the CROSS-ARTIFACT
+                                               # comparison. For a same-weights gate set DS41_CHECKPOINT to
+                                               # /data/nat/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170
 python scripts/prefill_gate_compare.py \
   --report /tmp/cp4-design/pgate/report2.json \
   --reference /data/nat/Models/GGUF/reference/reference-20k.json \
