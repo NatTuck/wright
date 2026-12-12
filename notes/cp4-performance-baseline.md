@@ -57,3 +57,55 @@ to the hot path and it is within noise. That is the answer to "did the fix cost 
   in the tail. Whether the *kernel* leaves the tail at the sentinel is a different question, and it is the one
   `v41-mechanisms` addressed by construction (`cp4.index_tables` zeroes `2*R` before the block writes). The
   writer's intent is not the kernel's behaviour -- that distinction is what produced the `blk` finding.
+
+## The debug-off measurement, and it is not a regression
+
+Dropping **`RESIN_DS41_CP4_DEBUG`** (keeping `RESIN_DS41_CP4_HOST_PROF`) moves `sample` from **~830 ms to
+0.4-0.7 ms** -- the proof that the term was the debug path and not the sampler. At 16384, all four ranks:
+
+```
+program 233-248 ms   step_tables 114-165 ms   tables 9-12 ms   submit 1078-1128 ms   sample 0.4-0.7 ms
+```
+
+**Production round ~1520 ms -> 4096 / 1.520 = ~2,695 tok/s**, against **2,568 tok/s at 100K before
+`f0241f1`**. The current tree is slightly **faster**, and the 37 % "regression" the debug run implied was
+entirely the flag. This is the worked example of *a harness that sets env flags measures a configuration, not
+the product*: same code, same prompt, 830 ms against 0.5 ms.
+
+`submit` is **~1100 ms of 1520 (72 %)**, host ~390 ms. **The 8,000 tok/s goal needs `submit` at ~250 ms -- a
+4.4x device-time reduction, with the host already near its budget.** Paired with the bandwidth finding (84.3 GB
+of expert weights per round, a 34 ms floor at 2.45 TB/s, measured ~185 GB/s = 7.5 % of peak, 13x headroom): **if
+the MoE is `submit`'s largest term then the 4.4x and the 13x are the same problem, and the fix is kernel
+streaming, not scheduling.** Do not re-derive this.
+
+## The 16k discriminator: depth is NOT the variable
+
+Two identical **16384**-token prompts in one process: **2 distinct continuations, differing at token 0**
+(`2107, 8777, 1277, 440, ...` against `5126, 18, 16, 223, ...`), `turn 0 among turns 1+: False`.
+
+So the contamination is on the **CP4 path at 16k** as well as at 100k; the two-day-old 4096-token CP4
+determinism was measured on a tree where CP4 was about to stop working; and **the ordinary-vs-CP4 asymmetry was
+an artefact.** The mechanism is in something both paths share. Depth-dependence is retired.
+
+## The arena is A carrier, not THE carrier
+
+`RESIN_DS41_ARENA_ZERO=1` at 102400, 16 turns: **10 distinct of 16, and `turn 0 among turns 1+: True`** --
+turns 10 and 15 reproduce turn 0's continuation byte for byte.
+
+Read the PAIR, never either alone:
+
+```
+10 distinct of 16   reads as "zeroing did not help"
+turn 0 recurs       reads as "zeroing helped"
+```
+
+Both are true, and together they say **more than one carrier**. The arena carries residue that reaches the
+logits, and at least one more carrier exists.
+
+**The recurrence is the part a race cannot manufacture.** An unsynchronised `memset32` can race with in-flight
+stores and reads and so inject *random* variation -- a plausible explanation for the count going up. But a race
+produces new answers, not a specific earlier one three times. **So the recurrence is a positive observation; the
+count is the part a dirty instrument can corrupt.** For the same reason the arena-only arm's count must not be
+used as evidence that the arena is a carrier -- the recurrence is the evidence, and only that.
+
+**Not comparable to 7-of-16 at 4096**: different depth, different turn count, and only this arm has a treatment.
