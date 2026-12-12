@@ -376,6 +376,28 @@ class DeepSeekV41GaudiRunner:
                 flush=True,
             )
             raise
+        # THE TOP-K EVIDENCE, printed BEFORE `ForwardOutput` is built: the Engine's
+        # `validate_requested_logprobs` runs after this function returns, so a `top_logprobs > 0` request raises
+        # there and this print is the only place the sampler's own top-k can be seen. `m.sampled[...]` are DEVICE
+        # ADDRESSES, not arrays -- they are d2h'd here, and read in the sampler's own (NMAX, B) order
+        # (`samp_select.c` stores row b at `{0, b}`, so the flat buffer is `j*B + b`).
+        if os.environ.get("RESIN_DS41_HEAD_DEBUG"):
+            from resin_models_gaudi.common.sampling import PARAMS, TOP_MAX
+
+            _ti = m.device.d2h(m.sampled["top_idx"], (TOP_MAX, rows), np.int32).reshape(TOP_MAX, rows).T
+            _tl = m.device.d2h(m.sampled["top_lp"], (TOP_MAX, rows), np.float32).reshape(TOP_MAX, rows).T
+            _pr = m.device.d2h(m.sample_table, (PARAMS,), np.float32)
+            print(
+                f"[cp4top] rows {rows} seqs {[int(v) for v in plan.sequence_ids]} "
+                f"starts {[int(v) for v in starts]} emitted {list(tokens)} "
+                f"top_idx0 {_ti[0][:8].tolist()} top_lp0 {np.round(_tl[0][:8], 4).tolist()} "
+                f"top1_is_emitted {bool(int(_ti[0][0]) == int(tokens[0]))} "
+                f"in_vocab {bool(all(0 <= int(t) < m.d.vocab for t in _ti[0][:8] if int(t) >= 0))} "
+                f"non_increasing {bool(np.all(np.diff(_tl[0][:8]) <= 1e-6))} "
+                f"params {np.round(_pr, 3).tolist()}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
         if len(tokens) != rows:
             raise RuntimeError(f"the CP4 sampler returned {len(tokens)} tokens for {rows} rows")
         _mark("sample")

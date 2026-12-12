@@ -11,6 +11,7 @@ over it.
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from resin_models_gaudi.deepseek_v41.topk import TOP, row_counts, top_fields
 
@@ -105,3 +106,24 @@ def test_the_buffer_is_column_major_and_a_TRANSPOSED_reading_is_wrong():
     # the buffer is [10, 20, 11, 21, 12, 22, -1, ...]: reading it as (rows, TOP) interleaves the two rows
     assert wrong[0, :3].tolist() == [10, 20, 11], wrong[0, :3].tolist()
     assert wrong[0, :3].tolist() != [10, 11, 12]
+
+
+def test_the_arrays_have_the_dtypes_the_real_ForwardOutput_accepts():
+    """`ForwardOutput` stores these as PyArray1<u32>/<f32> and REJECTS int32/int64 with a TypeError -- a real
+    rejection, reproduced against the extension before any wiring. Constructing the object is the test."""
+    _resin = pytest.importorskip("resin._resin")
+    out = top_fields(_sampled(2, [[1, 2, 3], [4, 5, 6]]), _params(2, 3), 2, 3)
+    assert out["top_indptr"].dtype == np.uint32
+    assert out["top_token_ids"].dtype == np.uint32
+    assert out["top_logprobs"].dtype == np.float32
+    rows = 2
+    # a minimal but VALID ForwardOutput: token_ids/token_indptr uint32, logprobs + indptr, and the top triple
+    fo = _resin.ForwardOutput(
+        token_ids=np.zeros(rows, np.uint32),
+        token_indptr=np.arange(rows + 1, dtype=np.uint32),
+        logprobs=np.zeros(rows, np.float32),
+        logprob_indptr=np.arange(rows + 1, dtype=np.uint32),
+        **out,
+    )
+    assert fo.top_token_ids is not None and len(fo.top_token_ids) == 6
+    assert fo.top_indptr is not None and list(fo.top_indptr) == [0, 3, 6]

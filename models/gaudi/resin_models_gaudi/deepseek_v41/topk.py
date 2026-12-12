@@ -71,7 +71,9 @@ def top_fields(sampled, params: np.ndarray, rows: int, top_logprobs: int) -> dic
     keep = counts > 0
     if not keep.any():
         return {}
-    ids = np.concatenate([idx[r, : counts[r]] for r in range(rows) if keep[r]]).astype(np.int32)
+    # uint32, because `ForwardOutput` stores these as PyArray1<u32> and REJECTS int32/int64 with a
+    # TypeError -- a real rejection, reproduced before wiring, not a shape nicety
+    ids = np.concatenate([idx[r, : counts[r]] for r in range(rows) if keep[r]]).astype(np.uint32)
     vals = np.concatenate([lp[r, : counts[r]] for r in range(rows) if keep[r]]).astype(np.float32)
-    indptr = np.concatenate(([0], np.cumsum(counts[keep]))).astype(np.int64)
+    indptr = np.concatenate(([0], np.cumsum(counts[keep]))).astype(np.uint32)
     return {"top_indptr": indptr, "top_token_ids": ids, "top_logprobs": vals}

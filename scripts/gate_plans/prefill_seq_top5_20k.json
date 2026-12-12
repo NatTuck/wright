@@ -1,0 +1,24 @@
+{
+ "suites": {
+  "up": {
+   "prompts": {
+    "p20k_up": {
+     "file": "/data/nat/Models/GGUF/reference/prompts-20k.json",
+     "key": "p20k_up"
+    }
+   },
+   "reference": null
+  }
+ },
+ "requests": [
+  {
+   "label": "top5_20k",
+   "suite": "up",
+   "prompt": "p20k_up",
+   "clear": true,
+   "kind": "cold",
+   "n": 8
+  }
+ ],
+ "_note": "THE top_logprobs>0 DIAGNOSTIC, one request. Run with RESIN_PREFILL_SEQ_TOP5=5 and RESIN_DS41_HEAD_DEBUG=1: the runner's [cp4top] line prints the sampler's own top_idx/top_lp (d2h'd from the device addresses, read in the sampler's (NMAX, B) order) beside the emitted token, the sequence ids, the row starts, the params row and top_idx[0]==emitted. The Engine then raises 'runner did not return requested top logprobs' AFTER the print -- that raise is the expected outcome of the current tree and is the evidence, not a failure. No reference: this is not an id comparison."
+}
