@@ -420,3 +420,40 @@ def test_other_model_families_are_untouched(monkeypatch):
     monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
     other = replace(MODEL_SPECS["qwen3_5-gaudi2"], family="qwen3_5", media=False, draft_tokens=0)
     assert production_violations(other, draft_tokens=0, context_capacity=1024, prefix_cache=False) == []
+
+
+def test_the_bench_cli_overrides_are_rejected_before_any_device_work(monkeypatch):
+    """The two CLI paths that produced wrong artifacts tonight: a small `--context-lengths` (capacity below
+    512k) and an omitted `--prefix-cache`. Both must be refused at bench startup, before the Engine claims a
+    card, and both must pass with the env set and say `debug_only_config` in the metadata."""
+    from deploy.production import check_production
+
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    prod = _prod()
+    # `--context-lengths 16384` resolves to a capacity far below 512k
+    with pytest.raises(ValueError, match="context_capacity=24576 < 512000"):
+        check_production(prod, draft_tokens=3, context_capacity=24576, prefix_cache=True)
+    # an omitted `--prefix-cache` resolves to False
+    with pytest.raises(ValueError, match="prefix_cache=False"):
+        check_production(prod, draft_tokens=3, context_capacity=512_000, prefix_cache=False)
+
+    monkeypatch.setenv("ENABLE_DEBUG_ONLY_CONFIGS", "1")
+    with pytest.warns(UserWarning):
+        meta = check_production(prod, draft_tokens=3, context_capacity=24576, prefix_cache=False)
+    assert meta["debug_only_config"] is True
+    assert len(meta["violations"]) == 2
+
+
+def test_bench_calls_the_gate_before_it_constructs_the_engine():
+    """Structural: `scripts/bench.py` must ask the validator after capacity and the resolved prefix cache exist
+    and BEFORE `Engine(...)`, so a wrong configuration cannot claim a card."""
+    from pathlib import Path
+
+    source = Path("scripts/bench.py").read_text()
+    gate_at = source.index("check_production(")
+    engine_at = source.index("Engine(observed, **engine_options)")
+    assert gate_at < engine_at, "the Engine is constructed before the production gate"
+    # and it is given all four invariants
+    block = source[gate_at:gate_at + 400]
+    for field in ("draft_tokens=", "context_capacity=", "prefix_cache="):
+        assert field in block, f"the bench gate does not pass {field}"

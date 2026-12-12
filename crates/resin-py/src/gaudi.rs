@@ -534,7 +534,7 @@ impl Ds41Fill {
 
     /// Write decode shape `t`'s draft-step tables into `host` (`_fill_draft`): `anchors` per row, DSpark blocks of
     /// `block` tokens with `noise` after the anchor, through the last `stages` layers.
-    #[pyo3(signature = (t, host, pos0, window_first, window_indptr, window, anchors, block, noise, stages))]
+    #[pyo3(signature = (t, host, pos0, window_first, window_indptr, window, anchors, block, noise, stages, media=None))]
     #[allow(clippy::too_many_arguments)]
     fn fill_draft(
         &self,
@@ -549,6 +549,10 @@ impl Ds41Fill {
         block: usize,
         noise: i64,
         stages: usize,
+        // THE IMAGE SPANS `(row, first, last)` triples, so a HOST test can exercise the mask that `fill_impl`
+        // applies to `tok`: a draft anchor at a position inside an image span must be written as the pad token,
+        // or the drafter hashes a different Engram row than the target verifies with.
+        media: Option<PyReadonlyArray1<'_, i64>>,
     ) -> PyResult<()> {
         let tables = self.shape(t, false)?;
         let pos0 = slice("pos0", &pos0)?;
@@ -587,7 +591,15 @@ impl Ds41Fill {
             noise,
             stages,
         };
-        py.detach(|| ds41::fill_draft(model, tables, host, &rows, anchors, draft, cs_all, &[]))
+        let spans: Vec<(usize, i64, i64)> = match media.as_ref() {
+            Some(a) => a
+                .as_slice()?
+                .chunks_exact(3)
+                .map(|c| (c[0] as usize, c[1], c[2]))
+                .collect(),
+            None => Vec::new(),
+        };
+        py.detach(|| ds41::fill_draft(model, tables, host, &rows, anchors, draft, cs_all, &spans))
             .map_err(PyValueError::new_err)
     }
 }

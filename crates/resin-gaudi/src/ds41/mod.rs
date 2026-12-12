@@ -1578,21 +1578,15 @@ pub fn fill_draft(
     let mut pos = vec![0i64; t];
     for c in 0..n {
         let (r, i) = (c / k, c % k);
-        // AN IMAGE SPAN'S POSITIONS HASH AS THE PAD TOKEN, exactly as `fill_impl` writes `tok` (`:1155-1170`):
-        // the device's `eg_hash` multiplies `A0[tok]`, and the draft's anchors feed the SAME hash. An unmasked
-        // anchor made the drafter condition on a different Engram row than the target verifies with -- the accept
-        // rate collapses on image prompts, and an accepted draft would be a wrong-context read.
-        let token = if i == 0 {
-            let pad = model.engram.as_ref().map_or(anchors[r], |e| e.pad_token);
-            if dead_at(media, r, rows.pos0[r]) {
-                pad
-            } else {
-                anchors[r]
-            }
-        } else {
-            draft.noise
-        };
-        w.set(tables.tok, c, token);
+        // NO MEDIA MASK HERE, and that is deliberate: the Engram launches exist only at the backbone's
+        // `engram_layers` (1 and 14), and the DSpark stages (n_layers .. n_layers+stages-1) are not among them, so
+        // no draft-stage graph reads `tables.engram` and no draft step hashes anything. `fill_impl` masks `tok`
+        // because `tok` feeds the Engram hash; the draft's `tok` feeds the draft attention's own inputs, so masking
+        // it would CHANGE what the drafter conditions on rather than aligning it. The `media` argument is kept so
+        // the mask can be applied the day a draft stage gains an Engram layer, and so a host test can assert the
+        // draft image is media-INDEPENDENT (see tests/test_deepseek_v41_native_fill.py).
+        let _ = media;
+        w.set(tables.tok, c, if i == 0 { anchors[r] } else { draft.noise });
         pos[c] = rows.pos0[r] + i as i64;
     }
     w.set(tables.meta, 0, rows.pos0[0]);
