@@ -913,6 +913,8 @@ fn fill_impl(
         // each query block: its first column's position and the entries its last column sees. ds_ix_gslot turns
         // these into every group's slot records on the device.
         let mut chunks = 0i64;
+        // zero the whole table first: the kernel reads every block the recipe names, not just the live ones
+        w.fill(tables.blk[ri], 2 * t, 0);
         for k in 0..r_count {
             let (pos0, real) = (rows.pos0[k], rows.real[k]);
             let seen_all = (pos0 + real) / ratio;
@@ -922,6 +924,13 @@ fn fill_impl(
                 // the block is the one its columns fall in: b0 / qb inside a prefill chunk's single row, and
                 // the column itself in a decode step (where every row is one column)
                 let b = ((rows.column[k] + b0) / qb as i64) as usize;
+                // EVERY BLOCK THE RECIPE READS IS WRITTEN. `index_gslot_graph` bakes `nblk = s.blocks` into
+                // the recipe and `ds_ix_gslot.c` reads `blk[b]` for every b in 0..nblk-1, while this loop
+                // writes only the blocks the live columns fall in. A decode step with one live column in a
+                // T=64 bucket therefore left 126 of 128 `blk1`/`blk2` records holding the PREVIOUS step's
+                // `seen`, and the kernel reads all 64 of both. `seen = 0` makes it emit its own padding
+                // record (`len = 0 - first`, clamped to 0), so a zeroed block lists nothing -- and the fill
+                // costs the same as the `wslots` fill one line away.
                 w.set(tables.blk[ri], 2 * b, q);
                 w.set(tables.blk[ri], 2 * b + 1, seen);
                 chunks = chunks.max((seen + INDEX_KEYS - 1) / INDEX_KEYS);
