@@ -215,16 +215,58 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
     tokenizer = recipe.tokenizer
 
     needle_out = os.environ.get("RESIN_ORACLE_DUMP_NEEDLE")
-    if needle_out:
-        dump_needle_ids(
+    if needle_out and os.environ.get("RESIN_ORACLE_DUMP_ONLY") not in (None, "", "0"):
+        payload = dump_needle_ids(
             recipe,
             Path(needle_out),
             int(os.environ.get("RESIN_ORACLE_NEEDLE_DEPTH", "4096")),
             int(os.environ.get("RESIN_ORACLE_NEEDLE_SEED", "0")),
         )
+        # WHICH ARM WILL SERVE IT. The prompt is one Engine *step* only if it fits `prefill_chunk_size`, and in
+        # a CP4 build that is `4 * Tp` (4096). So a prompt of N tokens is served as rows of 4096 and the
+        # routing is per ROW, on the row's END: `selected(end)` is `end >= CP4_MIN_TOKENS + 1`. A 9216-token
+        # prompt is therefore rows ending at 4096, 8192 and 9216 -- the first two take the ORDINARY path and
+        # only the last is a CP4 round. Reporting the count alone would let an oracle comparison assume the
+        # whole prompt ran on CP4, which it did not.
+        import json as _json
 
+        from resin_models_gaudi.deepseek_v41 import cp4 as _C4
+        from resin_models_gaudi.deepseek_v41.model import TMAX as _TMAX
+        from resin_models_gaudi.deepseek_v41.model import CP4_WRITE as _CHUNK
+
+        chunk = int(_CHUNK) or 4096
+        rows, cursor = [], 0
+        while cursor < len(payload["prompt_tokens"]):
+            length = min(chunk, len(payload["prompt_tokens"]) - cursor)
+            end = cursor + length
+            rows.append(
+                {"start": cursor, "length": length, "end": end, "cp4": bool(_C4.selected("1", 1024, end, 4, _TMAX))}
+            )
+            cursor = end
+        payload["rows"] = rows
+        payload["cp4_rows"] = sum(1 for r in rows if r["cp4"])
+        Path(needle_out).write_text(_json.dumps(payload, indent=1) + "\n")
+        print(
+            f"[oracle] rows: {len(rows)}, of which CP4 {payload['cp4_rows']} "
+            f"(chunk {chunk}, threshold {_C4.CP4_MIN_TOKENS}) -- the first row whose END exceeds the "
+            f"threshold is the first CP4 round",
+            flush=True,
+        )
+        if os.environ.get("RESIN_ORACLE_DUMP_ONLY") not in (None, "", "0"):
+            return 0
+
+    # `RESIN_ORACLE_ONLY=<id,id,...>` restricts the run to a named subset -- the margin-selected GATE from
+    # `gate-selection.json`, whose criterion was stated before the data: any id divergence on a prompt whose
+    # reference per-step margin never fell below the threshold is a defect.
+    only = [v.strip() for v in os.environ.get("RESIN_ORACLE_ONLY", "").split(",") if v.strip()]
+    cases = [c for c in reference["results"] if not only or c["id"] in only]
+    if only and len(cases) != len(only):
+        print(
+            f"[oracle] WARNING: asked for {len(only)} prompts, found {len(cases)} in the reference",
+            flush=True,
+        )
     rows, failures, tokenizer_broken, unstable = [], 0, [], []
-    for case in reference["results"]:
+    for case in cases:
         want_prompt = list(case["prompt_tokens"])
         want_gen = list(case["generated_tokens"])
 
