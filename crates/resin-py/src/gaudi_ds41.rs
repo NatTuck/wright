@@ -457,6 +457,15 @@ fn section_debug(
         // summary loses the finite/monotone check that makes a silent corruption visible.
         if let Some(dir) = std::env::var_os("RESIN_DS41_SECTION_DEBUG_DUMP") {
             let dir = std::path::PathBuf::from(dir);
+            // CREATE THE DIRECTORY. The first boot of this instrument wrote nothing because the directory did
+            // not exist and this code did not create it -- and the failure was printed per layer, forty times,
+            // as `dump failed: No such file or directory`, which is the instrument working as designed: a
+            // failed write has to look like a failed write rather than like the model's fault. The run also
+            // still printed 324 section lines and a healthy norm progression, so without the loud message the
+            // boot would have looked like a success.
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                println!("[sections] {}: dump dir {dir:?}: {error}", named.name);
+            }
             let path = dir.join(format!("x_ffn_L{layer}.bin"));
             let mut raw = Vec::with_capacity(floats.len() * 4);
             for value in &floats {
