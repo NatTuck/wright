@@ -18,6 +18,9 @@ So each rule has a test that makes it fire and a test that makes it stay quiet:
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 from scripts.prefill_gate import _row_split
 from scripts.prefill_seq import _judge
 
@@ -400,3 +403,39 @@ def test_a_warm_RETRIEVAL_arm_at_or_above_its_floor_passes_the_cache_claim():
          "expect_hit_min": 20224},
     ], notes)
     assert any(v.startswith("PASS") and "reused 20224" in v for v in verdicts), verdicts
+
+
+def test_a_shared_arm_with_NO_baseline_still_checks_its_hit():
+    """`B_shared` shares the previous request's prefix and has no earlier arm of its own to compare ids with --
+    its reference is the baseline. A hit check that lived only inside `if base:` never ran on it, so a zero hit
+    would have passed silently."""
+    for cached, want in ((0, "cached_tokens=0"), (256, "below the"), (20224, "PASS")):
+        recs = _records(shared=_arm([1, 2, 3], cached=cached))
+        _, verdicts = _judge_one(recs, [
+            {"label": "shared", "suite": "s", "prompt": "p", "kind": "shared", "expect_hit_min": 20224},
+        ])
+        if want == "PASS":
+            assert any(v.startswith("PASS") and "reused 20224" in v for v in verdicts), verdicts
+        else:
+            assert any(v.startswith("INCONCLUSIVE") and want in v for v in verdicts), (cached, verdicts)
+            assert not any(v.startswith("PASS:") for v in verdicts), (cached, verdicts)
+
+
+def test_the_clear_and_the_cache_stats_reach_the_LOCAL_engine():
+    """The live engine is a `DistributedEngine` that does not forward `prefix_cache_stats` or
+    `clear_prefix_cache`. Reading the wrapper reported the cache OFF on a run that reused 216,832 tokens, and
+    every `clear: true` was a no-op -- which is why "cleared" arms kept their hits. Both must go to `.local`."""
+    source = Path("scripts/prefill_seq.py").read_text()
+    assert 'local_engine = getattr(engine, "local", engine)' in source
+    # the clear
+    clear_at = source.index("local_engine.clear_prefix_cache()")
+    assert clear_at > 0
+    assert not re.search(r"(?<!local_)engine\.clear_prefix_cache\(\)", source), (
+        "the clear still goes to the wrapper"
+    )
+    # the stats
+    stats_at = source.index("stats = getattr(local_engine")
+    assert stats_at > 0
+    assert not re.search(r'stats = getattr\(engine, "prefix_cache_stats"', source), (
+        "the stats still read the wrapper"
+    )

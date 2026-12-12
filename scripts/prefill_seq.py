@@ -372,6 +372,39 @@ def _judge(plan, records, prompt_lens, refs, notes, threshold, decode) -> tuple[
                             f"{'PASS' if row['ids_equal'] else 'DEFECT'}: {label}/{member} vs {base} ids "
                             f"{'identical' if row['ids_equal'] else f'diverge at {at}'}"
                         )
+            # (a2) A WARM-LIKE ARM WITH NO BASELINE STILL OWES A CACHE VERDICT. `B_shared` shares the previous
+            # request's prefix and has no earlier arm of its own to compare ids with -- its reference is the
+            # baseline -- so a hit check that lived only inside `if base:` never ran on it and a zero hit would
+            # have passed silently.
+            if not base and kind in ("warm", "shared", "batch_warm", "mixed"):
+                expected = int(entry.get("expect_hit_min") or 0)
+                if expected <= 0:
+                    expected = (prompt_len - 1) // HIT_GRANULE * HIT_GRANULE
+                checks.append({"label": label, "member": member, "kind": "cache_only",
+                               "cached_tokens": hit, "expected_hit_min": expected,
+                               "prompt_tokens": prompt_len,
+                               "hit_block_aligned": hit % HIT_GRANULE == 0,
+                               "hit_leaves_a_token": 0 <= hit < prompt_len})
+                if prompt_len <= 0 or hit % HIT_GRANULE or not (0 <= hit < prompt_len):
+                    verdicts.append(
+                        f"INVALID: {label}/{member} reports cached_tokens={hit} against a {prompt_len}-token "
+                        f"prompt: a hit must be a multiple of {HIT_GRANULE} and must leave a token to prefill"
+                    )
+                elif hit <= 0:
+                    verdicts.append(
+                        f"INCONCLUSIVE: {label}/{member} has no earlier arm to compare ids with and reports "
+                        f"cached_tokens=0, so the prefix was NOT reused and this is not evidence about a warm "
+                        f"prefix"
+                    )
+                elif hit < expected:
+                    verdicts.append(
+                        f"INCONCLUSIVE: {label}/{member} cached_tokens={hit} is below the {expected} it must "
+                        f"reuse, so the PREFIX was not substantially reused"
+                    )
+                else:
+                    verdicts.append(
+                        f"PASS: {label}/{member} reused {hit} cached prefix tokens (floor {expected})"
+                    )
             # (b) AGAINST THE SUITE'S REFERENCE, on robust decisions only
             reference = refs.get(suite)
             want_ref = _reference_ids(reference, member) if reference else None
@@ -468,8 +501,9 @@ def run_prefill_seq(engine, raw, spec, checkpoint, options) -> int:
         suite = str(entry["suite"])
         n = int(entry.get("n", n_default))
         clear = bool(entry.get("clear", False))
-        if clear and getattr(engine, "clear_prefix_cache", None) is not None:
-            engine.clear_prefix_cache()
+        local_engine = getattr(engine, "local", engine)
+        if clear and getattr(local_engine, "clear_prefix_cache", None) is not None:
+            local_engine.clear_prefix_cache()
         members = [str(m) for m in (entry.get("batch") or [entry.get("prompt")]) if m]
         prompts = {m: suites[suite][m] for m in members}
         if len(members) == 1:
@@ -518,11 +552,14 @@ def run_prefill_seq(engine, raw, spec, checkpoint, options) -> int:
     # back None on a boot whose warm request then hit 216,832 cached tokens -- so the property is not a reliable
     # witness for "the cache is on". Two fields, both recorded: what the engine REPORTS, and what the requests
     # OBSERVED (any cached_tokens > 0 is proof the cache matched a prefix, whatever the stats say).
-    stats = getattr(engine, "prefix_cache_stats", None)
-    print(f"[pseq] prefix cache stats: {stats!r}", flush=True)
+    local_engine = getattr(engine, "local", engine)
+    stats = getattr(local_engine, "prefix_cache_stats", None)
+    print(f"[pseq] prefix cache stats (local engine): {stats!r}", flush=True)
     report = {
         "gate": "prefill-sequence",
         "prefix_cache_stats_reported": repr(stats),
+        "prefix_cache_engine": type(local_engine).__name__,
+        "prefix_cache_clear_forwarded": local_engine is not engine,
         "prefix_cache_observed": any(
             int(r.get("cached_tokens") or 0) > 0 for r in records.values() if r["kind"] == "single"
         ) or any(
