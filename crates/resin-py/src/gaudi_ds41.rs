@@ -470,11 +470,17 @@ fn section_debug(
                         .append(true)
                         .open(dir.join("manifest.txt"))
                     {
+                        // SHAPE WITH THE STREAM COUNT, not a flat length: the residual is stream-major
+                        // (`floats[s * hidden + i]`), so `(4, 5120)` says what a comparison needs. A flat
+                        // `(20480,)` tells a reader the layout but not the stream count, and a tool that falls
+                        // back to comparing flat element sequences would then compare a 4-stream residual
+                        // against `l_out [5120, 4, 64]` in the wrong order and produce a large delta that looks
+                        // like a finding. This is the fourth axis trap in the project and the first three all
+                        // cost time.
                         let _ = writeln!(
                             manifest,
                             "x_ffn_L{layer}.bin name=x_ffn layer={layer} dtype=float32le \
-shape=({},) axes=(stream_major,) column={column}",
-                            floats.len()
+shape=(4, {hidden}) axes=(stream, embd) column={column}"
                         );
                     }
                 }
