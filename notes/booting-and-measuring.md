@@ -87,3 +87,33 @@ and not an engine regression; do not chase it in the code.**
   measurement gets attributed to contention rather than to the code.
 * If a boot is slow, let it finish. Killing it costs the whole reload and, if the ranks are orphaned, the next
   boot's cards too (see the kill semantics above).
+
+## What `RESIN_DS41_SCRATCH_POISON` can and cannot see
+
+The poison is applied once per new request, before the prefill, and **the prefill graphs overwrite what they
+write**. So its coverage of the decode chain rests entirely on buffers that are **never written at all** — the
+set `v41-mechanisms` names as allocated, never written, and declared as persistent inputs (`ix_rbuf`, `ix_pbuf`,
+`ix_brbuf`, `ix_bpbuf`). Any buffer the prefill rewrites is blind to the poison by construction.
+
+Consequence for reading the arms: **B and C changing the answer tells us only that *something* poisoned was
+read — not that the read is in the never-written set.** If the residue turns out to be in a buffer the prefill
+writes, no poison arm (B, C, D or E) could ever have found it, and a negative result from E would not exonerate
+the scratch.
+
+## The boundary probe's shape (agreed, not yet run)
+
+1. **A 64-token prompt, 16 turns — does the residue exist at all at short length.** If it does, "long-context
+   state accumulation" is the wrong frame; if it does not, the residue is depth- or bucket-dependent, which
+   points at the arena or the pending state rather than the scratch. Either answer is worth more than the rest
+   of the probe and costs one arm.
+2. **A 4096-token prompt, 16 turns**, hashing every span at two points per turn — before the submit and after
+   the request finishes. Before answers "what residue is present"; after answers "what this request left". A
+   span identical after turn k and before turn k+1 is fully rewritten; one that differs after k but matches
+   before k+1 was written back, which is a third mechanism.
+3. **Groups (a) scratch, (b) arena, (c) pending state, (d) already dirty before anything ran — reported
+   unfiltered, never silently excluded.** The finding is (a) − (b) − (c), computed in the report.
+
+**The static audit predicts (a) empty** (0 anonymous tensors read with no writer in their own graph, 0 reads
+before the first write, over 606 graphs). So an empty (a) is a **confirmed prediction, not a failure to find
+anything** — and if it is empty in both arms, the next instrument is the host-side table audit and the
+bisection should not be run at all.

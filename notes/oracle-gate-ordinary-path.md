@@ -23,17 +23,24 @@ findings must not be conflated.
 | `code2` | diverge | 27 | **0.376 nats** | near tie; three candidates within 0.38 |
 | `copy` | diverge | 0 | EOS not in Wright's top-5 | reference stops at 0.47 nats (gguf-oracle) |
 | `story` | diverge | 19 | **0.606 nats** | two plausible continuations |
-| `math` | diverge | 2 | **2.19 nats** | **NOT a near tie — a real defect** |
+| `math` | diverge | 2 | **2.19 nats** (Wright's *internal* margin) | the one divergence not explained by indifference — **pending the reference's margin** |
 
-## `math` is the finding
+## `math`: the one divergence that indifference does not explain — and it is NOT yet a confirmed defect
 
-Wright: ` 391\n391 + 17 = 408\n408 / 24 = 17\n` — reference: ` 391. 391 + 17 = 408. 408 / 23 = 17.`
+Wright: ` 391\n391 + 17 = 408\n408 / 24 = 17\n` — reference: ` 391. 391 + 17 = 408. 391 / 23 = 17.`
 (`16` = `.`, `201` = `\n`, `223` = space.)
 
-At index 2 Wright puts `\n` at **-0.737** and the reference's `.` at **-2.925: a 2.19-nat margin.** The same
-preference recurs at indices 9 and 20. A stable 2.19-nat preference is far outside "floating point precision
-causing near tie flips" (GOAL.md's allowance) — it is a systematic format bias, and a bias is far easier to
-find than a perturbation: the thing to look for is a small stable logit difference on the `.`/`\n` pair.
+**2.19 nats is Wright's INTERNAL margin between `\n` (−0.737) and `.` (−2.925). It is not the size of the
+disagreement with the reference**, and the difference matters:
+
+* if the reference's `.` sits at ≈ −0.2 with its own `\n` far below, the two implementations put `.` about
+  2.7 nats apart — a **real numerical defect**, and `math` is the best lead in the table;
+* if the reference's `.` sits at ≈ −0.7 with its `\n` at ≈ −0.75, then `.` and `\n` are a near tie on *both*
+  sides, the two distributions agree, and the flip is exactly GOAL.md's allowance.
+
+**One number decides it and it is on the reference side** (`gguf-oracle`'s step-2 top-5). Until it lands,
+`math` is "the one divergence not explained by indifference", not a defect. Upgrade it, with the number, if
+the reference's margin is comfortable.
 
 The later `23`→`24` is downstream of that divergence (Wright re-derives the divisor) and is not a separate
 defect.
@@ -51,6 +58,15 @@ table. `story`@19 at 0.606 is borderline.
 counterweight. The eight prompts are not "the engine is wrong in places"; they are **"the engine differs by
 small amounts and that flips an argmax where the model itself is indifferent"**, with one exception: `math`,
 where the margin is 2.19 nats and the model is not indifferent at all.
+
+## A structural blind spot in the margin function
+
+**The margin is undefined whenever either side's chosen token is EOS, because `before_eos` truncates both lists
+before the comparison runs.** That is why `copy` reads `None`: the reference chose EOS, truncation removed it,
+and the lookup for "the reference's token in Wright's top-5" found nothing. This is not a one-line bug to patch
+in passing — it is a blind spot in a function that assumes both sides chose a non-EOS token, and the next time
+it matters it will matter **silently**. The number must come from the raw per-step capture, not from the margin
+field.
 
 ## What this gate cannot say
 
