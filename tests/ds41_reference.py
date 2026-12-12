@@ -451,11 +451,17 @@ class Reference(_Model):
             stored = cols[cp % 2 == 0]
         for i, o in enumerate(geo.pending_owners):
             groups = v[f"cmp_groups.{o}"]
+            # EVERY group is written, not just the G2 this step completes: `ds_cpool.c`'s index space is
+            # [G] with G = groups2, so it reads all of them. The tail is the padded `[-1, 0, 0, 0]` -- the
+            # same one a CP4 round writes for its padded groups -- so a padded group never carries the
+            # previous step's column indices.
+            groups[:] = 0
             groups[:G2, 0] = np.where(inside, odd - 1, -1)
             groups[:G2, 1] = odd
             groups[:G2, 2] = np.where(
                 inside, 0, geo.pending_row(prev_id[gr], i, pos[odd] - 1)
             )
+            groups[G2:, 0] = -1
             pend = v[f"cmp_rows.{o}"]
             pend[:] = -1
             pend[stored] = geo.pending_row(win_id[stored], i, pos[stored])
@@ -568,7 +574,11 @@ class Reference(_Model):
                                     self.kc, rc, 1, 0,
                                 ]
                     counts["ixc"] = batches * (per + 1)
-                    v["ixsc.rec"][:] = table
+                    # the image's slot record is `IX_SLOT_STRIDE` (64) words wide and the fill writes
+                    # lanes 0..7 of each; lanes 8.. are left untouched by BOTH fills, so they compare
+                    # equal only because neither writes them. `[:] = table` was a shape error the oracle
+                    # had carried since the record grew its stride (8 -> 64).
+                    v["ixsc.rec"][:, : table.shape[1]] = table
             per = HISTORY_TOKENS // ratio // PAGE_TOKENS  # pages per HISTORY block
             pr = np.where(
                 hist[:, :, None] >= 0, hist[:, :, None] + PAIR_ROWS * np.arange(per), -1

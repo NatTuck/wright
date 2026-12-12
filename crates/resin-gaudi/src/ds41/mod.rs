@@ -803,6 +803,20 @@ fn fill_impl(
         (block * npend + i as i64) * PENDING_SLOTS + position / 2 % PENDING_SLOTS
     };
     for (i, (&groups, &pend)) in tables.cmp_groups.iter().zip(&tables.cmp_rows).enumerate() {
+        // THE GROUPS THIS STEP DOES NOT COMPLETE ARE WRITTEN, NOT LEFT. `ds_cpool.c`'s index space is
+        // `[G]` with `G = shape.groups2`, so it reads EVERY group, and the store only discards the padded
+        // ones because `cmp_store` is -1 there. Until this fill existed the tail of `cmp_groups` held the
+        // PREVIOUS step's `ca`/`cb`/`ra`, i.e. arbitrary columns of this step's `kv`/`score` and an
+        // arbitrary state row, and the only thing standing between that read and a wrong latent in the
+        // arena was `ds_store_f4.c`'s `if (lat0 < 0) continue` -- one table's read safety enforced by
+        // another table's sentinel. A change to that sentinel would have started consuming stale latents
+        // with no test to notice.
+        //
+        // The padded group is `[-1, 0, 0, 0]`, the same one a CP4 round writes for its padded groups
+        // (`cp4.comp_store_rows`): lane 0 = -1 selects the pending-state path with row 0, which `ds_cpool`
+        // reads as "pool column 0 against pending-state row 0" -- finite and in bounds, and discarded by
+        // the store. Lanes 1..3 are zero so nothing here is a stale index.
+        w.fill(groups, groups2 * 4, 0);
         for (g, &c) in odd.iter().enumerate() {
             let k = col_row[c] as usize;
             let inside = pos[c] > rows.pos0[k];
@@ -817,6 +831,9 @@ fn fill_impl(
                     pending_row(prev_id[k], i, pos[c] - 1)
                 },
             );
+        }
+        for g in odd.len()..groups2 {
+            w.set(groups, g * 4, -1);
         }
         // the columns whose pending state is stored: a prefill row's last column when its position is even (the
         // next chunk or step completes the group); every even column of a decode or verify row, since a

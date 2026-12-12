@@ -434,3 +434,51 @@ def test_the_zero_ranges_are_never_written():
                     f"cleared range are written by the fill, so the clear erases them; first at {first} "
                     f"in table {name}"
                 )
+
+
+def test_the_cmp_groups_table_is_written_whole():
+    """`ds_cpool.c`'s index space is `[G]` with `G = shape.groups2`, so it reads EVERY ratio-2 group -- and a
+    group this step does not complete must be a padded `[-1, 0, 0, 0]`, never the previous step's indices.
+
+    Before the fill wrote the tail, the only thing discarding the stale read was `cmp_store`'s -1 plus
+    `ds_store_f4.c`'s `if (lat0 < 0) continue`: one table's read safety enforced by another table's sentinel,
+    so a change to that sentinel would have started consuming stale latents with nothing to notice. Two
+    assertions, in that order: the table is written whole (no byte of it is untouched by the fill), and a
+    padded group is the padded value.
+    """
+    from resin_models_gaudi.deepseek_v41.model import Shape
+
+    m = model()
+    rng = np.random.default_rng(21)
+    for t in (8, 16):
+        tb = m.tables[Shape(t, False)]
+        cases = []
+        for case in range(3):
+            rows, positions, tokens = plan(m, t, rng, far=bool(case % 2))
+            cases.append((positions, rows, tokens, True, None))
+        untouched = np.zeros(tb.nbytes, bool)
+        for case in cases:
+            untouched |= _untouched(
+                m,
+                tb,
+                [
+                    _poisoned_fill(m, tb, case, _POISON[0]),
+                    _poisoned_fill(m, tb, case, _POISON[1]),
+                ],
+            )
+        # the last fill's own values are what the views hold now, so re-run one case unpoisoned
+        _poisoned_fill(m, tb, cases[0], 0x00)
+        for owner in m.geo.pending_owners:
+            name = f"cmp_groups.{owner}"
+            dims = tb.spec[name][1]
+            lo = tb.off[name]
+            hi = lo + 4 * int(np.prod(dims))
+            assert not untouched[lo:hi].any(), (
+                f"T={t} {name}: {int(untouched[lo:hi].sum())} of {hi - lo} bytes are never written by the "
+                f"fill; `ds_cpool` reads all {dims[0]} groups, so the tail is a stale read"
+            )
+            # and the padded groups are the padded value, not a stale index
+            groups = tb.v[0][name]
+            odd = [c for c, position in enumerate(cases[0][0]) if int(position) % 2 == 1]
+            for g in range(len(odd), dims[0]):
+                assert groups[g].tolist() == [-1, 0, 0, 0], (t, name, g, groups[g].tolist())
