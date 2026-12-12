@@ -1982,6 +1982,25 @@ class DeepSeekV41GaudiRunner:
                 return _release(ids)
 
             self.release = release_probed
+        # DIAGNOSTIC, NOT THE FIX. `RESIN_DS41_ARENA_ZERO=1` zeroes the KV arena before each request AFTER
+        # the first, so turn 0 (which already runs on a freshly-zeroed arena) stays the baseline and every
+        # later turn starts from the same clean state.
+        #
+        # The reasoning that makes it decisive: turn 0 is ALWAYS distinct from turns 1+ in every experiment --
+        # `turn 0 among turns 1+: False`, at 4096 and at 100k both. Turn 0 runs on a zeroed arena; every later
+        # turn runs on one holding the previous turn's KV. That is exactly what a recycled-arena residue
+        # produces, and no other candidate produces it: a host-table residue would be present in turn 0 too,
+        # and a scheduling hole would not single out turn 0.
+        #
+        # It is NOT the fix, and the reason is worth stating: the arena is zeroed once at allocation
+        # (`model.py:841`) and never on recycle, and the invariant we actually want is "every read is preceded
+        # by a write of the same range by the same request". A memset on allocate would make that true by
+        # construction while MASKING the unwritten read -- at a bandwidth cost on every block at 512k, and
+        # hiding a defect that reappears the moment someone adds a read. The fix is the read.
+        _arena_zero = __import__("os").environ.get("RESIN_DS41_ARENA_ZERO")
+        if _arena_zero not in (None, "", "0"):
+            self.forward = self._arena_zero(self.forward)
+            self.enqueue = self._arena_zero(self.enqueue)
         _poison = __import__("os").environ.get("RESIN_DS41_SCRATCH_POISON")
         if _poison not in (None, ""):
             # `sync` is the CONTROL ARM: a barrier with no write, which separates "the bytes matter"
@@ -2246,6 +2265,29 @@ class DeepSeekV41GaudiRunner:
             return inner(plan, *args, **kwargs)
 
         return probed
+
+    def _arena_zero(self, inner):
+        """DIAGNOSTIC: zero the KV arena at each new request after the first. See the call site."""
+
+        def zeroed(plan, *args, **kwargs):
+            if plan is not None:
+                ids = list(getattr(plan, "sequence_ids", ()) or ())
+                if ids != getattr(self, "_arena_zero_ids", None):
+                    self._arena_zero_ids = ids
+                    if getattr(self, "_arena_zero_seen", False):
+                        model = self.model
+                        words = model.arena_blocks * 1024 * 128
+                        model.device.memset32(model.arena, 0, words)
+                        print(
+                            f"[arena-zero] rank {self.rank} zeroed the arena "
+                            f"({words * 4 / 2**30:.2f} GiB) for sequences {ids}",
+                            flush=True,
+                        )
+                    else:
+                        self._arena_zero_seen = True
+            return inner(plan, *args, **kwargs)
+
+        return zeroed
 
     def _poisoning(self, inner, pattern, spans=None):
         """DIAGNOSTIC: poison the device scratch when the plan's rows change, i.e. once per new request.
