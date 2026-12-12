@@ -369,7 +369,13 @@ class DeepSeekV41GaudiRunner:
         # blocks -- so without this the next step (a decode, or the ordinary tail row of a 4*Tp+1 prompt)
         # fails with "starts at position N after a block with no recorded tokens".
         for r in range(rows):
-            row_tokens = [int(v) for v in plan.token_ids[indptr[r] : indptr[r + 1]]]
+            # `indptr` is `plan.token_indptr`, the same table `_cp4_plan` reads and the same expression the
+            # ordinary path uses (`chunk = int(plan.token_indptr[r + 1] - plan.token_indptr[r])` below).
+            # It was a bare `indptr` here, which is not in this function's scope: every CP4 round that
+            # reached this loop raised NameError, so the record `f0241f1` added has never been written.
+            row_tokens = [
+                int(v) for v in plan.token_ids[plan.token_indptr[r] : plan.token_indptr[r + 1]]
+            ]
             if row_tokens:
                 self._context.seen(int(plan.sequence_ids[r]), int(starts[r]), row_tokens)
         # the sampler writes its logprob output only when the row asks for it (parameter lane 6); with the flag
