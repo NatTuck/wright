@@ -1,0 +1,69 @@
+{
+ "suites": {
+  "broad": {
+   "prompts": {
+    "p20k_seq": {
+     "file": "/data/nat/Models/GGUF/reference/prompts-20k-final.json",
+     "key": "p20k_seq"
+    },
+    "p20k_rep": {
+     "file": "/data/nat/Models/GGUF/reference/prompts-20k-final.json",
+     "key": "p20k_rep",
+     "key_text": "KX40-P7",
+     "expect_ids": [
+      [
+       657,
+       58,
+       1484,
+       6351,
+       25
+      ],
+      [
+       65,
+       58,
+       1484,
+       6351,
+       25
+      ]
+     ]
+    }
+   },
+   "reference": "/data/nat/Models/GGUF/reference/reference-20k-final.json"
+  }
+ },
+ "requests": [
+  {
+   "label": "seq_cold",
+   "suite": "broad",
+   "prompt": "p20k_seq",
+   "clear": true,
+   "kind": "cold"
+  },
+  {
+   "label": "seq_warm",
+   "suite": "broad",
+   "prompt": "p20k_seq",
+   "clear": false,
+   "kind": "warm",
+   "compare_with": "seq_cold",
+   "expect_hit_min": 20224
+  },
+  {
+   "label": "rep_cold",
+   "suite": "broad",
+   "prompt": "p20k_rep",
+   "clear": true,
+   "kind": "cold"
+  },
+  {
+   "label": "rep_warm",
+   "suite": "broad",
+   "prompt": "p20k_rep",
+   "clear": false,
+   "kind": "warm",
+   "compare_with": "rep_cold",
+   "expect_hit_min": 20224
+  }
+ ],
+ "_note": "THE FINAL BROAD-20k GATE. p20k_seq is margin-gated (reference min margin 4.98951 nats, continuation ' 13\\nitem_0014 = 14...'), p20k_rep is ID-STABILITY ONLY (0.77556 nats, but it retrieved KX40-P7). Each prompt is run cold then warm with the cache ON, so the ids are checked against the reference AND for warm stability, with the hit measured against the 20,224 block floor."
+}

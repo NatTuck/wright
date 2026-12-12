@@ -514,12 +514,21 @@ def run_prefill_seq(engine, raw, spec, checkpoint, options) -> int:
     # WHETHER THE CACHE WAS ACTUALLY ON, from the engine rather than from a flag we think we passed: the
     # prefix-cache stats exist only when the Engine was built with a cache. Boot 1 ran with it OFF because
     # `--prefix-cache` was never passed and its default is off, and nothing in the report said so.
+    # A DIAGNOSTIC THAT REPORTS ABSENT WHERE THE VALUE IS KNOWN IS WORSE THAN NONE. `prefix_cache_stats` came
+    # back None on a boot whose warm request then hit 216,832 cached tokens -- so the property is not a reliable
+    # witness for "the cache is on". Two fields, both recorded: what the engine REPORTS, and what the requests
+    # OBSERVED (any cached_tokens > 0 is proof the cache matched a prefix, whatever the stats say).
     stats = getattr(engine, "prefix_cache_stats", None)
-    cache_on = stats is not None
-    print(f"[pseq] prefix cache: {'ON' if cache_on else 'OFF'}", flush=True)
+    print(f"[pseq] prefix cache stats: {stats!r}", flush=True)
     report = {
         "gate": "prefill-sequence",
-        "prefix_cache": cache_on,
+        "prefix_cache_stats_reported": repr(stats),
+        "prefix_cache_observed": any(
+            int(r.get("cached_tokens") or 0) > 0 for r in records.values() if r["kind"] == "single"
+        ) or any(
+            int(m.get("cached_tokens") or 0) > 0
+            for r in records.values() if r["kind"] == "batch" for m in r["members"].values()
+        ),
         "plan": str(plan_path),
         "checkpoint": str(checkpoint),
         "threshold_nats": threshold,
