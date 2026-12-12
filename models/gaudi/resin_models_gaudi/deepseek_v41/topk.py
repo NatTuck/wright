@@ -57,8 +57,17 @@ def top_fields(sampled, params: np.ndarray, rows: int, top_logprobs: int) -> dic
     counts = row_counts(params, rows)
     if not counts.any():
         return {}
-    idx = np.asarray(sampled["top_idx"], dtype=np.int32).reshape(rows, TOP) if rows else np.zeros((0, TOP), np.int32)
-    lp = np.asarray(sampled["top_lp"], dtype=np.float32).reshape(rows, TOP) if rows else np.zeros((0, TOP), np.float32)
+    # (NMAX, B) row-major, i.e. `flat[j * rows + r]` -- reshape as (TOP, rows) and transpose, NEVER (rows, TOP)
+    idx = (
+        np.asarray(sampled["top_idx"], dtype=np.int32).reshape(TOP, rows).T
+        if rows
+        else np.zeros((0, TOP), np.int32)
+    )
+    lp = (
+        np.asarray(sampled["top_lp"], dtype=np.float32).reshape(TOP, rows).T
+        if rows
+        else np.zeros((0, TOP), np.float32)
+    )
     keep = counts > 0
     if not keep.any():
         return {}

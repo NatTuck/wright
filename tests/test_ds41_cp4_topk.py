@@ -24,12 +24,13 @@ def _params(rows, top_logprobs, logprobs=1.0):
 
 
 def _sampled(rows, ids_per_row):
-    idx = np.full((rows, TOP), -1, np.int32)
-    lp = np.zeros((rows, TOP), np.float32)
+    """The sampler's buffer in DEVICE order: (NMAX, B), so entry `j*B + b` is column b's j-th top token."""
+    idx = np.full((TOP, rows), -1, np.int32)
+    lp = np.zeros((TOP, rows), np.float32)
     for r, ids in enumerate(ids_per_row):
         for i, t in enumerate(ids):
-            idx[r, i] = t
-            lp[r, i] = -0.5 * i
+            idx[i, r] = t
+            lp[i, r] = -0.5 * i
     return {"top_idx": idx, "top_lp": lp}
 
 
@@ -88,3 +89,19 @@ def test_the_logprobs_are_non_increasing_within_a_row():
     for r in range(len(indptr) - 1):
         row = lp[indptr[r] : indptr[r + 1]]
         assert np.all(np.diff(row) <= 1e-6), row
+
+
+def test_the_buffer_is_column_major_and_a_TRANSPOSED_reading_is_wrong():
+    """`samp_select.c` writes top_idx/top_lp as (NMAX, B) at `{0, b}`, so the flat buffer is `j*B + b`: column b's
+    j-th entry. Reading it as (rows, TOP) is the transpose, and with ONE row the two coincide -- which is why a
+    single-row fixture cannot catch it. Two rows with distinct values can."""
+    sampled = _sampled(2, [[10, 11, 12], [20, 21, 22]])
+    out = top_fields(sampled, _params(2, 3), 2, 3)
+    assert out["top_indptr"].tolist() == [0, 3, 6]
+    assert out["top_token_ids"].tolist() == [10, 11, 12, 20, 21, 22]
+
+    # and the transposed reading, spelled out, gives a DIFFERENT answer -- so the test above is load-bearing
+    wrong = np.asarray(sampled["top_idx"]).reshape(2, TOP)
+    # the buffer is [10, 20, 11, 21, 12, 22, -1, ...]: reading it as (rows, TOP) interleaves the two rows
+    assert wrong[0, :3].tolist() == [10, 20, 11], wrong[0, :3].tolist()
+    assert wrong[0, :3].tolist() != [10, 11, 12]
