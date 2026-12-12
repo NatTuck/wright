@@ -2629,10 +2629,27 @@ class DeepSeekV41Gaudi:
                 group = "constant"
             else:
                 group = "scratch"
-            digest = _b3.blake3(
-                self.device.d2h(lo, (nbytes // 4,), __import__("numpy").uint32).tobytes()
-            ).hexdigest()
-            out.append({"span": index, "group": group, "nbytes": nbytes, "hash": digest})
+            # SAMPLE, DO NOT HASH WHOLE. The arena is ~20 GiB and hashing it twice a turn made a run designed
+            # to answer a question about the SCRATCH crawl through 6 of 16 turns -- and a partial census
+            # nearly read as a null. An instrument whose cost is proportional to a quantity the system also
+            # contains will report that quantity's absence when it runs out of budget. The arena and the
+            # pending state are expected to differ anyway (per-block, reused by design), so a bounded
+            # head-and-tail sample answers "did it change" at a fraction of the cost; the scratch spans are
+            # small and are hashed whole.
+            sample = 1 << 18  # 256 KiB each end, 512 KiB a span
+            words = nbytes // 4
+            if nbytes > 2 * sample:
+                head = self.device.d2h(lo, (sample // 4,), __import__("numpy").uint32)
+                tail = self.device.d2h(hi - sample, (sample // 4,), __import__("numpy").uint32)
+                payload = head.tobytes() + tail.tobytes()
+                sampled = True
+            else:
+                payload = self.device.d2h(lo, (words,), __import__("numpy").uint32).tobytes()
+                sampled = False
+            digest = _b3.blake3(payload).hexdigest()
+            out.append(
+                {"span": index, "group": group, "nbytes": nbytes, "hash": digest, "sampled": sampled}
+            )
         return out
 
     def scratch_poison(self, pattern: int, spans: int | None = None) -> int:

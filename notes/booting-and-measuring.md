@@ -139,3 +139,19 @@ wall-clock limit or by hand -- and read the tool's job log, not the engine's.
 processes holding ~97 GiB each on all four cards, and the next boot fails with `RuntimeError: rank N found no
 free Gaudi card` from every rank. Kill those specific PIDs (never a pattern), then confirm `hl-smi` shows `N/A`
 on all four.
+
+## The eighth instrument trap: the probe hashed 20 GiB a turn
+
+*The boundary probe hashed ~20 GiB of arena twice per turn, so a run designed to answer a question about the
+SCRATCH crawled through 6 of 16 turns, and a partial census nearly read as a null.*
+
+The general form, which is the same as the other seven in `notes/instrument-traps.md`: **the instrument's own
+cost shaped the result, and the result looked like the system's.** One line worth carrying:
+
+> An instrument whose cost is proportional to a quantity the system also contains will report that quantity's
+> absence when it runs out of budget.
+
+The fix is to **sample, not hash whole**: 256 KiB at each end of every span over 512 KiB, the full bytes for
+anything smaller. The arena and the pending state are expected to differ anyway -- per-block, reused by design,
+guarded by the block table -- so a sample answers "did it change" at a fraction of the cost, while the scratch
+spans, which are the question, stay exact.
