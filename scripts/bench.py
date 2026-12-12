@@ -118,6 +118,22 @@ def _context_capacity(cases, options):
     return max(case.context_length for case in cases) + headroom
 
 
+def _resolved_prefix_cache(cases, options) -> bool:
+    """The Engine's `prefix_cache` option, resolved once, so the production gate and the Engine cannot disagree.
+
+    ONE EXPRESSION, ONE PLACE: an omitted `--prefix-cache` is not a cache-less run -- the grid keeps its prompts in
+    the cache, and a case that shares a prefix needs it -- so a gate reading the raw flag would refuse a run that
+    the Engine then serves WITH a cache, and a gate reading anything else would pass a run the Engine serves
+    without one. The production gate calls this at all three places it runs (the parent's
+    `_validate_configuration`, and `_rank` before it claims a card) and so does the Engine's own option.
+    """
+    return (
+        bool(options.get("prefix_cache"))
+        or bool(options.get("grid"))
+        or any(case.shared_prefix_tokens for case in cases)
+    )
+
+
 def _cache_preflight(raw, cases, options, groups=None):
     """Reject a partial decode cohort before spending time on capture or prefill."""
     plan = getattr(raw, "cache_capacity_plan", None)
@@ -409,8 +425,26 @@ def _rank(
     topology,
     options,
 ):
-    """A rank's process. It takes a free visible card first, then binds to its node."""
+    """A rank's process: it refuses a non-production configuration first, then takes a free visible card and
+    binds to its node."""
     run = (rank, port, report_path, model, checkpoint, case_values, topology, options)
+    from resin.bench import BenchCase
+
+    # THE PRODUCTION INVARIANTS, IN THE PROCESS THAT CLAIMS THE CARD AND BEFORE THE CLAIM -- nothing above or
+    # below this line may take a card first. `run_benchmark` refuses a violating configuration in the parent,
+    # before it spawns any rank (`_validate_configuration`), so this call cannot be the first refusal; what it
+    # adds is the ordering where the card is actually taken, and it is the same guarantee for a caller that
+    # drives this rank directly. Capacity comes from the cases and the prefix cache is resolved exactly as the
+    # Engine resolves it; the verdict is handed to `_run_rank`, so the refusal here and the artifact's
+    # `production_check` metadata are ONE decision rather than two computations that could disagree.
+    cases = [BenchCase(**case) for case in case_values]
+    context_capacity = _context_capacity(cases, options)
+    production_check = check_production(
+        get_model(model),
+        draft_tokens=options["draft_tokens"],
+        context_capacity=context_capacity,
+        prefix_cache=_resolved_prefix_cache(cases, options),
+    )
     from resin_models_gaudi.synapse.runtime import claim_card
 
     if options.get("trace_dir"):
@@ -427,7 +461,12 @@ def _rank(
         Path(report_path).with_name(f"binding-{rank}.json").write_text(
             json.dumps(None if claim.binding is None else asdict(claim.binding))
         )
-        return _run_rank(*run, device=f"hpu:{claim.card.accel}")
+        return _run_rank(
+            *run,
+            device=f"hpu:{claim.card.accel}",
+            context_capacity=context_capacity,
+            production_check=production_check,
+        )
 
 
 def _run_rank(
@@ -440,7 +479,13 @@ def _run_rank(
     topology,
     options,
     device,
+    *,
+    context_capacity,
+    production_check,
 ):
+    """A rank's work, on its claimed card. `context_capacity` and `production_check` come from `_rank`, which ran
+    the production gate BEFORE it claimed the card: the capacity the gate judged is the capacity the Engine is
+    built for, and the verdict is what the artifact records."""
     from resin.bench import (
         BenchCase,
         BenchmarkRunner,
@@ -473,9 +518,9 @@ def _run_rank(
     prefill_budget = (
         max(case.batch_size for case in cases) * options["prefill_chunk_size"]
     )
-    # Reserve real generated positions, including draft write lookahead. Context
-    # lengths on the charts remain the prompt lengths recorded by the harness.
-    capacity = _context_capacity(cases, options)
+    # `capacity` is `_rank`'s: the value the production gate judged is the value the Engine is built for, so the
+    # two cannot drift. `production_check` is that gate's verdict, which goes into the artifact's metadata.
+    capacity = context_capacity
     if rank == 0:
         print(f"[bench] loading {model} over {topology.world_size} cards", flush=True)
     started = time.perf_counter()
@@ -529,9 +574,7 @@ def _run_rank(
         max_running_requests=max(case.batch_size for case in cases),
         context_length=capacity,
         # the grid keeps its prompts in the prefix cache
-        prefix_cache=bool(options.get("prefix_cache"))
-        or bool(options.get("grid"))
-        or any(case.shared_prefix_tokens for case in cases),
+        prefix_cache=_resolved_prefix_cache(cases, options),
         enable_overlap=options.get("overlap", True),
         scheduler_config=SchedulerConfig(
             max_batch_tokens=prefill_budget,
@@ -545,15 +588,7 @@ def _run_rank(
     if groups is not None and worker is not None and not groups.is_driver:
         worker.serve()
         os._exit(0)
-    # THE PRODUCTION INVARIANTS, at the last point where all four are known and before the Engine claims a
-    # card: media and drafts from the spec, capacity from the context ladder, and the prefix cache as resolved
-    # above. A refusal here costs nothing; the same fault discovered in a number costs a boot and a wrong artifact.
-    metadata["production_check"] = check_production(
-        spec,
-        draft_tokens=(options['draft_tokens'][0] if options.get('draft_tokens') else None),
-        context_capacity=capacity,
-        prefix_cache=engine_options["prefix_cache"],
-    )
+    metadata["production_check"] = production_check
     engine = (
         Engine(observed, **engine_options)
         if worker is None
@@ -818,14 +853,29 @@ def _validate_configuration(model, cases, topology, options):
         raise ValueError("numa must be 'auto', 'off', or 'required'")
     if not cases:
         raise ValueError("the benchmark needs at least one case")
-    for values in cases:
-        BenchCase(**values)
+    parsed = [BenchCase(**values) for values in cases]
     if (
         draft_tokens < 0
         or accepted_drafts is not None
         and not 0 <= accepted_drafts <= draft_tokens
     ):
         raise ValueError("accepted drafts must be between zero and draft tokens")
+    # THE PRODUCTION INVARIANTS, IN THE PARENT PROCESS, BEFORE A RANK EXISTS. `run_benchmark` calls this before
+    # `resin.process.spawn`, and a rank claims a card before it loads a weight (`_rank` -> `claim_card` ->
+    # `_run_rank` -> `_runner`), so a violating configuration is refused here at no cost: no card, no load, no
+    # artifact. The capacity comes from the cases and the prefix cache as the Engine will resolve it -- the raw
+    # `--prefix-cache` flag is NOT that value (see `_resolved_prefix_cache`), and capacity is NOT the case's
+    # context length (the harness reserves generated positions on top).
+    #
+    # `text` holds the knobs `run_benchmark` merges into the option names flat (`prompt_files`,
+    # `text_output_tokens`), and the CLI path calls this before that merge; `_context_capacity` reads them flat, so
+    # merge here too or the capacity the gate sees would differ from the capacity the runner is built for.
+    check_production(
+        spec,
+        draft_tokens=draft_tokens,
+        context_capacity=_context_capacity(parsed, {**(options.get("text") or {}), **options}),
+        prefix_cache=_resolved_prefix_cache(parsed, options),
+    )
 
 
 def run_benchmark(

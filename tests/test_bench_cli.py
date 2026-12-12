@@ -8,7 +8,12 @@ import pytest
 from scripts import bench
 
 
-@pytest.mark.parametrize("name", bench.MODEL_SPECS)
+@pytest.mark.parametrize(
+    "name",
+    # THE NATURAL LADDER TOPS OUT AT 65,536 TOKENS, which is a DEBUG sweep for a 512k model, so the three
+    # DeepSeek-V4.1 presets are refused here by the production gate (their own test follows).
+    [name for name, spec in bench.MODEL_SPECS.items() if spec.family != "deepseek_v41"],
+)
 def test_model_defaults_build_valid_natural_sweeps(name):
     args = bench.argument_parser().parse_args(["--model", name])
     spec, cases, topology, options = bench._configuration(args)
@@ -27,6 +32,26 @@ def test_model_defaults_build_valid_natural_sweeps(name):
         for case in cases
         if case["phase"] == "decode"
     ] == [(8192, batch) for batch in (1, 2, 4, 8, 16, 32, 64)]
+
+
+def test_the_natural_sweep_is_a_DEBUG_configuration_for_dsv41(monkeypatch):
+    """The ladder above stops at 65,536 tokens: for a 512k model that is a debug sweep, and the bench must refuse
+    it without the env var rather than measure it and label the artifact from memory. With the env var it builds,
+    and the refusal's own metadata says `debug_only_config`."""
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    with pytest.raises(ValueError, match="context_capacity=65652 < 512000"):
+        bench._configuration(
+            bench.argument_parser().parse_args(["--model", "deepseek_v41-gaudi2-tp4"])
+        )
+    monkeypatch.setenv("ENABLE_DEBUG_ONLY_CONFIGS", "1")
+    with pytest.warns(UserWarning, match="DEBUG-ONLY"):
+        _, cases, topology, _ = bench._configuration(
+            bench.argument_parser().parse_args(["--model", "deepseek_v41-gaudi2-tp4"])
+        )
+    assert topology.world_size == 4 and {case["phase"] for case in cases} == {
+        "prefill",
+        "decode",
+    }
 
 
 def test_phase_specific_sweeps_override_shared_values():

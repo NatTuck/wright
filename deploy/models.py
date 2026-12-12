@@ -338,11 +338,14 @@ MODEL_SPECS = {
         attn_tp=4,
         context_length=512_000,
         max_batch_size=8,
-        # DSPARK IS THE PRODUCTION DECODE. 3 with media=True is now safe because `fill_draft` applies the same
-        # image mask `fill_impl` does: a draft anchor at a position inside an image span is written as the PAD
-        # token, so the drafter hashes the same Engram row the target verifies with. Before that fix this preset
-        # could not carry both -- an unmasked anchor conditions the drafter on a different hash row, which shows up
-        # as a collapsed accept rate and, if a draft is accepted, as a wrong-context read.
+        # DSPARK IS THE PRODUCTION DECODE, and 3 with media=True is safe because a draft step is
+        # media-INDEPENDENT -- `fill_draft` applies NO image mask, and it must not. The Engram launches exist only
+        # at the backbone's `engram_layers` (1 and 14), and the DSpark stages (n_layers .. n_layers+stages-1) are
+        # not among them, so no draft-stage graph reads the Engram tables and no draft step hashes anything;
+        # `fill_impl` masks `tok` because `tok` feeds the Engram hash, while the draft's `tok` feeds the draft
+        # attention's own inputs, so masking it would CHANGE what the drafter conditions on rather than align it.
+        # An earlier version of this comment claimed the opposite (a masked anchor written as PAD); that mechanism
+        # never existed, and `test_a_draft_step_is_media_INDEPENDENT` is the guard that keeps it from coming back.
         draft_tokens=3,
         # A MULTIPLE OF A CP4 ROUND (`PREFILL_CHUNK_SIZE = CP4_WRITE` = 4096 at TP=1024). 2048 satisfied that
         # invariant only while CP4 was OFF: with `RESIN_DS41_CP4=1` the runner refuses it with "prefills in

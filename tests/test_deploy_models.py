@@ -444,19 +444,57 @@ def test_the_bench_cli_overrides_are_rejected_before_any_device_work(monkeypatch
     assert len(meta["violations"]) == 2
 
 
-def test_bench_calls_the_gate_before_it_constructs_the_engine():
-    """Structural: `scripts/bench.py` must ask the validator after capacity and the resolved prefix cache exist
-    and BEFORE `Engine(...)`, so a wrong configuration cannot claim a card."""
+def test_the_bench_refuses_a_wrong_configuration_BEFORE_a_rank_or_a_runner_exists(monkeypatch):
+    """BEHAVIOURAL, and it is the ordering claim itself: `run_benchmark` must refuse a non-production configuration
+    in the PARENT -- before `resin.process.spawn` (which makes the ranks that claim cards) and before
+    `create_runner` (the first call that touches a claimed card). The previous gate ran in `_run_rank`, after the
+    claim and after a multi-minute load, so an omitted `--prefix-cache` still cost a card and a load."""
+    import scripts.bench as bench
+    from resin import Parallelism
+
+    calls = []
+    monkeypatch.setattr(bench.resin.process, "spawn", lambda *a, **k: calls.append("spawn"))
+    monkeypatch.setattr(bench, "create_runner", lambda *a, **k: calls.append("runner"))
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    cases = [dict(phase="decode", context_length=512_000, batch_size=1)]
+    kwargs = dict(
+        parallelism=Parallelism(world_size=4, attn_tp=4),
+        prefill_chunk_size=4096,
+        draft_tokens=3,
+    )
+    with pytest.raises(ValueError, match="prefix_cache=False"):
+        bench.run_benchmark(
+            "deepseek_v41-gaudi2-tp4", "/missing", cases, prefix_cache=False, **kwargs
+        )
+    assert calls == [], "the bench spawned a rank (which claims a card) or built a runner before the gate"
+    # POSITIVE CONTROL: with the cache on the gate passes, so the spawn happens -- the refusal above is the gate
+    # and not a run that refuses everything.
+    with pytest.raises(FileNotFoundError):  # the stubbed spawn wrote no results file
+        bench.run_benchmark(
+            "deepseek_v41-gaudi2-tp4", "/missing", cases, prefix_cache=True, **kwargs
+        )
+    assert calls == ["spawn"]
+
+
+def test_the_bench_gate_sits_before_the_card_claim_and_before_the_runner():
+    """Structural, naming the calls the ordering is about: the gate runs in the PARENT before `resin.process.spawn`
+    (`_validate_configuration`), in the RANK before `claim_card` (so no card is taken first in the process that
+    takes one), and before `raw = _runner(...)` (the first call that touches the claimed card)."""
     from pathlib import Path
 
     source = Path("scripts/bench.py").read_text()
-    gate_at = source.index("check_production(")
-    engine_at = source.index("Engine(observed, **engine_options)")
-    assert gate_at < engine_at, "the Engine is constructed before the production gate"
-    # and it is given all four invariants
-    block = source[gate_at:gate_at + 400]
-    for field in ("draft_tokens=", "context_capacity=", "prefix_cache="):
-        assert field in block, f"the bench gate does not pass {field}"
+    sweep = source[source.index("def run_benchmark(") :]
+    assert sweep.index("_validate_configuration(model, cases, topology, options)") < sweep.index(
+        "resin.process.spawn("
+    ), "the bench spawns its ranks before it validates the configuration"
+    rank = source[source.index("def _rank(") : source.index("def _run_rank(")]
+    assert rank.index("check_production(") < rank.index(
+        "claim_card("
+    ), "a rank claims its card before the production gate"
+    run_rank = source[source.index("def _run_rank(") :]
+    assert "claim_card" not in run_rank[: run_rank.index("raw = _runner(")], (
+        "a card is claimed inside the rank's work rather than in `_rank`"
+    )
 
 
 def test_serving_checks_the_gate_with_the_PREFIX_CACHE(monkeypatch):
@@ -481,17 +519,86 @@ def test_serving_checks_the_gate_with_the_PREFIX_CACHE(monkeypatch):
         ]
 
 
-def test_the_serving_entry_calls_the_gate_before_it_builds_the_runner():
-    """Structural: `deploy/serving.py` must ask the gate before `create_runner`, with the prefix cache."""
+def test_every_serving_entry_gates_BEFORE_it_claims_a_card():
+    """Structural, per claim site: the functions that claim a card -- directly, or by spawning the ranks that do --
+    must call the gate first. The old test only asked for "before `create_runner`", which the in-child call inside
+    `_one_card_model` satisfied while the card had already been claimed."""
     from pathlib import Path
 
     source = Path("deploy/serving.py").read_text()
-    gate_at = source.index("check_production(")
-    runner_at = source.index("runner = create_runner(")
-    assert gate_at < runner_at, "serving builds the runner before the production gate"
-    block = source[gate_at:gate_at + 300]
-    for field in ("draft_tokens=", "context_capacity=", "prefix_cache="):
-        assert field in block, f"the serving gate does not pass {field}"
+
+    def body(name):
+        start = source.index(f"def {name}(")
+        return source[start : source.index("\ndef ", start + 1)]
+
+    # the one-card path claims `claim_card(0)` in `main` itself
+    one_card = body("main")
+    assert one_card.index("check_production_configuration(") < one_card.index(
+        "with claim_card("
+    ), "the one-card path claims its card before the production gate"
+    # the rank group: before the checkpoint is required, and before the spawn that claims the cards
+    ranks = body("serve_gaudi_ranks")
+    gate = ranks.index("check_production_configuration(")
+    assert gate < ranks.index("require_checkpoint("), "the ranks require the checkpoint before the gate"
+    assert gate < ranks.index("spawn("), "the ranks are spawned before the gate"
+    # a layout's replicas claim their cards in a child: the parent gates them
+    layout = body("main_layout")
+    assert layout.index("check_production_configuration(") < layout.index(
+        "require_checkpoint("
+    ), "a layout's replica is required a checkpoint before the gate"
+    # the shared card claims in `serve_card_models`
+    shared = body("serve_card_models")
+    assert shared.index("check_production(") < shared.index(
+        "with claim_card("
+    ), "the shared card is claimed before the gate"
+    # and the two children that claim a card of their own: the rank group's ranks, and a layout's replica
+    for name in ("_serve_gaudi_rank", "_serve_replica"):
+        claiming = body(name)
+        assert claiming.index("check_production(") < claiming.index(
+            "with claim_card("
+        ), f"{name} claims its card before the production gate"
+
+
+def test_serving_refuses_a_wrong_configuration_BEFORE_it_spawns_the_ranks(monkeypatch):
+    """BEHAVIOURAL, for the preset this campaign serves: `deepseek_v41-gaudi2-tp4` with `--no-prefix-cache` must
+    be refused in the PARENT -- before the ranks are spawned (they claim the cards) and before the checkpoint is
+    even required. The old gate lived in `_one_card_model`, i.e. after the claim, so this configuration took a
+    card and loaded weights before anyone refused it."""
+    import resin.process as process
+    import resin_models_gaudi.synapse.runtime as runtime
+    from deploy import serving
+
+    class Claimed(Exception):
+        pass
+
+    def claim_card(*args, **kwargs):
+        raise Claimed
+
+    spawned = []
+    monkeypatch.setattr(runtime, "claim_card", claim_card)
+    monkeypatch.setattr(process, "spawn", lambda *a, **k: spawned.append("spawn"))
+    monkeypatch.setattr(serving, "setup_logging", lambda *a, **k: None)
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+
+    def usage(message):
+        raise SystemExit(message)
+
+    base = [
+        "--model",
+        "deepseek_v41-gaudi2-tp4",
+        "--checkpoint",
+        "/missing",
+        "--port",
+        "18099",
+    ]
+    with pytest.raises(SystemExit, match="prefix_cache=False"):
+        serving.main([*base, "--no-prefix-cache"], on_error=usage)
+    assert spawned == [], "the ranks (which claim the cards) were spawned before the gate"
+    # POSITIVE CONTROL: with the cache on, the gate passes and the next refusal is the missing checkpoint -- which
+    # is still before the spawn, so the gate is not simply refusing everything.
+    with pytest.raises(SystemExit, match="deepseek_v41-gaudi2-tp4:"):
+        serving.main(base, on_error=usage)
+    assert spawned == []
 
 
 def test_small_context_and_draft0_overrides_fail_at_the_SERVING_entry(monkeypatch):

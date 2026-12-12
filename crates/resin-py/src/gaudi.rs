@@ -549,9 +549,12 @@ impl Ds41Fill {
         block: usize,
         noise: i64,
         stages: usize,
-        // THE IMAGE SPANS `(row, first, last)` triples, so a HOST test can exercise the mask that `fill_impl`
-        // applies to `tok`: a draft anchor at a position inside an image span must be written as the pad token,
-        // or the drafter hashes a different Engram row than the target verifies with.
+        // THE IMAGE SPANS `(row, first, last)` TRIPLES, ACCEPTED AND DELIBERATELY UNUSED: a draft step is
+        // media-INDEPENDENT. The Engram launches exist only at the backbone's `engram_layers` (1 and 14) and the
+        // DSpark stages (n_layers .. n_layers+stages-1) are not among them, so no draft-stage graph reads the
+        // Engram tables and no draft step hashes anything -- there is nothing for a mask to align. The argument
+        // stays so a mask can be applied the day a draft stage gains an Engram layer, and so a HOST test can
+        // assert the draft image is media-independent (`test_a_draft_step_is_media_INDEPENDENT`).
         media: Option<PyReadonlyArray1<'_, i64>>,
     ) -> PyResult<()> {
         let tables = self.shape(t, false)?;

@@ -387,9 +387,12 @@ def configure(*arguments):
     return bench._configuration(bench.argument_parser().parse_args(list(arguments)))
 
 
-def test_the_grid_options_size_the_runner_and_check_the_cache(tmp_path):
+def test_the_grid_options_size_the_runner_and_check_the_cache(tmp_path, monkeypatch):
     from scripts import bench
 
+    # THE 8-CARD PRESET IS TEXT-ONLY (`media=False`), so this grid run is a DEBUG configuration: the env var is
+    # what lets a mechanics test drive it, and the run then labels itself `debug_only_config`.
+    monkeypatch.setenv("ENABLE_DEBUG_ONLY_CONFIGS", "1")
     corpus = tmp_path / "english.jsonl"
     corpus.write_text("")
     spec, cases, _, options = configure(

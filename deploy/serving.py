@@ -449,6 +449,34 @@ def _validate(parser, args, spec) -> None:
         parser.error(problem)
 
 
+def check_production_configuration(parser, spec, args, *, draft_tokens=None) -> None:
+    """THE PRODUCTION GATE, IN THE PARENT PROCESS, BEFORE A CARD IS CLAIMED OR A WEIGHT IS LOADED.
+
+    Every serving entry calls this immediately before the thing that claims a card: ``main``'s one-card path
+    (``claim_card(0)``), ``serve_gaudi_ranks`` (the rank group, which spawns the processes that claim),
+    ``main_layout`` (each replica, whose card a child claims) and ``main_models`` (the shared card). The gate
+    previously ran inside ``_one_card_model`` -- after the claim, in the child -- so a wrong DSv4.1 configuration
+    could still take a card and load a checkpoint before anyone refused it.
+
+    The four invariants are media, drafts, capacity and the prefix cache; the first three come from the preset and
+    the resolved CLI values, and the prefix cache is the Engine option as this CLI resolved it (``None`` only when
+    the caller genuinely cannot see it). ``_one_card_model`` keeps its own call as the last line of defence.
+    """
+    from deploy.production import check_production
+
+    try:
+        check_production(
+            spec,
+            draft_tokens=(
+                resolve_draft_tokens(spec, args) if draft_tokens is None else draft_tokens
+            ),
+            context_capacity=args.context_length or spec.context_length,
+            prefix_cache=getattr(args, "prefix_cache", None),
+        )
+    except ValueError as error:
+        parser.error(str(error))
+
+
 def main(argv=None, on_error=None) -> None:
     """``on_error`` replaces the usage error of this module's own parser."""
     parser = argument_parser()
@@ -465,6 +493,9 @@ def main(argv=None, on_error=None) -> None:
         )
     if _spans_cards(spec, args):
         return serve_gaudi_ranks(parser, args, spec)
+    # THE PRODUCTION GATE, BEFORE `claim_card(0)` BELOW: this process claims the card, so the refusal must happen
+    # here and not in the child that loads the weights.
+    check_production_configuration(parser, spec, args)
     _check_one_card(parser, args, spec)
     from resin_models_gaudi.loading.progress import Board, progress
     from resin_models_gaudi.synapse.runtime import claim_card
@@ -569,6 +600,9 @@ def main_models(
                 "card for all of them"
             )
         first = first or args
+        # THE PRODUCTION GATE, BEFORE `serve_card_models` CLAIMS THE CARD: this loop is the parent's last chance
+        # to refuse a configuration without a load.
+        check_production_configuration(parser, spec, args)
         models.append(
             CardModel(
                 spec,
@@ -709,6 +743,9 @@ def main_layout(
         # Check what the replicas check when they load, before the first model loads.
         _check_one_card(parser, args, spec, replica=True, spans=replica_ranks > 1)
         draft_tokens = resolve_draft_tokens(spec, args)
+        # THE PRODUCTION GATE, BEFORE THIS REPLICA'S CARD IS CLAIMED: the replica claims it in `_serve_replica`'s
+        # process, so the refusal has to happen here in the parent, alongside the checks above.
+        check_production_configuration(parser, spec, args, draft_tokens=draft_tokens)
         try:
             checkpoint = require_checkpoint(
                 spec, checkpoint=args.checkpoint, draft_tokens=draft_tokens
@@ -818,9 +855,10 @@ def _one_card_model(
         assistant=args.assistant_checkpoint,
     )
 
-    # THE PRODUCTION GATE, at the serving entry and BEFORE the runner exists: all four invariants, with the
-    # prefix cache as the CLI resolved it. Serving previously never passed it, so `--no-prefix-cache` and a small
-    # `--context-lengths` both walked past the gate.
+    # THE PRODUCTION GATE, AGAIN, AND AS THE LAST LINE OF DEFENCE: every serving entry now refuses a wrong DSv4.1
+    # configuration in the PARENT, before a card is claimed (`check_production_configuration` in `main`,
+    # `serve_gaudi_ranks`, `main_layout`, `main_models` and `serve_card_models`). This call is what a caller that
+    # drives `_one_card_model` directly gets -- it runs after the claim, so it is a backstop, not the gate.
     from deploy.production import check_production
     from resin import Engine, SchedulerConfig
 
@@ -969,6 +1007,21 @@ def serve_card_models(
     names = [model.name for model in models]
     if len(set(names)) != len(names):
         raise ValueError(f"two models of one card have one name: {names}")
+    # THE PRODUCTION GATE, BEFORE `claim_card(0)` BELOW. This is an API entry (the CLI checks in `main_models`
+    # first), so it reports through the channel this function already uses: a ValueError.
+    from deploy.production import check_production
+
+    for model in models:
+        check_production(
+            model.spec,
+            draft_tokens=(
+                model.spec.draft_tokens
+                if model.draft_tokens is None
+                else model.draft_tokens
+            ),
+            context_capacity=model.context_length or model.spec.context_length,
+            prefix_cache=model.prefix_cache,
+        )
     signal.signal(signal.SIGTERM, _stop_while_loading)
     board = Board(1, len(models))
     progress.attach(board, 0, 0)
@@ -1133,6 +1186,10 @@ def serve_gaudi_ranks(parser, args, spec, replicated: list[dict] | None = None) 
 
     ranks = args.ranks or spec.world_size
     draft_tokens = resolve_draft_tokens(spec, args)
+    # THE PRODUCTION GATE, BEFORE THE CHECKPOINT IS REQUIRED AND BEFORE ANY RANK CLAIMS A CARD: the ranks claim
+    # their cards in `_serve_gaudi_rank`, minutes later and in another process, so this is the only place the
+    # refusal costs nothing. It sits before `require_checkpoint`/`visible_cards` for the same reason.
+    check_production_configuration(parser, spec, args, draft_tokens=draft_tokens)
     if args.gpu_memory_utilization is not None:
         parser.error(f"{spec.name} sizes its KV cache from free memory on every rank")
     if spec.family == "qwen3_5" and feature_enabled(args, "oldqwen"):
@@ -1341,6 +1398,21 @@ def _serve_replica(model: int, index: int, options: dict) -> None:
     os.environ["HABANA_VISIBLE_MODULES"] = ",".join(map(str, served["modules"]))
     args = argument_parser().parse_args(served["argv"])
     spec = get_model(args.model)
+    # THE PRODUCTION GATE, IN THE PROCESS THAT CLAIMS THIS REPLICA'S CARD AND BEFORE THE CLAIM: `main_layout`
+    # refused a violating configuration in the parent already, so this is the ordering guarantee, not the first
+    # refusal.
+    from deploy.production import check_production
+
+    try:
+        check_production(
+            spec,
+            draft_tokens=resolve_draft_tokens(spec, args),
+            context_capacity=args.context_length or spec.context_length,
+            prefix_cache=args.prefix_cache,
+        )
+    except ValueError as error:
+        logger.error(f"{name}: {error}")
+        raise SystemExit(EXIT_REPORTED) from None
     with claim_card(index, numa=options["numa"]) as claim:
         if claim is None:
             logger.error(f"{name}: no card of modules {served['modules']} is free")
@@ -1384,6 +1456,25 @@ def _serve_gaudi_rank(rank: int, options: dict) -> None:
         _start_progress(board, options["alias"] or get_model(options["model"]).repo_id)
     modules = options.get("rank_modules")
     try:
+        # THE PRODUCTION GATE, IN THE PROCESS THAT CLAIMS THIS RANK'S CARD AND BEFORE THE CLAIM: the parent
+        # refused a violating configuration already (`check_production_configuration` in `serve_gaudi_ranks`), so
+        # this is the same ordering guarantee `scripts/bench.py::_rank` makes, not the first refusal. Rank 0
+        # reports and the parent reads only its exit code; the other ranks leave the way `_serve_claimed_rank`
+        # leaves when rank 0 reports.
+        from deploy.production import check_production
+
+        try:
+            check_production(
+                get_model(options["model"]),
+                draft_tokens=options["draft_tokens"],
+                context_capacity=options["context_length"],
+                prefix_cache=options["prefix_cache"],
+            )
+        except ValueError as error:
+            if rank != 0:
+                return
+            logger.error(str(error))
+            raise SystemExit(EXIT_REPORTED) from None
         with claim_card(
             rank,
             numa=options["numa"],
