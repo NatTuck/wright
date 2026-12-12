@@ -431,3 +431,39 @@ The selector is a live column (`sampler last 0 is live True`), so this is not a 
 Both are one-line diagnostic additions to `dump_step` and one more single-request boot. **Until one of them is
 ruled out, the sampler's agreement with its own logits is unestablished above ~8k tokens, and a top-k built on
 that buffer would be a number that cannot be distinguished from data.**
+
+## The sampler's own top-k: found, and it settles the implementation — while confirming a defect
+
+`job-15663` printed, per step, the sampler's **own** top-k staging fields and its parameter row. Consistent across
+all five steps:
+
+```
+sampler top_idx [-1, -1, -1, -1, -1, -1, -1, -1]   top_lp [0.0, ...]   top1_is_emitted False
+params [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+```
+
+**Three conclusions, in order of usefulness:**
+
+1. **The CP4 sampler ALREADY computes top-k — it just does not fill it unless asked.** `_SAMPLED` carries
+   `top_idx` (TOP_MAX x MAX_T int32) and `top_lp` (f32), `native.py:222-228` hands both to the executor, and with
+   `top_logprobs = 0` they stay `-1`/`0.0`. So **the top-k implementation is a forward of what the sampler already
+   produced**, not a host computation from `logits_all`:
+   `top_indptr = arange(rows+1) * top_n`, `top_token_ids = sampled["top_idx"]`, `top_logprobs = sampled["top_lp"]`,
+   passed **only when `top_logprobs > 0`**. That retires the entire layout question: no `logits_all` ordering, no
+   517 KB host transfer, no argpartition, and no rebuild (the three `ForwardOutput` fields are already optional
+   Python-side arguments). The cost collapses to a few hundred ints and floats per row.
+2. **`params` shows lane 0 = 0.0**, i.e. the sampling temperature is 0 (greedy) on these steps.
+3. **And that makes the steps 3-5 disagreement a serving-correctness finding, by the predeclared rule** ("same
+   step + argmax params and still disagree"): with temperature 0, the emitted token should be the argmax of the
+   buffer the sampler gathers from, and at steps 3-5 it is not —
+   emitted 91153 / 57265 / 58898 against argmax 22552 / 2808 / 4489. At steps 1-2 it *is* the argmax, so this is
+   not a uniform layout error.
+
+**The one ambiguity I must state with it:** the new line prints `params` but **not** a step or sequence id, so
+"same step" rests on `dump_step`'s tag alone. If `sampled_buf` belongs to a different row than the logits — which
+is what a non-uniform pattern suggests — then this is an instrument-timing finding rather than a sampler defect.
+Distinguishing the two needs one more line: the sampler's step index or sequence id beside the token.
+
+**Top-k stops here** until that is resolved, per the predeclared rule. What changed is the *implementation*: it is
+now known to be a forward of `sampled["top_idx"]`/`["top_lp"]`, which is small, layout-free and needs no rebuild —
+so once the sampler's self-agreement is established, the five tests are the only remaining work.

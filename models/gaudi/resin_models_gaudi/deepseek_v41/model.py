@@ -4600,6 +4600,20 @@ class DeepSeekV41Gaudi:
                         f"top5 {top.tolist()} values {np.round(col[top], 4).tolist()} "
                         f"emitted {int(toks[0])} match {int(top[0]) == int(toks[0])}"
                     )
+                # THE SAMPLER'S OWN TOP-K, which it ALREADY WRITES (`_SAMPLED["top_idx"]`/["top_lp"], the
+                # staging buffer `native.py:222-228` hands to Ds41Executor). If `top_idx[0]` is the emitted token,
+                # then (a) the sampler is returning its own argmax and the logits/column comparison was measuring
+                # a different buffer, and (b) the CP4 top-k needs no host computation from `logits_all` at all --
+                # it is a d2h of what the sampler already produced. That would retire the whole layout question.
+                tops = dev.d2h(self.sampled["top_idx"], (TOP_MAX,), np.int32)
+                toplp = dev.d2h(self.sampled["top_lp"], (TOP_MAX,), np.float32)
+                prm = dev.d2h(self.sample_table, (PARAMS,), np.float32)
+                print(
+                    f"[head {tag}] sampler top_idx {tops[:8].tolist()} "
+                    f"top_lp {np.round(toplp[:8], 4).tolist()} "
+                    f"top1_is_emitted {bool(int(tops[0]) == int(toks[0]))} "
+                    f"params {np.round(prm, 4).tolist()}"
+                )
                 live_cols = [c for c in range(C) if np.abs(slow[c]).sum() > 0]
                 print(
                     f"[head {tag}] columns with data: first {live_cols[:3]} last {live_cols[-3:] if live_cols else []} "
