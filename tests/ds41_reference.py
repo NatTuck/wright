@@ -494,6 +494,11 @@ class Reference(_Model):
             vis = v[f"ix_vis{ratio}"]
             # each query block: its row, first column, position and visible keys (its last column's)
             nblk = s.T // s.qb
+            # THE WHOLE TABLE, before this step's own blocks: `ds_ix_gslot` bakes `nblk` into the recipe
+            # and reads every block, deriving each slot's `len` from its record's `seen`, so a block this
+            # step does not cover must hold the padding record (`seen = 0`) rather than the previous
+            # step's. The fill zeroes `blk` for the same reason (`ds41/mod.rs`).
+            v[f"blk{ratio}"][:] = 0
             blk: list = [None] * nblk
             for k, r in enumerate(rows):
                 seen_all = (r.pos0 + r.real) // ratio
