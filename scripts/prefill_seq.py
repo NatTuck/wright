@@ -478,8 +478,15 @@ def run_prefill_seq(engine, raw, spec, checkpoint, options) -> int:
     checks, verdicts = _judge(
         plan, records, prompt_lens, refs, notes, threshold, lambda ids: _decode(tokenizer, ids)
     )
+    # WHETHER THE CACHE WAS ACTUALLY ON, from the engine rather than from a flag we think we passed: the
+    # prefix-cache stats exist only when the Engine was built with a cache. Boot 1 ran with it OFF because
+    # `--prefix-cache` was never passed and its default is off, and nothing in the report said so.
+    stats = getattr(engine, "prefix_cache_stats", None)
+    cache_on = stats is not None
+    print(f"[pseq] prefix cache: {'ON' if cache_on else 'OFF'}", flush=True)
     report = {
         "gate": "prefill-sequence",
+        "prefix_cache": cache_on,
         "plan": str(plan_path),
         "checkpoint": str(checkpoint),
         "threshold_nats": threshold,

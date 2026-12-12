@@ -388,16 +388,36 @@ class DeepSeekV41GaudiRunner:
         # for the tokens BEFORE a position, and it is also what `Context::before` restores from the window
         # blocks -- so without this the next step (a decode, or the ordinary tail row of a 4*Tp+1 prompt)
         # fails with "starts at position N after a block with no recorded tokens".
+        # RECORDING A ROW IS ONE OPERATION: INSTALL ITS WINDOW MAPPING, THEN WRITE ITS TOKENS.
+        # `Context::seen` writes its per-window-block tails only when `Context::before` has registered the
+        # sequence's window mapping, and this path used to call `seen` alone -- so every CP4 round recorded its
+        # tokens and left NO tails. Nothing failed at the time, because a CP4 round never reads a tail. The
+        # failure needed a later request that resumed from that prefix onto the ORDINARY path, whose first
+        # action is `before` -> `restore`, which reads the tail of the block before pos0: the 217,000-token warm
+        # repeat resumed at 216,832 with a 168-token row (below MIN_ROUND_TOKENS, so ordinary) and died with
+        # "starts at position 216832 after a block with no recorded tokens", while a 256-token resume at 20,000
+        # stayed on CP4 and never read a tail -- which is why the bug looked 217k-specific.
+        #
+        # The mapping is the SAME one `_cp4_bind_window_page` builds: a row's window table is a SLIDING window
+        # of pages, `block_table_start_indices[r]` is the first LOGICAL block it holds, and a block's id is
+        # `geometry.window_block_id(slab, slot)` -- the id `Context::seen` keys its tails by.
+        group = plan.cache_groups[0]
+        geo = self.geometry
         for r in range(rows):
-            # `indptr` is `plan.token_indptr`, the same table `_cp4_plan` reads and the same expression the
-            # ordinary path uses (`chunk = int(plan.token_indptr[r + 1] - plan.token_indptr[r])` below).
-            # It was a bare `indptr` here, which is not in this function's scope: every CP4 round that
-            # reached this loop raised NameError, so the record `f0241f1` added has never been written.
+            sequence = int(plan.sequence_ids[r])
+            start = int(starts[r])
+            ids = [
+                int(geo.window_block_id(int(group.block_slab_ids[j]), int(group.block_slotnums[j])))
+                for j in range(int(group.block_indptr[r]), int(group.block_indptr[r + 1]))
+            ]
+            self._context.before(
+                sequence, start, int(group.block_table_start_indices[r]), ids
+            )
             row_tokens = [
                 int(v) for v in plan.token_ids[plan.token_indptr[r] : plan.token_indptr[r + 1]]
             ]
             if row_tokens:
-                self._context.seen(int(plan.sequence_ids[r]), int(starts[r]), row_tokens)
+                self._context.seen(sequence, start, row_tokens)
         # the sampler writes its logprob output only when the row asks for it (parameter lane 6); with the flag
         # clear the staging slot holds whatever was there, so passing it would hand the Engine a garbage
         # "logprob" -- NaN on the first step, which is exactly what it refused
