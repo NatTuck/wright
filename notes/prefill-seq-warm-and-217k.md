@@ -103,3 +103,68 @@ The crash at `217k_warm` happened inside the request loop, so `report-217k.json`
 above is from `/tmp/cp4-design/pseq/boot-217k.log` (the per-request lines and the traceback) plus
 `report.json` from boot 1. The full 217k answer ids beyond the first six are lost with the process; the first six
 are enough to establish that the answer is not the expected one.
+
+## Investigation: the 217k warm-resume failure (source only, no device)
+
+**v41-mechanisms' first hypothesis is refuted and must not be cherry-picked.** The tree contains `d15f243`
+(and `b83315b`), and `runner.py:386-400` calls `self._context.seen(int(plan.sequence_ids[r]), int(starts[r]),
+row_tokens)` with `plan.token_indptr`. The CP4 record loop is present and runs; the missing-record commit is not
+the cause.
+
+**What the boot log says, measured rather than inferred.** The 217k cold request had `cached_tokens = 6912`
+(the clear bug), so its executed rows start at 6912: the `[cp4hprof]` start list for it is
+`6912, 11008, ..., 215808` — 52 CP4 rounds, 4,096 apart. Its last round is `215808..217000` (1,192 tokens). The
+**warm** request resumes at 216,832, and `217000 - 216832 = 168`, which is **below `MIN_ROUND_TOKENS` (176)** —
+so the warm row is served by the ORDINARY path, not by a round.
+
+**The failing invariant, in `Context` (`crates/resin-gaudi/src/ds41/context.rs`, mirrored in
+`tests/ds41_reference.py:700-745`):**
+
+> `before(sequence, pos0, first, ids)` may only fall back to `restore` when the tail of the window block named by
+> `ids[pos0/PAGE_TOKENS - 1 - first]` has been fully recorded. `seen()` writes those tails ONLY for page
+> boundaries `e` with `e <= end` **and** `e - n >= start` **and** `0 <= block < ids.len()`, and only when
+> `self.windows.get(&sequence)` exists — which is populated by `before()`.
+
+So a resume is only safe if, for every logical block before the resume position, some earlier `seen()` ran with a
+`before()`-registered window mapping whose `first`/`ids` name that block. The 217k warm request breaks exactly
+that: the block ending at 216,832 (block 1693) is `-1` in `tails`, so `restore` refuses.
+
+**Two candidates remain, and they are distinguishable only at run time:**
+
+1. **`first`/`ids` differ between the writer and the reader.** The tail is keyed by the *window block id*
+   (`ids[block]`), not by the logical block. The cold request wrote block 1693's tail using its row at 215,808
+   (`first` = that row's window start); the warm 168-token row computes `block = 1693 - first_warm` and reads
+   `ids_warm[block]`. If the ring assignment for a cached prefix is rebuilt from the resumed row's own start, the
+   two ids differ and the lookup lands on a block that was never written.
+2. **The writer had no `windows` entry** (intermediate-fowl's observation): if the CP4 path ever calls `seen`
+   without a preceding `before` for that sequence, no per-block tails are written at all. This is *weakened* by
+   the 20k warm arm, which resumed at 20,224 (a 256-token row, `>= 176`, so a ROUND) and **succeeded** — a
+   structural difference between the two cases is the warm row's path, not the writer.
+
+**Which is it — and why no patch yet.** The two candidates need one number from a run: the `first`, `ids[block]`
+and `tails[id]` of the failing resume. That is one diagnostic line in `Context::restore` (or its Python mirror),
+and it is the next action; a patch written without it would be a guess, and this project has already paid for
+guesses of exactly that shape.
+
+**The invariant to enforce regardless of which candidate wins:** *every row, whichever path serves it, records its
+full real span before any later request can resume from it.* The natural place is the plan, not the path: record
+`(sequence, start, length)` spans unconditionally before path dispatch, so a fallback that forgets `seen` cannot
+exist. The RED test that would pin it is a host test over all 53 rows of the 217k plan comparing the recorded
+spans to the row spans — it fails today for whichever row is unrecorded, and it names that row.
+
+## Investigation: `clear_prefix_cache()` did not clear
+
+`Engine::clear_prefix_cache` (`crates/resin-core/src/engine.rs:941-947`) forwards to
+`kv_resources.clear_prefix_cache()`. The boot-2 hits are all exact multiples of 256 (2,816 = 11x256,
+20,224 = 79x256, 6,912 = 27x256), so the *reporting* is block-aligned and consistent; the fault is that the clear
+does not invalidate what the planner matches against. v41-mechanisms' lead is unverified: there is a **replica
+slab table** separate from the primary (`tests/test_slab_table.py` asserts `again.n > 0, "the replica kept its
+prefix"`), and a clear that walks one and not the other leaves the other matching. That needs a source read of
+`PagedKvResources::clear_prefix_cache` plus its replica path before any patch.
+
+**What this means for cold baselines, stated so it cannot be misread:** only the **first request after attach** is
+a guaranteed cold baseline. Every later arm labelled "cold" is *nominally* cold and must be reported as
+INCONCLUSIVE when it shows a hit — which is what the gate does (it marks them INVALID, "the clear did not take").
+The warm arms are unaffected, because they never ask for a clear: `A_cold` = request #1, `A_warm` = request #2 is
+the one ordering that survives a broken clear, and it is exactly the ordering that produced the 2,816 / 20,224
+results above.
