@@ -111,3 +111,20 @@ def test_the_wrapper_poisons_once_per_new_request_and_never_per_step():
     assert poisoned == [(0x5A, None)], "a later step of the same request must not"
     wrapped(SimpleNamespace(sequence_ids=[8]))
     assert poisoned == [(0x5A, None), (0x5A, None)], "a new request must poison again"
+
+
+def test_ix_visc_is_a_constant_and_the_poison_must_skip_it():
+    """The one attach-time upload out of 24 that was NOT in `_constants`: `ix_visc` is written by a bare `h2d`
+    (`model.py:3601`), not by `const()`, so the scratch poison overwrote it. Its packed-entry count then reads
+    as 1.5e9 and the prefilter's second pass runs past its buffer -- a false positive of the same kind as the
+    rope tables. It is inert below 32768 visible keys, i.e. invisible in the 4096-token arms, which is why it
+    survived. Two storages share the name: the host table the fill writes every step (correct) and this device
+    buffer, so an audit for "who writes ix_visc" finds the fill and stops."""
+    stub = _model(
+        spans=[(0x1000, 0x1100), (0x2000, 0x2100)],
+        arena=None,
+        state=None,
+        constants={0x1000},  # ix_visc, added by the fix
+    )
+    assert DeepSeekV41Gaudi.scratch_poison(stub, 0x5A5A5A5A) == 0x100
+    assert stub.calls == [(0x2000, 0x5A5A5A5A, 0x40)], stub.calls

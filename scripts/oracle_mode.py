@@ -99,6 +99,36 @@ def stop_check(got, finished_at, eos=EOS):
     return {"ok": False, "verdict": "before_eos", "finished_at": finished_at, "eos_at": eos_at}
 
 
+def margin_report(generation, tops, window=5):
+    """The divergence in nats: what won, what the reference chose, and the gap -- plus the trajectory.
+
+    A single margin says whether ONE flip was a near tie. The trajectory says whether the two candidates were
+    CONVERGING before the flip or whether it came out of a stable margin, and those are different findings: a
+    converging pair is GOAL.md's allowance, a stable margin is a defect.
+    """
+    at = generation["first_divergence"]
+    if at is None:
+        return None
+    steps = {}
+    for index in range(max(0, at - window), at + window + 1):
+        top = (tops or {}).get(index)
+        if top:
+            steps[index] = [[int(i), round(float(v), 4)] for i, v in top]
+    top = (tops or {}).get(at) or []
+    want = generation["reference_at"][0] if generation["reference_at"] else None
+    won = top[0] if top else None
+    chosen = next((row for row in top if row[0] == want), None)
+    return {
+        "step": at,
+        "wright_chose": won[0] if won else None,
+        "wright_logprob": won[1] if won else None,
+        "reference_chose": want,
+        "reference_logprob": chosen[1] if chosen else None,
+        "margin_nats": None if not (won and chosen) else round(won[1] - chosen[1], 4),
+        "trajectory": steps,
+    }
+
+
 def _describe(check) -> str:
     if check["ok"]:
         return "match"
@@ -137,6 +167,33 @@ def dump_needle_ids(recipe, path: Path, depth: int, seed: int) -> dict:
     return payload
 
 
+def _one_pass(engine, prompt_ids, n_predict, eos):
+    """One greedy pass: the ids and the first index that reported `finished`. Used for the twice-check."""
+    from resin._resin import SamplingParams
+
+    params = SamplingParams(
+        max_output_tokens=n_predict, temperature=0.0, stop_token_ids=[eos], logprobs=True, top_logprobs=5
+    )
+    lease = engine.submit(prompt_ids, sampling_params=params)
+    want_id = getattr(lease, "request_id", None)
+    out, finished_at = [], None
+    for _ in range(n_predict + 8):
+        for event in engine.step():
+            if want_id is not None and event.request_id != want_id:
+                continue
+            out.append(int(event.token_id))
+            if getattr(event, "finished", False) and finished_at is None:
+                finished_at = len(out) - 1
+        if len(out) >= n_predict or finished_at is not None:
+            break
+    if getattr(engine, "cancel", None) is not None:
+        try:
+            engine.cancel(lease)
+        except Exception:  # noqa: BLE001
+            pass
+    return {"tokens": out, "finished_at": finished_at}
+
+
 def run_oracle(engine, raw, spec, checkpoint, options) -> int:
     """One greedy continuation a prompt, five prompts, compared against the llama.cpp reference."""
     from deploy.models import create_recipe
@@ -162,7 +219,7 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
             int(os.environ.get("RESIN_ORACLE_NEEDLE_SEED", "0")),
         )
 
-    rows, failures, tokenizer_broken = [], 0, []
+    rows, failures, tokenizer_broken, unstable = [], 0, [], []
     for case in reference["results"]:
         want_prompt = list(case["prompt_tokens"])
         want_gen = list(case["generated_tokens"])
@@ -217,6 +274,20 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
             except Exception:  # noqa: BLE001 - a finished request has nothing to cancel
                 pass
 
+        # RUN IT TWICE, FIRST, and stop if the two passes disagree. If the second run of the same prompt
+        # differs from the first, the contamination is present IN THIS GATE and the id comparison against the
+        # reference is measuring a moving target -- which makes every other number in the run meaningless.
+        again = _one_pass(engine, want_prompt, n_predict, EOS)
+        if again["tokens"] != out:
+            unstable.append((case["id"], out, again["tokens"]))
+            print(
+                f"[oracle] {case['id']:<8} UNSTABLE: the same prompt twice in one process gave "
+                f"{out[:8]} then {again['tokens'][:8]} -- the contamination is present in this gate, so the "
+                f"comparison below is against a moving target",
+                flush=True,
+            )
+            rows.append({"id": case["id"], "unstable": True, "first": out, "second": again["tokens"]})
+            break
         generation = generation_check(out, want_gen, tops)
         stop = stop_check(out, finished_at)
         failures += 0 if generation["ok"] else 1
@@ -226,6 +297,7 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
                 "prompt_tokens": len(want_prompt),
                 "tokenizer_matches": {str(flag): ok for flag, ok in tok_checks.items()},
                 "generation": generation,
+                "margin": margin_report(generation, tops),
                 "stop": stop,
                 "wright_text": tokenizer.decode(out) if out else "",
                 "reference_text": case.get("generated_text", ""),
@@ -241,6 +313,16 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
             f"[oracle] {case['id']:<8} wright {out} reference {want_gen}",
             flush=True,
         )
+        margin = margin_report(generation, tops)
+        if margin:
+            print(
+                f"[oracle] {case['id']:<8} margin: wright {margin['wright_chose']} "
+                f"@ {margin['wright_logprob']} vs reference {margin['reference_chose']} "
+                f"@ {margin['reference_logprob']} -> {margin['margin_nats']} nats",
+                flush=True,
+            )
+            for index, top in margin["trajectory"].items():
+                print(f"[oracle] {case['id']:<8}   step {index}: {top[:3]}", flush=True)
         if generation["top5_at_divergence"]:
             print(
                 f"[oracle] {case['id']:<8} top5 at the divergence: {generation['top5_at_divergence']}",
@@ -253,6 +335,13 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
                 flush=True,
             )
 
+    if unstable:
+        print(
+            f"[oracle] STOPPED: {unstable[0][0]} was not reproducible in one process; nothing below is "
+            f"meaningful",
+            flush=True,
+        )
+        return 1
     print(f"[oracle] TOTAL {len(rows) - failures}/{len(rows)} prompts match on ids", flush=True)
     print(
         "[oracle] NOTE: every prompt here is under 8192 tokens, so every one takes the ORDINARY full-layer "

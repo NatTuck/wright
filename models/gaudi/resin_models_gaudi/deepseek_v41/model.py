@@ -3599,6 +3599,18 @@ class DeepSeekV41Gaudi:
             # the packed-entry count a prefiltered selection scans: 8 entries per kept block. A stale 8*512 here
             # would stop the second pass 64 blocks short of the 576 blocks the prefilter keeps.
             self.device.h2d(self.ix_visc, np.full(TMAX, 8 * PREFILTER_BLOCKS, np.int32))
+            # A CONSTANT, so the scratch poison must skip it -- and it was the ONE attach-time upload out of
+            # 24 that was not in `_constants` (it is a bare `h2d`, not a `const()` call), so the poison DID
+            # write it. Poisoned, its packed-entry count reads as 1.5e9 and the prefilter's second pass runs
+            # past its buffer, which is a false positive of exactly the kind the rope tables already caused.
+            # It needs > 32768 visible keys to matter, so it is inert at the 4096-token arms and those results
+            # stand -- which is precisely why it was missed: it is invisible in the configuration in use.
+            #
+            # NOTE the name collision that hid it from an audit: there are TWO `ix_visc`. The HOST table
+            # (`_Tables`, written by the fill every step at `ds41/mod.rs`) is correct and is what the sparse
+            # arm reads; this is a separate DEVICE buffer. Anyone asking "who writes ix_visc" finds the fill
+            # and concludes it is fine.
+            self._constants.add(self.ix_visc)
         # per-row-chunk first column (a 1-element i32 per chunk), for the rows arm's q8 re-layout
         # the candidate source's running top-INDEX_BLOCKS BLOCK list, carried across G-tile recipes exactly like
         # ix_rbuf/ix_pbuf (recipe k reads [k%2], writes [(k+1)%2]). Bounded (INDEX_BLOCKS, T), not (kb, TMAX): the
