@@ -457,3 +457,49 @@ def test_bench_calls_the_gate_before_it_constructs_the_engine():
     block = source[gate_at:gate_at + 400]
     for field in ("draft_tokens=", "context_capacity=", "prefix_cache="):
         assert field in block, f"the bench gate does not pass {field}"
+
+
+def test_serving_checks_the_gate_with_the_PREFIX_CACHE(monkeypatch):
+    """The hole this closes: serving built `Engine(prefix_cache=args.prefix_cache)` and never called the gate, so
+    `--no-prefix-cache` walked past it entirely. The validator must see the resolved value, and `False` is a
+    violation -- `None` is only for call sites that genuinely cannot see the Engine option."""
+    from deploy.production import check_production, production_violations
+
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    prod = _prod()
+    assert production_violations(prod, draft_tokens=3, context_capacity=512_000, prefix_cache=False) == [
+        "prefix_cache=False (mandatory)"
+    ]
+    # None stays "not known at this call site": a structural pass must not fail on what it cannot see
+    assert production_violations(prod, draft_tokens=3, context_capacity=512_000, prefix_cache=None) == []
+    with pytest.raises(ValueError, match="prefix_cache=False"):
+        check_production(prod, draft_tokens=3, context_capacity=512_000, prefix_cache=False)
+    monkeypatch.setenv("ENABLE_DEBUG_ONLY_CONFIGS", "1")
+    with pytest.warns(UserWarning):
+        assert check_production(prod, draft_tokens=3, context_capacity=512_000, prefix_cache=False)[
+            "debug_only_config"
+        ]
+
+
+def test_the_serving_entry_calls_the_gate_before_it_builds_the_runner():
+    """Structural: `deploy/serving.py` must ask the gate before `create_runner`, with the prefix cache."""
+    from pathlib import Path
+
+    source = Path("deploy/serving.py").read_text()
+    gate_at = source.index("check_production(")
+    runner_at = source.index("runner = create_runner(")
+    assert gate_at < runner_at, "serving builds the runner before the production gate"
+    block = source[gate_at:gate_at + 300]
+    for field in ("draft_tokens=", "context_capacity=", "prefix_cache="):
+        assert field in block, f"the serving gate does not pass {field}"
+
+
+def test_small_context_and_draft0_overrides_fail_at_the_SERVING_entry(monkeypatch):
+    """The other two overrides that produced wrong artifacts: a small context and `--draft-tokens 0`."""
+    from deploy.production import check_production
+
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    with pytest.raises(ValueError, match="context_capacity=16384 < 512000"):
+        check_production(_prod(), draft_tokens=3, context_capacity=16384, prefix_cache=True)
+    with pytest.raises(ValueError, match="draft_tokens=0"):
+        check_production(_prod(), draft_tokens=0, context_capacity=512_000, prefix_cache=True)

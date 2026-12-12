@@ -47,7 +47,10 @@ def production_violations(spec, *, draft_tokens=None, context_capacity=None, pre
     capacity = context_capacity
     if capacity is not None and int(capacity) < MIN_CAPACITY:
         out.append(f"context_capacity={capacity} < {MIN_CAPACITY}")
-    if prefix_cache is False:
+    # WHEN THE VALUE IS KNOWN, only True is a production value: `None` means this call site cannot see the
+    # Engine option, and a call site that CAN see it must pass it -- serving did not, which let
+    # `--no-prefix-cache` through the gate entirely.
+    if prefix_cache is not None and prefix_cache is not True:
         out.append("prefix_cache=False (mandatory)")
     return out
 

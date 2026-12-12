@@ -818,8 +818,18 @@ def _one_card_model(
         assistant=args.assistant_checkpoint,
     )
 
+    # THE PRODUCTION GATE, at the serving entry and BEFORE the runner exists: all four invariants, with the
+    # prefix cache as the CLI resolved it. Serving previously never passed it, so `--no-prefix-cache` and a small
+    # `--context-lengths` both walked past the gate.
+    from deploy.production import check_production
     from resin import Engine, SchedulerConfig
 
+    check_production(
+        spec,
+        draft_tokens=draft_tokens,
+        context_capacity=context_length,
+        prefix_cache=getattr(args, "prefix_cache", None),
+    )
     runner = create_runner(
         spec,
         checkpoint,
