@@ -269,7 +269,39 @@ def bucket(n: int, prefill: bool) -> int:
 
 def _native_rows(rows) -> tuple[np.ndarray, ...]:
     """``Ds41Fill``'s row arguments: per row its column, pos0, real tokens and first window block, then the
-    WINDOW rows and ids, the HISTORY rows and the tokens before pos0 of every row, flat with their offsets."""
+    WINDOW rows and ids, the HISTORY rows and the tokens before pos0 of every row, flat with their offsets.
+
+    Every ds41 row passes through here, so this is where the row-level preconditions the fill relies on are
+    checked. The load-bearing one is the compressor's: a ratio-2 group whose first token is at an ODD
+    position reads the pending record of the position BEFORE it (`cache.pending_row`), and that record was
+    written by an earlier step of the SAME sequence. A row that starts a sequence at an odd position
+    therefore reads whatever the slab last held -- another request's record. Two things are checkable from a
+    row and are checked here:
+
+    * the row's WINDOW table must cover its own first position (``window_first <= pos0 // PAGE_TOKENS``);
+    * a row whose first position is odd is a continuation, so its table must also cover ``pos0 - 1``.
+
+    What is NOT checkable from a row is whether it starts a sequence: a fresh row at an odd ``pos0`` would
+    carry a table that covers ``pos0 - 1`` like any continuation. The parity itself holds in the shipped
+    configuration because a fresh prompt starts at 0, a prefix-cache hit starts at a ``HISTORY_TOKENS``
+    (256) multiple, and a CP4 round starts at ``start_pos + first`` with both terms even; this check is the
+    tripwire for a planner change that starts a row somewhere else.
+    """
+    page = PAGE_TOKENS
+    for r in rows:
+        if r.window_first > r.pos0 // page:
+            raise ValueError(
+                f"row at column {r.column}, pos0 {r.pos0}: its WINDOW table starts at logical block "
+                f"{r.window_first}, past the row's own first block {r.pos0 // page}; the row would "
+                f"store its keys in a block it does not name"
+            )
+        if r.pos0 % 2 and r.window_first > (r.pos0 - 1) // page:
+            raise ValueError(
+                f"row at column {r.column}, pos0 {r.pos0}: an odd first position is a continuation, so "
+                f"the ratio-2 compressor reads the pending record of position {r.pos0 - 1}, but the "
+                f"row's WINDOW table starts at logical block {r.window_first} and does not cover it -- "
+                f"that read would name another sequence's record"
+            )
 
     def flat(parts):
         lens = [len(p) for p in parts]
