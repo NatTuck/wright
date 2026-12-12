@@ -4586,6 +4586,25 @@ class DeepSeekV41Gaudi:
             # gather_fwd_f32(full, last)) -- so "which column the sampler read" is measured, not inferred
             last = int(dev.d2h(self.sample_table + _SAMPLE_LAST, (1,), np.int32)[0])
             print(f"[head {tag}] sampled tok_out {toks.tolist()} sampler last {last}")
+            # THE COLUMN THE SAMPLER ACTUALLY READ, both orders, against the token it emitted. The earlier
+            # comparison used column 0 and assumed it was the sampled column; when it is not, "neither order
+            # reproduces the token" is a statement about the comparison, not about the layout. `last` is the
+            # sampler's own gather selector, so this closes the loop between the selector, the column and the
+            # token instead of inferring one from another.
+            if 0 <= last < C:
+                for name, cols in (("rank-slowest", slow), ("rank-fastest", fast)):
+                    col = cols[last]
+                    top = np.argsort(col)[::-1][:5]
+                    print(
+                        f"[head {tag}] at sampler last {last} ({name}): argmax {int(top[0])} "
+                        f"top5 {top.tolist()} values {np.round(col[top], 4).tolist()} "
+                        f"emitted {int(toks[0])} match {int(top[0]) == int(toks[0])}"
+                    )
+                live_cols = [c for c in range(C) if np.abs(slow[c]).sum() > 0]
+                print(
+                    f"[head {tag}] columns with data: first {live_cols[:3]} last {live_cols[-3:] if live_cols else []} "
+                    f"({len(live_cols)} of {C}); sampler last {last} is live {last in live_cols}"
+                )
         # RESIN_DS41_DUMP_ARENA: verify that window keys of an ordinary full-layer prefill are actually IN the
         # arena. This retains the original fixed 512-column shape and absolute capture positions so captures from
         # before and after replay retirement remain comparable. It reads the page table and then the arena rows

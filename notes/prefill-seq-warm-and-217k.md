@@ -391,3 +391,43 @@ print, for the **same** step, the argmax of the column that selector names in **
 last-real-column index — i.e. close the loop between `last`, the column, and the token — rather than comparing
 against column 0 on the assumption that they coincide. That is a diagnostic change in `dump_step` (not in the
 serving path), and it costs one more single-request boot.
+
+## Follow-up at the sampler's OWN column: the disagreement is real, and top-k stops
+
+`job-15654`, same one-request diagnostic with the selector printed (`_SAMPLE_LAST`), so the comparison is against
+the column the sampler actually read rather than column 0:
+
+| step | sampler `last` | emitted | rank-slowest argmax at `last` | rank-fastest argmax at `last` |
+|---|---|---|---|---|
+| 1 | 0 | 1088 | **1088** ✅ | 4353 ❌ |
+| 2 | 0 | 201 | **201** ✅ | 804 ❌ |
+| 3 | 0 | 91153 | 22552 ❌ | 106054 ❌ |
+| 4 | 0 | 57265 | 2808 ❌ | 99781 ❌ |
+| 5 | 0 | 58898 | 4489 ❌ | 106313 ❌ |
+
+The selector is a live column (`sampler last 0 is live True`), so this is not a dead-column artefact. **At steps
+3-5 the sampler's emitted token is the argmax of neither order of the column it read.** By the predeclared rule,
+**the CP4 top-k stops here** and this becomes a serving-correctness finding rather than a feature task.
+
+### What the evidence does and does not support
+
+- **It points at `rank-slowest` (`g = r*V_r + v`)** on two independent legs: it reproduces the per-rank `logits`
+  buffer's own top-5 **exactly at every step** (step 5: `[4489, 8290, 2468, 8901, 95]` both sides), and it
+  reproduces the emitted token at steps 1-2. `rank-fastest` never reproduces either. But "points at" is not the
+  predeclared test, and the test does not hold consistently, so nothing is shipped on it.
+- **The steps 3-5 disagreement is systematic, not random** — steps 1-2 agree, 3-5 do not, and the emitted ids
+  (91153, 57265, 58898) are far from any dumped top-5. That pattern is what a *timing or cohort* difference looks
+  like, not what a wrong layout looks like: a wrong layout would disagree at every step.
+
+### The two explanations, and the one-line test for each
+
+1. **`sampled_buf` holds a different step's sample than the logits do.** `dump_step` runs after the step; if the
+   sampler's output buffer is overwritten by a later step (or the dump reads a cohort boundary), the token and the
+   logits belong to different rows. Test: print the sampler's own step index / sequence id alongside the token.
+2. **The sampling parameters differ between cohorts** — a temperature > 0 in one cohort makes a non-argmax token
+   legitimate, and `dump_step` cannot tell the two apart because it does not print the params. Test: print
+   `params[0, :]` (the sampler's parameter row) in the same line.
+
+Both are one-line diagnostic additions to `dump_step` and one more single-request boot. **Until one of them is
+ruled out, the sampler's agreement with its own logits is unestablished above ~8k tokens, and a top-k built on
+that buffer would be a number that cannot be distinguished from data.**
