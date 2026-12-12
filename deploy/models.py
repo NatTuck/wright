@@ -19,6 +19,7 @@ from deploy.checkpoint_cache import (
     checkpoint_is_complete,
     publish_checkpoint,
 )
+from deploy.production import check_production
 
 GLM53_ZAI_REVISION = "46a050bec13002ad29ee795c16e61cf4fa3c4a9c"
 ML4_GGUF_QUANT = "UD-Q4_K_XL"  # the GGUF quantization the Gaudi lq GEMVs run
@@ -475,7 +476,8 @@ def download_checkpoint(model: str | ModelSpec, *, metadata_only: bool = False) 
     The caller owns Modal volume reload/commit, so this also works on local paths.
     """
     spec = get_model(model)
-    # BEFORE ANY CARD IS CLAIMED: a debug-only configuration must cost nothing.
+    # BEFORE ANY CARD IS CLAIMED: the production invariants this call site can see (media, drafts, capacity).
+    # The prefix cache is an Engine option and is checked where it is resolved.
     reject_debug_only(spec)
     started, inventory, cache_hit = time.perf_counter(), {}, True
     for checkpoint, path in checkpoint_parts(spec):
@@ -720,6 +722,7 @@ def create_runner(
     spec = get_model(model)
     # BEFORE ANY CARD IS CLAIMED: a debug-only configuration must cost nothing.
     reject_debug_only(spec)
+    check_production(spec, draft_tokens=draft_tokens, context_capacity=context_length)
     checkpoint = spec.path if checkpoint is None else Path(checkpoint)
     return _create_gaudi_runner(
         spec,

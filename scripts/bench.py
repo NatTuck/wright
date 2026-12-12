@@ -37,6 +37,7 @@ from deploy.models import (
     get_model,
     require_checkpoint,
 )
+from deploy.production import check_production
 from resin import Engine, Parallelism, SchedulerConfig
 from resin.backend.distributed import DistributedEngine, DistributedWorker
 from resin.backend.topology import ParallelGroups
@@ -544,6 +545,15 @@ def _run_rank(
     if groups is not None and worker is not None and not groups.is_driver:
         worker.serve()
         os._exit(0)
+    # THE PRODUCTION INVARIANTS, at the last point where all four are known and before the Engine claims a
+    # card: media and drafts from the spec, capacity from the context ladder, and the prefix cache as resolved
+    # above. A refusal here costs nothing; the same fault discovered in a number costs a boot and a wrong artifact.
+    metadata["production_check"] = check_production(
+        spec,
+        draft_tokens=(options['draft_tokens'][0] if options.get('draft_tokens') else None),
+        context_capacity=capacity,
+        prefix_cache=engine_options["prefix_cache"],
+    )
     engine = (
         Engine(observed, **engine_options)
         if worker is None

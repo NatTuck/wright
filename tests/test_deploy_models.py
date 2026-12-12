@@ -357,3 +357,66 @@ def test_the_debug_only_gate_runs_before_any_card_is_claimed():
     assert spec_at < gate_at and gate_at - spec_at < 200, "the gate is not next to the spec resolution"
     # ... and no device work precedes it
     assert "claim_card" not in source[:gate_at], "a card is claimed before the debug-only gate"
+
+
+# ---------------------------------------------------------------- the four production invariants
+
+def _prod():
+    from deploy.models import MODEL_SPECS
+
+    return MODEL_SPECS["deepseek_v41-gaudi2-tp4"]
+
+
+def test_the_production_configuration_passes_all_four_invariants():
+    from deploy.production import check_production
+
+    assert check_production(_prod(), draft_tokens=3, context_capacity=512_000, prefix_cache=True) == {
+        "production": True
+    }
+
+
+def test_each_invariant_fails_ALONE_and_is_named_exactly(monkeypatch):
+    """Four invariants, four independent failures: a test that only ever fails one of them would let the other
+    three regress silently, which is how the preset faults of tonight survived."""
+    from dataclasses import replace
+
+    from deploy.production import check_production
+
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    cases = [
+        (replace(_prod(), media=False), dict(draft_tokens=3, context_capacity=512_000, prefix_cache=True),
+         "media=False"),
+        (_prod(), dict(draft_tokens=0, context_capacity=512_000, prefix_cache=True), "draft_tokens=0"),
+        (_prod(), dict(draft_tokens=3, context_capacity=511_999, prefix_cache=True), "context_capacity=511999"),
+        (_prod(), dict(draft_tokens=3, context_capacity=512_000, prefix_cache=False), "prefix_cache=False"),
+    ]
+    for spec, kwargs, needle in cases:
+        with pytest.raises(ValueError, match=needle):
+            check_production(spec, **kwargs)
+
+
+def test_the_env_allows_a_debug_configuration_and_SAYS_SO_in_the_metadata(monkeypatch):
+    """An artifact must be able to label itself: the returned metadata carries `debug_only_config` and the
+    violations, so a debug run is identifiable from its own record rather than from someone's memory."""
+    from dataclasses import replace
+
+    from deploy.production import check_production
+
+    monkeypatch.setenv("ENABLE_DEBUG_ONLY_CONFIGS", "1")
+    with pytest.warns(UserWarning, match="DEBUG-ONLY"):
+        meta = check_production(replace(_prod(), media=False), draft_tokens=3, context_capacity=512_000,
+                                prefix_cache=True)
+    assert meta["debug_only_config"] is True
+    assert any("media=False" in v for v in meta["violations"])
+
+
+def test_other_model_families_are_untouched(monkeypatch):
+    """The gate is for DSv4.1 only: a Qwen preset with media off must not be refused."""
+    from dataclasses import replace
+
+    from deploy.models import MODEL_SPECS
+    from deploy.production import production_violations
+
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    other = replace(MODEL_SPECS["qwen3_5-gaudi2"], family="qwen3_5", media=False, draft_tokens=0)
+    assert production_violations(other, draft_tokens=0, context_capacity=1024, prefix_cache=False) == []

@@ -1,0 +1,77 @@
+"""The four invariants of a DSv4.1 PRODUCTION configuration, in one place.
+
+WHY ONE PLACE. Tonight produced three separate ways to measure or ship the wrong pipeline, each with its own
+symptom: a preset whose `draft_tokens=0` made a whole cold artifact's decode column non-speculative; a text-only
+preset used as a CP4 arm while the product carries the vision tower; and a `prefill_chunk_size` that was legal
+only while CP4 was off. Each was a *configuration* fault that a run reported as a number. So the configuration
+itself is now checked, once, before a card is claimed or a weight is loaded, and the refusal names every
+invariant that failed rather than the first one.
+
+THE INVARIANTS (all four, for `family == "deepseek_v41"`):
+  1. `media is True`            -- the vision tower is part of the product, not an extra;
+  2. `draft_tokens >= 1`        -- DSpark is the production decode;
+  3. `context_capacity >= 512000` -- the shipping context;
+  4. `prefix_cache is True`     -- mandatory, and its absence is silent in a decode number.
+
+`ENABLE_DEBUG_ONLY_CONFIGS` makes a violating configuration runnable *deliberately*: it warns, and the returned
+metadata carries `debug_only_config: True` so an artifact can be labelled from its own record rather than from
+someone's memory.
+"""
+from __future__ import annotations
+
+import os
+import warnings
+
+ENV = "ENABLE_DEBUG_ONLY_CONFIGS"
+MIN_CAPACITY = 512_000
+
+
+def _enabled() -> bool:
+    return os.environ.get(ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def production_violations(spec, *, draft_tokens=None, context_capacity=None, prefix_cache=None) -> list[str]:
+    """Every invariant this configuration violates, named. Empty when it is a production configuration.
+
+    `None` means "not known at this call site": an unknown value is not a violation, but the caller that knows it
+    must pass it -- `create_runner` knows the drafts and the capacity, `bench` knows the prefix cache.
+    """
+    if getattr(spec, "family", None) != "deepseek_v41":
+        return []
+    out: list[str] = []
+    if not spec.media:
+        out.append("media=False (text-only: no vision tower)")
+    drafts = spec.draft_tokens if draft_tokens is None else draft_tokens
+    if drafts is None or int(drafts) < 1:
+        out.append(f"draft_tokens={drafts} (DSpark off: non-speculative decode)")
+    capacity = context_capacity
+    if capacity is not None and int(capacity) < MIN_CAPACITY:
+        out.append(f"context_capacity={capacity} < {MIN_CAPACITY}")
+    if prefix_cache is False:
+        out.append("prefix_cache=False (mandatory)")
+    return out
+
+
+def check_production(spec, *, draft_tokens=None, context_capacity=None, prefix_cache=None) -> dict:
+    """Raise unless this is a production configuration (or the env makes a debug one deliberate).
+
+    Returns metadata for the run: `{"production": True}` or `{"debug_only_config": True, "violations": [...]}`.
+    """
+    violations = production_violations(
+        spec, draft_tokens=draft_tokens, context_capacity=context_capacity, prefix_cache=prefix_cache
+    )
+    if not violations:
+        return {"production": True}
+    name = getattr(spec, "name", "?")
+    if _enabled():
+        warnings.warn(
+            f"{name} is a DEBUG-ONLY configuration: " + "; ".join(violations) + f" ({ENV} is set)",
+            stacklevel=2,
+        )
+        return {"debug_only_config": True, "violations": violations}
+    raise ValueError(
+        f"{name} is not a DSv4.1 production configuration: "
+        + "; ".join(violations)
+        + f". Set {ENV}=1 to run it deliberately; a debug configuration may never be used for CP4 correctness or "
+        "production claims."
+    )
