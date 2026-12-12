@@ -541,6 +541,21 @@ def _run_rank(
         # THE INDEPENDENT-ORACLE GATE: llama.cpp's greedy ids against Wright's, five short prompts. Same shape
         # as the two modes below, and for the same reason -- it needs the ranks, the model load and the card
         # claim, which only this harness owns.
+        # TEACHER-FORCING: the reference's continuation walked as a growing prefill, one token a step. Cheaper
+        # than the oracle gate (no decode loop) and it separates a path-independent defect from an
+        # indifference-band flip without needing the reference's margins.
+        if os.environ.get("RESIN_TF_N") or os.environ.get("RESIN_TF_OUT"):
+            from scripts.oracle_mode import run_teacher_force
+
+            if worker is not None and not groups.is_driver:
+                Path(report_path).write_text("[]")
+                raise SystemExit(0)
+            try:
+                if rank == 0:
+                    run_teacher_force(engine, raw, spec, checkpoint, options)
+            finally:
+                Path(report_path).write_text("[]")
+            raise SystemExit(0)
         if os.environ.get("RESIN_ORACLE_REFERENCE") or os.environ.get("RESIN_ORACLE_DUMP_NEEDLE"):
             from scripts.oracle_mode import run_oracle
 

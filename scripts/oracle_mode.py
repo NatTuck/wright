@@ -167,12 +167,16 @@ def dump_needle_ids(recipe, path: Path, depth: int, seed: int) -> dict:
     return payload
 
 
-def _one_pass(engine, prompt_ids, n_predict, eos):
+def _one_pass(engine, prompt_ids, n_predict, eos=None):
     """One greedy pass: the ids and the first index that reported `finished`. Used for the twice-check."""
     from resin._resin import SamplingParams
 
     params = SamplingParams(
-        max_output_tokens=n_predict, temperature=0.0, stop_token_ids=[eos], logprobs=True, top_logprobs=5
+        max_output_tokens=n_predict,
+        temperature=0.0,
+        stop_token_ids=[] if eos is None else [eos],
+        logprobs=True,
+        top_logprobs=5,
     )
     lease = engine.submit(prompt_ids, sampling_params=params)
     want_id = getattr(lease, "request_id", None)
@@ -360,3 +364,80 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
     if out_path:
         Path(out_path).write_text(json.dumps(rows, indent=1) + "\n")
     return 0 if failures == 0 else 1
+
+
+def run_teacher_force(engine, raw, spec, checkpoint, options) -> int:
+    """WALK THE REFERENCE'S CONTINUATION AS A GROWING PREFILL, one generated token at a time.
+
+    For each reference case, submit `prompt + want[:k]` as the PROMPT and read ONE generated token; compare it
+    with `want[k]`. At k = 0 that is the ordinary generation comparison; at k > 0 the reference's own tokens
+    are forced, so the question becomes "given the reference's path, does Wright's argmax agree at this
+    position" -- and every step of it is PREFILL, with no decode chain involved beyond one token.
+
+    WHY THIS IS WORTH A RUN. It separates two things the generation gate cannot:
+      * a divergence that survives teacher-forcing is path-INDEPENDENT -- the wrong logit is wrong from any
+        conditioning, so it is a defect and it is visible to a prefill tensor dump, which means a layer can be
+        named rather than a symptom characterised;
+      * a divergence that DISAPPEARS under teacher-forcing is path-DEPENDENT -- the model happily continues on
+        the reference's path once pushed onto it, which is the indifference band, whatever a one-sided margin
+        says. That is an independent check on `math`'s classification that does not use the reference's margin.
+
+    NO `stop_token_ids`: the reference continuations for `math`/`story`/`code2` contain no EOS, and a stop would
+    silently truncate the comparison. `max_output_tokens=1`, so no decode loop is measured.
+    """
+    import json as _json
+
+    from deploy.models import create_recipe
+
+    path = Path(os.environ.get("RESIN_ORACLE_REFERENCE", DEFAULT_REFERENCE))
+    reference = _json.loads(path.read_text())
+    recipe = create_recipe(
+        spec,
+        checkpoint,
+        runner=raw,
+        tokenizer_checkpoint=(options.get("text") or {}).get("tokenizer_checkpoint"),
+    )
+    tokenizer = recipe.tokenizer
+    limit = int(os.environ.get("RESIN_TF_N", "32"))
+    rows, agree = [], 0
+    for case in reference["results"]:
+        prompt = list(case["prompt_tokens"])
+        want = list(case["generated_tokens"])[:limit]
+        first, followed = None, 0
+        for k in range(len(want)):
+            got = _one_pass(engine, prompt + want[:k], 1, eos=None)["tokens"]
+            if not got:
+                first = k
+                break
+            if got[0] != want[k]:
+                first = k
+                break
+            followed += 1
+        if first is None:
+            agree += 1
+        rows.append(
+            {
+                "id": case["id"],
+                "positions": len(want),
+                "followed": followed,
+                "first_divergence": first,
+                "verdict": "follows the reference" if first is None else f"leaves at position {first}",
+            }
+        )
+        print(
+            f"[tf] {case['id']:<8} {followed}/{len(want)} positions follow the reference | "
+            f"{rows[-1]['verdict']}"
+            + (f" (wright {tokenizer.decode(_one_pass(engine, prompt + want[:first], 1, eos=None)['tokens'])}"
+               f" vs reference {tokenizer.decode([want[first]])})" if first is not None else ""),
+            flush=True,
+        )
+    print(f"[tf] TOTAL {agree}/{len(rows)} prompts follow the reference under teacher-forcing", flush=True)
+    print(
+        "[tf] A divergence that survives teacher-forcing is path-INDEPENDENT (a defect, and prefill-visible "
+        "so a tensor dump can name the layer); one that disappears is path-DEPENDENT (the indifference band).",
+        flush=True,
+    )
+    out_path = os.environ.get("RESIN_TF_OUT")
+    if out_path:
+        Path(out_path).write_text(_json.dumps(rows, indent=1) + "\n")
+    return 0 if agree == len(rows) else 1
