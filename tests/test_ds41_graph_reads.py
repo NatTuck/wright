@@ -10,10 +10,15 @@ handle calls, so a stub device that returns an integer for every `rg_*` call is 
 graphs. `Graph.node` is wrapped to record each node's input and output tensor names, which gives every
 graph's read set and write set. No compilation happens, no recipe is built, no device is opened.
 
-WHAT THIS SWEEP DOES NOT BUILD, and therefore says nothing about: the dense compressor arm, a hashing
-Engram, DSpark (the draft attention/markov/inject graphs), CP4, and media. The fixture pins each of them
+WHAT THE ORDINARY SWEEP DOES NOT BUILD, and therefore says nothing about: the dense compressor arm, a
+hashing Engram, DSpark (the draft attention/markov/inject graphs), and media. The fixture pins each of them
 off (`test_the_sweep_states_which_arms_it_does_not_build`), so a change that makes one of them active is
 visible here rather than silently passing as "covered".
+
+CP4 IS NOT ONE OF THEM ANY MORE. `_graphs()` builds the round's family only when `cp4_requested`, and the
+ordinary sweep pins that off; `cp4_read_write` builds it separately with `cp4_requested = True` and runs the
+same two predicates over the result. That family is what a round actually runs, so leaving it out meant the
+path this branch is building was the path with no structural audit.
 
 The audit is in two halves:
 
@@ -123,8 +128,21 @@ def read_write():
     return _fake_model()._graphs()
 
 
-def _fake_model():
-    """An instance with only the state `_graphs` and its helpers read, so the REAL `_graphs` runs."""
+@pytest.fixture(scope="module")
+def cp4_read_write():
+    """`_cp4_graphs()` built on the same stub device: the CP4 round's OWN recipes.
+
+    A second family, not a variant of the first: `_graphs()` builds it only when `cp4_requested`, and the
+    ordinary sweep pins that off (see `test_the_sweep_states_which_arms_it_does_not_build`). CP4's graphs
+    are the ones a round actually runs, so leaving them unaudited meant the path we are building was the
+    path with no structural check.
+    """
+    return _fake_model(cp4=True)._cp4_graphs()
+
+
+def _fake_model(cp4: bool = False):
+    """An instance with only the state `_graphs`/`_cp4_graphs` and their helpers read, so the REAL builders
+    run. ``cp4`` selects the CP4 round family, whose graphs are built only when the process asked for CP4."""
     from collections import defaultdict
 
     from resin_models_gaudi.deepseek_v41 import cache as W
@@ -137,7 +155,7 @@ def _fake_model():
         def shapes(self):
             return self.__dict__["_shapes"]
 
-        cp4_requested = property(lambda self: False)
+        cp4_requested = property(lambda self: cp4)
 
     cfg = _config()
     m = object.__new__(Fake)
@@ -168,6 +186,10 @@ def _fake_model():
     m.d_draft = None
     m.engram = None
     m.block = cfg.dspark_block_size
+    # the CP4 round's own geometry: `cp4_tp` tokens a rank a round (the shipped default) and no per-layer
+    # debug capture (which would add probe buffers the program does not bind)
+    m.cp4_tp = 1024
+    m._cp4_capture = False
     # the rows arm (the default prefill selection) is built only with long-context state; one index-key
     # tile's worth is enough to construct its graphs
     m.kc = M.INDEX_KEYS
@@ -345,6 +367,74 @@ def _config_ok_buckets():
     return list(M.DECODE_BUCKETS) + list(M.PREFILL_BUCKETS)
 
 
+# --------------------------------------------------------------------------- the CP4 round's own family
+def test_no_cp4_graph_reads_an_anonymous_tensor_it_does_not_write(cp4_read_write):
+    """The same predicate over the CP4 round's recipes: the family `_graphs()` never builds.
+
+    CP4's graphs are what a round actually runs -- the per-slice attention, the compressor into the send
+    staging, the ffn's route half and combine, and the routed MoE over the round's global tokens. They were
+    the one family with no structural audit at all, which is how a path stays dead for two days.
+    """
+    bad = {}
+    for key, graph in cp4_read_write.items():
+        persistent = {n for n, t in graph.tensors.items() if t.persistent}
+        read, written = set(), set()
+        for _guid, ins, outs in getattr(graph, "_rw", []):
+            written.update(outs)
+            read.update(n for n in ins if n is not None)
+        orphans = sorted((read - persistent) - written)
+        if orphans:
+            bad[str(key)] = orphans
+    assert not bad, (
+        "these CP4 graphs read a graph-local tensor no node in them writes, so the read returns the "
+        f"previous round's bytes: {bad}"
+    )
+
+
+def test_no_cp4_graph_reads_a_tensor_before_its_first_write(cp4_read_write):
+    """The ordering form, over the CP4 family."""
+    bad = {}
+    for key, graph in cp4_read_write.items():
+        persistent = {n for n, t in graph.tensors.items() if t.persistent}
+        early = [n for n in ordering_violations(getattr(graph, "_rw", [])) if n not in persistent]
+        if early:
+            bad[str(key)] = early
+    assert not bad, f"these CP4 graphs read a graph-local tensor before any node writes it: {bad}"
+
+
+def test_the_cp4_sweep_covers_the_round(cp4_read_write):
+    """A sweep that builds nothing passes for the wrong reason, so pin what the CP4 family must contain.
+
+    The counts are the round's structure, not a magic number: one head, one route, one combine, one routed
+    MoE, two compressors (one a ratio), the rows-arm index family at the round's own pool, and one attention
+    graph a layer -- `cp4/attn` for a ratio-0 layer and the `cp4/pre`+`cp4/out` pair for a compressed one.
+    """
+    from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+    m = _fake_model(cp4=True)
+    kinds: dict[str, int] = {}
+    for key in cp4_read_write:
+        k = key[0] if isinstance(key, tuple) else key
+        kinds[k] = kinds.get(k, 0) + 1
+    assert kinds.get("cp4/head") == 1, "the round's head"
+    assert kinds.get("cp4/route") == 1, "the ffn sub-layer's route half"
+    assert kinds.get("cp4/add") == 1, "the ffn sub-layer's combine"
+    assert kinds.get("cp4/routed") == 1, "the routed MoE over the round's global tokens"
+    assert kinds.get("cp4/cmp") == 2, "one compressor a ratio"
+    ratios = [m.cfg.compress_ratios[i] for i in range(m.n_layers)]
+    zero = ratios.count(0)
+    assert kinds.get("cp4/attn") == zero, f"{zero} ratio-0 layers, each with its own attention graph"
+    assert kinds.get("cp4/pre") == m.n_layers - zero, "a compressed layer is pre+out, not one launch"
+    assert kinds.get("cp4/out") == m.n_layers - zero
+    # and the index family is built at the ROUND's pool, not the ordinary arena's
+    assert kinds.get("cp4/", 0) >= 10, "the rows-arm index family at the round's own block count"
+    assert len(cp4_read_write) >= 90, (
+        f"only {len(cp4_read_write)} CP4 graphs built; the round builds about a hundred, so the sweep is "
+        "silently covering less than it claims"
+    )
+    assert C4.R == 512, "the round's tokens a slice"
+
+
 def test_the_sweep_states_which_arms_it_does_not_build():
     """The counts above are the ORDINARY path. Five arms build no graphs in this fixture, so the sweep is
     silent about them -- and silence read as coverage is how a guard stops being one. Pin the exclusions,
@@ -358,7 +448,9 @@ def test_the_sweep_states_which_arms_it_does_not_build():
     m = _fake_model()
     assert m.stages == 0, "DSpark's draft graphs are not in the sweep"
     assert m.media is False, "the media/image graphs are not in the sweep"
-    assert m.cp4_requested is False, "the CP4 round graphs are not in the sweep"
+    assert m.cp4_requested is False, (
+        "the CP4 round graphs are not in the ORDINARY sweep -- they have their own, `cp4_read_write`"
+    )
     assert m.engram is None, "the engram-card gather is not in the sweep"
     assert not any(m.dense(s) for s in m.shapes), (
         "the dense compressor arm is not in the sweep"
