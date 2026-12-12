@@ -556,3 +556,42 @@ rows → `{}`; the sampled id passing through as the first entry; logprobs non-i
 
 **Nothing is wired into `_forward_cp4`.** These tests prove the wiring, not the sampler; the device observation
 above is what would close that gap, and it waits for an explicit GO.
+
+## The top_logprobs>0 diagnostic: PASS — the sampler's own top-1 is the emitted token
+
+`job-15764`, one 20k request with `RESIN_PREFILL_SEQ_TOP5=5` + `RESIN_DS41_HEAD_DEBUG=1`. The request then raised
+`runner did not return requested top logprobs`, as expected — that raise is what proves top-5 was genuinely
+requested, and the print sits before it.
+
+**Two distinct parameter rows appeared, and the distinction is the finding:**
+
+| rounds | params row | `ntop` | top list |
+|---|---|---|---|
+| 12 | `[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]` | 0 | `-1` — the row's sample is **not used**, so the Engine's `sampling_mask` is false and `plan_params` writes `ntop = 0` (`common/sampling.py:118,128`) |
+| **4** | `[0.0, 1.0, 0.0, 0.0, 0.0, **5.0**, **1.0**, 0.0]` | **5** | **a real list** — the round whose sample IS used |
+
+The four lines that matter, at `starts [20224]`:
+
+```
+emitted [223]
+top_idx0 [223, 1, 8060, 305, 539, -1, -1, -1]
+top_lp0  [-0.0804, -5.0376, -5.2221, -5.3227, -5.6042, 0.0, 0.0, 0.0]
+top1_is_emitted True
+```
+
+**Every element of the predeclared pass condition holds:** `top_idx[0] == 223 == emitted[0]`; the five ids are in
+`[0, vocab)`; and the five logprobs are non-increasing (`non_inc False` is the boolean looking at eight entries
+including the three zeros — the raw values are correct, which is exactly why the reviewer said to judge the raw
+line).
+
+**So: the sampler's own top-k is well formed and its top-1 is the token it emitted.** The plumbing source is
+proven, and the sampler is not defective on this path. It also means the earlier `dump_step` disagreement was
+about comparing the *logits buffer* against the sampled token, not about the sampler's decision — the sampler's
+own list is authoritative and agrees with itself.
+
+**And it explains the `-1`s without any defect:** a CP4 round whose sample is unused is never asked for a top list.
+Only the last round of a prefill is, which is why 12 of 16 lines show `ntop = 0`.
+
+Wiring the forward is now unblocked *on evidence*, and still needs its own GO. What it must do: forward
+`sampled["top_idx"]`/`["top_lp"]` in `(TOP, rows)` order, cast to uint32, only when the row's `ntop > 0` — and a
+row with `ntop == 0` contributes nothing to `top_indptr`, which the running-sum construction already handles.
