@@ -14,8 +14,6 @@ from __future__ import annotations
 import types
 from types import SimpleNamespace
 
-import pytest
-
 from resin_models_gaudi.deepseek_v41 import layers as L
 from resin_models_gaudi.deepseek_v41.model import (
     QUERY_BLOCK,

@@ -723,9 +723,9 @@ def test_the_collective_count_of_a_round_is_the_designs():
     sections = cp4.round_sections(round_of(), CFG, 40)
     collectives = cp4.section_collectives(sections)
     # Per layer: one 176-row window gather, four global MoE all-gathers and one reduce-scatter. The four KV
-    # sources add one compressed and one index gather each, and the ratio-2 owners add one state broadcast.
+    # sources add one compressed gather each. NO state broadcast: a CP4 round's ratio-2 groups never
+    # straddle a rank boundary, which the assertion below pins.
     kv = [2, 8, 14, 20]
-    ratio2 = [li for li in kv if CFG.compress_ratios[li] == 2]
     # 40 layers of one window gather + four MoE gathers + one reduce-scatter, the four KV sources' one
     # compressed gather each, and the head's three broadcasts and one logits gather
     expected = 40 * (1 + 4 + 1) + len(kv) * 1 + 4
@@ -910,7 +910,6 @@ def test_a_multi_row_plan_is_refused_not_delegated():
     from types import SimpleNamespace
 
     from resin import BatchPhase
-
     from resin_models_gaudi.deepseek_v41 import runner as R
 
     ordinary = SimpleNamespace(forward=lambda plan: ("ordinary", plan))
@@ -1000,7 +999,6 @@ class _Stub:
 
     def __init__(self, cfg, layers, tp, ranks=4):
         import itertools
-
         from types import SimpleNamespace
 
         from resin_models_gaudi.deepseek_v41 import native as N
@@ -2020,9 +2018,9 @@ def test_the_window_page_index_is_row_relative_not_global():
     end 8192) holds logical 30..63, its publication is logical 63 -> offset 33, and rank 0's prior copy reads
     logical 31 -> offset 1 -- not the clamped 31, which is logical 61.
     """
-    import numpy as np
-
     from types import SimpleNamespace
+
+    import numpy as np
 
     start, width = 30, 34
     slabs = np.array([1] * width, np.uint32)
@@ -2061,9 +2059,9 @@ def test_a_window_page_outside_the_rows_table_is_an_error_not_a_none_row():
     """`page_row` must FAIL for a position outside the row's sliding table, and that failure must not be
     swallowed: the broad `except Exception` used to turn it into `win_prior_row = None` (leaving a stale
     `win_pub_row`), so the mistake surfaced later as a wrong-key read instead of at the binding."""
-    import numpy as np
-
     from types import SimpleNamespace
+
+    import numpy as np
 
     from resin_models_gaudi.deepseek_v41.runner import DeepSeekV41GaudiRunner as R
 
@@ -2164,7 +2162,6 @@ def test_the_publication_reconstructs_the_page_from_the_gathered_block():
         n = (rnd.real_end - 1) % cp4.WINDOW + 1
         first = real - min(n, real)
         base = rnd.owner.rank * cp4.SEAM_ROWS * cp4.KV_ROW_BYTES
-        page = np.zeros(cp4.WINDOW + 1, dtype=np.uint8)
         page_bytes = np.zeros((cp4.WINDOW + 1, cp4.KV_ROW_BYTES), np.uint8)
         page_scales = np.zeros(cp4.WINDOW, np.float32)
         for kind, src, dst, nbytes in cp4.publish_copies(rnd, arena_row=0):
@@ -2407,3 +2404,58 @@ def test_an_engram_kv_source_collapses_the_post_engram_stream_in_its_compressor(
     assert "sl(cp4_attention_input(layer, self.engram_layers)" in seg, seg[:400]
     assert '"X": sl("x0"' not in seg, seg[:400]
     assert src.count("sl(cp4_attention_input(layer, self.engram_layers)") >= 2, "attn_in too"
+
+
+def test_the_rounds_index_tables_are_written_whole_for_a_partial_slice():
+    """The `blk` property on the CP4 side: every block `ds_ix_gslot` reads must hold THIS round's record.
+
+    `ds_ix_gslot` bakes `nblk = Shape.blocks` into its recipe and reads `blk[0,b]`/`blk[1,b]` for EVERY
+    `b < nblk`, deriving each slot's `len` from that record's `seen` -- the same reader that made a partial
+    write a history-dependent residue on the ordinary path (`27e9829`). A round's last slice is partial
+    whenever `n_real` does not fill it, so this pins the two halves of the contract on that case:
+
+    * the blocks the slice covers hold their own (first position, entries seen);
+    * the blocks it does NOT cover hold the PADDING record -- `np.zeros`, so `q = 0, seen = 0` -- which is
+      what makes the kernel emit its own "no keys" slot rather than the previous round's positions;
+    * and `ix_vis` / `ix_visb` / `cmp_blocks` cover every column of every slice, with the padding columns
+      reading zero entries and no pages rather than a stale count.
+    """
+    # 1280 real tokens over 4 slices of 512: slices 0 and 1 are full, slice 2 has 256, slice 3 has none
+    rnd = round_of(n_real=1280)
+    qb = cp4.QUERY_BLOCK
+    t = cp4.index_tables(rnd, 0, heads=64, qb=qb, pages=8, kmax=8192, pair_rows=97)
+    blocks = cp4.R // qb  # what `Shape(R, prefill=True).blocks` is, and what the recipe bakes
+    assert blocks == 4
+    for ratio in (1, 2):
+        blk = t[f"blk{ratio}"]
+        assert len(blk) == 2 * cp4.R * rnd.n_slices
+        for sl in range(rnd.n_slices):
+            pos0 = rnd.my_start(0) + sl * cp4.R
+            real = min(max(0, rnd.n_real - sl * cp4.R), cp4.R)
+            covered = -(-real // qb)
+            band = blk[2 * cp4.R * sl : 2 * cp4.R * (sl + 1)]
+            for b in range(covered):
+                q = pos0 + b * qb
+                seen = min((q + qb) // ratio, (pos0 + real) // ratio)
+                assert band[2 * b : 2 * b + 2].tolist() == [q, seen], (ratio, sl, b)
+            for b in range(covered, blocks):
+                assert band[2 * b : 2 * b + 2].tolist() == [0, 0], (
+                    f"ratio {ratio} slice {sl} block {b}: a block this slice does not cover must hold the "
+                    "padding record (q = 0, seen = 0); anything else is the previous round's position, and "
+                    "ds_ix_gslot reads every block"
+                )
+            # and nothing past the shape's own blocks is claimed
+            assert not band[2 * blocks :].any(), (ratio, sl)
+        # the per-column tables cover every column of every slice
+        vis = t[f"ix_vis{ratio}"]
+        visb = t[f"ix_visb{ratio}"]
+        pages = t[f"cmp_blocks{ratio}"]
+        assert len(vis) == cp4.R * rnd.n_slices and len(visb) == len(vis)
+        assert len(pages) == cp4.R * 8 * rnd.n_slices
+        for sl in range(rnd.n_slices):
+            real = min(max(0, rnd.n_real - sl * cp4.R), cp4.R)
+            band = vis[cp4.R * sl : cp4.R * (sl + 1)]
+            # a padding column sees nothing: the count is 0 and every page is -1, not a stale count
+            assert not band[real:].any(), (ratio, sl)
+            pband = pages[cp4.R * 8 * sl : cp4.R * 8 * (sl + 1)]
+            assert (pband[real * 8 :] == -1).all(), (ratio, sl)

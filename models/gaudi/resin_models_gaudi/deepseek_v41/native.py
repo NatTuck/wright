@@ -18,7 +18,6 @@ device's table buffer, sampler buffers and event slots are the model's.
 from __future__ import annotations
 
 import os
-
 import os as _os
 
 import numpy as np
@@ -27,7 +26,6 @@ from resin_models_gaudi.deepseek_v41 import cp4 as C4
 from resin_models_gaudi.deepseek_v41.cache import WINDOW_GROUP
 from resin_models_gaudi.deepseek_v41.model import (
     _REGISTERS,
-    _IxMergeOp,
     _SAMPLE_LAST,
     _SAMPLE_TABLE,
     _SAMPLED,
@@ -38,6 +36,7 @@ from resin_models_gaudi.deepseek_v41.model import (
     PREFILL_BUCKETS,
     TMAX,
     Shape,
+    _IxMergeOp,
     bucket,
 )
 from resin_models_gaudi.synapse import runtime
@@ -228,7 +227,7 @@ def build_executor(runner):
                 _SAMPLED["top_lp"],
                 _SAMPLED_BYTES,
             ),
-        ),  # fmt: skip
+        ),
         sample=(sample, _SAMPLE_LAST),
         geometry=(g.slab_rows, g.window_block_rows, g.history_block_rows, per),
         model={
@@ -337,7 +336,6 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
         kind, payload = name, args
         _ordinal[0] += 1
         if _trace:
-            import sys as _sys
 
             if kind == "allgather:window":
                 _what = f"rows={payload.send_rows}"

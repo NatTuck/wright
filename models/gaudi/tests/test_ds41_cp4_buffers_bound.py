@@ -22,8 +22,6 @@ from __future__ import annotations
 import pathlib
 import re
 
-import pytest
-
 ROOT = pathlib.Path(__file__).resolve().parents[3] / "models" / "gaudi" / "resin_models_gaudi"
 FILES = (
     ROOT / "deepseek_v41" / "model.py",
@@ -47,7 +45,7 @@ REMOVED = ("moe_tile_idx", "moe_tile_wt", "moe_tile_e", "cap_c", "cap_emb_c")
 def _allocations() -> dict[str, str]:
     """`name -> the allocation line`, from `_cp4_buffers`, expanding the `{r}` loop."""
     lines = (ROOT / "deepseek_v41" / "model.py").read_text().split("\n")
-    start = next(i for i, l in enumerate(lines) if "def _cp4_buffers" in l)
+    start = next(i for i, line in enumerate(lines) if "def _cp4_buffers" in line)
     end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith("    def "))
     out: dict[str, str] = {}
     for line in lines[start:end]:

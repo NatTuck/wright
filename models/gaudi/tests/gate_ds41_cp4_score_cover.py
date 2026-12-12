@@ -36,7 +36,7 @@ from test_ds41_index_chain import _malloc_upload
 from resin_models_gaudi.deepseek_v41 import layers as L
 from resin_models_gaudi.deepseek_v41 import model as M
 from resin_models_gaudi.synapse.graph import RecipeCache
-from resin_models_gaudi.synapse.runtime import BF16, F32, F8, I32, U8, open_device
+from resin_models_gaudi.synapse.runtime import BF16, F8, F32, I32, U8, open_device
 
 R = M.C4.R  # 512: one local slice
 INDEX_KEYS = M.INDEX_KEYS

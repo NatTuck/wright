@@ -18,7 +18,14 @@ import os
 
 import numpy as np
 import pytest
-from test_ds41_kernels import Run, bf16_round, fp8_byte, fp8_value, mx4_values, pow2_scale
+from test_ds41_kernels import (
+    Run,
+    bf16_round,
+    fp8_byte,
+    fp8_value,
+    mx4_values,
+    pow2_scale,
+)
 
 
 @pytest.fixture(scope="module")
@@ -45,7 +52,11 @@ H, E, K, W, LIM, RSCALE, EPS = 5120, 384, 6, 576, 10.0, 1.5, 1e-20
 
 def _case(seed: int, T: int):
     """Synthetic MXFP4 expert slots (device layout) + the four routed tables, and the numpy truth."""
-    from resin_models_gaudi.deepseek_v41.weights import even_odd_rows, expert_k, slot_rows
+    from resin_models_gaudi.deepseek_v41.weights import (
+        even_odd_rows,
+        expert_k,
+        slot_rows,
+    )
 
     rng = np.random.default_rng(seed)
     w0 = W // 128 * 128
@@ -271,7 +282,11 @@ def test_cp4_route_graph_shared_expert_matches_the_four_shards(device, recipes, 
     from dataclasses import replace
 
     from resin_models_gaudi.deepseek_v41 import layers as L
-    from resin_models_gaudi.deepseek_v41.weights import even_odd_rows, mx8_rows, row_scale_of
+    from resin_models_gaudi.deepseek_v41.weights import (
+        even_odd_rows,
+        mx8_rows,
+        row_scale_of,
+    )
     from resin_models_gaudi.loading.convert import kperm
 
     T, WF, RANKS = 512, 2304, 4

@@ -243,8 +243,8 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
         import json as _json
 
         from resin_models_gaudi.deepseek_v41 import cp4 as _C4
-        from resin_models_gaudi.deepseek_v41.model import TMAX as _TMAX
         from resin_models_gaudi.deepseek_v41.model import CP4_WRITE as _CHUNK
+        from resin_models_gaudi.deepseek_v41.model import TMAX as _TMAX
 
         chunk = int(_CHUNK) or 4096
         rows, cursor = [], 0
