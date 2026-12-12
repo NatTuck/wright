@@ -2365,7 +2365,8 @@ impl Ds41Executor {
     /// the attention that reads it.
     /// The sampler over a CP4 round's compact logits: one column a row, read from the buffer the round's
     /// selected head filled (`HEAD_COLS` columns a rank, the sampled column in every lane). Returns the rows'
-    /// sampled tokens and their logprobs, in row order.
+    /// sampled tokens and their logprobs, then the sampler's OWN top-k ids and logprobs -- all four from the same
+    /// `staged()` host buffer, read after `wait_stage`, so the top arrays cost no extra transfer.
     fn cp4_sample(
         &mut self,
         py: Python<'_>,

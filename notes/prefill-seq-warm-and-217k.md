@@ -628,3 +628,36 @@ weaker than a same-boot control and is why the sampled-id comparison is stated a
 
 The `non_increasing False` in the raw line is the boolean reading eight entries including three zeros; the five
 real values are strictly decreasing, as the Engine-returned arrays show.
+
+## One-transfer verification: the top-5 request adds NO transfer and still agrees with the sample
+
+`job-15837`, the same one-request 20k plan with `top_logprobs = 5` and `HEAD_DEBUG` on, now that `cp4_sample`
+returns the **already-staged** top arrays. **Exit 0, no raise, report written, no `[cp4top-fail]`.**
+
+```
+[cp4top] rows 1 seqs [1] starts [20224] emitted [223]
+         top_idx0 [223, 1, 8060, 305, 539, -1, -1, -1]
+         top_lp0  [-0.0804, -5.0376, -5.2221, -5.3227, -5.6042, 0.0, 0.0, 0.0]
+         top1_is_emitted True counts [5] top_n 5
+```
+
+| step | top-1 | emitted | ids | logprob[0] |
+|---|---|---|---|---|
+| 0 | 223 | 223 | `[223, 1, 8060, 305, 539]` | -0.08043 |
+| 1 | 3712 | 3712 | `[3712, 19097, 19037, 6391, 23]` | -0.00043 |
+| 2 | 553 | 553 | `[553, 504, 3130, 11676, 779]` | -0.00152 |
+| 3 | 14 | 14 | `[14, 16, 3108, 7835, 201]` | -0.03011 |
+| 4 | 223 | 223 | `[223, 8060, 4588, 15090, 305]` | -0.00904 |
+| 5 | 3712 | 3712 | `[3712, 19097, 6391, 19037, 23]` | -0.00017 |
+| 6 | 779 | 779 | `[779, 736, 553, 397, 907]` | -0.00109 |
+| 7 | 14 | 14 | `[14, 16, 3108, 271, 343]` | -0.00501 |
+
+**`top-1 == emitted` at 8 of 8**, five entries every step, no `-1`/4294967295, all ids in `[0, 129280)`, logprobs
+non-increasing, step 0's chosen-token logprob `-0.08043` equal to `top_lp0[0]`, and the raw `[cp4top]` line
+agreeing with the Engine-returned arrays on ids and order.
+
+**Transfer count: 0 explicit D2H/H2D** beyond the existing completed-token sample transfer (it was 3 with
+`HEAD_DEBUG` on, 2 with it off). The diagnostic's own reads are gone too, so the diagnostic run adds none.
+
+**Sampling unperturbed:** the generated ids `[223, 3712, 553, 14, 223, 3712, 779, 14]` are exactly the `A_cold`
+control's, and `A_cold` remains `top5_steps: 0` — the `top_logprobs = 0` path is unchanged.
