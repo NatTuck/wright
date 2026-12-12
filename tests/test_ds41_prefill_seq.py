@@ -1,0 +1,297 @@
+"""The sequence gate's judgement, tested without a device.
+
+WHY. `scripts/prefill_seq.py` runs on four cards and prints one report; this file is where every judgement it
+makes is a pure function that can be shown to return the OTHER answer. The warm-prefix rule is the one that
+matters most, because its failure mode is silent: identical ids from a COLD cache look exactly like identical ids
+from a warm one, and a harness that accepted that would report a pass for a question it never asked.
+
+So each rule has a test that makes it fire and a test that makes it stay quiet:
+
+  * identical ids + non-zero hit            -> PASS
+  * identical ids + ZERO hit                -> INCONCLUSIVE (never a pass)
+  * DIFFERENT ids + non-zero hit            -> DEFECT, and the verdict names the carrier
+  * a hit that is not 256-aligned, or one that leaves nothing to prefill -> INVALID
+  * a cut-off or failed arm                 -> INVALID, before any comparison
+  * retrieval by EXACT ids                  -> PASS / DEFECT / INCONCLUSIVE at the cap
+  * a reference divergence at the first token on a robust decision -> DEFECT; later -> decode; weak -> UNCLASSIFIED
+"""
+
+from __future__ import annotations
+
+from scripts.prefill_gate import _row_split
+from scripts.prefill_seq import _judge
+
+PROMPT_LENS = {"p": 20480, "q": 20480, "a": 20480, "b": 20480}
+
+
+def _arm(ids, cached=0, n_predict=None, failure=None, finished_at=None):
+    """An arm that COMPLETED by default: `n_predict` defaults to the number of ids it produced, so the only
+    truncated arms in these tests are the ones that say so."""
+    ids = list(ids)
+    n_predict = len(ids) if n_predict is None else n_predict
+    return {
+        "generated": ids, "cached_tokens": cached, "n": len(ids), "n_predict": n_predict,
+        "failure": failure, "finished_at": len(ids) - 1 if finished_at is None and ids else finished_at,
+        "eos_at": None, "terminal": bool(len(ids) >= n_predict or finished_at is not None),
+        "complete": bool(len(ids) >= n_predict), "steps": 29,
+    }
+
+
+def _records(**named):
+    """The shape `run_prefill_seq` actually builds: `members` is a DICT for a batch, and the names live in
+    `member_names`. A fixture with a different shape let a key collision through to a boot."""
+    out = {}
+    for label, rec in named.items():
+        if rec.get("kind") == "batch":
+            out[label] = {"kind": "batch", "members": rec["members"], "prompt": "p",
+                          "member_names": list(rec["members"])}
+        else:
+            out[label] = dict(rec, kind="single", prompt=rec.get("prompt", "p"), members={},
+                              member_names=[rec.get("prompt", "p")])
+    return out
+
+
+def _judge_one(records, requests, notes=None, refs=None, threshold=2.0):
+    plan = {"requests": requests}
+    return _judge(plan, records, PROMPT_LENS, refs or {}, notes or {}, threshold, lambda ids: "")
+
+
+def test_identical_ids_with_a_real_hit_pass():
+    recs = _records(cold=_arm([1, 2, 3]), warm=_arm([1, 2, 3], cached=20224))
+    _, verdicts = _judge_one(recs, [
+        {"label": "cold", "suite": "s", "prompt": "p", "kind": "cold"},
+        {"label": "warm", "suite": "s", "prompt": "p", "kind": "warm", "compare_with": "cold"},
+    ])
+    assert any(v.startswith("PASS") and "20224" in v for v in verdicts), verdicts
+    assert not any(v.startswith(("DEFECT", "INCONCLUSIVE", "INVALID")) for v in verdicts), verdicts
+
+
+def test_identical_ids_with_a_ZERO_hit_are_inconclusive_not_a_pass():
+    """THE FALSE PASS: a cold cache and a warm one give the same ids, and only the count tells them apart."""
+    recs = _records(cold=_arm([1, 2, 3]), warm=_arm([1, 2, 3], cached=0))
+    _, verdicts = _judge_one(recs, [
+        {"label": "cold", "suite": "s", "prompt": "p", "kind": "cold"},
+        {"label": "warm", "suite": "s", "prompt": "p", "kind": "warm", "compare_with": "cold"},
+    ])
+    assert any(v.startswith("INCONCLUSIVE") and "NOT reused" in v for v in verdicts), verdicts
+    assert not any(v.startswith("PASS") for v in verdicts), verdicts
+
+
+def test_different_ids_with_a_non_zero_hit_name_the_carrier():
+    """The most informative outcome the gate can produce: the planner named a prefix and the answer changed."""
+    recs = _records(cold=_arm([1, 2, 3]), warm=_arm([1, 9, 3], cached=20224))
+    _, verdicts = _judge_one(recs, [
+        {"label": "cold", "suite": "s", "prompt": "p", "kind": "cold"},
+        {"label": "warm", "suite": "s", "prompt": "p", "kind": "warm", "compare_with": "cold"},
+    ])
+    assert any(v.startswith("DEFECT") and "localizes the carrier" in v for v in verdicts), verdicts
+
+
+def test_a_hit_that_cannot_be_a_prefix_reuse_is_invalid():
+    """`cached_tokens` is a block-table match, so it must be 256-aligned and must leave a token to prefill."""
+    recs = _records(cold=_arm([1, 2, 3]), warm=_arm([1, 2, 3], cached=100))  # not a multiple of 256
+    _, verdicts = _judge_one(recs, [
+        {"label": "cold", "suite": "s", "prompt": "p", "kind": "cold"},
+        {"label": "warm", "suite": "s", "prompt": "p", "kind": "warm", "compare_with": "cold"},
+    ])
+    assert any(v.startswith("INVALID") and "multiple of 256" in v for v in verdicts), verdicts
+
+    recs = _records(cold=_arm([1, 2, 3]), warm=_arm([1, 2, 3], cached=20480))  # the whole prompt
+    _, verdicts = _judge_one(recs, [
+        {"label": "cold", "suite": "s", "prompt": "p", "kind": "cold"},
+        {"label": "warm", "suite": "s", "prompt": "p", "kind": "warm", "compare_with": "cold"},
+    ])
+    assert any(v.startswith("INVALID") for v in verdicts), verdicts
+
+
+def test_a_cut_off_or_failed_arm_is_invalid_before_any_comparison():
+    recs = _records(cold=_arm([1, 2, 3]), warm=_arm([1, 2, 3], cached=20224, failure="boom"))
+    _, verdicts = _judge_one(recs, [
+        {"label": "cold", "suite": "s", "prompt": "p", "kind": "cold"},
+        {"label": "warm", "suite": "s", "prompt": "p", "kind": "warm", "compare_with": "cold"},
+    ])
+    assert any(v.startswith("INVALID") and "boom" in v for v in verdicts), verdicts
+
+    recs = _records(cold=_arm([1, 2, 3]), warm=_arm([1, 2, 3], cached=20224, n_predict=24, finished_at=None))
+    _, verdicts = _judge_one(recs, [
+        {"label": "cold", "suite": "s", "prompt": "p", "kind": "cold"},
+        {"label": "warm", "suite": "s", "prompt": "p", "kind": "warm", "compare_with": "cold"},
+    ])
+    assert any(v.startswith("INVALID") and "cut-off" in v for v in verdicts), verdicts
+
+
+def test_retrieval_by_exact_ids_pass_defect_and_cap():
+    notes = {"p#expect": [[10, 11, 12], [99, 10, 11, 12]]}
+    recs = _records(hit=_arm([10, 11, 12] + [0] * 21))
+    _, verdicts = _judge_one(recs, [{"label": "hit", "suite": "s", "prompt": "p", "kind": "single"}], notes)
+    assert any(v.startswith("PASS") for v in verdicts), verdicts
+
+    recs = _records(hit=_arm([99, 10, 11, 12] + [0] * 20))
+    _, verdicts = _judge_one(recs, [{"label": "hit", "suite": "s", "prompt": "p", "kind": "single"}], notes)
+    assert any(v.startswith("PASS") for v in verdicts), verdicts  # the declared alternate form
+
+    # a full-budget miss is a DEFECT; a miss short of the cap is INCONCLUSIVE
+    recs = _records(miss=_arm([7] * 24))
+    _, verdicts = _judge_one(recs, [{"label": "miss", "suite": "s", "prompt": "p", "kind": "single"}], notes)
+    assert any(v.startswith("DEFECT") for v in verdicts), verdicts
+
+    ran_out = _arm([7] * 5, n_predict=24)
+    ran_out["finished_at"] = None  # no finished event: the budget ran out
+    ran_out["terminal"] = False
+    recs = _records(short=ran_out)
+    _, verdicts = _judge_one(recs, [{"label": "short", "suite": "s", "prompt": "p", "kind": "single"}], notes)
+    assert any(v.startswith("INCONCLUSIVE") for v in verdicts), verdicts
+
+
+def test_a_mid_answer_divergence_is_distinguished_from_no_retrieval_at_all():
+    notes = {"p#expect": [[10, 11, 12]]}
+    recs = _records(mid=_arm([10, 11, 77] + [0] * 21))
+    _, verdicts = _judge_one(recs, [{"label": "mid", "suite": "s", "prompt": "p", "kind": "single"}], notes)
+    assert any("CODE PREFIX matched" in v for v in verdicts), verdicts
+
+
+def test_reference_divergence_is_classified_by_its_margin_and_by_where_it_lands():
+    ref = {"results": [{"id": "p", "generated_tokens": [1, 2, 3] + [0] * 21,
+                        "per_step_top5": [{"step": 0, "margin_nats": 6.0}]}]}
+    recs = _records(first=_arm([9, 2, 3] + [0] * 21))
+    _, verdicts = _judge_one(recs, [{"label": "first", "suite": "s", "prompt": "p", "kind": "single"}],
+                             refs={"s": ref})
+    assert any(v.startswith("DEFECT") and "FIRST token" in v for v in verdicts), verdicts
+
+    recs = _records(late=_arm([1, 2, 9] + [0] * 21))
+    _, verdicts = _judge_one(recs, [{"label": "late", "suite": "s", "prompt": "p", "kind": "single"}],
+                             refs={"s": ref})
+    assert any(v.startswith("UNCLASSIFIED") and "decode" in v for v in verdicts), verdicts
+
+    recs = _records(ok=_arm([1, 2, 3] + [0] * 21))
+    _, verdicts = _judge_one(recs, [{"label": "ok", "suite": "s", "prompt": "p", "kind": "single"}],
+                             refs={"s": ref})
+    assert any(v.startswith("PASS") and "matches the reference" in v for v in verdicts), verdicts
+
+
+def test_the_route_at_217k_comes_from_the_router_not_from_a_docstring(monkeypatch):
+    """217,000 tokens: 53 ROWS is arithmetic; how many are CP4 ROUNDS is the router's answer, and only its.
+
+    The first rows of a long prompt end at or below `min_prompt` (8,192) and take the ORDINARY path by selection,
+    so "53 rounds" -- which an earlier draft of the docstring claimed -- is wrong. This pins the real split and
+    fails if either the chunking or the threshold moves.
+    """
+    from resin_models_gaudi.deepseek_v41 import model as _model
+
+    monkeypatch.setattr(_model, "CP4_WRITE", 4096)  # what it is in a CP4 boot: row_tokens(CP4_TP)
+
+    class _M:
+        cp4_tp = 1024
+        nranks = 4
+
+    split = _row_split(_M(), list(range(217000)))
+    assert split["chunk"] == 4096
+    assert len(split["rows"]) == 53, len(split["rows"])
+    assert [r["end"] for r in split["rows"][:3]] == [4096, 8192, 12288]
+    assert split["rows"][-1]["end"] == 217000
+    assert split["rows"][-1]["length"] == 4008
+    # the first two rows are ordinary by selection; every later row is a round
+    assert split["rows"][0]["cp4"] is False
+    assert split["rows"][1]["cp4"] is False
+    assert split["cp4_rows"] == 51, split["cp4_rows"]
+    assert split["refusals"] == []
+    # the 4,008-token tail is above MIN_ROUND_TOKENS (176), so it is a legal round and does NOT fall back
+    assert split["rows"][-1]["cp4"] is True
+
+
+def test_a_batch_member_is_compared_against_ITS_OWN_cold_arm():
+    """The second half of the same bug: `compare_with` alone compared batch member B against A's ids, because
+    `ids_of` ignores `member` for a single record. `compare_with_map` is what makes the baseline per member."""
+    recs = _records(
+        a_cold=_arm([1, 2, 3]),
+        b_cold=_arm([7, 8, 9]),
+        ab={"kind": "batch", "members": {"a": _arm([1, 2, 3], cached=2048),
+                                        "b": _arm([7, 8, 9], cached=20224)}},
+    )
+    _, verdicts = _judge_one(recs, [
+        {"label": "a_cold", "suite": "s", "prompt": "p", "kind": "cold"},
+        {"label": "b_cold", "suite": "s", "prompt": "p", "kind": "cold"},
+        {"label": "ab", "suite": "s", "batch": ["a", "b"], "kind": "batch_warm",
+         "compare_with_map": {"a": "a_cold", "b": "b_cold"}},
+    ])
+    assert not any(v.startswith("DEFECT") for v in verdicts), verdicts
+    assert sum(1 for v in verdicts if v.startswith("PASS")) == 2, verdicts
+
+
+def test_the_record_shape_the_runner_builds_is_what_the_judge_reads():
+    """A batch record's `members` is a dict and its names are `member_names`; indexing the dict by name must
+    work and the names must not be stored in the same key. This is the exact crash the reviewer found."""
+    recs = _records(ab={"kind": "batch", "members": {"a": _arm([1]), "b": _arm([2])}})
+    rec = recs["ab"]
+    assert isinstance(rec["members"], dict)
+    assert rec["member_names"] == ["a", "b"]
+    assert rec["members"]["a"]["generated"] == [1]
+    _, verdicts = _judge_one(recs, [{"label": "ab", "suite": "s", "batch": ["a", "b"], "kind": "single"}])
+    assert not any(v.startswith("INVALID") for v in verdicts), verdicts
+
+
+# ------------------------------------------------------------------ the expected-hit rules (review 2-6)
+
+def _warm_pair(cached, expect=None, kind="warm"):
+    recs = _records(cold=_arm([1, 2, 3]), warm=_arm([1, 2, 3], cached=cached))
+    req = [{"label": "cold", "suite": "s", "prompt": "p", "kind": "cold"},
+           {"label": "warm", "suite": "s", "prompt": "p", "kind": kind, "compare_with": "cold"}]
+    if expect is not None:
+        req[1]["expect_hit_min"] = expect
+    return _judge_one(recs, req)
+
+
+def test_a_partial_hit_is_inconclusive_not_a_pass():
+    """256 cached tokens of a 20,480-token prompt is a hit that proves almost nothing about prefix reuse."""
+    _, verdicts = _warm_pair(256)
+    assert any(v.startswith("INCONCLUSIVE") and "below the" in v for v in verdicts), verdicts
+    assert not any(v.startswith("PASS") for v in verdicts), verdicts
+
+
+def test_a_declared_floor_is_what_the_arm_must_reach():
+    _, verdicts = _warm_pair(512, expect=512)
+    assert any(v.startswith("PASS") for v in verdicts), verdicts
+    _, verdicts = _warm_pair(256, expect=512)
+    assert any(v.startswith("INCONCLUSIVE") for v in verdicts), verdicts
+
+
+def test_a_cold_arm_that_reports_a_hit_is_invalid():
+    """If the clear did not take, the baseline is not a baseline."""
+    recs = _records(cold=_arm([1, 2, 3], cached=256))
+    _, verdicts = _judge_one(recs, [{"label": "cold", "suite": "s", "prompt": "p", "kind": "cold"}])
+    assert any(v.startswith("INVALID") and "clear did not take" in v for v in verdicts), verdicts
+
+
+def test_a_cleared_mixed_control_is_a_cold_identity_control_not_a_warm_miss():
+    """It exists to show the ids are stable WITHOUT the cache, so a zero hit must not make it INCONCLUSIVE."""
+    recs = _records(cold=_arm([1, 2, 3]), again=_arm([1, 2, 3], cached=0))
+    _, verdicts = _judge_one(recs, [
+        {"label": "cold", "suite": "s", "prompt": "p", "kind": "cold"},
+        {"label": "again", "suite": "s", "prompt": "p", "kind": "mixed_cleared", "compare_with": "cold"},
+    ])
+    assert any(v.startswith("PASS") and "cache cleared" in v for v in verdicts), verdicts
+    assert not any(v.startswith("INCONCLUSIVE") for v in verdicts), verdicts
+
+
+def test_an_eos_completed_retrieval_miss_is_a_defect_and_a_truncated_one_is_inconclusive():
+    notes = {"p#expect": [[10, 11, 12]]}
+    # stopped on its own after 5 tokens: a completed answer without the key -> DEFECT
+    recs = _records(m=_arm([7] * 5, n_predict=32, finished_at=4))
+    _, verdicts = _judge_one(recs, [{"label": "m", "suite": "s", "prompt": "p", "kind": "single"}], notes)
+    assert any(v.startswith("DEFECT") and "finished on its own" in v for v in verdicts), verdicts
+    # ran out of budget: INCONCLUSIVE, and the message quotes a NUMBER of tokens, not a bool
+    truncated = _arm([7] * 5, n_predict=32)
+    truncated["finished_at"] = None
+    truncated["terminal"] = False
+    recs = _records(m=truncated)
+    _, verdicts = _judge_one(recs, [{"label": "m", "suite": "s", "prompt": "p", "kind": "single"}], notes)
+    assert any(v.startswith("INCONCLUSIVE") and "27 token(s) short" in v for v in verdicts), verdicts
+
+
+def test_a_member_missing_from_the_reference_is_reported_id_only():
+    ref = {"results": [{"id": "other", "generated_tokens": [1],
+                        "per_step_top5": [{"step": 0, "margin_nats": 6.0}]}]}
+    recs = _records(a=_arm([1, 2, 3]))
+    _, verdicts = _judge_one(recs, [{"label": "a", "suite": "s", "prompt": "p", "kind": "single"}],
+                             refs={"s": ref})
+    assert any(v.startswith("UNCLASSIFIED") and "ID-ONLY" in v for v in verdicts), verdicts

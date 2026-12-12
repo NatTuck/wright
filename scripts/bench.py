@@ -596,6 +596,21 @@ def _run_rank(
             finally:
                 _empty_report(report_path)
             raise SystemExit(0)
+        # THE SEQUENCE GATE: many requests, one loaded engine, no reboots -- cold/warm/shared-prefix/mixed/batch
+        # arms and multi-suite runs (3k ordinary path, 20k CP4, 217k integration). Env-switched like the modes
+        # below, and it needs this harness for the ranks, the model load and the card claim.
+        if os.environ.get("RESIN_PREFILL_SEQ"):
+            from scripts.prefill_seq import run_prefill_seq
+
+            if worker is not None and not groups.is_driver:
+                _empty_report(report_path)
+                raise SystemExit(0)
+            try:
+                if rank == 0:
+                    run_prefill_seq(engine, raw, spec, checkpoint, options)
+            finally:
+                _empty_report(report_path)
+            raise SystemExit(0)
         # THE 20k PREFILL GATE: solo vs batch-2 on the SAME request, plus the oracle's first token. Env-switched
         # for the same reason as the modes below (an option is dropped through three signatures), and it needs
         # this harness for the ranks, the model load and the card claim.
