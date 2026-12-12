@@ -1,4 +1,5 @@
-"""The window gather's page index is ABSOLUTE; the page table's width is RELATIVE. RED on this tree.
+"""The window gather's two page tables: the tiled stream's is GLOBAL and absolute, the CP4 staging's is
+per-slot and window-relative. One word, two tables -- and that collision was a night of work.
 
 `ds_gather_win_blk.c` computes
 
@@ -7,33 +8,33 @@
         lat0 = lat_pages[pos >> 7];          // indexes by the ABSOLUTE page number
     }
 
-and the guard bounds the position, **never the index**. The table is declared `(C // PAGE, S)`
-(`layers.py:420`) and the fill writes it relative to the column's window start (`key0 / page + p`), so the
-index and the table disagree unless the window starts at absolute page 0.
+and its table is `win_pages` -- **1-D and GLOBAL** (`_stream_window_block`, `layers.py:2357-2360`), `-1` for
+every page that is not resident, so the absolute index is safe by the sentinel. That is the ordinary prefill's
+tiled stream (`attention_out_tile_graph`), and its arithmetic is asserted below.
 
-Two callers, and the arithmetic is the same for both:
+The CP4 staging binds a table to a **different kernel**: `b["win_lat"]` goes to `lat_pages` on
+`rg_mla_gather_f32`, declared `(C // PAGE, S)` (`layers.py:420`, `:1066`, `:2172`), and `mla_gather.c` reads
+`lat_pages[page, s]` with `page = j / (128 / 32)` -- the page of the WINDOW, **per slot**. Five staging pages,
+eight query slots, the same five pages for every slot (`cp4.win_lat_pages`). The buffer used to be named
+`win_pages`, and that name alone produced a defect statement, a RED gate, and three agents inheriting it from
+each other: manual rule 3, *never infer a mechanism from an identifier*, applied to a Python dict key.
 
-* the **CP4 staging** binds `b["win_pages"]` (`model.py:1576`) with `C = WIN_STAGE_KEYS = 640`, so its row is
-  `640 // 128 = 5` entries, and `runner.py:1625` writes `meta[0] = pos0` -- the slice's ABSOLUTE start. At
-  `pos0 = 8192` the index is ~64 against 5.
-* the **ordinary path** binds `lat.{layer}` with the step's own span, and a chunk at `pos0 = 2048` indexes
-  absolute pages 16..32 against a row sized for the step's span.
-
-`pos0 == 0` is the only in-range case, which is why turn 0 behaves differently in every measurement.
-
-This file is arithmetic: no card, no recipe, no device. The defect is a comparison between an index's range and
-a table's width, and both are constants.
+This file is arithmetic: no card, no recipe, no device.
 """
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 PAGE = 128
 WINDOW = 128
+STAGE_PAGES = 5  # cp4.WIN_STAGE_PAGES
+STAGE_SLOTS = 8  # cp4.WIN_STAGE_SLOTS
 
 
 def index_range(pos0: int, real: int) -> tuple[int, int]:
-    """The `pos >> 7` indices the kernel computes for a row of `real` columns at absolute `pos0`.
+    """The `pos >> 7` indices the tiled stream's kernel computes for a row of `real` columns at absolute
+    `pos0`.
 
     `pos = pos0 + s - 127 + kbase + k` for s in [0, real) and the 128-key window, so the low end is
     `pos0 - 127` and the high end is `pos0 + real - 1`.
@@ -41,27 +42,6 @@ def index_range(pos0: int, real: int) -> tuple[int, int]:
     low = max(0, pos0 - (WINDOW - 1))
     high = pos0 + real - 1
     return low >> 7, high >> 7
-
-
-def test_the_cp4_staging_index_is_out_of_range_at_a_slice_start():
-    """`win_keys = 640` -> a 5-entry row. `pos0 = 8192` indexes ~64. RED on this tree."""
-    pages = 640 // PAGE  # 5
-    low, high = index_range(8192, 512)
-    assert low >= 0
-    assert high >= pages, (
-        f"pos0=8192 indexes pages {low}..{high} of a {pages}-entry row -- the read is out of bounds. "
-        f"This assertion FAILS on the current tree, which is the point: it is the defect."
-    )
-
-
-def test_only_the_first_slice_of_the_first_round_is_in_range():
-    """`pos0 == 0` is the single in-range case, which is why turn 0 behaves differently everywhere."""
-    pages = 640 // PAGE
-    low, high = index_range(0, 512)
-    assert high < pages, "the first slice is in range -- that is the turn-0 signature"
-    for pos0 in (512, 1024, 4096, 8192, 100_000):
-        _, high = index_range(pos0, 512)
-        assert high >= pages, f"pos0={pos0} should be out of range"
 
 
 def test_the_ordinary_path_is_global_and_safe():
@@ -84,48 +64,15 @@ def test_the_ordinary_path_is_global_and_safe():
         )
 
 
-def test_the_cp4_staging_violates_the_contract():
-    """The same kernel argument, from the CP4 staging: `b["win_pages"]` is sized `WIN_STAGE_KEYS // 128 = 5`
-    -- a table whose contract is GLOBAL, sized for a WINDOW. RED on this tree.
-
-    This is the defect in one sentence: the index is legitimate for the contract; the row being five entries is
-    the violation; and the "one page short" case is the same violation seen from the other side, because a
-    window-sized table cannot cover a window that straddles six pages.
-    """
-    contract = 4096  # model.pages: what the kernel's contract says the width is
-    staging = 640 // PAGE  # 5: what the CP4 staging passes TODAY -- the defect
-    # THE GATE ASSERTS THE CONTRACT, NOT THE DEFECT. An earlier version asserted `staging < contract`, which
-    # passes on the broken tree and FAILS once the fix lands -- a test that documents a bug instead of gating
-    # it, which is the vacuous-gate pattern inverted and worse than no test at all.
-    assert staging == contract, (
-        f"the CP4 staging's page table is {staging} entries but the kernel's contract is a GLOBAL table of "
-        f"{contract} (model.pages). RED on this tree: the staging passes a table sized for a window."
-    )
-    low, high = index_range(8192, 512)
-    assert high >= staging, (
-        f"pos0=8192 indexes pages {low}..{high} of the {staging}-entry staging row: out of bounds by "
-        f"arithmetic, on the current tree. RED."
-    )
-    assert high < contract, (
-        f"the same index against the {contract}-entry GLOBAL row is in range: the fix is to size the table to "
-        f"the contract, not to guard the index"
-    )
-
-
 @pytest.mark.parametrize("pos0,real", [(0, 512), (8192, 512), (100_000, 512), (100_000, 4096)])
-def test_the_fix_is_the_contract_not_a_rebase_and_not_a_guard(pos0, real):
-    """The fix: size the staging's page table to the CONTRACT -- `model.pages` entries, filled `-1` then the
-    resident pages, exactly as the ordinary path does. Then the absolute index is in range by construction and
-    every unpublished page is `-1` and skipped.
+def test_the_tiled_stream_index_is_in_range_against_the_global_row(pos0, real):
+    """Why the tiled stream needs no rebase: the index is ABSOLUTE and the row is GLOBAL, so the pair is in
+    range by construction for any chunk, and every non-resident page is `-1` and skipped.
 
-    This replaces an earlier version of this file that asserted a RE-BASE. A rebase also bounds the index, but it
-    changes the meaning of the table for one caller while the kernel's contract stays global -- two keyings for
-    one argument, which is the defect class this project keeps finding. And a guard (`if idx < pages`) would turn
-    the out-of-bounds read into a silently skipped one, making the window empty at every slice start: a
-    correctness change disguised as a bounds check.
-
-    The cost objection to a global table was wrong by three orders of magnitude: ~4096 entries x 4 B = 16 KB a
-    layer, ~650 KB for 40 layers. It dissolved the moment it was multiplied out.
+    This replaces the CP4 half of an earlier version of this file, which asserted that the CP4 staging's
+    window-sized table was "short" for the same index. It is not: that table is not this kernel's argument.
+    A rebase was never needed here and a guard would be wrong -- a guard turns an out-of-bounds read into a
+    silently skipped page, making the window empty at every slice start.
     """
     contract = 4096  # model.pages at 512k: the width the kernel's contract requires
     low, high = index_range(pos0, real)
@@ -133,14 +80,62 @@ def test_the_fix_is_the_contract_not_a_rebase_and_not_a_guard(pos0, real):
         f"pos0={pos0} real={real} indexes pages {low}..{high} of a {contract}-entry contract-width row: in "
         f"range by construction, with -1 for every unpublished page"
     )
-    # and for every slice past the first, the window-sized row the staging passes today is short for the SAME
-    # case, from the other side. `pos0 == 0` is the one case where the window-sized row suffices -- which is the
-    # turn-0 signature, asserted here rather than asserted away.
-    staging = 640 // PAGE
-    if pos0 > 0:
-        assert high >= staging, (
-            "the same index against the window-sized staging row is out of bounds -- the violation the fix "
-            "removes"
+
+
+def _staging_table_violations(flat: list[int]) -> list[str]:
+    """Every way a flat `lat_pages` table can be wrong for the CP4 staging.
+
+    The table's contract: slot `s`'s window page `p` is the first latent row of that page in the staging,
+    `129 * p` (128 latent rows plus the scale row, `cp4.stage_rows`), and every slot reads the SAME five
+    pages (`cp4.win_slots`: `key0 = 0`, `klen = WINDOW + real` -- a slot differs only in its query columns).
+    The runtime's dim0 (the page) is contiguous, so (page p, slot s) is the flat index `s * PAGES + p`.
+    """
+    bad: list[str] = []
+    if len(flat) != STAGE_SLOTS * STAGE_PAGES:
+        bad.append(
+            f"{len(flat)} entries, not {STAGE_SLOTS * STAGE_PAGES} "
+            f"({STAGE_SLOTS} slots x {STAGE_PAGES} pages)"
         )
-    else:
-        assert high < staging, "pos0 == 0 is the one in-range case: the turn-0 signature"
+    for s in range(STAGE_SLOTS):
+        for p in range(STAGE_PAGES):
+            i = s * STAGE_PAGES + p
+            got = flat[i] if i < len(flat) else None
+            if got != 129 * p:
+                bad.append(f"slot {s} page {p} is {got}, not {129 * p}")
+    return bad
+
+
+def test_the_cp4_staging_table_is_slot_major_and_every_slot_reads_the_same_five_pages():
+    """The gate on the table `model.py` binds: `cp4.win_lat_pages()`, read the way `mla_gather.c` reads it.
+
+    A REGRESSION GATE, NOT A RED-THEN-GREEN ONE, and the distinction is the honest part of this file. The
+    retired expression (`np.tile(a, (5, 8))`, 200 entries, shape (5, 40)) had a flat content that was already
+    correct -- `flat[s*5+p] == 129*p` -- because `np.tile` repeats the array in flat order. So no assertion
+    about content can distinguish the old code from the new. What this gate catches is the LENGTH (200 vs 40,
+    i.e. the shape that invited the misreading) and any permuted mapping; it was never RED on c5c444a and does
+    not claim to have been.
+    """
+    from resin_models_gaudi.deepseek_v41 import cp4
+
+    flat = cp4.win_lat_pages()
+    assert _staging_table_violations(flat) == []
+    assert len(flat) == cp4.WIN_STAGE_SLOTS * cp4.WIN_STAGE_PAGES
+    # and it is the staging's own layout, not the arena's: page p starts at row 129 * p
+    assert flat[: cp4.WIN_STAGE_PAGES] == [129 * p for p in range(cp4.WIN_STAGE_PAGES)]
+
+
+def test_the_gate_fails_on_the_shape_that_seeded_the_defect():
+    """NEGATIVE CONTROL. If this passes, the gate above is decoration: a checker that accepts everything
+    reports the same verdict as a checker that is never run.
+
+    Both rejected inputs are real: the first is the retired `(5, 40)` expression (rejected by length), the
+    second is what a table looks like if the page index is computed from an absolute position (the tiled
+    stream's keying) instead of the window's -- `129 * ((3p + s) % 5)`, the mapping a `(5, 40)` buffer yields
+    when it is read as a 2-D `(5, 8)` array rather than as the flat slot-major run.
+    """
+    old = np.tile(np.arange(STAGE_PAGES, dtype=np.int32) * 129, (STAGE_PAGES, 8)).ravel().tolist()
+    assert _staging_table_violations(old), "the (5, 40) tile must be rejected by its length"
+    permuted = [129 * ((3 * p + s) % STAGE_PAGES) for s in range(STAGE_SLOTS) for p in range(STAGE_PAGES)]
+    assert _staging_table_violations(permuted), "a permuted table must be rejected"
+    # and the control itself is not vacuous: the right table passes the same checker
+    assert _staging_table_violations([129 * p for _ in range(STAGE_SLOTS) for p in range(STAGE_PAGES)]) == []
