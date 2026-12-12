@@ -33,9 +33,11 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-for _p in (str(ROOT), str(ROOT / "models/gaudi")):
+for _p in (str(ROOT), str(ROOT / "models/gaudi"), str(ROOT / "tests")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
+from ds41_fixture import config as _config  # noqa: E402
 
 
 # --------------------------------------------------------------------------- stub device
@@ -194,71 +196,6 @@ def _fake_model():
     return m
 
 
-def _config():
-    """The published checkpoint's geometry, inline, so this test never skips for want of a checkpoint.
-
-    It is the DeepSeek-V4.1-Flash-1017 config's own numbers; `test_the_fixture_matches_the_checkpoint`
-    checks them against the checkpoint when one is present.
-    """
-    from resin.models.deepseek_v41 import DeepSeekV41Config
-
-    return DeepSeekV41Config(
-        vocab_size=129280,
-        hidden_size=5120,
-        num_hidden_layers=40,
-        num_attention_heads=64,
-        num_key_value_heads=1,
-        head_dim=512,
-        q_lora_rank=1280,
-        o_lora_rank=1024,
-        o_groups=8,
-        rope_head_dim=64,
-        sliding_window=128,
-        # 40 backbone layers + the 3 DSpark stages, exactly as the checkpoint carries it
-        compress_ratios=(0, 0) + (2,) * 18 + (1,) * 20 + (0, 0, 0),
-        kv_source_layers=(2, 8, 14, 20),
-        index_source_layers=(2, 8, 14, 20, 24, 28, 32, 36),
-        index_topk=512,
-        index_head_dim=128,
-        num_routed_experts=384,
-        num_experts_per_token=6,
-        moe_intermediate_size=2304,
-        hc_mult=4,
-        expert_dtype="fp4",
-        candidate_source_layer=20,
-        candidate_topk_blocks=2048,
-        candidate_block_size=8,
-        engram_layer_ids=(1, 14),
-        engram_num_embeddings=(1 << 20, 1 << 20),
-        engram_max_ngram_size=4,
-        engram_n_heads=8,
-        engram_head_dim=64,
-        dspark_block_size=5,
-        dspark_noise_token_id=0,
-        dspark_target_layer_ids=(37, 38, 39),
-        dspark_markov_rank=256,
-        rms_norm_eps=1e-20,
-        rope_theta=10000.0,
-        compress_rope_theta=10000.0,
-        rope_factor=8.0,
-        rope_original_max_position=4096,
-        rope_beta_fast=32.0,
-        rope_beta_slow=1.0,
-        index_n_heads=32,
-        n_shared_experts=1,
-        routed_scaling_factor=1.5,
-        swiglu_limit=10.0,
-        hc_sinkhorn_iters=20,
-        hc_eps=1e-6,
-        engram_vocab_size=1 << 20,
-        engram_pad_token_id=0,
-        engram_compressed_vocab_size=1 << 20,
-        num_nextn_predict_layers=3,
-        dspark_n_routed_experts=384,
-        dspark_num_experts_per_tok=6,
-    )
-
-
 # --------------------------------------------------------------------------- the guard
 def test_no_graph_reads_an_anonymous_tensor_it_does_not_write(read_write):
     """A graph-local tensor read with no writer in its own graph is uninitialised scratch.
@@ -411,7 +348,11 @@ def _config_ok_buckets():
 def test_the_sweep_states_which_arms_it_does_not_build():
     """The counts above are the ORDINARY path. Five arms build no graphs in this fixture, so the sweep is
     silent about them -- and silence read as coverage is how a guard stops being one. Pin the exclusions,
-    so a change that makes an arm active fails here (and says which one) instead of passing universally."""
+    so a change that makes an arm active fails here (and says which one) instead of passing universally.
+
+    WHAT THIS IS NOT: it pins the FIXTURE's flags, so it sees someone flipping one in `_fake_model` and
+    cannot see an arm the fixture does not know about. It is a statement about this sweep's coverage, not
+    about the engine's."""
     from resin_models_gaudi.deepseek_v41 import model as M
 
     m = _fake_model()

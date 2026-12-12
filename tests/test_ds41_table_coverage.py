@@ -1,8 +1,10 @@
 """The step table image's write coverage: every byte the device reads is written by the step that reads it.
 
-CHECKPOINT-FREE, unlike `test_deepseek_v41_native_fill.py`: the geometry is inline, so this file runs in CI
-(that file carries a module-level skipif and is 13-skipped there, which would have made this gate vacuous
-exactly where it matters). Only the compiled extension is required, and its absence skips with a reason.
+CHECKPOINT-FREE, unlike `test_deepseek_v41_native_fill.py`: the geometry comes from `tests/ds41_fixture.py`,
+inline, so this file runs in CI (that file carries a module-level skipif and is 13-skipped there, which
+would have made this guard vacuous exactly where it matters). Only the compiled extension is required, and
+its absence skips with a reason. The fixture's numbers are checked against a checkpoint's own `config.json`
+by `test_ds41_graph_reads.py::test_the_fixture_matches_the_checkpoint` -- one copy, one check.
 
 THIS IS A REGRESSION GUARD, NOT A CORRECTNESS GATE. It passes on the code as it stands; its value is that
 it fails on a future break -- a change that stops writing a live column fails here in a second instead of
@@ -24,6 +26,7 @@ for _p in (str(ROOT), str(ROOT / "models/gaudi"), str(ROOT / "tests")):
 
 # the fill's own reference fixture and instrument; that module's `pytestmark` only skips the tests defined
 # in it, not the helpers imported here
+from ds41_fixture import config as _config  # noqa: E402
 from test_deepseek_v41_native_fill import (  # noqa: E402
     _POISON,
     _poisoned_fill,
@@ -36,67 +39,6 @@ pytestmark = pytest.mark.skipif(
     not hasattr(__import__("resin._resin", fromlist=["x"]), "Ds41Fill"),
     reason="resin built without the gaudi feature, so there is no fill to measure",
 )
-
-
-def _config():
-    """The published checkpoint's geometry, inline. `test_the_fixture_matches_the_checkpoint` in
-    `test_ds41_graph_reads.py` checks it against a checkpoint when one is present."""
-    from resin.models.deepseek_v41 import DeepSeekV41Config
-
-    return DeepSeekV41Config(
-        vocab_size=129280,
-        hidden_size=5120,
-        num_hidden_layers=40,
-        num_attention_heads=64,
-        num_key_value_heads=1,
-        head_dim=512,
-        q_lora_rank=1280,
-        o_lora_rank=1024,
-        o_groups=8,
-        rope_head_dim=64,
-        sliding_window=128,
-        compress_ratios=(0, 0) + (2,) * 18 + (1,) * 20 + (0, 0, 0),
-        kv_source_layers=(2, 8, 14, 20),
-        index_source_layers=(2, 8, 14, 20, 24, 28, 32, 36),
-        index_topk=512,
-        index_head_dim=128,
-        num_routed_experts=384,
-        num_experts_per_token=6,
-        moe_intermediate_size=2304,
-        hc_mult=4,
-        expert_dtype="fp4",
-        candidate_source_layer=20,
-        candidate_topk_blocks=2048,
-        candidate_block_size=8,
-        engram_layer_ids=(1, 14),
-        engram_num_embeddings=(1 << 20, 1 << 20),
-        engram_max_ngram_size=4,
-        engram_n_heads=8,
-        engram_head_dim=64,
-        dspark_block_size=5,
-        dspark_noise_token_id=0,
-        dspark_target_layer_ids=(37, 38, 39),
-        dspark_markov_rank=256,
-        rms_norm_eps=1e-20,
-        rope_theta=10000.0,
-        compress_rope_theta=10000.0,
-        rope_factor=8.0,
-        rope_original_max_position=4096,
-        rope_beta_fast=32.0,
-        rope_beta_slow=1.0,
-        index_n_heads=32,
-        n_shared_experts=1,
-        routed_scaling_factor=1.5,
-        swiglu_limit=10.0,
-        hc_sinkhorn_iters=20,
-        hc_eps=1e-6,
-        engram_vocab_size=1 << 20,
-        engram_pad_token_id=0,
-        engram_compressed_vocab_size=1 << 20,
-        num_nextn_predict_layers=3,
-        dspark_n_routed_experts=384,
-        dspark_num_experts_per_tok=6,
-    )
 
 
 @pytest.fixture(scope="module")
@@ -137,8 +79,6 @@ UNTOUCHED_OK: dict[str, str] = {
     "dsp_anchor": "STEP-CLASS: a draft step's anchors; fill_draft writes them, only draft steps read them",
     # ---- PADDING: the bytes belong to columns/blocks/slots this step does not own
     "tok": "PADDING: live columns only; a padding column has no token and nothing hashes one",
-    "blk1": "PADDING: the query blocks this step's rows cover; a padding block's record is padding-only",
-    "blk2": "PADDING: the query blocks this step's rows cover; a padding block's record is padding-only",
     "slots": "PADDING: lane 0 for every slot, all 8 lanes for a used one; the guard is lat_pages = -1",
 }
 
@@ -190,10 +130,11 @@ def _coverage_plans(m, shape, rng):
                 positions.append(pos0)
                 column += 1
             out.append((np.asarray(positions, np.int64), rs, None, False, None))
-            if rows > 1:
+            if rows >= 1:
                 # A DECODE STEP CARRYING ITS OWN TOKENS is the ordinary serving path: the host supplies the
                 # batch's tokens and the fill writes `tok` for every live column. Without this plan the
-                # live-prefix assertion below never ran on a decode shape.
+                # live-prefix assertion below never ran on a decode shape at all, and with `rows > 1` it
+                # still skipped T=1 -- the single-token decode step, which is the hot path.
                 out.append(
                     (
                         np.asarray(positions, np.int64),

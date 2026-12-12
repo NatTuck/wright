@@ -366,6 +366,14 @@ def test_the_zero_ranges_are_never_written():
 
     Two poisons, so a written byte cannot be mistaken for an untouched one: a byte is untouched iff it still
     holds poison A after the A run and poison B after the B run (a written byte holds the same value in both).
+
+    WHAT IT COVERS TODAY: NOTHING. `_Tables.zero` is `[]` (the fill writes every byte the device reads), so
+    the loop below `continue`s for every shape and this test passes without measuring anything. It stays
+    because the invariant it states is the one a non-empty `zero` list would rest on -- it would fire on a
+    `zero` range the fill writes, which is what `f07d5dc` shipped -- and deleting it would leave that
+    unguarded for the day a range comes back. The coverage that replaces it while the list is empty is
+    `tests/test_ds41_table_coverage.py`, which is CHECKPOINT-FREE and therefore runs in CI; this file is
+    skipped there by its module-level `pytestmark`.
     """
     from resin_models_gaudi.deepseek_v41.model import (
         DECODE_BUCKETS,
