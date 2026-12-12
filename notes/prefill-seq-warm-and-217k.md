@@ -271,3 +271,41 @@ gate correctly refused to call that arm cold.
 | `p20k_rep` (20,480) | 0.77556 | ID-only | retrieved `KX40-P7`, ids stable warm |
 | `p20k_code` / `p20k_needle` (20,480) | 0.083 / 0.091 | ID-only | UNCLASSIFIED; the needle is a reference miss |
 | 217,000 | none | construction/semantic | prefill runs, warm resume fixed, retrieval inconclusive |
+
+## Mixed-history / warm 20k (`job-15632`, exit 0) — every verdict PASS, and the first clear that actually ran
+
+| # | arm | prompt | cached | steps | ids | verdicts |
+|---|---|---|---|---|---|---|
+| 1 | `A_cold` (clear) | `p20k_up` | **0** | 30 | `[223, 3712, 553, 14, 223, 3712]` | **PASS** vs reference (24/24) |
+| 2 | `B_shared` | `p20k_down` (shares 20,434) | **20,224** | 25 | `[223, 21772, 2225, 14, …]` | **PASS** cache (floor 20,224), **PASS** vs reference |
+| 3 | `A_after_B` | `p20k_up` (no clear) | **20,224** | 25 | identical to `A_cold` | **PASS** identity, **PASS** vs reference |
+| 4 | `C_diff` | `p20k_seq` (different task) | **20,224** | 25 | `[223, 907, 201, 6813, …]` | **PASS** vs reference (24/24) |
+| 5 | `A_after_C` | `p20k_up` (no clear) | **20,224** | 25 | identical to `A_cold` | **PASS** identity, **PASS** vs reference |
+
+**`prefix cache stats (local engine): (8, 4, 1, 0)`** — 8 entries, **4 hits**, **1 miss**, **0 evictions**. The
+miss is `A_cold`; the four hits are the four warm arms. That is the engine's own telemetry agreeing with the
+per-request `cached_tokens`, and it only exists because the stats now read the LOCAL engine.
+
+### The retraction this forces
+
+**My earlier "pinned-prefix semantics" explanation for the persistent hits was wrong.** `DistributedEngine` does
+not forward `clear_prefix_cache` or `prefix_cache_stats`, so the harness was calling a method on a wrapper that
+never reached the engine: **every `clear: true` in this campaign before this boot was a no-op.** The crate's
+pinned-blocks property is real — its own eviction test asserts `cached_blocks == 0` with `pinned_blocks == 4`
+after a clear — but it was not what happened here. `A_cold` is the first cleared arm in this campaign whose clear
+actually executed, and its `cached_tokens` is **0**.
+
+The correct statement is therefore: **a clear reaches the engine only through `engine.local`; a cleared arm is a
+cold baseline only when the clear actually runs, and the way to know is that its `cached_tokens` is 0.**
+
+### What this boot establishes, and what it does not
+
+Established: the cold baseline is genuinely cold; a **20,434-token shared prefix** is reused at its block floor
+with the reference ids; A's ids are **stable across two intervening requests** with the prefix resident (20,224
+tokens, 98.75 % of the prompt); and a different task (`p20k_seq`, reference minimum 4.9895 nats at step 19, step 0
+at 11.8489) is served correctly on an already-warm cache.
+
+**Not established: prefix eviction.** `p20k_seq` first diverges from `p20k_up` at index **20,370**, so C shares
+99.5 % of A's prefix and cannot evict it. `A_after_C` is therefore "A again after a different task on a warm
+cache", not a mixed-history-in-the-strong-sense arm. A disjoint C would need its own boot, and this note does not
+claim it ran.
