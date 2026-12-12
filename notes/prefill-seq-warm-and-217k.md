@@ -595,3 +595,36 @@ Only the last round of a prefill is, which is why 12 of 16 lines show `ntop = 0`
 Wiring the forward is now unblocked *on evidence*, and still needs its own GO. What it must do: forward
 `sampled["top_idx"]`/`["top_lp"]` in `(TOP, rows)` order, cast to uint32, only when the row's `ntop > 0` — and a
 row with `ntop == 0` contributes nothing to `top_indptr`, which the running-sum construction already handles.
+
+## CP4 top_logprobs>0 VERIFIED at 20k: it no longer raises, and the top list agrees with the sample
+
+`job-15794`, the same one-request 20k plan with `RESIN_PREFILL_SEQ_TOP5=5`, now that the forward is wired.
+**Exit 0, no `runner did not return requested top logprobs`, no `[cp4top-fail]`, report written.** The API works
+above 8,192 tokens for the first time in this campaign.
+
+**The Engine-returned top-5, step 0** (`event.logprobs.top_logprobs`, i.e. the arrays the forward supplied):
+
+```
+[[223, -0.08043289184570312], [1, -5.037572860717773], [8060, -5.222063064575195],
+ [305, -5.322729110717773], [539, -5.604192733764648]]
+```
+
+| check | result |
+|---|---|
+| five entries, ids uint32 / values f32 | **yes** (5 per step, 8 steps recorded) |
+| `top_token_ids[0] == sampled token` | **yes** — 223 |
+| **all 8 steps: top-1 == the emitted token** | **8 of 8** |
+| no `-1` / 4294967295, all ids in `[0, 129280)` | **yes** |
+| logprobs non-increasing | **yes** |
+| raw `[cp4top]` line agrees with the Engine-returned arrays | **yes** — `[223, 1, 8060, 305, 539]` both sides |
+| top5 does not perturb sampling | **yes** — ids `[223, 3712, 553, 14, 223, 3712]`, identical to `A_cold` |
+| `top_logprobs = 0` path unchanged | **yes** — the control `A_cold` has `top5_steps: 0`, no top arrays |
+
+**Control used, and its limitation stated:** the recorded `A_cold` from `report-mixed20k.json` (`p20k_up`, cold,
+clear, first id **223**, `top5_steps: 0`). It is a **different process**, not a same-boot arm, because
+`RESIN_PREFILL_SEQ_TOP5` is global to the plan and a per-request top setting would be needed for a same-process
+control. Both the "same sampled id" and "no top arrays at 0" checks therefore compare across processes — which is
+weaker than a same-boot control and is why the sampled-id comparison is stated as a cross-process one.
+
+The `non_increasing False` in the raw line is the boolean reading eight entries including three zeros; the five
+real values are strictly decreasing, as the Engine-returned arrays show.
