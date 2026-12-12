@@ -158,58 +158,74 @@ def _judge(plan, records, prompt_lens, refs, notes, threshold, decode) -> tuple[
                 verdicts.append(f"INVALID: {label}/{member} has no record")
                 continue
             got = ids_of(label, member) or []
+            why = _invalid(arm)
+            retrieval = f"{member}#expect" in notes or f"{member}#key" in notes
+            if why and (arm.get("failure") or not retrieval):
+                verdicts.append(f"INVALID: {label}/{member} -- {why}")
+                continue
+            # (1) THE COMPARABILITY GATE RUNS FIRST. A failed or cut-off arm cannot pass ANYTHING, including a
+            # retrieval check: this used to run after the retrieval branch, so an arm with `failure="boom"` and
+            # the expected answer ids reported PASS. A precondition failure is INCONCLUSIVE, never a positive.
+            # (4) THE TERMINAL FACTS, COMPUTED ONCE for both retrieval branches. `truncated` was defined only in
+            # the exact-ids branch and read in the key branch, so every key-only arm raised UnboundLocalError.
+            prompt_len = int(prompt_lens.get(member, 0))
+            hit = int(arm["cached_tokens"])
+            cap = int(arm.get("n_predict") or 0)
+            short = max(0, cap - len(got))
+            stopped_early = bool(arm.get("finished_at") is not None and len(got) < cap)
+            truncated = bool(short > 0 and not stopped_early)
+            # (2)+(3) A CLEARED ARM MUST BE CLEARED, and a cold baseline must be cold: if the cache was emptied
+            # and the request still reports a hit, the clear did not take and nothing downstream is comparable.
+            if (kind == "cold" or kind == "mixed_cleared" or bool(rec.get("cleared"))) and hit != 0:
+                verdicts.append(
+                    f"INVALID: {label}/{member} had the cache CLEARED but reports cached_tokens={hit}: the "
+                    f"clear did not take, so this arm is not the cold/cleared control it claims to be"
+                )
+                continue
+            # (c) RETRIEVAL, one branch for both forms: EXACT expected ids when they are declared (integer
+            #     prefixes, so the tokeniser is not part of the criterion), otherwise a string key. Both
+            #     distinguish a COMPLETED miss (the model stopped on its own without the answer -> DEFECT) from
+            #     running out of budget (INCONCLUSIVE), and both quote numbers instead of printing a bool.
             expect = notes.get(f"{member}#expect")
-            if expect:
-                hit = any(len(seq) <= len(got) and got[: len(seq)] == seq for seq in expect)
-                cap = int(arm.get("n_predict") or 0)
-                short = max(0, cap - len(got))
-                # A STOP OF ITS OWN is a completed answer; only running out of budget is a truncation. The first
-                # version used `len(got) < cap` for both and printed the boolean as a token count.
-                stopped_early = bool(arm.get("finished_at") is not None and len(got) < cap)
-                truncated = bool(short > 0 and not stopped_early)
-                prefix_ok = any(len(seq) >= 2 and got[:2] == seq[:2] for seq in expect)
-                checks.append({"label": label, "member": member, "kind": "retrieval_ids",
-                               "expect": expect, "hit": hit, "generated_tokens": len(got),
-                               "n_predict": arm.get("n_predict"), "got_prefix": got[:8]})
+            key = notes.get(f"{member}#key")
+            if expect or key:
+                if expect:
+                    hit = any(len(seq) <= len(got) and got[: len(seq)] == seq for seq in expect)
+                    prefix_ok = any(len(seq) >= 2 and got[:2] == seq[:2] for seq in expect)
+                    detail = f"expected {[seq for seq in expect]}"
+                else:
+                    flat = decode(got).replace(",", "").replace(" ", "")
+                    hit = str(key) in flat
+                    prefix_ok = False
+                    detail = f"key {key!r}"
+                checks.append(
+                    {"label": label, "member": member, "kind": "retrieval", "hit": hit,
+                     "expected": detail, "generated_tokens": len(got), "n_predict": cap,
+                     "short": short, "stopped_early": stopped_early, "got_prefix": got[:8]}
+                )
                 if hit:
-                    verdicts.append(f"PASS: {label}/{member} produced the expected answer ids {got[:6]}")
+                    verdicts.append(f"PASS: {label}/{member} produced the answer for {detail}")
                 elif stopped_early:
                     verdicts.append(
                         f"DEFECT: {label}/{member} finished on its own after {len(got)} tokens without the "
-                        f"expected answer ids (the cap was {arm.get('n_predict')}): a completed answer that "
-                        f"does not contain the key is a retrieval failure, not a truncation"
+                        f"answer for {detail} (the cap was {cap}): a completed answer that does not contain it "
+                        f"is a retrieval failure, not a truncation"
                     )
                 elif truncated:
                     verdicts.append(
-                        f"INCONCLUSIVE: {label}/{member} did not produce the expected answer ids and stopped "
+                        f"INCONCLUSIVE: {label}/{member} did not produce the answer for {detail} and stopped "
                         f"{short} token(s) short of the {cap}-token cap: running out of budget is not a "
                         f"retrieval failure"
                     )
                 else:
                     verdicts.append(
-                        f"DEFECT: {label}/{member} did not produce the expected answer ids in {len(got)} tokens "
+                        f"DEFECT: {label}/{member} did not produce the answer for {detail} in {len(got)} tokens "
                         f"with the full budget used"
                         + (" (the CODE PREFIX matched and it diverged mid-answer)" if prefix_ok else "")
                         + f": got {got[:8]}"
                     )
                 continue
-            why = _invalid(arm)
-            if why:
-                verdicts.append(f"INVALID: {label}/{member} -- {why}")
-                continue
             base = base_map.get(member, base)
-            # a member with no recorded length cannot be hit-checked; that is reported, not crashed on
-            prompt_len = int(prompt_lens.get(member, 0))
-            hit = int(arm["cached_tokens"])
-            # (3) A COLD ARM MUST BE COLD. If a request that was supposed to start from an empty cache reports
-            # a hit, the clear did not take and the baseline is not a baseline. It lives OUTSIDE the comparison
-            # block on purpose: a cold arm has no baseline, so a check inside `if base:` never runs on it.
-            if kind == "cold" and hit != 0:
-                verdicts.append(
-                    f"INVALID: {label}/{member} is a COLD arm but reports cached_tokens={hit}: the cache clear "
-                    f"did not take, so this is not a cold baseline"
-                )
-                continue
             # (a) IDENTITY AGAINST A PREVIOUS ARM OF THE SAME PROMPT
             if base:
                 want = ids_of(base, member)
@@ -243,8 +259,12 @@ def _judge(plan, records, prompt_lens, refs, notes, threshold, decode) -> tuple[
                         # 20,480-token prompt is a hit and proves almost nothing about prefix reuse, so the
                         # arm declares the floor it must reach (a same-prompt warm arm: the block floor of the
                         # whole prompt; a shared arm: the block floor of the actual common prefix).
+                        # A FLOOR FOR EVERY WARM-LIKE KIND, not just `warm`: a 256-token hit on a 20,480-token
+                        # prompt passed a `mixed` arm before this, which is the exact false pass the floor
+                        # exists to stop. A `shared` arm's floor is declared (the common prefix), everything
+                        # else defaults to the block floor of the whole prompt.
                         expected = int(entry.get("expect_hit_min") or 0)
-                        if expected <= 0 and kind == "warm":
+                        if expected <= 0 and kind in ("warm", "mixed", "batch_warm", "mixed_cleared"):
                             expected = (prompt_len - 1) // HIT_GRANULE * HIT_GRANULE
                         row["expected_hit_min"] = expected
                         row["hit_fraction"] = round(hit / prompt_len, 4) if prompt_len else None
@@ -278,9 +298,13 @@ def _judge(plan, records, prompt_lens, refs, notes, threshold, decode) -> tuple[
                             )
                         elif expected and hit < expected:
                             verdicts.append(
-                                f"INCONCLUSIVE: {label}/{member} matched {base} with cached_tokens={hit}, "
-                                f"below the {expected} the arm declared it must reuse ({row['hit_fraction']} of "
-                                f"the prompt): a partial hit is not evidence about the prefix"
+                                f"PASS (id stability only): {label}/{member} matched {base} on all "
+                                f"{len(want)} ids with cached_tokens={hit} ({row['hit_fraction']} of the prompt)"
+                            )
+                            verdicts.append(
+                                f"INCONCLUSIVE: {label}/{member} cached_tokens={hit} is below the {expected} "
+                                f"the arm must reuse, so the PREFIX was not substantially reused and this is "
+                                f"not evidence about warm prefixes"
                             )
                         else:
                             verdicts.append(

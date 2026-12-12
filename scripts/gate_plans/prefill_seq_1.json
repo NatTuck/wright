@@ -100,7 +100,8 @@
    "prompt": "p3k_up",
    "clear": false,
    "kind": "mixed",
-   "compare_with": "3k_A_cold"
+   "compare_with": "3k_A_cold",
+   "expect_hit_min": 2816
   },
   {
    "label": "3k_A_after_mixed_cleared",
@@ -108,7 +109,8 @@
    "prompt": "p3k_up",
    "clear": true,
    "kind": "mixed_cleared",
-   "compare_with": "3k_A_cold"
+   "compare_with": "3k_A_cold",
+   "expect_hit_min": 2816
   },
   {
    "label": "3k_B_cold",
@@ -155,7 +157,8 @@
    "prompt": "p20k_up",
    "clear": false,
    "kind": "mixed",
-   "compare_with": "20k_A_cold"
+   "compare_with": "20k_A_cold",
+   "expect_hit_min": 20224
   },
   {
    "label": "20k_A_after_mixed_cleared",
@@ -163,7 +166,8 @@
    "prompt": "p20k_up",
    "clear": true,
    "kind": "mixed_cleared",
-   "compare_with": "20k_A_cold"
+   "compare_with": "20k_A_cold",
+   "expect_hit_min": 20224
   },
   {
    "label": "20k_AB_warm_batch",
@@ -177,7 +181,8 @@
    "compare_with_map": {
     "p20k_up": "20k_A_cold",
     "p20k_down": "20k_B_cold"
-   }
+   },
+   "expect_hit_min": 20224
   },
   {
    "label": "20k_B_cold",

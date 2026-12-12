@@ -245,7 +245,9 @@ def test_a_partial_hit_is_inconclusive_not_a_pass():
     """256 cached tokens of a 20,480-token prompt is a hit that proves almost nothing about prefix reuse."""
     _, verdicts = _warm_pair(256)
     assert any(v.startswith("INCONCLUSIVE") and "below the" in v for v in verdicts), verdicts
-    assert not any(v.startswith("PASS") for v in verdicts), verdicts
+    # NO PASS THAT CLAIMS PREFIX REUSE: the id-stability line is allowed and is labelled as such, the
+    # cache-claim PASS is not.
+    assert not any(v.startswith("PASS:") for v in verdicts), verdicts
 
 
 def test_a_declared_floor_is_what_the_arm_must_reach():
@@ -295,3 +297,55 @@ def test_a_member_missing_from_the_reference_is_reported_id_only():
     _, verdicts = _judge_one(recs, [{"label": "a", "suite": "s", "prompt": "p", "kind": "single"}],
                              refs={"s": ref})
     assert any(v.startswith("UNCLASSIFIED") and "ID-ONLY" in v for v in verdicts), verdicts
+
+
+# ------------------------------------------------------------------ the four preflight NO-GO cases
+
+def test_a_failed_retrieval_arm_cannot_pass():
+    """A failure is not a result: the comparability gate must run BEFORE the retrieval branch. It used to run
+    after it, so an arm with `failure="boom"` and the expected ids reported PASS."""
+    notes = {"p#expect": [[10, 11, 12]]}
+    recs = _records(x=_arm([10, 11, 12] + [0] * 21, failure="boom"))
+    _, verdicts = _judge_one(recs, [{"label": "x", "suite": "s", "prompt": "p", "kind": "single"}], notes)
+    assert any(v.startswith("INVALID") and "boom" in v for v in verdicts), verdicts
+    assert not any(v.startswith("PASS") for v in verdicts), verdicts
+
+
+def test_a_cleared_control_that_reports_a_hit_is_invalid():
+    """A cleared arm reporting a hit means the clear did not take, so it is not the control it claims to be."""
+    recs = _records(cold=_arm([1, 2, 3]), again=_arm([1, 2, 3], cached=256))
+    _, verdicts = _judge_one(recs, [
+        {"label": "cold", "suite": "s", "prompt": "p", "kind": "cold"},
+        {"label": "again", "suite": "s", "prompt": "p", "kind": "mixed_cleared", "compare_with": "cold"},
+    ])
+    assert any(v.startswith("INVALID") and "clear did not take" in v for v in verdicts), verdicts
+    assert not any(v.startswith("PASS") for v in verdicts), verdicts
+
+
+def test_mixed_and_batch_warm_arms_need_a_real_hit_too():
+    """The 256-hit false pass was still open for `mixed` and `batch_warm`, which declared no floor."""
+    for kind in ("mixed", "batch_warm"):
+        recs = _records(cold=_arm([1, 2, 3]), again=_arm([1, 2, 3], cached=256))
+        _, verdicts = _judge_one(recs, [
+            {"label": "cold", "suite": "s", "prompt": "p", "kind": "cold"},
+            {"label": "again", "suite": "s", "prompt": "p", "kind": kind, "compare_with": "cold"},
+        ])
+        assert any(v.startswith("INCONCLUSIVE") and "below the" in v for v in verdicts), (kind, verdicts)
+        assert not any(v.startswith("PASS:") for v in verdicts), (kind, verdicts)
+
+
+def test_a_key_only_retrieval_arm_does_not_crash_and_reports_truncation():
+    """`truncated` was defined only in the exact-ids branch and read in the key branch, so a key-only arm raised
+    UnboundLocalError. The key branch must also quote a NUMBER of tokens."""
+    notes = {"p#key": "ZQ7X-4412"}
+    truncated = _arm([7] * 5, n_predict=32)
+    truncated["finished_at"] = None
+    truncated["terminal"] = False
+    recs = _records(x=truncated)
+    _, verdicts = _judge_one(recs, [{"label": "x", "suite": "s", "prompt": "p", "kind": "single"}], notes)
+    assert any(v.startswith("INCONCLUSIVE") and "27 token(s) short" in v for v in verdicts), verdicts
+
+    stopped = _arm([7] * 5, n_predict=32)
+    recs = _records(x=stopped)
+    _, verdicts = _judge_one(recs, [{"label": "x", "suite": "s", "prompt": "p", "kind": "single"}], notes)
+    assert any(v.startswith("DEFECT") and "finished on its own" in v for v in verdicts), verdicts
