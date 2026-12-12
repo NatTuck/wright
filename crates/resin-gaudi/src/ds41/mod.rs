@@ -1559,6 +1559,7 @@ pub fn fill_draft(
     anchors: &[i64],
     draft: Draft,
     cs_all: [&[f32]; 2],
+    media: &[(usize, i64, i64)],
 ) -> Result<(), String> {
     rows.validate()?;
     let (bidx, lslots, anchor) = tables.draft.ok_or("this shape has no draft tables")?;
@@ -1577,7 +1578,21 @@ pub fn fill_draft(
     let mut pos = vec![0i64; t];
     for c in 0..n {
         let (r, i) = (c / k, c % k);
-        w.set(tables.tok, c, if i == 0 { anchors[r] } else { draft.noise });
+        // AN IMAGE SPAN'S POSITIONS HASH AS THE PAD TOKEN, exactly as `fill_impl` writes `tok` (`:1155-1170`):
+        // the device's `eg_hash` multiplies `A0[tok]`, and the draft's anchors feed the SAME hash. An unmasked
+        // anchor made the drafter condition on a different Engram row than the target verifies with -- the accept
+        // rate collapses on image prompts, and an accepted draft would be a wrong-context read.
+        let token = if i == 0 {
+            let pad = model.engram.as_ref().map_or(anchors[r], |e| e.pad_token);
+            if dead_at(media, r, rows.pos0[r]) {
+                pad
+            } else {
+                anchors[r]
+            }
+        } else {
+            draft.noise
+        };
+        w.set(tables.tok, c, token);
         pos[c] = rows.pos0[r] + i as i64;
     }
     w.set(tables.meta, 0, rows.pos0[0]);

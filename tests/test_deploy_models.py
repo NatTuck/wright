@@ -288,3 +288,24 @@ def test_sampling_defaults_come_from_generation_config(tmp_path):
         '{"temperature": "hot", "top_k": true}'
     )
     assert SamplingDefaults.read(tmp_path) == SamplingDefaults()
+
+
+def test_the_production_4_hpu_presets_carry_dspark_and_a_legal_chunk():
+    """Both 4-HPU presets must (a) run DSpark, because that IS the production decode, and (b) satisfy the
+    runner's own chunk invariant. `prefill_chunk_size=2048` on the production preset satisfied it only while CP4
+    was OFF: with `RESIN_DS41_CP4=1` the runner refuses it ("prefills in multiples of 4096-token chunks"), so the
+    preset could not boot the path it exists to serve. Both faults were found by a production run that would not
+    start, which is the cheapest possible place to find them.
+    """
+    from deploy.models import MODEL_SPECS, default_draft_tokens
+
+    for name in ("deepseek_v41-gaudi2-tp4", "deepseek_v41-gaudi2-tp4-text"):
+        spec = MODEL_SPECS[name]
+        assert spec.draft_tokens == 3, f"{name} does not run DSpark"
+        assert default_draft_tokens(spec) == 3, f"{name} defaults to DSpark off"
+        assert spec.world_size == 4 and spec.context_length == 512_000 and spec.max_batch_size == 8
+
+    production = MODEL_SPECS["deepseek_v41-gaudi2-tp4"]
+    assert production.media is True, "the production preset must carry the vision tower"
+    assert production.prefill_chunk_size == 4096, "the production preset's chunk is not a CP4 round"
+    assert production.prefill_chunk_size % 4096 == 0

@@ -1889,7 +1889,11 @@ impl Ds41Executor {
             };
             let start = Instant::now();
             let (model, rows, settings) = (&self.model, drafting.view(), draft.settings);
-            py.detach(|| ds41::fill_draft(model, tables, host, &rows, &anchors, settings, cs_all))
+            py.detach(|| {
+                ds41::fill_draft(
+                    model, tables, host, &rows, &anchors, settings, cs_all, &self.media_spans,
+                )
+            })
                 .map_err(PyValueError::new_err)?;
             self.timings.fill += since(start);
         }

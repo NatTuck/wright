@@ -337,8 +337,16 @@ MODEL_SPECS = {
         attn_tp=4,
         context_length=512_000,
         max_batch_size=8,
-        draft_tokens=0,
-        prefill_chunk_size=2048,
+        # DSPARK IS THE PRODUCTION DECODE. 3 with media=True is now safe because `fill_draft` applies the same
+        # image mask `fill_impl` does: a draft anchor at a position inside an image span is written as the PAD
+        # token, so the drafter hashes the same Engram row the target verifies with. Before that fix this preset
+        # could not carry both -- an unmasked anchor conditions the drafter on a different hash row, which shows up
+        # as a collapsed accept rate and, if a draft is accepted, as a wrong-context read.
+        draft_tokens=3,
+        # A MULTIPLE OF A CP4 ROUND (`PREFILL_CHUNK_SIZE = CP4_WRITE` = 4096 at TP=1024). 2048 satisfied that
+        # invariant only while CP4 was OFF: with `RESIN_DS41_CP4=1` the runner refuses it with "prefills in
+        # multiples of 4096-token chunks", so the production preset could not boot the path it exists to serve.
+        prefill_chunk_size=4096,
         media=True,
         engram="host",
         engram_gather="mmap",
@@ -369,7 +377,9 @@ MODEL_SPECS = {
         attn_tp=4,
         context_length=512_000,
         max_batch_size=8,
-        draft_tokens=0,
+        # DSpark on here too, so a diagnostic run cannot report a decode number that is silently
+        # non-speculative. This preset stays TEXT-ONLY (`media=False`) and is not the production one.
+        draft_tokens=3,
         # One CP4 round a step: a round is 4 * Tp tokens, so the Engine hands the runner the round's whole span
         # and the ORDINARY arm splits it into its own 2048-token chunks internally. Both arms therefore see the
         # same prompt in one Engine step, which is what makes the paired comparison a paired one.

@@ -587,7 +587,7 @@ impl Ds41Fill {
             noise,
             stages,
         };
-        py.detach(|| ds41::fill_draft(model, tables, host, &rows, anchors, draft, cs_all))
+        py.detach(|| ds41::fill_draft(model, tables, host, &rows, anchors, draft, cs_all, &[]))
             .map_err(PyValueError::new_err)
     }
 }
