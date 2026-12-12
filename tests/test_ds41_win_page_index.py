@@ -64,34 +64,83 @@ def test_only_the_first_slice_of_the_first_round_is_in_range():
         assert high >= pages, f"pos0={pos0} should be out of range"
 
 
-def test_the_ordinary_path_has_the_same_shape():
-    """The ordinary `lat.{layer}` row is `win_keys // PAGE`, sized for the STEP's span, and a chunk past the
-    first indexes absolute pages beyond it. Stated as arithmetic, not asserted as a defect until confirmed --
-    the ordinary binding is `-1`-initialised, so an uncovered page is skipped, but an OUT-OF-RANGE index reads a
-    different page's value and is not skipped."""
-    win_keys = 128 + 2048  # the step's window span
-    pages = win_keys // PAGE  # 17
-    for pos0 in (0, 2048, 4096):
+def test_the_ordinary_path_is_global_and_safe():
+    """The ordinary binding is `lg.input("win_pages", (win_pages,), I32)` -- 1-D and GLOBAL
+    (`layers.py:2357-2360`), and the builder's own docstring states the contract: `win_pages[pos>>7]` = the
+    first latent arena row of the layer's page, **-1 = zeros**. So `pos >> 7` is legitimate for the contract,
+    every unpublished page is `-1`, and `if (lat0 >= 0)` skips it.
+
+    THIS PASSES TODAY, and it is here so the suite does not carry the wrong assertion: an earlier version of
+    this file asserted a per-step row for the ordinary path, which was an inference from a table NAME
+    (`lat.{layer}`, a different table for a different op) rather than from the binding. The ordinary path is
+    safe by the `-1` sentinel.
+    """
+    win_pages = 4096  # model.pages = kmax // 128 at 512k, the GLOBAL positional space
+    for pos0 in (0, 2048, 8192, 100_000):
         low, high = index_range(pos0, 2048)
-        in_range = high < pages
-        if pos0 == 0:
-            assert in_range, "the first chunk is in range"
-        else:
-            assert not in_range, (
-                f"pos0={pos0} indexes pages {low}..{high} of a {pages}-entry row: the ordinary path has the "
-                f"same absolute-index-versus-relative-width shape and must be checked against its own fill"
-            )
+        assert high < win_pages, (
+            f"pos0={pos0} indexes pages {low}..{high} of a {win_pages}-entry GLOBAL row: in range, and every "
+            f"unpublished page is -1 and skipped"
+        )
 
 
-@pytest.mark.parametrize("pos0,real,pages", [(0, 512, 5), (8192, 512, 5), (100_000, 512, 5)])
-def test_the_fix_condition_is_a_rebase_not_a_guard(pos0, real, pages):
-    """The semantic fix: index by the position RELATIVE to the window's first page, so the index is bounded by
-    construction. A guard (`if idx < pages`) would turn the out-of-bounds read into a silently skipped one and
-    make the window empty at every slice start -- a correctness change disguised as a bounds check."""
-    base = max(0, pos0 - (WINDOW - 1)) >> 7
-    low, high = index_range(pos0, real)
-    assert low - base == 0, "the rebased index starts at 0"
-    assert high - base < pages, (
-        f"rebased by {base} (the window's first absolute page), the index spans 0..{high - base} of a "
-        f"{pages}-entry row: in range by construction"
+def test_the_cp4_staging_violates_the_contract():
+    """The same kernel argument, from the CP4 staging: `b["win_pages"]` is sized `WIN_STAGE_KEYS // 128 = 5`
+    -- a table whose contract is GLOBAL, sized for a WINDOW. RED on this tree.
+
+    This is the defect in one sentence: the index is legitimate for the contract; the row being five entries is
+    the violation; and the "one page short" case is the same violation seen from the other side, because a
+    window-sized table cannot cover a window that straddles six pages.
+    """
+    contract = 4096  # model.pages: what the kernel's contract says the width is
+    staging = 640 // PAGE  # 5: what the CP4 staging passes TODAY -- the defect
+    # THE GATE ASSERTS THE CONTRACT, NOT THE DEFECT. An earlier version asserted `staging < contract`, which
+    # passes on the broken tree and FAILS once the fix lands -- a test that documents a bug instead of gating
+    # it, which is the vacuous-gate pattern inverted and worse than no test at all.
+    assert staging == contract, (
+        f"the CP4 staging's page table is {staging} entries but the kernel's contract is a GLOBAL table of "
+        f"{contract} (model.pages). RED on this tree: the staging passes a table sized for a window."
     )
+    low, high = index_range(8192, 512)
+    assert high >= staging, (
+        f"pos0=8192 indexes pages {low}..{high} of the {staging}-entry staging row: out of bounds by "
+        f"arithmetic, on the current tree. RED."
+    )
+    assert high < contract, (
+        f"the same index against the {contract}-entry GLOBAL row is in range: the fix is to size the table to "
+        f"the contract, not to guard the index"
+    )
+
+
+@pytest.mark.parametrize("pos0,real", [(0, 512), (8192, 512), (100_000, 512), (100_000, 4096)])
+def test_the_fix_is_the_contract_not_a_rebase_and_not_a_guard(pos0, real):
+    """The fix: size the staging's page table to the CONTRACT -- `model.pages` entries, filled `-1` then the
+    resident pages, exactly as the ordinary path does. Then the absolute index is in range by construction and
+    every unpublished page is `-1` and skipped.
+
+    This replaces an earlier version of this file that asserted a RE-BASE. A rebase also bounds the index, but it
+    changes the meaning of the table for one caller while the kernel's contract stays global -- two keyings for
+    one argument, which is the defect class this project keeps finding. And a guard (`if idx < pages`) would turn
+    the out-of-bounds read into a silently skipped one, making the window empty at every slice start: a
+    correctness change disguised as a bounds check.
+
+    The cost objection to a global table was wrong by three orders of magnitude: ~4096 entries x 4 B = 16 KB a
+    layer, ~650 KB for 40 layers. It dissolved the moment it was multiplied out.
+    """
+    contract = 4096  # model.pages at 512k: the width the kernel's contract requires
+    low, high = index_range(pos0, real)
+    assert high < contract, (
+        f"pos0={pos0} real={real} indexes pages {low}..{high} of a {contract}-entry contract-width row: in "
+        f"range by construction, with -1 for every unpublished page"
+    )
+    # and for every slice past the first, the window-sized row the staging passes today is short for the SAME
+    # case, from the other side. `pos0 == 0` is the one case where the window-sized row suffices -- which is the
+    # turn-0 signature, asserted here rather than asserted away.
+    staging = 640 // PAGE
+    if pos0 > 0:
+        assert high >= staging, (
+            "the same index against the window-sized staging row is out of bounds -- the violation the fix "
+            "removes"
+        )
+    else:
+        assert high < staging, "pos0 == 0 is the one in-range case: the turn-0 signature"
