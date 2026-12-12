@@ -874,9 +874,20 @@ fn fill_impl(
         };
         for (g, j, k) in entries {
             let p = j / page;
-            let lat0 = padded(history(k), history_width, p / owner.pages, -1)?
-                + owner.offset
-                + PAIR_ROWS * (p % owner.pages);
+            // THE BLOCK IS THE SENTINEL'S OWN: a -1 (unallocated) block must STAY -1 after the owner's
+            // offset and page are added, or it names a row that belongs to somebody else. `owner.offset`
+            // is the distance to this owner's first latent page inside the block, so an unallocated
+            // block of owner 8/14/20 lands on the PREVIOUS owner's index scale row (96/193/290/387) and
+            // `ds_store_f4.c` -- which skips only `lat0 < 0` -- writes a whole page of another owner's
+            // rows instead of skipping. The reader of the same table guards (`cmp_blocks`, `if value >=
+            // 0` below); the writer did not, and that asymmetry is the defect. `34238e9` fixed the same
+            // class by making the write own its guard; this is the same fix for the store rows.
+            let block = padded(history(k), history_width, p / owner.pages, -1)?;
+            let lat0 = if block < 0 {
+                -1
+            } else {
+                block + owner.offset + PAIR_ROWS * (p % owner.pages)
+            };
             let e = j % page;
             // fp4 store (ds_store_f4): lane 0 = the latent page's first row, lane 1 = the entry index;
             // the kernel derives the code/scale rows for the latent and the index page (lat0 + PAGE_ROWS).
@@ -2110,6 +2121,114 @@ mod tests {
         assert_eq!(word(tables.blk[0] + 4), 32); // ratio 1: (0 + 32) / 1
         assert_eq!(word(tables.blk[1]), 0);
         assert_eq!(word(tables.blk[1] + 4), 16); // ratio 2: (0 + 32) / 2
+    }
+
+    #[test]
+    fn an_unallocated_history_block_never_names_another_owners_row() {
+        // `ds_store_f4.c` skips an entry only when `lat0 < 0`, and the fill used to add `owner.offset`
+        // to a -1 block table entry BEFORE that check. An unallocated block of owner 8/14/20 therefore
+        // named the PREVIOUS owner's index scale row (96/193/290/387) and the store wrote a page of
+        // another owner's rows instead of skipping. The reader of the same table guards (`cmp_blocks`,
+        // `if value >= 0`); the writer did not -- the same asymmetry `34238e9` fixed for `cmp_groups`
+        // by making the write own its guard.
+        //
+        // The real geometry's first two owners: owner 2 at offset 0, owner 8 at offset 97 (one 80-row
+        // latent page + one 17-row index page each). Row 96 is owner 2's index scale row.
+        let model = Model {
+            heads: 8,
+            index_heads: 32,
+            sliding_window: 128,
+            layer_rows: vec![0],
+            owners: vec![
+                Owner { ratio: 1, pages: 1, offset: 0 },
+                Owner { ratio: 1, pages: 1, offset: 97 },
+            ],
+            pending: vec![],
+            pages: 1,
+            kmax: 4096,
+            kc: 0,
+            candidate: None,
+            engram: None,
+            radix_min: 20480,
+            prefilter_blocks: 0,
+            prefilter_min: 0,
+            dense_keys: 0,
+        };
+        let tables = Tables {
+            t: 8,
+            prefill: false,
+            qb: 1,
+            win_slots: 8,
+            win_pages: 3,
+            groups2: 4,
+            ix_slots: 8,
+            ix_slot_stride: IX_SLOT_STRIDE,
+            ix_tp: 1,
+            ix_lpg: 1,
+            ix_chain_g: 8,
+            ix_rows: 2048,
+            nbytes: 200000,
+            meta: 256,
+            head_cols: 512,
+            cs: [1000, 20000],
+            cs_inv: [40000, 60000],
+            cs_g1: 70000,
+            cs_g2: 75000,
+            tok: 76000,
+            slots: 80000,
+            ix_vis: [81000, 82000],
+            ix_visb: 83000,
+            ix_visb2: 84000,
+            cmp_blocks: [85000, 86000],
+            blk: [90000, 91000],
+            cmp_store: vec![92000, 93000],
+            wslots: 140000,
+            rows: vec![150000],
+            lat: vec![155000],
+            win_pos: vec![160000],
+            ..Tables::default()
+        };
+        let column = [0i64];
+        let pos0 = [1i64]; // a continuation: position 1, so its ratio-2 group reads the record of 0
+        let real = [1i64];
+        let first = [0i64];
+        let cs = vec![0f32; 8 * 128];
+        let word = |host: &[u8], off: usize| i32::from_le_bytes(host[off..off + 4].try_into().unwrap());
+
+        // (1) THE UNALLOCATED BLOCK: the column's HISTORY row is -1, so the store must write nothing --
+        //     lane 0 = -1 -- for EVERY owner. Before the fix owner 8's lane 0 was 96.
+        let unallocated = Rows {
+            column: &column,
+            pos0: &pos0,
+            real: &real,
+            window_first: &first,
+            window_indptr: &[0, 1],
+            window: &[0],
+            window_ids: &[0],
+            history_indptr: &[0, 1],
+            history: &[-1],
+            before_indptr: &[0, 0],
+            before: &[],
+        };
+        let mut host = vec![0u8; 200000];
+        fill(&model, &tables, &mut host, &unallocated, &[1], None, false, [&cs, &cs], &[], &[])
+            .unwrap();
+        assert_eq!(word(&host, tables.cmp_store[0]), -1, "owner 2: offset 0, so -1 stayed -1");
+        assert_eq!(
+            word(&host, tables.cmp_store[1]),
+            -1,
+            "owner 8: an unallocated block must stay -1 after the owner's offset is added. 96 is \
+             owner 2's index scale row (80 latent rows + 16 index rows), so a 96 here means \
+             ds_store_f4 wrote a page of owner 2's rows instead of skipping"
+        );
+
+        // (2) AND AN ALLOCATED BLOCK STILL GETS ITS OWN ROW: block 5 of owner 8 is 5 + 97 = 102.
+        let allocated = Rows { history: &[5], ..unallocated };
+        let mut host = vec![0u8; 200000];
+        fill(&model, &tables, &mut host, &allocated, &[1], None, false, [&cs, &cs], &[], &[])
+            .unwrap();
+        assert_eq!(word(&host, tables.cmp_store[0]), 5, "owner 2: block 5 + offset 0");
+        assert_eq!(word(&host, tables.cmp_store[1]), 102, "owner 8: block 5 + offset 97");
     }
 
     #[test]
