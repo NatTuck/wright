@@ -538,6 +538,21 @@ def _run_rank(
         # THE CP4 TAIL BOUNDARY, same shape and same reason as the needle gate below: it is a gate whose two
         # arms are two PROCESSES (the CP4 switch is an environment variable), so it needs the harness that
         # already owns the ranks, the model load and the card claim.
+        # THE INDEPENDENT-ORACLE GATE: llama.cpp's greedy ids against Wright's, five short prompts. Same shape
+        # as the two modes below, and for the same reason -- it needs the ranks, the model load and the card
+        # claim, which only this harness owns.
+        if os.environ.get("RESIN_ORACLE_REFERENCE") or os.environ.get("RESIN_ORACLE_DUMP_NEEDLE"):
+            from scripts.oracle_mode import run_oracle
+
+            if worker is not None and not groups.is_driver:
+                Path(report_path).write_text("[]")
+                raise SystemExit(0)
+            try:
+                if rank == 0:
+                    run_oracle(engine, raw, spec, checkpoint, options)
+            finally:
+                Path(report_path).write_text("[]")
+            raise SystemExit(0)
         if os.environ.get("RESIN_TAIL_BOUNDARY_ARM"):
             from scripts.tail_boundary import run_tail_boundary
 

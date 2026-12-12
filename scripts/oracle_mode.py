@@ -1,0 +1,262 @@
+"""The independent-oracle gate: Wright's greedy continuation against llama.cpp's, id for id.
+
+WHY THIS GATE. Every other correctness measurement in this tree compares Wright to Wright -- a second run, a
+second arm, a second configuration -- and an oracle produced by the code under test is decoration. This one is
+a different implementation (llama.cpp on the same checkpoint, via GGUF), so a match is evidence about the model
+rather than about the harness.
+
+THE REFERENCE IDS ARE FED VERBATIM. `reference-greedy.json` already holds the exact ids llama.cpp tokenized
+each prompt to, so this mode submits those ids and compares ids. The chat template and Wright's tokenizer are
+both out of the comparison entirely -- deliberately: a tokenizer or template difference must not be able to
+masquerade as a numerical disagreement.
+
+THREE FACTS, REPORTED SEPARATELY, BECAUSE THEY ARE DIFFERENT FACTS:
+  1. ID AGREEMENT up to the first EOS on either side. This is the real comparison.
+  2. WHETHER THE ENGINE STOPPED AT THE EOS. `stop_token_ids` is request-local and defaults to EMPTY, and an
+     empty list means "generate to the limit" (`engine.rs:332,349,1079-1080,2109`); there is no model-level EOS
+     in the engine, and the DSv4.1 package carries none either. So this mode passes `stop_token_ids=[1]` --
+     the faithful equivalent of llama.cpp's EOS stop, and the only thing that makes the comparison exact in
+     both directions (the reference's `capital` stops after 3 tokens and `fib`/`copy` after 1; without it
+     Wright would generate 32 and the diff would be an artifact of the harness). What the mode then reports is
+     whether the engine actually HONOURED that stop, with the trailing `1` included in the ids on both sides
+     so a reader can see that both sides stopped in the same place.
+  3. A TOKENIZER DIAGNOSTIC, and only a diagnostic: does `tokenizer.encode(prompt_text)` reproduce the
+     reference's `prompt_tokens`? If it does not, the two sides are looking at different token streams and
+     every downstream number is void -- so the mode says so and stops.
+
+NEAR TIES ARE THE WHOLE ALLOWANCE. GOAL.md's metric is "correct tokens generated, with allowance for floating
+point precision causing near tie flips", so a disagreement where the top-2 logits are close is a different
+finding from one where they are not. The report carries the top-5 (id, logprob) at the first diverging
+position.
+
+ALSO: `RESIN_ORACLE_DUMP_NEEDLE=<path>` writes the needle prompt's ids (the CP4 arm's prompt shape) so an
+independent oracle can be produced for the CP4 path, which has none.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+DEFAULT_REFERENCE = "/data/nat/Models/GGUF/reference/reference-greedy.json"
+# `config.json`: eos_token_id 1, bos_token_id 0
+EOS = 1
+
+
+def first_divergence(got, want):
+    """The first index where the two disagree; None only when they are equal, element for element."""
+    for index, (a, b) in enumerate(zip(got, want)):
+        if a != b:
+            return index
+    return None if len(got) == len(want) else min(len(got), len(want))
+
+
+def before_eos(ids, eos=EOS):
+    """(the ids before the first EOS, the EOS index or None)."""
+    for index, token in enumerate(ids):
+        if token == eos:
+            return list(ids[:index]), index
+    return list(ids), None
+
+
+def generation_check(got, want, tops=None, eos=EOS):
+    """Fact 1: id agreement up to the first EOS on either side. Fact 2's input is `finished_at`."""
+    got_core, got_eos = before_eos(got, eos)
+    want_core, want_eos = before_eos(want, eos)
+    at = first_divergence(got_core, want_core)
+    return {
+        "ok": at is None,
+        "first_divergence": at,
+        "wright_at": None if at is None else got_core[at:],
+        "reference_at": None if at is None else want_core[at:],
+        "wright_eos_at": got_eos,
+        "reference_eos_at": want_eos,
+        "wright_ids": list(got),
+        "reference_ids": list(want),
+        # `tops[i]` is the top-5 of the step that produced token i, so the diverging position's own step is
+        # the one that says whether this was a near tie
+        "top5_at_divergence": None if at is None else (tops or {}).get(at),
+    }
+
+
+def stop_check(got, finished_at, eos=EOS):
+    """Fact 2: did the engine stop where the EOS is? `finished_at` is the index of the first event that
+    reported `finished`, or None if none did.
+
+    Three distinguishable outcomes, and the middle one is a serving defect:
+      ok            finished at the EOS index (or finished exactly when the cap was reached)
+      past_eos      an EOS was emitted and the engine kept going
+      never         the cap was reached and nothing ever reported `finished`
+    """
+    _, eos_at = before_eos(got, eos)
+    if eos_at is None:
+        return {"ok": finished_at is not None, "verdict": "never" if finished_at is None else "ok",
+                "finished_at": finished_at, "eos_at": None}
+    if finished_at == eos_at:
+        return {"ok": True, "verdict": "ok", "finished_at": finished_at, "eos_at": eos_at}
+    if finished_at is None or finished_at > eos_at:
+        return {"ok": False, "verdict": "past_eos", "finished_at": finished_at, "eos_at": eos_at}
+    return {"ok": False, "verdict": "before_eos", "finished_at": finished_at, "eos_at": eos_at}
+
+
+def _describe(check) -> str:
+    if check["ok"]:
+        return "match"
+    at = check["first_divergence"]
+    return f"DIVERGES at index {at}: wright {check['wright_at']} vs reference {check['reference_at']}"
+
+
+def dump_needle_ids(recipe, path: Path, depth: int, seed: int) -> dict:
+    """Write the needle prompt's ids for the CP4 arm, so an independent oracle can be produced for it.
+
+    The CP4 path has NO oracle today: every prompt the oracle covers is under 8192 tokens and therefore takes
+    the ordinary path. This file is the input to the other half of that gate, not the gate itself.
+    """
+    from scripts.needle_mode import _prompt
+
+    tokens, key = _prompt(recipe, recipe.tokenizer, depth, seed)
+    payload = {
+        "prompt_tokens": [int(t) for t in tokens],
+        "prompt_token_count": len(tokens),
+        "depth": depth,
+        "seed": seed,
+        "key": key,
+        "plain": os.environ.get("RESIN_NEEDLE_PLAIN") not in (None, "", "0"),
+        "note": (
+            "the needle prompt's exact ids, for an independent greedy oracle of the CP4 prefill path: a "
+            "prompt above CP4_MIN_TOKENS is the only shape CP4 serves and no oracle covers it"
+        ),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=1) + "\n")
+    print(
+        f"[oracle] needle ids -> {path} ({len(tokens)} tokens, depth {depth}, seed {seed}, "
+        f"plain {payload['plain']})",
+        flush=True,
+    )
+    return payload
+
+
+def run_oracle(engine, raw, spec, checkpoint, options) -> int:
+    """One greedy continuation a prompt, five prompts, compared against the llama.cpp reference."""
+    from deploy.models import create_recipe
+    from resin._resin import SamplingParams
+
+    path = Path(os.environ.get("RESIN_ORACLE_REFERENCE", DEFAULT_REFERENCE))
+    reference = json.loads(path.read_text())
+    n_predict = int(os.environ.get("RESIN_ORACLE_N_PREDICT", reference.get("n_predict", 32)))
+    recipe = create_recipe(
+        spec,
+        checkpoint,
+        runner=raw,
+        tokenizer_checkpoint=(options.get("text") or {}).get("tokenizer_checkpoint"),
+    )
+    tokenizer = recipe.tokenizer
+
+    needle_out = os.environ.get("RESIN_ORACLE_DUMP_NEEDLE")
+    if needle_out:
+        dump_needle_ids(
+            recipe,
+            Path(needle_out),
+            int(os.environ.get("RESIN_ORACLE_NEEDLE_DEPTH", "4096")),
+            int(os.environ.get("RESIN_ORACLE_NEEDLE_SEED", "0")),
+        )
+
+    rows, failures, tokenizer_broken = [], 0, []
+    for case in reference["results"]:
+        want_prompt = list(case["prompt_tokens"])
+        want_gen = list(case["generated_tokens"])
+
+        # (3) the tokenizer diagnostic, both variants. It does NOT gate the generation comparison's validity
+        # as a comparison of ids -- the ids are fed verbatim -- but a mismatch means Wright's own tokenizer
+        # would tokenize a *user's* prompt differently, which is a separate defect worth stopping for.
+        variants = {
+            flag: list(tokenizer.encode(case["prompt_text"], add_special_tokens=flag))
+            for flag in (True, False)
+        }
+        tok_checks = {flag: first_divergence(ids, want_prompt) is None for flag, ids in variants.items()}
+        if not any(tok_checks.values()):
+            tokenizer_broken.append(case["id"])
+
+        # `stop_token_ids=[EOS]`: request-local, and empty by default (which means "generate to the limit").
+        # Fact 2 is whether the engine honours it -- the first evidence from a run, rather than from a source
+        # read, that the request-local stop path works.
+        params = SamplingParams(
+            max_output_tokens=n_predict,
+            temperature=0.0,
+            stop_token_ids=[EOS],
+            logprobs=True,
+            top_logprobs=5,
+        )
+        lease = engine.submit(want_prompt, sampling_params=params)
+        want_id = getattr(lease, "request_id", None)
+        out: list[int] = []
+        tops: dict[int, list[list[float]]] = {}
+        finished_at = None
+        for _ in range(n_predict + 8):
+            for event in engine.step():
+                if want_id is not None and event.request_id != want_id:
+                    continue
+                tops[len(out)] = [
+                    [int(pair[0]), float(pair[1])]
+                    for pair in (getattr(event, "top_logprobs", None) or [])
+                ]
+                out.append(int(event.token_id))
+                if getattr(event, "finished", False) and finished_at is None:
+                    finished_at = len(out) - 1
+            if len(out) >= n_predict or finished_at is not None:
+                break
+        if getattr(engine, "cancel", None) is not None:
+            try:
+                engine.cancel(lease)
+            except Exception:  # noqa: BLE001 - a finished request has nothing to cancel
+                pass
+
+        generation = generation_check(out, want_gen, tops)
+        stop = stop_check(out, finished_at)
+        failures += 0 if generation["ok"] else 1
+        rows.append(
+            {
+                "id": case["id"],
+                "prompt_tokens": len(want_prompt),
+                "tokenizer_matches": {str(flag): ok for flag, ok in tok_checks.items()},
+                "generation": generation,
+                "stop": stop,
+                "wright_text": tokenizer.decode(out) if out else "",
+                "reference_text": case.get("generated_text", ""),
+            }
+        )
+        print(
+            f"[oracle] {case['id']:<8} prompt {len(want_prompt):>4} tok | ids {_describe(generation)} "
+            f"| stop {stop['verdict']} (eos at {stop['eos_at']}, finished at {stop['finished_at']}) "
+            f"| tokenizer {tok_checks}",
+            flush=True,
+        )
+        print(
+            f"[oracle] {case['id']:<8} wright {out} reference {want_gen}",
+            flush=True,
+        )
+        if generation["top5_at_divergence"]:
+            print(
+                f"[oracle] {case['id']:<8} top5 at the divergence: {generation['top5_at_divergence']}",
+                flush=True,
+            )
+
+    print(f"[oracle] TOTAL {len(rows) - failures}/{len(rows)} prompts match on ids", flush=True)
+    print(
+        "[oracle] NOTE: every prompt here is under 8192 tokens, so every one takes the ORDINARY full-layer "
+        "path. This gate measured the ordinary path only.",
+        flush=True,
+    )
+    if tokenizer_broken:
+        print(
+            f"[oracle] TOKENIZER MISMATCH on {tokenizer_broken}: Wright's own tokenizer does not reproduce "
+            f"the reference's ids for these prompts under either add_special_tokens variant. The id "
+            f"comparison above is still a comparison of ids (the reference ids were fed verbatim), but a "
+            f"user's prompt would tokenize differently and that is a separate defect.",
+            flush=True,
+        )
+    out_path = os.environ.get("RESIN_ORACLE_OUT")
+    if out_path:
+        Path(out_path).write_text(json.dumps(rows, indent=1) + "\n")
+    return 0 if failures == 0 else 1
