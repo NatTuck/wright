@@ -508,3 +508,51 @@ all three None`; ABI/offset tests. They prove the wiring and cannot prove the sa
 
 **Status: frozen.** No implementation, no boot. The next action is an explicit GO after the audit, and the first
 run it should spend is a `top_logprobs > 0` request that shows whether `top_idx[0]` is the emitted token.
+
+## The row identity, and the top_logprobs>0 diagnostic design (frozen, nothing wired)
+
+`job-15669` printed the row identity beside the token, which was the missing fact:
+
+```
+[head step5] sampled tok_out [58898, ...] sampler last 0 rows 1 seqs [1] starts [16384]
+[head step5] at sampler last 0 (rank-slowest): argmax 4489 ... emitted 58898 match False
+[head step5] sampler top_idx [-1, ...] top_lp [0.0, ...] params [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+```
+
+So the dump's logits and the sampled token belong to **the same row** (`rows 1`, `seqs [1]`, `starts [16384]`),
+the params say **temperature 0**, and the emitted token is still not the argmax of either order at the sampler's
+own column. By the predeclared rule that is a **serving-correctness** classification, with the caveat that no
+`top_logprobs > 0` observation exists yet (the `-1`/`0.0` top arrays are the `top_logprobs = 0` path working).
+
+### The diagnostic that would settle it, designed and NOT run
+
+**It must request `top_logprobs > 0`**, because that is the only request that makes the sampler fill `top_idx`.
+And it must print **from the runner, before the Engine validates**, because the Engine raises
+(`lib.rs:2221-2233`) *after* `_forward_cp4` returns — so the sampler has already run and its output is available.
+
+The lowest-level path that can do that, with **no rebuild and no serving-path change**:
+
+1. `RESIN_PREFILL_SEQ_TOP5=5` on a one-request 20k plan (the seq gate already forwards `logprobs`/`top_logprobs`
+   into `SamplingParams`; `_params` in `scripts/prefill_seq.py`);
+2. one guarded print in `_forward_cp4` immediately after `self.executor.cp4_sample(...)`, under the same
+   `RESIN_DS41_HEAD_DEBUG` guard as the existing diagnostic, showing `sampled["top_idx"][:8]`,
+   `sampled["top_lp"][:8]`, `toks[0]`, the params row, `plan.sequence_ids`, `starts`, and
+   **`top_idx[0] == toks[0]`**;
+3. the Engine will then raise `runner did not return requested top logprobs` — **that raise is the expected
+   outcome of the current tree** and the print above it is the evidence.
+
+**Pass condition, stated before running:** `top_idx[0]` equals the emitted token, the five values are
+non-increasing, and the ids are inside the vocabulary. That single observation proves the sampler's self-agreement
+*and* the plumbing source, and only then is the forwarding wired in.
+
+### What is committed now: the pure plumbing and its tests, no wiring
+
+`models/gaudi/resin_models_gaudi/deepseek_v41/topk.py` — `row_counts` and `top_fields`: per-row counts from lane 5
+of the parameter row (clamped to `TOP = 64`, zero for an unscored row), `top_indptr` as the running sum (**not**
+`arange(rows+1) * top_n`, which is only right for a uniform request), and `{}` when `top_logprobs == 0` so the
+default path stays byte-identical. `tests/test_ds41_cp4_topk.py` — 8 tests: zero → `{}`; uniform indptr; a
+**non-uniform** request `[5, 2]` → `[0, 5, 7]`; an unscored row contributing nothing; the `TOP` cap; no requested
+rows → `{}`; the sampled id passing through as the first entry; logprobs non-increasing per row.
+
+**Nothing is wired into `_forward_cp4`.** These tests prove the wiring, not the sampler; the device observation
+above is what would close that gap, and it waits for an explicit GO.

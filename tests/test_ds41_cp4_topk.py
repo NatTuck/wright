@@ -1,0 +1,90 @@
+"""The CP4 top-k forwarding's PLUMBING, tested without a device.
+
+WHAT THESE PROVE AND WHAT THEY CANNOT. They prove the wiring: the three arrays are shaped the way
+`ForwardOutput` and the Engine's validator expect, the per-row counts come from each row's own parameter lane, the
+cap holds, and `top_logprobs = 0` produces `{}` so the default path is byte-identical to today's behaviour. They
+**cannot** prove that the sampler fills `top_idx` with the token it emitted — that is a device observation, and it
+is the reason the top-k is not wired into `_forward_cp4` yet. The last test pins that gap rather than papering
+over it.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from resin_models_gaudi.deepseek_v41.topk import TOP, row_counts, top_fields
+
+
+def _params(rows, top_logprobs, logprobs=1.0):
+    """The sampler's parameter rows: lane 5 is `top_logprobs`, lane 6 the logprobs flag."""
+    p = np.zeros((rows, 8), np.float32)
+    p[:, 5] = top_logprobs
+    p[:, 6] = logprobs
+    return p
+
+
+def _sampled(rows, ids_per_row):
+    idx = np.full((rows, TOP), -1, np.int32)
+    lp = np.zeros((rows, TOP), np.float32)
+    for r, ids in enumerate(ids_per_row):
+        for i, t in enumerate(ids):
+            idx[r, i] = t
+            lp[r, i] = -0.5 * i
+    return {"top_idx": idx, "top_lp": lp}
+
+
+def test_top_logprobs_zero_returns_nothing_so_the_default_path_is_unchanged():
+    """The whole zero-overhead requirement: with 0 the caller gets `{}` and builds exactly today's ForwardOutput."""
+    assert top_fields(_sampled(1, [[7, 8]]), _params(1, 0), 1, 0) == {}
+
+
+def test_a_uniform_request_gets_a_uniform_indptr():
+    out = top_fields(_sampled(2, [[7, 8, 9], [10, 11, 12]]), _params(2, 3), 2, 3)
+    assert out["top_indptr"].tolist() == [0, 3, 6]
+    assert out["top_token_ids"].tolist() == [7, 8, 9, 10, 11, 12]
+    assert out["top_logprobs"].tolist() == [-0.0, -0.5, -1.0, -0.0, -0.5, -1.0]
+
+
+def test_a_NON_uniform_request_is_per_row_not_arange():
+    """`arange(rows+1)*top_n` is the assumption that breaks on a mixed batch: row 0 asks for 5, row 1 for 2."""
+    p = _params(2, 0)
+    p[0, 5], p[1, 5] = 5, 2
+    out = top_fields(_sampled(2, [[1, 2, 3, 4, 5], [6, 7]]), p, 2, 5)
+    assert out["top_indptr"].tolist() == [0, 5, 7]
+    assert out["top_token_ids"].tolist() == [1, 2, 3, 4, 5, 6, 7]
+
+
+def test_an_unscored_row_contributes_no_entries():
+    """A row with the logprobs flag clear asks for nothing; its lane must not leak a count into the pointer."""
+    p = _params(2, 4)
+    p[1, 6] = 0.0
+    out = top_fields(_sampled(2, [[1, 2, 3, 4], [9, 9, 9, 9]]), p, 2, 4)
+    assert out["top_indptr"].tolist() == [0, 4]
+    assert out["top_token_ids"].tolist() == [1, 2, 3, 4]
+
+
+def test_the_count_is_capped_at_TOP():
+    counts = row_counts(_params(1, 1000), 1)
+    assert counts.tolist() == [TOP]
+
+
+def test_no_requested_rows_returns_nothing_rather_than_an_empty_triple():
+    """An empty triple would satisfy the shape and tell the Engine nothing; `{}` keeps the current behaviour."""
+    assert top_fields(_sampled(1, [[1]]), _params(1, 0), 1, 5) == {}
+
+
+def test_the_sampled_id_passes_through_as_the_first_top_entry():
+    """The sampler's own top-1 is carried verbatim -- this is the property a device run has to confirm against
+    the token the sampler emitted, and this test only pins that the adapter does not reorder it."""
+    sampled = _sampled(1, [[58898, 8290, 2468, 8901, 95]])
+    out = top_fields(sampled, _params(1, 5), 1, 5)
+    assert int(out["top_token_ids"][0]) == 58898
+    assert int(sampled["top_idx"][0, 0]) == int(out["top_token_ids"][0])
+
+
+def test_the_logprobs_are_non_increasing_within_a_row():
+    out = top_fields(_sampled(2, [[1, 2, 3], [4, 5, 6]]), _params(2, 3), 2, 3)
+    lp, indptr = out["top_logprobs"], out["top_indptr"]
+    for r in range(len(indptr) - 1):
+        row = lp[indptr[r] : indptr[r + 1]]
+        assert np.all(np.diff(row) <= 1e-6), row
