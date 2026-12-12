@@ -1272,12 +1272,21 @@ class DeepSeekV41Gaudi:
         # listed in `cp4.ACTIVATIONS`, but the routed MoE's tiling is device-side inside `cp4_routed_graph`:
         # no recipe ever bound them and nothing ever wrote them. Leftovers of an earlier host-tiled design;
         # `tests/test_ds41_cp4_buffers_bound.py` is the gate that keeps this from coming back.
-        # the linear window's staging tables: one slot over all 640 keys, five 129-row pages
-        # eight query slots of 64 columns, every one of them over the SAME five staging pages: slot j's keys
-        # are the whole 640-key linear window (the tile's column offset is the graph's, not the table's)
-        npages = C4.WIN_STAGE_KEYS // 128
-        pages = np.tile(np.arange(npages, dtype=np.int32) * 129, (npages, 8))
-        b["win_pages"] = self._cp4_const(pages)
+        # the linear window's staging table: eight query slots of 64 columns, every one of them over the SAME
+        # five 129-row pages (slot j's keys are the whole 640-key linear window; the tile's column offset is
+        # the graph's, not the table's). `cp4.win_lat_pages` is the one implementation of that arithmetic.
+        #
+        # THIS IS NOT `win_pages`. That name is the TILED STREAM's argument: 1-D and GLOBAL, indexed by the
+        # ABSOLUTE page (win_pages[pos >> 7]) on rg_ds_gather_win_blk_f32. This buffer is bound as
+        # `lat_pages` on rg_mla_gather_f32 and indexed by the page of the WINDOW, per slot. It was named
+        # `win_pages`, and the name alone produced a night of work on a defect that did not exist -- a RED
+        # gate built on a binding that no CP4 recipe makes. See `cp4.win_lat_pages`'s docstring.
+        #
+        # IF THE ROUND IS EVER MIGRATED to the tiled stream (`attention_out_tile_graph`), the GLOBAL shape
+        # becomes the right one -- but as a PER-SLICE RUNTIME table (start_page + p -> p * 129, -1 elsewhere;
+        # `bench_ds41_cp4_round.staging_page_table` is that arithmetic), not as this constant, and there the
+        # `-1` sentinel is load-bearing. A design note for whoever does the migration, not this buffer.
+        b["win_lat"] = self._cp4_const(np.asarray(C4.win_lat_pages(), np.int32))
         # the slot tables are PER ROUND and PER SLICE (qpos0, klen and kmin depend on the round's start and
         # its real length), so they are a buffer the round uploads, not a constant: 64 i32 a slice
         b["win_slots"] = buf(4 * 64 * (tp // C4.R))
@@ -1573,7 +1582,7 @@ class DeepSeekV41Gaudi:
             rows_base = t("cp4_rows")
             common["arena"] = b["win_lin"]
             common["slots"] = b["win_slots"]
-            common["lat_pages"] = b["win_pages"]
+            common["lat_pages"] = b["win_lat"]
             # the LISTED gathers read this layer's OWNER's compressed pool (one a KV source), never a shared one
             common["cmp_arena"] = C4.pool_of(self, layer)
             if self._cp4_capture:

@@ -1013,7 +1013,7 @@ class _Stub:
              "moe_send", "moe_recv", "cp4_xq", "cp4_xs", "cp4_ids", "cp4_wts", "cp4_zero_b",
              "cp4_zero", "cp4_one_c", "cp4_one_s", "cp4_identity", "cp4_one_w", "sh", "sh_s",
              "x0", "x1", "x2", "pre_mix", "p_attn0", "p_attn1", "p_ffn0", "rt", "q_all",
-             "o_out", "head_x", "head_p", "head_c", "win_pages", "win_slots"))}
+             "o_out", "head_x", "head_p", "head_c", "win_lat", "win_slots"))}
         self.cp4 = SimpleNamespace(tp=tp, buf=buf)
         self.geo = SimpleNamespace(owners=tuple(cfg.kv_source_layers))
         buf["comp_pool_bytes"] = 0x1000

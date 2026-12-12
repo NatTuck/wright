@@ -710,6 +710,29 @@ def win_slots(rnd: Round, rank: int, heads: int = 64) -> list[int]:
     return out
 
 
+def win_lat_pages() -> list[int]:
+    """The linear staging's ``lat_pages`` table, flat: ``WIN_STAGE_SLOTS * WIN_STAGE_PAGES`` i32, one
+    (page, slot) table for every query slot.
+
+    ``rg_mla_gather_f32`` (``mla_gather.c``) reads ``lat_pages[page, s]`` for slot ``s``'s **local** key page
+    ``page = j / (128 / 32)`` and treats the entry as the first latent row of that page in the bound arena
+    (``-1`` = zeros). The staging is ``WIN_STAGE_PAGES`` pages of 128 latent rows plus their scale row
+    (``stage_rows``), so page ``p`` starts at row ``129 * p`` -- and it is the SAME five pages for every slot,
+    because a slot differs only in its query columns (``win_slots``: ``key0 = 0``, ``klen = WINDOW + real``).
+    The runtime's dim0 (the page) is the contiguous one, so the flat index of (page ``p``, slot ``s``) is
+    ``s * WIN_STAGE_PAGES + p``, which is why the table is written slot-major.
+
+    THIS IS NOT THE TILED STREAM'S ``win_pages``, and the difference is the whole point of this docstring.
+    ``win_pages`` is 1-D and GLOBAL (``_stream_window_block``: ``win_pages[pos >> 7]`` = the first latent
+    arena row of this layer's 129-row page, ``-1`` = zeros) and it belongs to ``rg_ds_gather_win_blk_f32``,
+    which indexes by the ABSOLUTE position's page. A CP4 round never binds it: the round's window is this
+    staging and the kernel that reads it indexes by the page of the WINDOW, per slot. The buffer carrying
+    this table was named ``win_pages``, and that name alone produced a night of work on a defect that did not
+    exist -- three agents and a commit inheriting it from each other.
+    """
+    return [129 * p for _ in range(WIN_STAGE_SLOTS) for p in range(WIN_STAGE_PAGES)]
+
+
 def index_tables(
     rnd: Round,
     rank: int,
