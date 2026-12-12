@@ -145,10 +145,23 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
     answer_tokens = int(os.environ.get("RESIN_NEEDLE_ANSWER", "16"))
     seed_base = int(os.environ.get("RESIN_NEEDLE_SEED_BASE", "0"))
     out_path = os.environ.get("RESIN_NEEDLE_OUT")
+    # `RESIN_NEEDLE_FIXED_IDS=<json>` submits EXACT ids instead of a rendered prompt: the oracle comparison
+    # needs the reference's own 64 ids verbatim (`comparison-spec.md` section 2), one prefill, no template and no
+    # re-tokenisation. The file is `{"prompt_tokens": [...]}` or a bare list.
+    fixed = os.environ.get("RESIN_NEEDLE_FIXED_IDS")
+    fixed_ids = None
+    if fixed:
+        payload = json.loads(Path(fixed).read_text())
+        fixed_ids = payload["prompt_tokens"] if isinstance(payload, dict) else payload
+        fixed_ids = [int(v) for v in fixed_ids]
+        print(f"[repeat] fixed ids: {len(fixed_ids)} tokens from {fixed}", flush=True)
+
     rows: list[dict] = []
     for depth in depths:
         if repeat:
             tokens, key = _prompt(recipe, tokenizer, depth, seed_base)
+            if fixed_ids is not None:
+                tokens = fixed_ids
             params = __import__("resin._resin", fromlist=["SamplingParams"]).SamplingParams(
                 max_output_tokens=answer_tokens, temperature=0.0
             )
