@@ -4585,7 +4585,12 @@ class DeepSeekV41Gaudi:
             # the sampler's OWN column selector: `last`, the int32 the sampler's gather reads (sample_graph,
             # gather_fwd_f32(full, last)) -- so "which column the sampler read" is measured, not inferred
             last = int(dev.d2h(self.sample_table + _SAMPLE_LAST, (1,), np.int32)[0])
-            print(f"[head {tag}] sampled tok_out {toks.tolist()} sampler last {last}")
+            seqs = getattr(self, "_last_seqs", None)
+            starts = getattr(self, "_last_starts", None)
+            print(
+                f"[head {tag}] sampled tok_out {toks.tolist()} sampler last {last} "
+                f"rows {getattr(self, '_last_rows', '?')} seqs {seqs} starts {starts}"
+            )
             # THE COLUMN THE SAMPLER ACTUALLY READ, both orders, against the token it emitted. The earlier
             # comparison used column 0 and assumed it was the sampled column; when it is not, "neither order
             # reproduces the token" is a statement about the comparison, not about the layout. `last` is the

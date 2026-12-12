@@ -467,3 +467,44 @@ Distinguishing the two needs one more line: the sampler's step index or sequence
 **Top-k stops here** until that is resolved, per the predeclared rule. What changed is the *implementation*: it is
 now known to be a forward of `sampled["top_idx"]`/`["top_lp"]`, which is small, layout-free and needs no rebuild —
 so once the sampler's self-agreement is established, the five tests are the only remaining work.
+
+## CP4 top-k: the audit's exact code facts, and the corrections they force on the note above
+
+Independent audit (source-cited, no device). **The CP4 API does not return top-k, and the reason is a discarded
+binding, not a missing computation:**
+
+| where | fact |
+|---|---|
+| `samp_select.c:183-210`, `samp_full.c:47-49,140-149` | the sampler **writes** `top_idx` / `top_lp` |
+| `model.py:232-238` | `_SAMPLED` allocates `top_idx` and `top_lp` (offsets + `_SAMPLED_BYTES`) |
+| `native.py:219-229` | the four offsets are staged into `Ds41Executor` |
+| `gaudi_ds41.rs:1596-1604` | `staged()` **reads** `top_ids`/`top_lp` out of the staging buffer |
+| **`gaudi_ds41.rs:2369-2399`** | **`cp4_sample` returns only `(out.tokens, out.lp)` — the top arrays are read and then dropped** |
+| `runner.py:362-364,438-443` | `ForwardOutput` is built without any top field |
+| `lib.rs:2221-2233` | so `top_logprobs > 0` fails validation above 8,192 tokens |
+
+**Three corrections to what this note says above, which the audit is right about:**
+
+1. **`top_indptr = arange(rows+1) * top_n` is only valid for one scored row with a uniform `top_n`.** The real
+   `top_indptr` is synthesized by `score_columns` (`gaudi_exec.rs:335-365`) from each row's `params[row][5]` and
+   its scored-token count; `plan_params` sets `ntop` only when the row is scored and asks for logprobs
+   (`common/sampling.py:118,128`), and `check_cache` caps it at `TOP = 64` (`gaudi_ds41.rs:1690-1698`).
+2. **"No rebuild" is conditional.** A Python-only forward from `m.sampled` into `ForwardOutput` needs no rebuild
+   (`output.rs:124-135` accepts all three optional together). Using the already-staged `Outputs.top_ids/top_lp`
+   means changing `cp4_sample` — **that needs a rebuild**.
+3. **No `top_logprobs > 0` observation exists.** The `-1`/`0.0` top arrays in `job-15663` were with
+   `top_logprobs = 0`, which is the conditional path working, not evidence about the >0 path. Likewise
+   `prefill_seq_mixed20k` leaves `RESIN_PREFILL_SEQ_TOP5=0`, so none of the sequence boots exercised top-k.
+
+**What is still unresolved and needs a device observation, not a source read:** the steps 3-5
+sampler-vs-emitted-token disagreement. `sampled_buf`'s row/step identity is not settled by source, and a real
+`top_logprobs > 0` run is the one thing that would show `top_idx[0]` equal to the emitted token — which is both
+the plumbing proof and the sampler self-agreement check.
+
+**Tests that prove plumbing without a boot** (the audit's list, all CPU): synthetic `ForwardOutput`/Engine
+top-array tests; Rust `score_columns` per-row `ntop`/scored-token tests; a Python adapter test from a synthetic
+`m.sampled` asserting `top_idx[0] == sampled token`, `indptr`, non-increasing logprobs, and `top_logprobs = 0 ->
+all three None`; ABI/offset tests. They prove the wiring and cannot prove the sampler's agreement.
+
+**Status: frozen.** No implementation, no boot. The next action is an explicit GO after the audit, and the first
+run it should spend is a `top_logprobs > 0` request that shows whether `top_idx[0]` is the emitted token.

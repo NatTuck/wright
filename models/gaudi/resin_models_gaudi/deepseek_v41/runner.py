@@ -344,6 +344,13 @@ class DeepSeekV41GaudiRunner:
         self._cp4_print_probe()
         if os.environ.get("RESIN_DS41_CP4_DEBUG"):
             self._cp4_debug(rnd)
+        # DIAGNOSTIC ONLY, and guarded by the same env as the dump it feeds: the step's row identity, so
+        # `dump_step` can say WHICH row the logits it prints belong to. Without it a dump that reads one row's
+        # logits beside another row's sample looks exactly like a sampler defect.
+        if os.environ.get("RESIN_DS41_HEAD_DEBUG"):
+            m._last_seqs = [int(v) for v in plan.sequence_ids]
+            m._last_starts = [int(v) for v in starts]
+            m._last_rows = int(rows)
         params = plan_params(plan, m.d.vocab)
         if os.environ.get("RESIN_DS41_CP4_DEBUG"):
             print(
