@@ -192,6 +192,60 @@ static void an_on_demand_capture_does_not_truncate_the_deadline_capture() {
     CHECK(capture_text.find("resin diag: step failure on rank 3") != std::string::npos);
 }
 
+// THE CAPTURE NAMES WHERE THE HOST WAS. The step wait's message carries the section the host last named and the
+// kind of the collective it last issued (wait.h `expire_message`); the file is the artifact that survives the
+// process, so it must carry them too, composed the same way -- the two are read side by side against four ranks.
+static void the_capture_names_the_last_collective() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/g";
+    diag::Context ctx = context(dir.c_str());
+    ctx.ccl_site = "layer 36";
+    ctx.ccl_kind = "all_gather";
+    step_ring::Ring ring;
+    std::string path;
+    diag::on_deadline(ctx, ring, "", [&](const char* p, const char*) { path = p ? p : ""; });
+    const std::string text = read_all(path);
+    CHECK(text.find("last collective issued: layer 36: all_gather") != std::string::npos);
+    // And the wait's OWN kind is labelled as the wait's. The file carries two kinds now, and an unlabelled one
+    // read as the collective's is a wrong answer rather than a missing one.
+    CHECK(text.find("wait kind: forward") != std::string::npos);
+    CHECK(text.find("run: 1063   kind:") == std::string::npos);
+}
+
+// NOTHING KNOWN IS `?`, AND NO STRAY COLON. A capture whose site and kind were never set must say so; it must not
+// print "layer 36: " with an empty right half, which reads as a collective whose name was lost rather than as one
+// that was never recorded.
+static void an_unknown_site_and_kind_are_a_question_mark() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/h";
+    const diag::Context ctx = context(dir.c_str());  // ccl_site / ccl_kind left nullptr
+    step_ring::Ring ring;
+    std::string path;
+    diag::on_deadline(ctx, ring, "", [&](const char* p, const char*) { path = p ? p : ""; });
+    const std::string text = read_all(path);
+    CHECK(text.find("last collective issued: ?") != std::string::npos);
+    CHECK(text.find("last collective issued: :") == std::string::npos);
+    CHECK(text.find("layer 36") == std::string::npos);
+    // an empty string is "unknown" too, not an empty name
+    CHECK(diag::ccl_where("", "") == "?");
+    CHECK(diag::ccl_where(nullptr, nullptr) == "?");
+}
+
+// ONE HALF IS ENOUGH, AND IT IS NOT PADDED. `rg_ccl_site` is called by the host between steps and
+// `rg_ccl_last_kind` by each collective as it is issued, so a stall between the two leaves exactly one set. The
+// line prints that half alone, with no colon -- the same rule as the error message.
+static void one_half_of_the_last_collective_is_printed_alone() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/i";
+    diag::Context ctx = context(dir.c_str());
+    ctx.ccl_site = "layer 36";
+    ctx.ccl_kind = nullptr;
+    step_ring::Ring ring;
+    std::string path;
+    diag::on_deadline(ctx, ring, "", [&](const char* p, const char*) { path = p ? p : ""; });
+    CHECK(read_all(path).find("last collective issued: layer 36\n") != std::string::npos);
+    CHECK(diag::ccl_where("layer 36", nullptr) == "layer 36");
+    CHECK(diag::ccl_where(nullptr, "all_gather") == "all_gather");
+    CHECK(diag::ccl_where("layer 36", "") == "layer 36");
+}
+
 static void the_directory_is_created_and_the_env_var_honoured() {
     const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/deep/er";
     setenv("RESIN_DIAG_DIR", dir.c_str(), 1);
@@ -261,6 +315,9 @@ int main() {
     an_on_demand_capture_states_its_reason_and_its_rank();
     an_unknown_rank_stays_minus_one();
     an_on_demand_capture_does_not_truncate_the_deadline_capture();
+    the_capture_names_the_last_collective();
+    an_unknown_site_and_kind_are_a_question_mark();
+    one_half_of_the_last_collective_is_printed_alone();
     the_window_opens_after_the_message_is_published();
     the_utc_stamp_is_utc_and_sortable();
     if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }

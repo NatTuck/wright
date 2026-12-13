@@ -57,6 +57,12 @@ struct Context {
     int64_t deadline_s = 0;    // the deadline that expired
     int64_t timeouts = 0;      // consecutive deadlines
     int64_t collectives = 0;   // the rank's collective count at the stall
+    // WHERE THE HOST WAS: the section it last named (`rg_ccl_site`, "layer 36") and the kind of the collective
+    // it last issued (`rg_ccl_last_kind`, "all_gather"). Both are the step wait's own facts -- the gate that
+    // used to print them per layer is gone -- and both are last ISSUED, not necessarily stuck: with the host
+    // able to run ahead, the stuck collective is at or before this ordinal. nullptr when unknown.
+    const char* ccl_site = nullptr;
+    const char* ccl_kind = nullptr;
     int64_t now_ns = 0;        // the runtime's monotonic clock
     int query_status = -1;     // the last synEventQuery status (22 = synBusy)
     int64_t wall_seconds = 0;  // 0: take the wall clock now
@@ -123,6 +129,28 @@ inline std::string utc_stamp(int64_t wall_seconds) {
     return out;
 }
 
+// "layer 36: all_gather" -- composed EXACTLY as wait.h's `expire_message` composes it, so the file and the error
+// line cannot disagree about where the host was: no stray colon when one half is missing, `?` when both are. Two
+// artifacts of one stall are compared across four ranks; a formatting difference between them is a difference
+// someone will spend an hour explaining.
+inline std::string ccl_where(const char* site, const char* kind) {
+    const bool has_site = site && *site;
+    const bool has_kind = kind && *kind;
+    std::string out;
+    if (has_site && has_kind) {
+        out = site;
+        out += ": ";
+        out += kind;
+    } else if (has_site) {
+        out = site;
+    } else if (has_kind) {
+        out = kind;
+    } else {
+        out = "?";
+    }
+    return out;
+}
+
 // The whole file body: the context, the FULL ring (all 128 entries -- the error message carries
 // only a tail, the file must not), and whatever device state the caller managed to read (a text
 // block; each line of it says what failed if a read did).
@@ -137,11 +165,14 @@ inline std::string body(const Context& ctx, const step_ring::Ring& ring, const c
     addf(out, "  event slot: %d   last synEventQuery status: %d (22 = synBusy)\n", ctx.slot,
          ctx.query_status);
     addf(out, "  recipe: %s\n", (ctx.recipe && *ctx.recipe) ? ctx.recipe : "?");
-    addf(out, "  program run: %lld   kind: %s\n", (long long)ctx.programs,
+    addf(out, "  program run: %lld   wait kind: %s\n", (long long)ctx.programs,
          ctx.kind == 0 ? "forward" : ctx.kind == 1 ? "enqueue" : "?");
     addf(out, "  deadline: %lld s   consecutive deadlines: %lld\n", (long long)ctx.deadline_s,
          (long long)ctx.timeouts);
     addf(out, "  collectives issued: %lld\n", (long long)ctx.collectives);
+    // The step wait's line carries this; the file must carry it too, or the DFA dump and the file have to be
+    // joined by hand to say where the host was.
+    addf(out, "  last collective issued: %s\n", ccl_where(ctx.ccl_site, ctx.ccl_kind).c_str());
     addf(out, "  monotonic clock: %lld ns\n", (long long)ctx.now_ns);
     addf(out, "\n");
     addf(out,
@@ -162,12 +193,11 @@ inline std::string body(const Context& ctx, const step_ring::Ring& ring, const c
     addf(out, "device state (best effort; a read that failed says so instead of lying):\n");
     addf(out, "%s\n", (probe && *probe) ? probe : "  (not collected)");
     addf(out,
-         "\nnote: after this file is written a STEP wait blocks in synEventSynchronize for up to "
+         "\nnote: after this file is written the STEP wait blocks in synEventSynchronize for up to "
          "RESIN_DFA_WAIT_S (default 720 s, wait.h DFA_CAP_DEFAULT_NS) so SCAL's 600 s no-progress TDR can "
          "write its DFA (dfa_log.txt etc. under HABANA_LOGS); measured stall -> TDR: 601.2 s and 600.8 s "
-         "(notes/long-context/dfa-analysis.md). A COLLECTIVE wait (the gate) takes its own window, "
-         "RESIN_COLLECTIVE_DFA_WAIT_S (default 0: no block; the failure is published at the deadline, "
-         "and this file's queue counters are the discriminator).\n");
+         "(notes/long-context/dfa-analysis.md). The window is opened AFTER the failure is published (see "
+         "on_deadline below): a window that runs first outlives the process and takes the message with it.\n");
     addf(out, "\nend of diag\n");
     return out;
 }

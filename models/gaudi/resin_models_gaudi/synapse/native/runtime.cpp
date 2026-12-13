@@ -714,6 +714,13 @@ static diag::Context diag_context(int slot, int64_t deadline_ns, int status) {
     ctx.deadline_s = deadline_ns / 1000000000;
     ctx.timeouts = g_wait_timeouts.count;
     ctx.collectives = int64_t(g_ccl_count.load(std::memory_order_relaxed));
+    // Where the host was, in the same two pieces the step wait's message prints: the section it last named and
+    // the kind of the collective it last issued. Both accessors are atomic loads of stable pointers (a string
+    // literal for the kind, a fixed static buffer for the site), so this is safe on the on-demand path too --
+    // which is a different thread from the one that sets them, and that is fine: a torn read is impossible and a
+    // value one collective stale is still the answer to "where was the host".
+    ctx.ccl_site = rg_ccl_last_site();
+    ctx.ccl_kind = rg_ccl_last_kind();
     ctx.now_ns = rg_now_ns();
     ctx.query_status = status;
     return ctx;
