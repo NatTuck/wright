@@ -328,6 +328,26 @@ def test_prefill_trace_uses_fresh_run_directory_and_appends_results(
     ]
 
 
+def test_the_bench_can_keep_the_cases_a_failed_run_finished():
+    """`run_benchmark` has taken `progress_path` since it was written -- "retains a JSON array of completed cases
+    even if a later case or worker fails" -- and **nothing in `add_argument` reached it**, so the capability
+    existed only for a caller of the Python API. That is the second unreachable capability found in two days
+    (the first was `--log-level`, which is Synapse's own integer level and not the native crates')."""
+    import inspect
+
+    parser = bench.argument_parser()
+    base = ["--model", "qwen3_5-gaudi2"]
+    assert parser.parse_args(base).progress_path is None
+    assert (
+        parser.parse_args([*base, "--progress-path", "/tmp/progress.json"]).progress_path
+        == Path("/tmp/progress.json")
+    )
+    # and it reaches `run_benchmark`, which is the only thing that can act on it
+    configuration = inspect.getsource(bench._configuration)
+    assert "progress_path=args.progress_path" in configuration, configuration
+    assert "progress_path" in inspect.signature(bench.run_benchmark).parameters
+
+
 def test_the_bench_turns_the_native_log_on_in_the_parent_AND_in_every_rank():
     """THE BENCH WAS BLIND TO EVERY NATIVE WARNING, and that is not a stylistic gap.
 

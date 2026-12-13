@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import threading
 import time
 from pathlib import Path
@@ -355,3 +356,95 @@ def test_invalid_options_fail_before_start() -> None:
         resin.process.spawn(_sleep, devices=[])
     with pytest.raises(TypeError, match="sequence"):
         resin.process.spawn(_sleep, devices="cpu")
+
+
+def _capture_then_block(rank: int, capture_path: str, blocked_path: str, register: int) -> None:
+    """Rank 0 stands in for a follower blocked in ``receive()``; rank 1 fails so the launcher reaps the group.
+
+    ``register`` is 1 or 0 so the negative arm can be the same code with the capture not registered -- otherwise
+    a test that passes on the bug would prove nothing.
+    """
+    if rank == 0:
+        if register:
+            resin.process.capture_on_terminate(
+                lambda reason: Path(capture_path).write_text(reason, encoding="utf-8")
+            )
+        Path(blocked_path).touch()
+        threading.Event().wait()  # never set: a blocked call that does not return
+        return
+    _wait_for(Path(blocked_path), "the peer never reached its blocking call")
+    raise RuntimeError("rank 1 failed")
+
+
+def test_a_signalled_rank_captures_before_the_launcher_kills_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """THE SURVIVORS' EVIDENCE. `_capture_diag` runs only when a STEP returns an error, and a follower blocked in
+    `receive()` never returns one -- so a wedge leaves the blocked ranks with nothing written, which is how one
+    wedge produced one capture out of four ranks.
+
+    The launcher already does the right thing: `_reap` sends SIGTERM, waits a grace, then SIGKILL. What was
+    missing was a receiver. This exercises the REAL `_reap` path (no mock of it), with the settle window
+    shortened so the test is sub-second.
+    """
+    capture = tmp_path / "capture.txt"
+    blocked = tmp_path / "blocked"
+    # the parent's settle window before SIGTERM; the reaping happens in THIS process, so this is the knob
+    monkeypatch.setattr(resin.process, "FAILURE_SETTLE_SECONDS", 0.2)
+    with pytest.raises(resin.process.ProcessError, match="rank 1 failed"):
+        resin.process.spawn(
+            _capture_then_block,
+            (str(capture), str(blocked), 1),
+            devices=["cpu", "cpu"],
+            numa="off",
+        )
+    assert capture.exists(), "the signalled rank wrote nothing: the receiver is not wired"
+    assert capture.read_text(encoding="utf-8") == resin.process.SIGNALLED_CAPTURE_REASON
+    # AND IT SAYS WHY IT EXISTS: a capture that claims a deadline it never hit is worse than no file
+    assert "not a deadline" in capture.read_text(encoding="utf-8")
+
+
+def test_a_signalled_rank_with_no_capture_registered_writes_nothing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """THE NEGATIVE ARM. Same spawn, same SIGTERM, same blocked peer -- only the registration differs. Without
+    this arm the test above would pass on a bug that wrote a file for some other reason."""
+    capture = tmp_path / "capture.txt"
+    blocked = tmp_path / "blocked"
+    monkeypatch.setattr(resin.process, "FAILURE_SETTLE_SECONDS", 0.2)
+    with pytest.raises(resin.process.ProcessError, match="rank 1 failed"):
+        resin.process.spawn(
+            _capture_then_block,
+            (str(capture), str(blocked), 0),
+            devices=["cpu", "cpu"],
+            numa="off",
+        )
+    assert not capture.exists(), "a capture was written although none was registered"
+
+
+def _handler_worker(rank: int, blocked_path: str, seen_path: str) -> None:
+    """Rank 0 installs its OWN SIGTERM handler after the mask, then blocks; rank 1 fails."""
+    if rank == 0:
+        signal.signal(signal.SIGTERM, lambda signum, frame: Path(seen_path).touch())
+        Path(blocked_path).touch()
+        threading.Event().wait()
+        return
+    _wait_for(Path(blocked_path), "the peer never reached its blocking call")
+    raise RuntimeError("rank 1 failed")
+
+
+def test_the_sigterm_watcher_still_runs_the_workers_own_handler(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """SERVING MUST NOT LOSE ITS HANDLER. `_serve_gaudi_rank` installs `_stop_while_loading` on SIGTERM, and
+    blocking the signal for the watcher would silently break its orderly stop if the watcher swallowed it. The
+    watcher captures and then calls whatever handler is installed."""
+    seen = tmp_path / "handler-ran"
+    blocked = tmp_path / "blocked"
+    monkeypatch.setattr(resin.process, "FAILURE_SETTLE_SECONDS", 0.2)
+    with pytest.raises(resin.process.ProcessError, match="rank 1 failed"):
+        resin.process.spawn(
+            _handler_worker, (str(blocked), str(seen)), devices=["cpu", "cpu"], numa="off"
+        )
+    assert seen.exists(), "the watcher swallowed SIGTERM and serving's handler never ran"
+

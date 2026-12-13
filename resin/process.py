@@ -8,6 +8,7 @@ import os
 import shutil
 import signal
 import sys
+import threading
 import time
 import traceback
 from collections.abc import Callable, Sequence
@@ -78,7 +79,81 @@ def _write_failure_report(rank: int, error_path: str, detail: str) -> None:
             pass
 
 
+#: The first line of a signalled capture. It must NOT say "deadline": a file that misstates why it exists is
+#: worse than no file, and this project has already been bitten by a capture claiming a deadline it never hit.
+SIGNALLED_CAPTURE_REASON = (
+    "resin diag: signalled by the launcher after another rank failed (not a deadline)"
+)
+
+#: The capture the SIGTERM watcher runs. A module global because the watcher is a thread that must see what the
+#: worker registered after it started.
+_terminate_capture: Callable[[str], None] | None = None
+
+
+def capture_on_terminate(capture: Callable[[str], None]) -> None:
+    """Register the capture this rank writes when the launcher signals it after another rank failed.
+
+    WHY A SIGNAL AND NOT A TIMEOUT. A serving follower legitimately idles between steps, so a bound on the gap
+    between commands fires on a healthy server, and a bound on "mid-command" helps only when the hang is after
+    the first array. A signal covers EVERY blocked state at once -- a device wait, the transport receive, a Gloo
+    collective, a Python exception handler -- because the launcher already knows when a rank has failed and
+    already signals the survivors (`ProcessContext._reap`: SIGTERM, a grace, then SIGKILL).
+
+    WHY A WATCHER THREAD AND NOT A HANDLER. `rg_diag_capture` allocates, `dlopen`s, opens, writes and `fsync`s,
+    so it is not async-signal-safe. More decisively, CPython runs a signal handler only in the main thread
+    between bytecodes, and the rank this exists to document is blocked inside a C call (`Work.wait()`), where
+    the handler never runs at all -- SIGTERM's default action then kills it with nothing written. `sigwait` in a
+    dedicated thread has neither problem: the capture runs in an ordinary thread with a normal stack.
+
+    THE LIMIT, STATED PLAINLY. The watcher needs the GIL to run Python, so it works unless the blocked call
+    holds the GIL. `torch.distributed`'s `broadcast` and `Work.wait` release it, which covers the wedge that
+    motivated this. A watcher in the native runtime -- `sigwaitinfo` in a `std::thread`, the signal blocked at
+    init -- would NOT be defeatable by the GIL. That is a named follow-up, not this change, and this one must
+    not be described as covering every blocked state.
+
+    A SECOND NAMED FOLLOW-UP. `rg_diag_capture` builds its whole body, including `device_probe()`, and writes
+    once; `device_probe` `dlopen`s and ioctls on a wedged device, so a blocking probe loses the file when the
+    grace expires. Writing the context first, `fsync`, then appending the probe is the honest fix and belongs to
+    `diag::on_deadline`'s body/write split, not here.
+    """
+    global _terminate_capture
+    _terminate_capture = capture
+
+
+def _block_terminate() -> None:
+    """Block SIGTERM in this process and start the watcher that acts on it.
+
+    Called at worker entry, before the worker runs and therefore before any thread it creates: a thread created
+    before the mask inherits an unblocked one and can take the signal itself, which is the default action.
+    """
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+
+    def watch() -> None:
+        signal.sigwait({signal.SIGTERM})
+        try:
+            capture = _terminate_capture
+            if capture is not None:
+                capture(SIGNALLED_CAPTURE_REASON)
+        finally:
+            # THE WORKER'S OWN HANDLER STILL RUNS. Serving installs `_stop_while_loading` on SIGTERM, and
+            # swallowing the signal here would silently break its orderly stop -- so the watcher calls whatever
+            # handler is installed (read at signal time, not at registration, so a handler installed later is
+            # still honoured) and only then exits. With no handler, the default action was death anyway.
+            handler = signal.getsignal(signal.SIGTERM)
+            try:
+                if callable(handler):
+                    handler(signal.SIGTERM, None)
+            except BaseException:
+                pass
+            os._exit(1)
+
+    threading.Thread(target=watch, name="resin-sigterm", daemon=True).start()
+
+
 def _run_worker(rank: int, fn: Callable[..., Any], args: tuple, error_path: str):
+    # BEFORE THE WORKER RUNS, AND SO BEFORE ANY THREAD IT CREATES: a thread created before the mask inherits an
+    # unblocked one and can take the launcher's SIGTERM itself -- the default action, instant death, no capture.
+    _block_terminate()
     try:
         fn(rank, *args)
     except BaseException as error:
@@ -337,4 +412,11 @@ def die_with_parent(parent: int) -> None:
         os._exit(1)
 
 
-__all__ = ["ProcessContext", "ProcessError", "die_with_parent", "spawn"]
+__all__ = [
+    "ProcessContext",
+    "ProcessError",
+    "SIGNALLED_CAPTURE_REASON",
+    "capture_on_terminate",
+    "die_with_parent",
+    "spawn",
+]

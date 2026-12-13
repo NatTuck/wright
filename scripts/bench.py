@@ -654,6 +654,14 @@ def _run_rank(
         context_capacity=capacity,
         native_ranks=native,
     )
+    # THE EVIDENCE A FOLLOWER OTHERWISE NEVER WRITES. `_capture_diag` runs only when a STEP returns an error, and
+    # a rank blocked in `receive()` never returns one -- so a wedge used to leave the blocked ranks with nothing
+    # written (one wedge produced one capture out of four ranks). The launcher already signals the survivors
+    # (`ProcessContext._reap`: SIGTERM, a grace, SIGKILL); this is the receiver. Registered here because the
+    # device exists from this point, and every state worth capturing is after it.
+    from resin.process import capture_on_terminate
+
+    capture_on_terminate(raw.device.diag_capture)
     # A batch is a cohort per attention replica; never exceed the runner's
     # supported flattened row count when prefill spans several requests.
     prefill_budget = min(prefill_budget, raw.runner_config.max_batch_tokens)
@@ -1471,6 +1479,13 @@ def argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--output", type=Path, default=Path("bench/results.jsonl"))
     parser.add_argument(
+        "--progress-path",
+        type=Path,
+        help="retain the completed cases here, as a JSON array, so a run that fails late still keeps the "
+        "cases it finished (run_benchmark's `progress_path`). The parameter has existed with no way to reach "
+        "it from the command line, which made the capability unusable; the file must be new",
+    )
+    parser.add_argument(
         "--plot", action="store_true", help="plot measured results after writing JSONL"
     )
     return parser
@@ -1594,6 +1609,10 @@ def _configuration(args):
 
         step_transport=args.step_transport,
         native_log_level=args.native_log_level,
+        # THE FLAG THAT DID NOT EXIST. `run_benchmark` has taken `progress_path` since it was written, with the
+        # docstring "retains a JSON array of completed cases even if a later case or worker fails", and nothing
+        # in `add_argument` reached it -- a capability nobody could invoke from the command line.
+        progress_path=args.progress_path,
         cache_types=(args.cache_type_k, args.cache_type_v),
         text=dict(
             tokenizer_checkpoint=None
