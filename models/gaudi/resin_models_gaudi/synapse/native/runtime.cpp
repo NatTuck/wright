@@ -696,6 +696,10 @@ RG_API int rg_diag_capture(const char* reason) {
     const std::string probe = device_probe();
     diag::Context ctx = diag_context(-1, 0, -1);
     ctx.reason = (reason && *reason) ? reason : "resin diag: step failure (captured on the failure path)";
+    // ITS OWN FILENAME. The deadline capture and this one share (stamp, rank, pid, program run) and `write_file`
+    // truncates, so without the tag this writer DESTROYS the gate's capture -- including `query_status`, the one
+    // field that separates "the collective never completed" from "an earlier op wedged the stream".
+    ctx.tag = "capture";
     bool written = false;
     std::string path = diag::on_deadline(ctx, g_step_ring, probe.c_str(),
                                         [&](const char* p, const char*) { written = p && *p; });

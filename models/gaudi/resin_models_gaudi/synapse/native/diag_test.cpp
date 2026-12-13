@@ -154,6 +154,44 @@ static void an_unknown_rank_stays_minus_one() {
     CHECK(read_all(path).find("rank: -1") != std::string::npos);
 }
 
+// THE TWO WRITERS MUST NOT SHARE A NAME. The name is (one-second stamp, rank, pid, program run) and `write_file`
+// truncates, so an on-demand capture that lands in the same second as the gate's capture -- same rank, same pid,
+// same run, which is exactly what the error-propagation path produces -- used to DESTROY the gate's file, including
+// `query_status`. Four files from the 16k wedge all carried the launcher's form and the gate's was gone.
+static void an_on_demand_capture_does_not_truncate_the_deadline_capture() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/e";
+    setenv("RESIN_DIAG_DIR", dir.c_str(), 1);
+    step_ring::Ring ring;
+    ring.push(5264, 159671, 1, 5264);
+    // the deadline's capture: the form that carries slot / query status / deadline
+    diag::Context gate = context(dir.c_str());
+    gate.slot = 62;
+    gate.query_status = 22;  // synBusy: the one field that separates the two hypotheses
+    gate.deadline_s = 60;
+    gate.reason = nullptr;
+    std::string gate_path;
+    diag::on_deadline(gate, ring, "", [&](const char* p, const char*) { gate_path = p ? p : ""; });
+    const std::string gate_text = read_all(gate_path);
+    CHECK(gate_text.find("event slot: 62") != std::string::npos);
+    CHECK(gate_text.find("last synEventQuery status: 22") != std::string::npos);
+    // the on-demand capture, SAME rank/pid/run and the same second: it must not touch the gate's file
+    diag::Context capture = gate;
+    capture.reason = "resin diag: step failure on rank 3: collective wait";
+    capture.tag = "capture";
+    std::string capture_path;
+    diag::on_deadline(capture, ring, "", [&](const char* p, const char*) { capture_path = p ? p : ""; });
+    CHECK(!capture_path.empty() && capture_path != gate_path);
+    CHECK(capture_path.find("-capture.txt") != std::string::npos);
+    // the gate's file still says what only it can say
+    const std::string after = read_all(gate_path);
+    CHECK(after == gate_text);
+    CHECK(after.find("last synEventQuery status: 22") != std::string::npos);
+    CHECK(after.find("resin diag: step failure") == std::string::npos);
+    // and the on-demand file says its own reason, not the deadline's
+    const std::string capture_text = read_all(capture_path);
+    CHECK(capture_text.find("resin diag: step failure on rank 3") != std::string::npos);
+}
+
 static void the_directory_is_created_and_the_env_var_honoured() {
     const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/deep/er";
     setenv("RESIN_DIAG_DIR", dir.c_str(), 1);
@@ -183,6 +221,7 @@ int main() {
     the_directory_is_created_and_the_env_var_honoured();
     an_on_demand_capture_states_its_reason_and_its_rank();
     an_unknown_rank_stays_minus_one();
+    an_on_demand_capture_does_not_truncate_the_deadline_capture();
     the_utc_stamp_is_utc_and_sortable();
     if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
     printf("diag_test: ok\n");

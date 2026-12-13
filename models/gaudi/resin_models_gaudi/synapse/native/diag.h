@@ -57,6 +57,13 @@ struct Context {
     // (`rg_diag_capture`, a rank that saw a peer's failure rather than its own deadline) states its reason here,
     // so the file says why it exists instead of claiming a deadline it never hit.
     const char* reason = nullptr;
+    // A filename suffix, for a writer that must NOT share a name with the deadline's capture. THE COLLISION IS BY
+    // CONSTRUCTION WITHOUT IT: the name is (one-second stamp, rank, pid, program run), `write_file` opens O_TRUNC,
+    // and the on-demand capture fires on the error-propagation path -- plausibly the same second, rank, pid and run
+    // as the gate's capture at the 60 s deadline. That is what happened: four files from the 16k wedge all carried
+    // the launcher's form (`slot: -1`, `query status: -1`, `deadline: 0`) and the gate's `slot: 62 / synBusy`
+    // capture -- the one field that separates "never completed" from "an earlier op wedged the stream" -- was gone.
+    const char* tag = nullptr;
 };
 
 // Append `format...` to `out`, sized exactly: no fixed intermediate, so nothing is truncated.
@@ -223,7 +230,8 @@ inline std::string on_deadline(const Context& ctx, const step_ring::Ring& ring, 
     if (err.empty()) {
         const std::string stamp = utc_stamp(ctx.wall_seconds);
         path = base + "/diag-" + stamp + "-rank" + std::to_string(ctx.rank) + "-pid" +
-               std::to_string(ctx.pid) + "-run" + std::to_string(ctx.programs) + ".txt";
+               std::to_string(ctx.pid) + "-run" + std::to_string(ctx.programs) +
+               ((ctx.tag && *ctx.tag) ? std::string("-") + ctx.tag : std::string()) + ".txt";
         if (!write_file(path, body(ctx, ring, probe), err)) path.clear();
     }
     publish(path.empty() ? "" : path.c_str(), err.empty() ? nullptr : err.c_str());
