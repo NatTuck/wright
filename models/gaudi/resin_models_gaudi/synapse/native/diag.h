@@ -53,7 +53,7 @@ struct Context {
     int slot = -1;             // the event slot that never completed
     const char* recipe = "";   // the step program's name (the wait context's)
     int64_t programs = -1;     // the host's count of program runs, NOT the engine's step id
-    int kind = -1;             // 0 forward, 1 enqueue, -1 unknown
+    int kind = -1;             // the last COMPLETED step's kind: 0 forward, 1 enqueue, -1 none yet
     int64_t deadline_s = 0;    // the deadline that expired
     int64_t timeouts = 0;      // consecutive deadlines
     int64_t collectives = 0;   // the rank's collective count at the stall
@@ -165,7 +165,7 @@ inline std::string body(const Context& ctx, const step_ring::Ring& ring, const c
     addf(out, "  event slot: %d   last synEventQuery status: %d (22 = synBusy)\n", ctx.slot,
          ctx.query_status);
     addf(out, "  recipe: %s\n", (ctx.recipe && *ctx.recipe) ? ctx.recipe : "?");
-    addf(out, "  program run: %lld   wait kind: %s\n", (long long)ctx.programs,
+    addf(out, "  program run: %lld   last completed step's kind: %s\n", (long long)ctx.programs,
          ctx.kind == 0 ? "forward" : ctx.kind == 1 ? "enqueue" : "?");
     addf(out, "  deadline: %lld s   consecutive deadlines: %lld\n", (long long)ctx.deadline_s,
          (long long)ctx.timeouts);

@@ -340,8 +340,7 @@ def test_the_bench_measures_the_transport_production_ships():
     one (31.89 ms mean), so the Gloo arm was never measured on that build. The only pair that reproduces 18 % is
     37.17 ms at `d7cb2d30` (an arm labelled nonproduction) against 31.49 ms at `f9f95a57` -- two different
     commits -- and the socket experiment's own stated Gloo baseline of 39.06 ms gives 24 %. The DIRECTION is well
-    supported (Gloo is the slower path here); the figure is not, so this test asserts the direction and not a
-    percentage.
+    supported (Gloo is the slower path here); the figure is not.
 
     What it does assert is that the default is the server's and that the artifact records what it got. `auto` is a
     REQUEST -- it resolves to socket or Gloo depending on the box -- which is why the resolved transport is

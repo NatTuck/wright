@@ -590,6 +590,18 @@ class Ds41Executor:
         here, and only the count tells them apart. A spike run shorter than `SPIKE_RUN` is not counted at
         all, so a run of periodic spikes reports low.
 
+        THE SPAN IS NOT THE STEP WHEN THE ENGINE OVERLAPS, AND THE LAG IS NOT THE SAME FOR THE TWO
+        KINDS. Under continuous completions the read lags a step, so the span also carries the
+        engine's work between the two calls (`measured_step`), and with `engram="card"` a plain
+        completion is kept alive to `harvest(1)` and its span covers two calls. MEASURED, and it is
+        a defect rather than a footnote: one 16k bs1 DSpark run's table read 21.45 ms for a plain
+        step and 54.11 ms for a verify -- 2.52x -- where its own steps were 12.9 and 27.6 ms (225
+        plain, 81 verify, from the same run's TIMINGS lines), 2.14x. The lag added 8.6 ms to a plain
+        span and 26.5 ms to a verify span, so the ratio the policy compares is about a fifth too
+        high -- and that is the comparison that decides whether to draft: THE BIAS SUPPRESSES
+        DRAFTING. Read the table as a ranking of buckets, not as a step time; a step's own cost is
+        the TIMINGS line's `wall` + `output_wait`, or the bench's `step_seconds`.
+
         A `verify` bucket is keyed by its ROWS and its columns are `rows * (draft_tokens + 1)`, so the
         number to compare a `plain` bucket against is the plain bucket of that many columns, not of that
         many rows. Only the rank that decides records a measurement (a follower replays the driver's
