@@ -83,32 +83,56 @@ def _dump_arrivals(raw) -> None:
         pass
 
 
+def _say(line: str) -> None:
+    """Print a diagnostic line and swallow EVERYTHING, including a broken stream.
+
+    `print` raises `BrokenPipeError` when the launcher is gone, and that is the realistic case for an exit-path dump:
+    on the follower path it lands immediately before `os._exit(0)`, so an unguarded print turns a clean exit into a
+    traceback and a nonzero status, and on the driver path it propagates after the report is written. A diagnostic
+    that can decide the run's fate is not a diagnostic.
+    """
+    try:
+        print(line, flush=True)
+    except Exception:  # noqa: BLE001 - see above: the dump must never decide the run's fate
+        pass
+
+
 def _dump_draft_times(raw) -> None:
     """Print the draft policy's own measured step times as one `DRAFTTIMES {json}` line per rank.
 
     WHY IT IS DUMPED AT ALL. `Ds41Executor.draft_step_times` is `{(kind, bucket): (ms, samples)}` from the policy's
     own `StepTimes` -- the same numbers `DraftChoice::rates` compares when it decides whether a step drafts. A
     property nobody prints is not an instrument, and the question it answers cannot be answered from a step-time
-    histogram: `wedge3`'s decode steps were 12.1-13.2 ms, which is the PLAIN step at that shape, so either the policy
-    declined or it never ran -- and only the table's `kind` says which. `('verify', *)` absent means drafting never
-    happened; `('plain', 4)` is the plain step of the columns a verify step of 1 row costs, i.e. the number a verify
-    bucket must be compared against.
+    histogram: `wedge3`'s decode steps were 12.1-13.2 ms, which is the PLAIN step at that shape, so a median over the
+    boot says nothing about either population -- and only the table's `kind` separates "drafted and was rejected"
+    from "never drafted". `('verify', *)` absent means drafting never happened.
 
-    ENV-GATED (`RESIN_DS41_DRAFT_TIMES=1`) and the gate is first, so an unset boot pays nothing. Called on the same
-    two exit paths as `_dump_arrivals`: a follower leaves from `worker.serve()`, and the table must be printed there
-    too, not only at the end of `_run_rank`.
+    WHAT THE NUMBERS ARE, AND ARE NOT. The span `measured_step` records is **submission to the read of the samples**,
+    so under overlap it includes the engine's work between the two calls, and with `engram="card"` a plain step's
+    span covers two calls. These are the POLICY's decision inputs, not the step costs: a comparison of two buckets
+    here is biased by that span, and the bias runs against drafting -- so `('plain', N)` is the honest comparison for
+    a verify bucket of the same COLUMNS (`rows * (draft_tokens + 1)`), read with that caveat and against the step
+    times from the TIMINGS lines, not in place of them.
+
+    ENV-GATED (`RESIN_DS41_DRAFT_TIMES=1`; `"0"` is OFF, as everywhere else in this tree) and the gate is first, so
+    an unset boot pays nothing. Called on the same two exit paths as `_dump_arrivals`: a follower leaves from
+    `worker.serve()`, and the table must be printed there too, not only at the end of `_run_rank`. NOTE the driver's
+    dump sits AFTER the `finally`, so a driver whose run raised prints no DRAFTTIMES at all: an artifact with a failed
+    driver and empty follower lines means the RUN failed, not that the instrument broke.
     """
-    if not os.environ.get("RESIN_DS41_DRAFT_TIMES"):
+    if os.environ.get("RESIN_DS41_DRAFT_TIMES") in (None, "", "0"):
         return
     try:
         table = getattr(getattr(raw, "executor", None), "draft_step_times", None)
         if table is None:
-            print("DRAFTTIMES {}", flush=True)
+            # NOT an empty table: no accessor is a stale binary or a non-DS41 model, and a follower's genuine empty
+            # table prints `DRAFTTIMES {}`. Three different causes must not read the same.
+            _say(f"DRAFTTIMES unavailable: no draft_step_times on {type(raw).__name__}")
             return
         flat = {f"{kind}:{bucket}": [round(ms, 3), count] for (kind, bucket), (ms, count) in dict(table).items()}
-        print(f"DRAFTTIMES {json.dumps(flat, sort_keys=True)}", flush=True)
+        _say(f"DRAFTTIMES {json.dumps(flat, sort_keys=True)}")
     except Exception as exc:  # noqa: BLE001 - a diagnostic must never decide the run's fate
-        print(f"DRAFTTIMES unavailable: {exc}", flush=True)
+        _say(f"DRAFTTIMES unavailable: {exc}")
 
 
 def _result_callback(report_path):
