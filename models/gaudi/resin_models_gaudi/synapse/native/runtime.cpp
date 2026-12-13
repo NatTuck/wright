@@ -61,6 +61,7 @@ struct Context {
     bool ring_used[kRing] = {};
     int ring_i = 0;
     hcclComm_t comm = nullptr;            // this context's communicator (rg_ccl_init), else the process default
+    uint64_t tail_buf = 0;                // 4 bytes, for the tail collective (rg_ccl_tail): a real op after the tail
 };
 
 static synDeviceId g_dev;
@@ -121,6 +122,8 @@ RG_API const char* rg_ccl_last_site();
 RG_API int rg_ccl_site(const char* name);
 // Submit HCL's accumulated collective work items (the flush at the end of a program run; see rg_ccl_flush).
 RG_API int rg_ccl_flush();
+// A TRIVIAL REAL COLLECTIVE at the end of a program run, so the burst's tail is never the last op (rg_ccl_tail).
+RG_API int rg_ccl_tail();
 // The arrival ring: `CCLSKEW` lines on stderr, for comparing the four ranks' collective arrivals (see the ring).
 RG_API void rg_ccl_dump_arrivals();
 
@@ -1554,6 +1557,33 @@ RG_API int rg_ccl_flush() {
     }();
     if (!flush) return 0;
     flush();
+    return 0;
+}
+
+// A REAL COLLECTIVE AFTER THE TAIL. The flush alone did not stop the wedge (514a6bb: still `draft: all_gather`, run
+// 1197), so the remaining half of the mechanism is POSITION: if HCL submits a burst's accumulated work items only when
+// the NEXT collective arrives, then the tail is never submitted while the host waits on it. A one-element f32
+// all-reduce on a per-context scratch buffer is a genuine collective -- every rank issues it in the same order, at the
+// same point in the program -- so the op that used to be last is now second to last and the scratch reduction itself
+// is what waits for the doorbell. Cost ~168 us a run; the value it computes is unused.
+RG_API int rg_ccl_tail() {
+    CTX(c);
+    hcclComm_t comm = comm_of(c);
+    if (!comm) return -1;
+    if (!c->tail_buf) {
+        // 4 bytes, aligned like every other allocation (see rg_malloc): a reduction over one f32.
+        uint64_t raw = 0;
+        CHK(synDeviceMalloc(g_dev, 4 + 256, 0, 0, &raw));
+        c->tail_buf = (raw + 255) & ~uint64_t(255);
+    }
+    hcclResult_t r = hcclAllReduce((const void*)c->tail_buf, (void*)c->tail_buf, 1, hcclFloat32, hcclSum, comm,
+                                   c->stream);
+    if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclAllReduce (tail) failed: %d", int(r)); return -1; }
+    // A REAL COLLECTIVE: it counts, and its kind is named, so the cross-rank `collectives issued` discriminator still
+    // compares like with like (it adds exactly one to every rank) and a deadline line can say `tail`.
+    g_ccl_count.fetch_add(1, std::memory_order_relaxed);
+    g_last_ccl_kind.store("tail_all_reduce", std::memory_order_relaxed);
+    ccl_arrival();
     return 0;
 }
 

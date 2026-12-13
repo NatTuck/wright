@@ -454,6 +454,15 @@ pub trait Stream {
     fn flush_tail(&mut self) -> Result<(), String> {
         Ok(())
     }
+    /// ONE TRIVIAL REAL COLLECTIVE AT THE END OF A RUN, so the burst's tail is never the LAST op. The flush alone did
+    /// not stop the wedge (514a6bb: still `draft: all_gather`, run 1197), so the remaining half of the mechanism is
+    /// POSITION: if HCL submits a burst's accumulated work items only when the next collective arrives, the tail is
+    /// never submitted while the host waits on it. This issues a real op after it. Every rank walks the same program,
+    /// so every rank issues it in the same order, and the runtime counts it as `tail_all_reduce` so the cross-rank
+    /// `collectives issued` discriminator still compares like with like. The default does nothing.
+    fn tail_collective(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn copy(&mut self, dst: u64, src: u64, bytes: u64) -> Result<(), String>;
     fn copy_multi(&mut self, src: &[u64], bytes: &[u64], dst: &[u64]) -> Result<(), String>;
     fn upload(&mut self, dst: u64, host: u64, bytes: u64) -> Result<(), String>;
@@ -611,6 +620,12 @@ struct Debug {
     /// step's end event, and it costs one wait a step and one step's run-ahead, so it is off by default: the flush
     /// alone is the FIX, and this is the instrument that says whether the fix held.
     flush_wait: bool,
+    /// `RESIN_STEP_TAIL_COLLECTIVE=0`: turn the tail collective OFF. On by default, because the wedge is at the tail
+    /// and a real op after it is the half of the mechanism the flush did not cover.
+    tail_collective: bool,
+    /// `RESIN_STEP_TAIL_FLUSH=0`: turn the FLUSH off, leaving only the tail collective. The A/B arm: if the tail
+    /// collective is what does the work, the flush is 168 us of nothing and this becomes the default.
+    tail_flush: bool,
 }
 
 fn debug() -> &'static Debug {
@@ -632,6 +647,9 @@ fn debug() -> &'static Debug {
         prof: std::env::var("RESIN_STEP_PROF").map(|v| v == "1").unwrap_or(false),
         op_prof: std::env::var("RESIN_STEP_OP_PROF").map(|v| v == "1").unwrap_or(false),
         flush_wait: std::env::var("RESIN_STEP_FLUSH_WAIT").map(|v| v == "1").unwrap_or(false),
+        // BOTH ON BY DEFAULT; `"0"` is OFF, as everywhere else in this tree.
+        tail_collective: std::env::var("RESIN_STEP_TAIL_COLLECTIVE").map(|v| v != "0").unwrap_or(true),
+        tail_flush: std::env::var("RESIN_STEP_TAIL_FLUSH").map(|v| v != "0").unwrap_or(true),
     })
 }
 
@@ -888,16 +906,30 @@ impl Stream for CardStream<'_> {
     }
 
     fn flush_tail(&mut self) -> Result<(), String> {
-        // THE FIX: submit the burst's accumulated collective work items. One call, no wait, and the runtime skips it
-        // silently when the driver exports no flush, so a driver without one behaves exactly as before.
-        // SAFETY: no arguments; the runtime owns the stream.
-        let status = unsafe { (self.glue.ccl_flush)() };
-        self.check(status, || "collective flush".to_owned())?;
+        // THE FLUSH: submit the burst's accumulated collective work items. One call, no wait, and the runtime skips it
+        // silently when the driver exports no flush. `RESIN_STEP_TAIL_FLUSH=0` turns it OFF for the A/B arm.
+        if self.debug.tail_flush {
+            // SAFETY: no arguments; the runtime owns the stream.
+            let status = unsafe { (self.glue.ccl_flush)() };
+            self.check(status, || "collective flush".to_owned())?;
+        }
         // THE DETECTION, opt-in: a bounded wait HERE names a lost completion at the tail, where it happened, instead
         // of at the step's end event 60 s later. Off by default because it costs one wait a step.
         if self.debug.flush_wait {
             self.glue.record(FENCE_SLOT)?;
             self.glue.wait(FENCE_SLOT, 0)?;
+        }
+        Ok(())
+    }
+
+    fn tail_collective(&mut self) -> Result<(), String> {
+        // A REAL COLLECTIVE AFTER THE TAIL: one element, f32, summed in place on a per-context scratch buffer. Every
+        // rank issues it in the same order (they walk the same program), and the runtime counts it as
+        // `tail_all_reduce`, so the cross-rank discriminator is unaffected. `RESIN_STEP_TAIL_COLLECTIVE=0` turns it off.
+        if self.debug.tail_collective {
+            // SAFETY: no arguments; the runtime owns the stream and the scratch buffer.
+            let status = unsafe { (self.glue.ccl_tail)() };
+            self.check(status, || "tail collective".to_owned())?;
         }
         Ok(())
     }
@@ -1105,6 +1137,11 @@ fn walk_sequence<S: Stream>(
     if walk.saw_collective {
         walk.stream.flush_tail().map_err(|message| RunError {
             message: format!("flush: {message}"),
+            issued: walk.issued,
+        })?;
+        // AND A REAL OP AFTER THE TAIL, so the collective that used to be last is second to last.
+        walk.stream.tail_collective().map_err(|message| RunError {
+            message: format!("tail collective: {message}"),
             issued: walk.issued,
         })?;
     }
@@ -2131,6 +2168,7 @@ mod tests {
         calls: Recorder,
         sites: Vec<String>,
         flushes: usize,
+        tails: usize,
         after_last_call: Vec<usize>,
     }
 
@@ -2142,6 +2180,10 @@ mod tests {
         fn flush_tail(&mut self) -> Result<(), String> {
             self.flushes += 1;
             self.after_last_call.push(self.calls.calls.len());
+            Ok(())
+        }
+        fn tail_collective(&mut self) -> Result<(), String> {
+            self.tails += 1;
             Ok(())
         }
         fn launch(&mut self, recipe: i32, slots: &[c_int], addresses: &[u64]) -> Result<(), String> {
@@ -2201,6 +2243,7 @@ mod tests {
         let mut stream = FlushRecorder::default();
         program.run(&[0], &[0], &mut stream).unwrap();
         assert_eq!(stream.flushes, 1, "the tail is flushed exactly once");
+        assert_eq!(stream.tails, 1, "and one REAL collective follows it, so the tail is never the last op");
         assert_eq!(
             stream.after_last_call,
             [3],
@@ -2225,6 +2268,7 @@ mod tests {
         let mut stream = FlushRecorder::default();
         program.run(&[0], &[0], &mut stream).unwrap();
         assert_eq!(stream.flushes, 0);
+        assert_eq!(stream.tails, 0, "a run with no collective pays neither the flush nor a tail collective");
     }
 
     /// A stream that keeps the calls AND the sections named. A separate stream on purpose: the production
