@@ -361,12 +361,18 @@ MODEL_SPECS = {
         engram_gather="mmap",
         engram_prewarm=True,
     ),
-    # The same 4-card 512k box as `-tp4` WITHOUT the vision tower. This is the CP4 prefill's admission
-    # configuration: the chunk-parallel prefill's replicated arena (5.71 GiB) plus its round's activations
-    # fits in the headroom the bounded index slab and the compact selected head free, but the tower's grid
-    # beyond the shared recipe-workspace slot (2.59 GiB) does not -- the admission check refuses CP4 by name
-    # with media on and admits it with 1.54 GiB to spare text only. Everything else is identical, so a
-    # paired A/B on this preset differs in the CP4 switch and nothing else.
+    # The same 4-card 512k box as `-tp4` WITHOUT the vision tower. Everything else is identical (host Engram,
+    # mmap gather, prewarm, TP4, 512k, the CP4 round), so a paired A/B on this preset differs in the vision
+    # tower and nothing else -- which is what it is for: it measures what media costs.
+    #
+    # IT IS NOT AN ADMISSION WORKAROUND, and this comment said it was. The claim was that CP4 admission refuses
+    # media by name (the tower's grid beyond the shared recipe-workspace slot) and admits text with 1.54 GiB to
+    # spare. The production boot at 512k capacity with media ON refused nothing: every rank printed
+    # `CP4 admission: available 10.30 GiB, needed 10.00 GiB -> fits` and the replication gate passed 40 layers
+    # byte-for-byte (arena 5.7063 GiB). Whatever the tower's workspace costs, it is inside the 0.30 GiB the
+    # ledger leaves, and a preset chosen to dodge a refusal that does not happen would have been a text-only
+    # arm masquerading as the product. The paired A/B measured on 2026-12-13 at 16k, batch 1, DSpark off:
+    # 34.5 ms/step here against 38.0 ms/step with media -- 3.5 ms, ~10 %, not the 3x gap that was being hunted.
     "deepseek_v41-gaudi2-tp4-text": ModelSpec(
         name="deepseek_v41-gaudi2-tp4-text",
         family="deepseek_v41",
