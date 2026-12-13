@@ -365,12 +365,27 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
     # here because this closure sees every launch the round issues, and reported with the host phases.
     _ops = [0]
     _recipes = set()
+    # WHERE THE CALLS COME FROM, counted at the two sites that produce them. A `[stepop]` line gives a round's
+    # TOTALS -- 2,144 launches and 3,360 `copy_multi` calls in wedge5 -- and a total cannot say whether 1,800 of
+    # the launches are one loop (which would be ~750 ms of the round) or whether the copies are 84 single-copy
+    # calls a layer or a few hundred batched ones. The section plan says ~14 launches a layer and the timer says
+    # 53.6, and neither number can arbitrate itself. These two dicts turn the totals into a breakdown, printed on
+    # the same line as `[cp4ops]` so the next CP4 boot carries it for free -- no separate boot, no card spent on
+    # counting. Gated by the same env as `[cp4ops]`; the counters themselves cost one dict increment a call.
+    _launch_by_kind: dict[str, int] = {}
+    _copy_by_site: dict[str, int] = {}
+    _section_kind = [""]
+
+    def copy_multi(site, src, size, dst) -> None:
+        _copy_by_site[site] = _copy_by_site.get(site, 0) + 1
+        native.copy_multi(src, size, dst)
 
     def launch(op) -> None:
         _ops[0] += 1
         _recipes.add(op.recipe.handle)
+        _launch_by_kind[_section_kind[0]] = _launch_by_kind.get(_section_kind[0], 0) + 1
         if isinstance(op, _IxMergeOp):
-            native.copy_multi(op.copy[0].tolist(), op.copy[1].tolist(), op.copy[2].tolist())
+            copy_multi("ix_merge", op.copy[0].tolist(), op.copy[1].tolist(), op.copy[2].tolist())
         native.launch(op.recipe.handle, op.slots.tolist(), op.addresses.tolist())
 
     _trace = os.environ.get("RESIN_DS41_CP4_TRACE", "") not in ("", "0")
@@ -456,6 +471,7 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                                      kv_sources=C4.kv_source_layers(m.cfg, m.n_layers)):  # fmt: skip
         native.section(section.name)
         kind = section.kind
+        _section_kind[0] = kind
         if kind == "embed":
             for op in prog["embed"]:
                 launch(op)
@@ -465,7 +481,7 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             for src, count, dst in prog.get("embed_capture") or []:
                 # the count a capture entry carries is BYTES, and a copy's size IS bytes
                 # (`synMemCopyAsyncMultiple`, runtime.cpp) -- `4 * count` wrote four times each buffer's slot
-                native.copy_multi([src], [count], [dst])
+                copy_multi("embed_capture", [src], [count], [dst])
         elif kind == "engram":
             # one launch a SLICE: each slice's engram reads its own residual band and writes x2 for its own
             # attention (one a layer left slice 1 without an engram)
@@ -489,7 +505,7 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             # the compressed-history scatter: this round's entries into the arena's HISTORY blocks, so that a
             # decode (or an ordinary tail row, or a prefix hit) after the round reads real entries
             for src, dst_row, rows in prog.get("hist_publish") or []:
-                native.copy_multi(
+                copy_multi("hist_publish", 
                     [m.cp4.buf["comp_pool"] + src],
                     [rows * C4.KV_ROW_BYTES],
                     [m.arena + dst_row * C4.KV_ROW_BYTES],
@@ -500,7 +516,7 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                 # the copy names its own source buffer (`IndexCopy.base`): the linear staging, the window
                 # gather's receive block, or the ARENA page the round's ring publication writes
                 source = _win_copy_source(m, section.layer, copy)
-                native.copy_multi(
+                copy_multi("win_copy", 
                     [source + C4.KV_ROW_BYTES * r for r in copy.src],
                     [C4.KV_ROW_BYTES] * len(copy.src),
                     [m.cp4.buf["win_lin"] + C4.KV_ROW_BYTES * r for r in copy.dst],
@@ -510,7 +526,7 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                 launch(op)
         elif kind == "pad":
             for src, dst, nbytes in prog["pad"][(section.layer, section.slice)]:
-                native.copy_multi(
+                copy_multi("pad", 
                     [m.cp4.buf["win_lin"] + src],
                     [nbytes],
                     [m.cp4.buf["win_pad_tail"] + dst],
@@ -543,7 +559,7 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                             file=__import__("sys").stderr, flush=True,
                         )
                     for (which, src, count), dst in zip(sources, dsts):
-                        native.copy_multi([src], [count], [dst])
+                        copy_multi("capture", [src], [count], [dst])
             # the round-ending window publication rides the layer's last slice: the staging holds that
             # slice's keys, and the next layer's store overwrites them. A copy is (source, source byte, page
             # byte, bytes) -- `lin` is the linear staging, `pad` the cross-slice pad.
@@ -560,7 +576,7 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                     }[kind]
                     if _probe is not None and section.layer == 0 and _i == 0:
                         probe(4, base + src)  # the source, in stream order, immediately before the copy
-                    native.copy_multi([base + src], [nbytes], [m.arena + dst])
+                    copy_multi("publish", [base + src], [nbytes], [m.arena + dst])
                     if _probe is not None and section.layer == 0 and _i == 0:
                         probe(5, m.arena + dst)  # and the destination, immediately after it
                 # the DEBUG per-layer capture rides the same section (its copies are single-source too, so the
@@ -569,7 +585,7 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                     if layer != section.layer:
                         continue
                     for (which, src, count), dst in zip(sources, dsts):
-                        native.copy_multi([src], [count], [dst])
+                        copy_multi("combine_capture", [src], [count], [dst])
         elif kind == "head":
             # the owner's coefficient row first: a (T, 24) table's lanes are strided, so it is a gather
             launch(prog["head_col"])
@@ -587,6 +603,23 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
         print(
             f"[cp4ops] start {rnd.start_pos} ops {_ops[0]} distinct_recipes {len(_recipes)} "
             f"sections {len(native.sections)}",
+            file=_sys.stderr,
+            flush=True,
+        )
+        # THE BREAKDOWN, which a total cannot give. `[stepop]` says a round issues 2,144 launches and 3,360
+        # `copy_multi` calls; the section plan says ~14 launches a layer and the timer says 53.6, and only a
+        # count per section kind can say whether 1,800 of them are one loop. Same for the copies: the sites are
+        # named, so the breakdown says whether they are 84 single-descriptor calls a layer or a few hundred
+        # batched ones.
+        print(
+            "[cp4ops] launch by section: "
+            + " ".join(f"{kind}={count}" for kind, count in sorted(_launch_by_kind.items())),
+            file=_sys.stderr,
+            flush=True,
+        )
+        print(
+            "[cp4ops] copy_multi by site: "
+            + " ".join(f"{site}={count}" for site, count in sorted(_copy_by_site.items())),
             file=_sys.stderr,
             flush=True,
         )
