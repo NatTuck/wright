@@ -2462,3 +2462,26 @@ def test_the_rounds_index_tables_are_written_whole_for_a_partial_slice():
             assert not band[real:].any(), (ratio, sl)
             pband = pages[cp4.R * 8 * sl : cp4.R * 8 * (sl + 1)]
             assert (pband[real * 8 :] == -1).all(), (ratio, sl)
+
+
+def test_the_moe_combine_kernels_route_bound_covers_the_configured_routes():
+    """`ds_xcomb.c` collects at most 8 routes a token (`rows[8]`, `for (k = 0; k < R && k < 8)`).
+
+    A model with more than 8 would silently combine the first 8 and drop the rest -- no error, a sum that is
+    merely wrong by an omitted expert. Unlike the kernel's other host-guaranteed bounds (`e < 128`,
+    `bm[k,t] < S`), this one becomes live from a CONFIG change that touches no code, so it is the one that
+    belongs in a test rather than in a comment: whoever trips it is not reading this kernel.
+    """
+    import re
+    from pathlib import Path
+
+    src = (
+        Path(__file__).resolve().parents[1]
+        / "models/gaudi/resin_models_gaudi/kernels/ds_xcomb.c"
+    ).read_text()
+    bound = re.search(r"for \(int k = 0; k < R && k < (\d+);", src)
+    assert bound, "ds_xcomb.c no longer states its route bound in the form this test reads"
+    assert CFG.num_experts_per_token <= int(bound.group(1)), (
+        f"the model routes {CFG.num_experts_per_token} experts a token and ds_xcomb.c collects at most "
+        f"{bound.group(1)}: the combine would silently drop the rest"
+    )
