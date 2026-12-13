@@ -900,18 +900,40 @@ impl Ds41Executor {
         })
     }
 
+    /// `site` names the caller for the trace (`RESIN_DS41_ENGRAM_LOG`): the three call sites are the
+    /// decode pass, the draft/verify step and the prefill chunk, and the whole reason this failure has been
+    /// called a "wedge" for a week is that the captures cannot say which of them supplied the position.
     fn before(
         &self,
         py: Python<'_>,
         sequence: u64,
         pos0: i64,
         blocks: &Blocks,
+        site: &'static str,
     ) -> PyResult<Vec<i64>> {
-        self.context
-            .borrow_mut(py)
+        let mut context = self.context.borrow_mut(py);
+        let out = context
             .context
-            .before(sequence, pos0, blocks.first, &blocks.ids)
-            .map_err(PyRuntimeError::new_err)
+            .before(sequence, pos0, blocks.first, &blocks.ids);
+        let answer = context.context.answer();
+        drop(context);
+        if trace_on() {
+            trace(format_args!(
+                "before site={site} seq={sequence} pos0={pos0} from={} rec_start={} rec_end={} \
+                 served={} after_start={} after_end={} n={} first={} blocks={} ok={}",
+                answer.from,
+                opt(answer.start),
+                opt(answer.end),
+                if answer.restored { "restore" } else { "record" },
+                opt(answer.after.map(|(start, _)| start)),
+                opt(answer.after.map(|(_, end)| end)),
+                self.engram_n,
+                blocks.first,
+                blocks.ids.len(),
+                out.is_ok(),
+            ));
+        }
+        out.map_err(PyRuntimeError::new_err)
     }
 
     /// Record a step's committed tokens. The record's own invariant holds what may be recorded (a token the
@@ -919,11 +941,20 @@ impl Ds41Executor {
     /// caller to skip, and every path into `Context::seen` -- this one, the completion's samples and the draft
     /// verification's -- is covered by the same rule.
     fn seen(&self, py: Python<'_>, sequence: u64, pos0: i64, tokens: &[i64]) -> PyResult<()> {
-        self.context
-            .borrow_mut(py)
-            .context
-            .seen(sequence, pos0, tokens)
-            .map_err(PyRuntimeError::new_err)
+        let mut context = self.context.borrow_mut(py);
+        let out = context.context.seen(sequence, pos0, tokens);
+        let answer = context.context.answer();
+        drop(context);
+        if trace_on() {
+            trace(format_args!(
+                "seen seq={sequence} pos0={pos0} len={} rec_start={} rec_end={} ok={}",
+                tokens.len(),
+                opt(answer.after.map(|(start, _)| start)),
+                opt(answer.after.map(|(_, end)| end)),
+                out.is_ok(),
+            ));
+        }
+        out.map_err(PyRuntimeError::new_err)
     }
 
     /// The next prefill chunk's prefetch spec, predicted by replicating the engine's chunk-end rule
@@ -1913,7 +1944,7 @@ impl Ds41Executor {
         let (mut drafting, mut verify) = (StepRows::new(), StepRows::new());
         for r in 0..b {
             let blocks = self.blocks(plan, r)?;
-            let before = self.before(py, plan.sequence_ids[r], starts[r], &blocks)?;
+            let before = self.before(py, plan.sequence_ids[r], starts[r], &blocks, "speculate")?;
             for (rows, column, real) in [
                 (&mut drafting, 0, 1),
                 (&mut verify, (r * width) as i64, width as i64),
@@ -2256,7 +2287,7 @@ impl Ds41Executor {
         }
         for r in 0..n {
             let blocks = self.blocks(plan, r)?;
-            let before = self.before(py, plan.sequence_ids[r], positions[r], &blocks)?;
+            let before = self.before(py, plan.sequence_ids[r], positions[r], &blocks, "decode")?;
             rows.push(
                 r as i64,
                 positions[r],
@@ -2324,7 +2355,7 @@ impl Ds41Executor {
             let p = pos0 + s as i64;
             let last = s + chunk.len() >= ids.len();
             let n = chunk.len();
-            let before = self.before(py, sequence, p, &blocks)?;
+            let before = self.before(py, sequence, p, &blocks, "prefill")?;
             let mut rows = StepRows::new();
             rows.push(
                 0,
@@ -3064,6 +3095,62 @@ impl Ds41Executor {
     }
 }
 
+/// The Engram trace: one line a `before`, `seen` or verify step, appended to the file
+/// `RESIN_DS41_ENGRAM_LOG` names. **Off unless that variable holds a non-empty path other than `0`.**
+///
+/// WHY A FILE AND NOT A LOG LINE. A four-rank boot's stderr is interleaved, so a line cannot be
+/// attributed to a rank and two ranks' positions cannot be compared. The Python runner appends
+/// `.rank<R>` to the path before the executor is built, so a boot leaves **one file a rank** and
+/// `scripts/engram_trace.py` answers the two questions this exists for in one line each: do the ranks
+/// agree on every verify step's positions, and was any `before` answered by `restore` for a sequence
+/// that already had a record (which is the desynchronisation, and the only legitimate `restore` is a
+/// sequence with no record at all).
+///
+/// WHAT IT COSTS. Two lines a row a step (`before`, `seen`) plus one a verify step, ~200 B each: at
+/// bs1 that is ~450 B and ~3 `write`+`flush` calls per 13.5 ms step, i.e. **~6 us a step, under 0.05 %**,
+/// and ~1.1 MB for a 2,500-step run. Each line is flushed as it is written on purpose: the failure this
+/// traces is a rank that stops inside a step, so a buffer that is only flushed on drop would lose
+/// exactly the lines that matter. A global is used rather than a field so `Context` keeps `Clone` and
+/// the trace stays out of every type that carries state; nothing reads it when the variable is unset.
+static TRACE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+static TRACE_OPEN: std::sync::Once = std::sync::Once::new();
+
+/// Whether the trace is on (a cached read of `RESIN_DS41_ENGRAM_LOG`).
+fn trace_on() -> bool {
+    TRACE_OPEN.call_once(|| {
+        let path = std::env::var("RESIN_DS41_ENGRAM_LOG").unwrap_or_default();
+        if path.is_empty() || path == "0" {
+            return;
+        }
+        match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(file) => {
+                let mut slot = TRACE.lock().unwrap_or_else(|p| p.into_inner());
+                *slot = Some(file);
+            }
+            Err(error) => log::warn!(
+                target: "resin::engram",
+                "RESIN_DS41_ENGRAM_LOG={path}: {error}; the Engram trace is off"
+            ),
+        }
+    });
+    TRACE.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+}
+
+/// Append one trace line, and flush it: see `trace_on`.
+fn trace(args: std::fmt::Arguments<'_>) {
+    let mut slot = TRACE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(file) = slot.as_mut() {
+        use std::io::Write;
+        let _ = writeln!(file, "{args}");
+        let _ = file.flush();
+    }
+}
+
+/// `Some(x)` as a trace field, `-` when absent.
+fn opt(value: Option<i64>) -> String {
+    value.map_or_else(|| "-".to_owned(), |value| value.to_string())
+}
+
 /// One enqueued decode step: `result` waits for its staged samples once and records each row's sampled token
 /// (the token at its position + 1) as the sequence's newest in the context.
 #[pyclass(module = "resin._resin")]
@@ -3281,6 +3368,36 @@ impl Ds41Verification {
                 .stats;
             let (accepted, rows) = stats.accept(&flat, &samples, b, width);
             let counts: Vec<usize> = accepted.iter().map(|&a| a as usize + 1).collect();
+            // THE TRACE'S ONE CROSS-RANK LINE (`RESIN_DS41_ENGRAM_LOG`). A rank's committed positions are
+            // `starts + counts`, and they are computed here from THIS rank's own samples and drafts. Two ranks
+            // that disagree here have diverged, and on the next step whose positions come from the plan
+            // rather than the feedback, the follower's Engram record does not reach the driver's position --
+            // which is the surviving explanation of the run-1660 assertion. The reader
+            // (`scripts/engram_trace.py`) compares this line across the ranks' files; one disagreement names
+            // the step, both ranks and both position lists.
+            if trace_on() {
+                let list = |values: &[i64]| {
+                    values
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                let committed: Vec<i64> = v
+                    .starts
+                    .iter()
+                    .zip(&counts)
+                    .map(|(&start, &count)| start + count as i64)
+                    .collect();
+                trace(format_args!(
+                    "verify seq={} starts={} counts={} accepted={} committed={}",
+                    list(&v.sequences.iter().map(|&s| s as i64).collect::<Vec<_>>()),
+                    list(&v.starts),
+                    list(&counts.iter().map(|&c| c as i64).collect::<Vec<_>>()),
+                    list(&accepted),
+                    list(&committed),
+                ));
+            }
             // The policy's acceptance: each row's accepted drafts, on the rank that decides (a follower
             // takes the driver's decision, so its own policy state is never read).
             if executor.drafting.decided.is_none() {

@@ -2045,6 +2045,15 @@ class DeepSeekV41GaudiRunner:
         )
         # the native executor (deepseek_v41.native) runs every step: the Engine calls its forward, enqueue and
         # release
+        # THE ENGRAM TRACE IS ONE FILE A RANK (`RESIN_DS41_ENGRAM_LOG`). A four-rank boot's stderr is
+        # interleaved, so a line cannot be attributed to a rank and two ranks' positions cannot be compared --
+        # which is exactly what the run-1660 assertion needs. The native executor appends to the path it is
+        # given, and this is the one place that knows the rank, so it names the file before the executor is
+        # built. Off unless the variable holds a non-empty path other than `0`; see
+        # `scripts/engram_trace.py` for the reading.
+        _trace = os.environ.get("RESIN_DS41_ENGRAM_LOG")
+        if _trace and _trace != "0" and not _trace.endswith(f".rank{self.rank}"):
+            os.environ["RESIN_DS41_ENGRAM_LOG"] = f"{_trace}.rank{self.rank}"
         self.executor = build_executor(self)
         self.forward = self.executor.forward
         if self.model.cp4_requested:
