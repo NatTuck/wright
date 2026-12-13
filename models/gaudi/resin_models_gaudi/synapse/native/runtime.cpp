@@ -645,6 +645,42 @@ static int64_t dfa_cap_ns() {
 static thread_local char t_diag_path[512] = {0};
 
 // `cap_ns` <= 0 skips the window. The caller names the variable it read, in the skip line.
+// TELL THE GROUP BEFORE OPENING THE WINDOW. The window keeps this rank alive for up to 720 s, and the launcher only
+// learns of a failure when a worker EXITS -- so before this, a rank that hit its deadline sat in the window while its
+// peers stayed blocked in the transport's receive, the launcher never reached its reaper, and the TDR killed all four
+// ranks with the survivors having written nothing. Two wedges cost three ranks' evidence that way.
+//
+// The marker is one open/write/close, best effort, NEVER fatal -- the same discipline as the capture, which already
+// proves the pattern works. `RESIN_FAIL_MARKER` has NO DEFAULT: unset means this writes nothing, so a binary that
+// predates the change, or a launcher that did not set it, behaves exactly as before.
+//
+// It carries rank, pid, THE RUN TOKEN and the diag path. The token is what lets the launcher ignore a marker it did
+// not expect -- a stale file in a reused directory must not make a healthy launcher reap a healthy group, which is the
+// capture-filename collision lesson applied before the bug rather than after it.
+static void write_fail_marker(const char* reason) {
+    const char* path = getenv("RESIN_FAIL_MARKER");
+    if (!path || !*path) return;
+    const char* token = getenv("RESIN_RUN_TOKEN");
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    char text[1024];
+    const int n = snprintf(text, sizeof(text),
+                           "rank=%d\npid=%d\ntoken=%s\ndiag=%s\nreason=%s\n", g_rank, int(getpid()),
+                           (token && *token) ? token : "?", t_diag_path[0] ? t_diag_path : "?",
+                           (reason && *reason) ? reason : "?");
+    if (n > 0) {
+        const size_t bytes = size_t(n) < sizeof(text) ? size_t(n) : sizeof(text) - 1;
+        size_t at = 0;
+        while (at < bytes) {
+            const ssize_t wrote = write(fd, text + at, bytes - at);
+            if (wrote <= 0) break;
+            at += size_t(wrote);
+        }
+        fsync(fd);
+    }
+    close(fd);
+}
+
 static void dfa_window(int slot, synEventHandle ev, int64_t cap_ns, const char* variable) {
     if (cap_ns <= 0) {
         diag::append(t_diag_path, "dfa window: skipped (");
@@ -801,8 +837,16 @@ static int capture_then_fail(int slot, synEventHandle ev, int64_t deadline_ns, i
         // The DFA window. It opens only after the message is out: the rank has to stay alive for Synapse's TDR
         // to write the dump, and the dump is why the window exists -- but the message is why anyone will know to
         // look for it.
+        //
+        // AND THE GROUP IS TOLD FIRST. The window is the thing that keeps this rank from exiting, and an exiting
+        // worker is the only way the launcher used to learn of a failure -- so a rank in its window left its peers
+        // to be killed by the TDR with nothing written. The marker closes that: written before the window opens, so
+        // the survivors' captures land while this rank is still alive and the DFA still arrives.
         [&] {
-            if (status == int(synBusy)) dfa_window(slot, ev, cap_ns, variable);
+            if (status == int(synBusy)) {
+                write_fail_marker(variable);
+                dfa_window(slot, ev, cap_ns, variable);
+            }
         });
     return -1;
 }

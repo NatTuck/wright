@@ -358,6 +358,116 @@ def test_invalid_options_fail_before_start() -> None:
         resin.process.spawn(_sleep, devices="cpu")
 
 
+def _window_holder(rank: int, capture_path: str, blocked_path: str, window_seconds: float) -> None:
+    """Rank 2 stands in for a rank that hit its deadline: it writes the marker, then sits in its window.
+
+    Ranks 0 and 1 block in the transport receive and register a signalled capture, as the real workers do.
+    """
+    from resin.process import capture_on_terminate
+
+    if rank == 2:
+        # wait until the peers are blocked, so the test cannot pass because they had not started
+        _wait_for(Path(blocked_path), "the peers never reached their blocking call")
+        marker = os.environ[resin.process.MARKER_ENV]
+        token = os.environ[resin.process.TOKEN_ENV]
+        Path(marker).write_text(
+            f"rank=2\npid={os.getpid()}\ntoken={token}\ndiag=/nonexistent\nreason=test\n",
+            encoding="utf-8",
+        )
+        time.sleep(window_seconds)  # the DFA window: alive, not exiting
+        return
+    capture_on_terminate(lambda reason: Path(capture_path).write_text(reason, encoding="utf-8"))
+    if rank == 0:
+        Path(blocked_path).touch()
+    threading.Event().wait()
+
+
+def test_a_failing_ranks_marker_reaches_the_survivors_while_it_is_in_its_window(tmp_path: Path):
+    """THE GAP. The deadline path writes its capture and then opens a 720 s window, and the launcher only learned of
+    a failure when a worker EXITED -- so a rank in its window left its peers blocked in the receive and the TDR
+    killed all four with the survivors having written nothing. Two wedges cost three ranks' evidence that way.
+
+    Here rank 2 writes the marker and then stays alive, exactly as a rank in its window does. The two blocked ranks
+    must be signalled and must write their captures WHILE rank 2 is still alive -- that is the assertion, not merely
+    that they eventually write.
+    """
+    capture = tmp_path / "capture.txt"
+    blocked = tmp_path / "blocked"
+    context = resin.process.spawn(
+        _window_holder,
+        (str(capture), str(blocked), 2.0),
+        devices=["cpu", "cpu", "cpu"],
+        numa="off",
+        join=False,
+    )
+    try:
+        # THE LAUNCHER MUST BE IN ITS JOIN LOOP for the poll to run -- that is where it waits in production, and the
+        # whole point is that the poll lives there. So join on a background thread and watch from this one.
+        outcome: dict[str, bool] = {}
+
+        def joining() -> None:
+            outcome["ok"] = context.join(timeout=10)
+
+        launcher = threading.Thread(target=joining, daemon=True)
+        launcher.start()
+        # the marker appears, and the survivors capture within a poll or two -- well before rank 2's window ends
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and not capture.exists():
+            time.sleep(0.01)
+        assert capture.exists(), "the survivors were never signalled: the marker was not polled"
+        assert capture.read_text(encoding="utf-8") == resin.process.SIGNALLED_CAPTURE_REASON
+        # AND THE WINDOW-HOLDER IS STILL ALIVE: the captures did not wait for it to exit
+        assert context.processes[2].is_alive(), "the capture only landed after the failing rank exited"
+        launcher.join(timeout=10)
+        # the group then finishes normally: the survivors' exit codes are a consequence of the signal, not causes
+        assert outcome.get("ok") is True
+    finally:
+        context.close()
+
+
+def _quick_exit(rank: int) -> None:
+    time.sleep(0.05)
+
+
+def test_without_a_marker_the_launcher_neither_signals_nor_slows_down(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """THE ARM THAT PROTECTS THE PRODUCT. A launcher that polls a file on every join is a launcher that can hang or
+    reap on a filesystem hiccup, so the poll must be a cap on the EXISTING wait rather than a sleep added to it.
+
+    THE INTERVAL IS DELIBERATELY LONG HERE. A worker's own startup and exit cost ~0.2 s, which is close to the real
+    250 ms interval -- so a sleep-shaped poll would hide inside that and the test would pass on the bug. With the
+    interval at 1 s the two shapes are unmistakable: as a cap it costs nothing (the wait returns the moment a
+    worker exits), as a sleep it costs a full second.
+    """
+    monkeypatch.setattr(resin.process, "MARKER_POLL_SECONDS", 1.0)
+
+    def joined(marker: bool) -> float:
+        context = resin.process.spawn(_quick_exit, (), devices=["cpu", "cpu"], numa="off", join=False)
+        try:
+            if not marker:
+                context.marker = None  # the pre-change launcher: no poll at all
+            started = time.monotonic()
+            assert context.join(timeout=5) is True
+            return time.monotonic() - started
+        finally:
+            context.close()
+
+    polled = min(joined(True) for _ in range(3))
+    unpolled = min(joined(False) for _ in range(3))
+    # WELL BELOW THE INTERVAL: the poll is a cap, so a healthy join is not even one interval long.
+    assert polled < 0.5, (
+        f"a healthy join took {polled:.3f}s with a 1 s poll interval -- the interval has become latency, which "
+        "means the poll is a sleep rather than a cap on the existing wait"
+    )
+    assert polled < unpolled + 0.3, (
+        f"the poll added {polled - unpolled:.3f}s to a healthy join (polled {polled:.3f}s, unpolled "
+        f"{unpolled:.3f}s)"
+    )
+    # and no marker means no signal: nothing was captured
+    assert not list(tmp_path.glob("*.txt"))
+
+
 def _capture_then_block(rank: int, capture_path: str, blocked_path: str, register: int) -> None:
     """Rank 0 stands in for a follower blocked in ``receive()``; rank 1 fails so the launcher reaps the group.
 

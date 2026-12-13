@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import multiprocessing as mp
 import os
+import secrets
 import shutil
 import signal
 import sys
@@ -150,6 +151,30 @@ def _block_terminate() -> None:
     threading.Thread(target=watch, name="resin-sigterm", daemon=True).start()
 
 
+#: How often the join loop looks for the failure marker while it waits. It is a cap on the EXISTING wait's
+#: timeout, not a sleep: `multiprocessing.connection.wait` returns the moment a worker exits, so a healthy group's
+#: join latency is unchanged -- the interval only decides how soon a marker written by a rank that has NOT exited
+#: is noticed. That is the whole point: the deadline path writes its capture and then opens a 720 s DFA window, and
+#: it does not exit until the window ends, so the launcher never reached `_reap` and three ranks wrote nothing.
+MARKER_POLL_SECONDS = 0.25
+
+#: The environment variable the deadline path writes its marker to, and the run token it stamps into it. `spawn`
+#: sets both in the children's environment; with no `RESIN_FAIL_MARKER` the native side writes nothing at all, so
+#: a binary that predates this change behaves exactly as before.
+MARKER_ENV = "RESIN_FAIL_MARKER"
+TOKEN_ENV = "RESIN_RUN_TOKEN"
+
+
+def _run_token() -> str:
+    """A token that identifies THIS spawn, so a launcher ignores a marker it did not expect.
+
+    A stale marker in a reused directory would otherwise make a healthy launcher reap a healthy group -- the same
+    class as the capture-filename collision that destroyed the gate's `slot: 62 / synBusy` field. The token is
+    compared exactly; no timestamp guessing.
+    """
+    return secrets.token_hex(8)
+
+
 def _run_worker(rank: int, fn: Callable[..., Any], args: tuple, error_path: str):
     # BEFORE THE WORKER RUNS, AND SO BEFORE ANY THREAD IT CREATES: a thread created before the mask inherits an
     # unblocked one and can take the launcher's SIGTERM itself -- the default action, instant death, no capture.
@@ -186,6 +211,47 @@ class ProcessContext:
         self._terminated: set[int] = set()
         self._closed = False
         self._error: ProcessError | None = None
+        # THE FAILURE MARKER. The deadline path writes it, with this run's token, BEFORE it opens its DFA window --
+        # because the window keeps the failing rank alive for up to 720 s and the launcher only learns of a failure
+        # when a worker EXITS. Without the marker the survivors sat in the transport receive and the TDR killed all
+        # four ranks with nothing written. `marker` is None when the caller set no path, and then nothing polls.
+        self.marker: Path | None = None
+        self.token: str | None = None
+        # One signal per run: a marker that keeps matching must not re-terminate peers that are already gone.
+        self._marker_signalled = False
+
+    def _signal_peers_on_marker(self) -> None:
+        """Send the signalled-capture signal to the survivors if THIS run's marker says a rank is failing.
+
+        Called from the join loop on every poll wakeup, so it must be cheap and it must never raise: one `stat` in
+        the common case (no file), and a read only when the marker exists. `process.terminate()` is SIGTERM, which
+        is exactly the signal `capture_on_terminate`'s watcher waits for, so the survivors write their captures
+        while the failing rank is still inside its window -- and the window, and the DFA it exists for, both
+        survive.
+        """
+        if self._marker_signalled or self.marker is None:
+            return
+        try:
+            text = self.marker.read_text(encoding="utf-8")
+        except OSError:
+            return
+        # A MARKER WE DID NOT EXPECT IS IGNORED, exactly rather than approximately.
+        if self.token is None or f"token={self.token}" not in text:
+            return
+        failing = -1
+        for line in text.splitlines():
+            if line.startswith("rank="):
+                try:
+                    failing = int(line[5:])
+                except ValueError:
+                    return
+        self._marker_signalled = True
+        for rank, process in enumerate(self.processes):
+            if rank == failing or not process.is_alive():
+                continue
+            # Its exit code is a consequence of this signal, not a cause: `_failed` must not report it.
+            self._terminated.add(rank)
+            process.terminate()
 
     def _error_path(self, rank: int) -> Path:
         return self._directory / f"{rank}.txt"
@@ -241,9 +307,24 @@ class ProcessContext:
             remaining = (
                 None if deadline is None else max(0.0, deadline - time.monotonic())
             )
+            # THE POLL IS A CAP ON THIS WAIT'S TIMEOUT, NOT A SLEEP ADDED TO IT. `wait` returns the moment a worker
+            # exits, so a healthy group's join latency is unchanged -- the interval only bounds how long a marker
+            # written by a rank that has NOT exited goes unnoticed. `wait(..., timeout=None)` blocks forever, which
+            # is why the cap is needed at all when the caller gave no timeout.
+            poll = MARKER_POLL_SECONDS if self.marker is not None else None
+            if poll is not None:
+                remaining = poll if remaining is None else min(remaining, poll)
             ready = wait(sentinels, timeout=remaining)
+            if poll is not None:
+                # Cheap and non-blocking: one stat when there is no marker, a read when there is.
+                self._signal_peers_on_marker()
             if not ready:
-                return False
+                # Either the caller's timeout expired or a poll wakeup. Only the first returns false.
+                if deadline is not None and time.monotonic() >= deadline:
+                    return False
+                if poll is None:
+                    return False
+                continue
             for sentinel in ready:
                 assert isinstance(sentinel, int)
                 rank = sentinels[sentinel]
@@ -375,6 +456,14 @@ def spawn(
         raise ValueError("devices must contain at least one device string")
     args = tuple(args)
     context = ProcessContext(scratch_mkdtemp("resin-process-"))
+    # THE FAILURE MARKER AND THE RUN TOKEN, IN THE CHILDREN'S ENVIRONMENT. `spawn` re-execs and inherits the
+    # parent's environment, so this is the one channel that needs no change to `fn`'s signature. The path lives in
+    # the group's own scratch directory, which is unique per spawn and removed on close, so a marker cannot outlive
+    # its run; the token makes the comparison exact anyway.
+    context.marker = context._directory / "failed"
+    context.token = _run_token()
+    os.environ[MARKER_ENV] = str(context.marker)
+    os.environ[TOKEN_ENV] = context.token
     multiprocessing = mp.get_context("spawn")
     try:
         for rank, device in enumerate(devices):

@@ -282,14 +282,18 @@ def test_the_capture_is_FILLED_from_the_runtime_not_just_FORMATTED():
     # the on-demand path must not pass off another thread's thread-local as this capture's step
     assert "on_demand ? nullptr : t_wait_recipe" in context
     assert "on_demand ? -1 : t_wait_step" in context
-    # AND THE WINDOW IS THE SECOND CALLABLE. `capture_then_fail` passes publish then window; `dfa_window` belongs
-    # in the window, after the publish lambda has closed.
+    # AND THE WINDOW IS THE SECOND CALLABLE, WITH THE MARKER BETWEEN THEM. `capture_then_fail` passes publish then
+    # window; the window opens after the publish lambda has closed, and THE MARKER IS WRITTEN BEFORE THE WINDOW --
+    # the window is what keeps the failing rank from exiting, and an exiting worker used to be the only way the
+    # launcher learned of a failure, so a rank in its window left its peers to be killed with nothing written.
     capture = runtime[runtime.index("static int capture_then_fail(") :]
     capture = capture[: capture.index("return -1;")]
     publish_at = capture.index("head(path, error);")
-    window_at = capture.index("if (status == int(synBusy)) dfa_window(")
-    assert window_at > publish_at, "the DFA window runs before the message is published"
-    assert "}," in capture[publish_at:window_at], "the window is not a separate callable"
+    marker_at = capture.index("write_fail_marker(")
+    window_at = capture.index("dfa_window(slot, ev, cap_ns, variable);")
+    assert marker_at > publish_at, "the marker is written before the message is published"
+    assert window_at > marker_at, "the window opens before the marker: the group would learn too late"
+    assert "}," in capture[publish_at:marker_at], "the window is not a separate callable"
     # and the on-demand capture takes NO window at all: a follower is blocked in the transport's receive, which
     # has no step event to bound. (Anchored on the DEFINITION: the forward declaration at the top of the file
     # would make this slice run through `dfa_window`'s own definition and always fail.)
