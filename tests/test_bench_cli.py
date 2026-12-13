@@ -328,6 +328,52 @@ def test_prefill_trace_uses_fresh_run_directory_and_appends_results(
     ]
 
 
+def test_the_bench_turns_the_native_log_on_in_the_parent_AND_in_every_rank():
+    """THE BENCH WAS BLIND TO EVERY NATIVE WARNING, and that is not a stylistic gap.
+
+    `crates/resin-py/src/logging.rs::install()` installs the logger and then sets `log::set_max_level(Off)` --
+    "off until a level is set" -- and `set_log_level` is the only thing that raises it. The serving path calls it
+    from each rank's `setup_logging(rank)` (`deploy/logs.py:78`); the bench never did, so `log::warn!` and
+    `log::info!` from the Rust crates were dropped on every bench run. The concrete cost: the warning at
+    `gaudi_ds41.rs:3261` fires at 32 consecutive zero-accept verify steps and prints the column it is about --
+    exactly "the drafter produced nothing" -- and `wedge3` had ~130 such steps. It was constructed, installed and
+    then muted by a default.
+
+    STRUCTURAL, and labelled as such: this asserts the wiring, not that a native line appeared in a log. No cheap
+    driver emits a native warning without a card (the two reachable ones need 32 zero-accept steps or a dead
+    process holding a slab lock), so the behavioural half is unverified here.
+
+    THE RANK HALF IS THE PART THAT WOULD BE MISSED. `set_max_level` is a Rust process global, and
+    `resin.process.spawn` uses the `spawn` start method, which does not inherit it -- so a parent-only call gives
+    a bench log that still shows nothing, which is the worst outcome because it looks fixed."""
+    import inspect
+
+    parser = bench.argument_parser()
+    base = ["--model", "qwen3_5-gaudi2"]
+    assert parser.parse_args(base).native_log_level == "WARNING"
+    for name in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+        assert parser.parse_args([*base, "--native-log-level", name]).native_log_level == name
+    with pytest.raises(SystemExit):
+        parser.parse_args([*base, "--native-log-level", "TRACE"])
+    assert inspect.signature(bench.run_benchmark).parameters["native_log_level"].default == "WARNING"
+    # THE RANK PROCESS SETS IT, before anything else it does
+    rank = inspect.getsource(bench._rank)
+    assert "apply_log_level(" in rank, rank
+    assert rank.index("apply_log_level(") < rank.index("claim_card("), (
+        "a rank sets the native log level after it has claimed a card: the load's warnings are lost"
+    )
+    # THE PARENT SETS IT TOO, before any rank spawns
+    main = inspect.getsource(bench.main)
+    assert "apply_log_level(" in main, main
+    assert main.index("apply_log_level(") < main.index("run_benchmark("), main
+    # it reaches the crate's own scale -- no second scale invented here
+    assert "resin.set_log_level(" in inspect.getsource(bench.apply_log_level)
+    # AND THE ARTIFACT SAYS WHAT THE LEVEL WAS: a run whose native warnings were silenced must not look like a
+    # run that had none
+    run_rank = inspect.getsource(bench._run_rank)
+    assert '"native_log_level": options.get("native_log_level")' in run_rank, run_rank
+
+
 def test_the_bench_measures_the_transport_production_ships():
     """A REAL GAP, closed twice. `--step-transport` first offered only `gloo` and `native`, while `deploy/serving.py`
     defaults to `auto`, which `create_step_transport` resolves to SOCKET on a one-host, attention-DP-1 replica --

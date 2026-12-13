@@ -2465,13 +2465,25 @@ def test_the_rounds_index_tables_are_written_whole_for_a_partial_slice():
 
 
 def test_the_moe_combine_kernels_route_bound_covers_the_configured_routes():
-    """`ds_xcomb.c` collects at most 8 routes a token (`rows[8]`, `for (k = 0; k < R && k < 8)`).
+    """`ds_xcomb.c` collects at most 8 routes a token (`rows[8]`, `for (int k = 0; k < R && k < 8; k++)`).
 
     A model with more than 8 would silently combine the first 8 and drop the rest -- no error, a sum that is
     merely wrong by an omitted expert. Unlike the kernel's other host-guaranteed bounds (`e < 128`,
     `bm[k,t] < S`), this one becomes live from a CONFIG change that touches no code, so it is the one that
     belongs in a test rather than in a comment: whoever trips it is not reading this kernel.
+
+    THE COUNT COMES FROM THE LOADER'S OWN PATH, not from a literal here. This test used to compare the kernel
+    against a hand-maintained `SimpleNamespace`, so a checkpoint routing 9 experts passed while the kernel
+    dropped the ninth -- the exact hazard the test names. It now builds the config with
+    `DeepSeekV41Config.from_hugging_face`, the call `runner.py` makes on every load, so the two cannot diverge.
+
+    That makes the pair: `validate()` refuses a >8-route checkpoint at construction, and this reads the kernel's
+    own bound -- the guard catches the checkpoint, the test catches the kernel. `all(...)` over EVERY `R`-bounded
+    loop rather than the first: a second loop with a smaller bound would be just as wrong, and `len(...) == 1`
+    would fire falsely on a legitimate second one.
     """
+    import json
+    import os
     import re
     from pathlib import Path
 
@@ -2479,9 +2491,63 @@ def test_the_moe_combine_kernels_route_bound_covers_the_configured_routes():
         Path(__file__).resolve().parents[1]
         / "models/gaudi/resin_models_gaudi/kernels/ds_xcomb.c"
     ).read_text()
-    bound = re.search(r"for \(int k = 0; k < R && k < (\d+);", src)
-    assert bound, "ds_xcomb.c no longer states its route bound in the form this test reads"
-    assert CFG.num_experts_per_token <= int(bound.group(1)), (
-        f"the model routes {CFG.num_experts_per_token} experts a token and ds_xcomb.c collects at most "
-        f"{bound.group(1)}: the combine would silently drop the rest"
+    bounds = re.findall(r"for \(int k = 0; k < R && k < (\d+);", src)
+    assert bounds, "ds_xcomb.c no longer states its route bound in the form this test reads"
+    assert all(int(b) == 8 for b in bounds), (
+        f"ds_xcomb.c states different route bounds {bounds}: every R-bounded loop must collect the same "
+        "number, or one of them drops routes the other keeps"
     )
+
+    path = Path(os.environ.get("DS41_CHECKPOINT", "")) / "config.json"
+    if not path.is_file():
+        pytest.skip(
+            "DS41_CHECKPOINT is not set: the kernel's bound was checked above, the checkpoint's route count "
+            "was not. A >8-route checkpoint is refused by DeepSeekV41Config.validate, and this comparison is "
+            "the second opinion on the kernel"
+        )
+    from resin.models.deepseek_v41 import DeepSeekV41Config
+
+    cfg = DeepSeekV41Config.from_hugging_face(json.loads(path.read_text()))
+    assert cfg.num_experts_per_token <= int(bounds[0]), (
+        f"the model routes {cfg.num_experts_per_token} experts a token and ds_xcomb.c collects at most "
+        f"{bounds[0]}: the combine would silently drop the rest"
+    )
+
+
+def test_a_checkpoint_that_routes_more_experts_than_the_kernel_collects_is_REFUSED():
+    """THE OTHER HALF OF THE PAIR ABOVE, and the only half that catches a checkpoint.
+
+    The kernel test reads a file in this tree, so it only moves when someone edits the kernel. A checkpoint
+    with 9 routes arrives as DATA and touches no code -- `ds_xcomb.c` would combine the first 8 and silently
+    drop the ninth, with no error and a sum short one expert. So the refusal has to live where the checkpoint
+    is read: `from_hugging_face` ends with `validate()`, and `runner.py` builds every load's config through it.
+
+    Built the way the loader builds it, so this test cannot diverge from the guard it is checking.
+    """
+    import json
+    import os
+    from pathlib import Path
+
+    from resin.models.deepseek_v41 import DeepSeekV41Config
+
+    path = Path(os.environ.get("DS41_CHECKPOINT", "")) / "config.json"
+    if not path.is_file():
+        pytest.skip("DS41_CHECKPOINT is not set, so there is no real checkpoint config to perturb")
+    values = json.loads(path.read_text())
+    # the checkpoint's JSON key is `num_experts_per_tok`; `from_hugging_face` renames it to
+    # `num_experts_per_token` (`config.py`'s `renamed`), and a test that writes the wrong key would add a field
+    # nobody reads and perturb nothing -- which is how the first version of this test "passed".
+    assert values["text_config"]["num_experts_per_tok"] == 6, (
+        "the checkpoint's route count moved: this test perturbs it, so it must know what it is perturbing"
+    )
+    # the checkpoint's own config is accepted
+    DeepSeekV41Config.from_hugging_face(values).validate()
+
+    # ONE MORE ROUTE THAN THE KERNEL COLLECTS, and nothing else changed
+    values["text_config"]["num_experts_per_tok"] = 9
+    with pytest.raises(ValueError, match="at most 8 experts a token"):
+        DeepSeekV41Config.from_hugging_face(values)
+
+    # AND THE BOUND IS EXACTLY 8, not "less than 8": 8 routes are all stored (k runs 0..7)
+    values["text_config"]["num_experts_per_tok"] = 8
+    DeepSeekV41Config.from_hugging_face(values).validate()

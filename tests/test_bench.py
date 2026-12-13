@@ -581,6 +581,16 @@ def test_fixed_acceptance_changes_engine_commit_and_model_rollback_depth(accepte
     )[0]
     assert record["committed_tokens"] == 2 * 2 * (accepted + 1)
     assert record["measured_accept_rate"] == accepted / 4
+    # THE RECORD CARRIES THE COUNTS ITS RATE IS A RATIO OF, so the rate can be re-derived from the same record
+    # rather than reconstructed by hand: 2 rows a step over 2 measured steps, each step drafting the full width
+    # of 4 and accepting `accepted` of them.
+    assert record["accepted_drafts"] == accepted * 2 * 2, "the measured count, not the override"
+    assert record["drafts_total"] == 4 * 2 * 2
+    assert record["verify_steps"] == 2
+    assert record["benchmark_accepted_drafts"] == accepted, "the override, under the crate's own name"
+    assert record["measured_accept_rate"] == (
+        record["accepted_drafts"] / record["drafts_total"]
+    )
     assert record["measured_context_start_min"] == 4 + accepted + 1
     assert record["measured_context_end_max"] == 4 + 3 * (accepted + 1)
     assert raw.processed_counts == [[accepted + 1] * 2] * 3
@@ -588,6 +598,51 @@ def test_fixed_acceptance_changes_engine_commit_and_model_rollback_depth(accepte
     assert [list(p.context_lengths) for p in decode] == [
         [4 + step * (accepted + 1)] * 2 for step in range(3)
     ]
+
+
+def test_the_accept_rate_is_checkable_from_the_counts_in_the_same_record():
+    """A DERIVED NUMBER WITH ABSENT INPUTS IS NOT A NUMBER. The record carried `measured_accept_rate` and
+    `draft_tokens` (the CONFIGURATION, 3) while `accepted_drafts` held the benchmark's override, which is null
+    unless `--accepted-drafts` was given. So `measured_accept_rate 0.3333` beside `committed_tokens 375` over
+    `measure_steps 300` had to be reconciled by hand -- `accepted = 375 - 300 = 75`, `drafts = 3v`,
+    `75/(3v) = 1/3`, `v = 75` verify steps -- which is a derivation a reader must trust, not a check they can
+    run. `draft_counts` is what makes it a check.
+
+    THE IDENTITY IS PINNED ON THE SHAPE IT HOLDS FOR and its boundary is pinned too: a plain step commits one
+    token a row, a verify step one plus its accepted drafts, so `accepted == committed - rows` where every row
+    commits -- and it is FALSE where a row commits nothing, because a terminal or refused row is still a row and
+    commits zero. Asserting the general case would be the false generality this project keeps paying for.
+    """
+    from resin.bench import draft_counts
+
+    # 75 verify steps of 3 drafts each, each accepting exactly 1, plus 225 plain steps: the shape that produced
+    # `measured_accept_rate 0.3333` and `committed_tokens 375 / 300 steps` in the record that started this.
+    samples = [
+        {"drafts": 3, "accepted": 1, "committed_tokens": 2, "sequences": 1}
+        for _ in range(75)
+    ] + [
+        {"drafts": 0, "accepted": 0, "committed_tokens": 1, "sequences": 1}
+        for _ in range(225)
+    ]
+    counts = draft_counts(samples)
+    assert counts == {"drafts_total": 225, "accepted_total": 75, "verify_steps": 75}
+    # the rate reproduces from the counts alone, which is the whole point
+    assert counts["accepted_total"] / counts["drafts_total"] == pytest.approx(1 / 3)
+    # and the identity, on this shape: every row commits -- 75 verify steps of 2 tokens plus 225 plain of 1
+    committed = sum(s["committed_tokens"] for s in samples)
+    rows = sum(s["sequences"] for s in samples)
+    assert committed == 375 and rows == 300
+    assert counts["accepted_total"] == committed - rows == 75
+    # IT DOES NOT HOLD WHERE A ROW COMMITS NOTHING: a terminal row is still a row and commits zero, so the
+    # identity would read `accepted = -1`. Pinned so nobody asserts the general case later.
+    terminal = [{"drafts": 0, "accepted": 0, "committed_tokens": 0, "sequences": 1}]
+    assert (
+        sum(s["committed_tokens"] for s in terminal)
+        - sum(s["sequences"] for s in terminal)
+        == -1
+    )
+    # a step that drafted nothing is not a verify step, and 0/0 stays undefined rather than becoming a rate
+    assert draft_counts([]) == {"drafts_total": 0, "accepted_total": 0, "verify_steps": 0}
 
 
 def test_graph_counters_exclude_prefill_and_decode_warmup():

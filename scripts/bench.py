@@ -46,6 +46,34 @@ from resin.bench import decode_output_budget
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def apply_log_level(name: str) -> None:
+    """Set the NATIVE crates' log level for this process, from a Python level name.
+
+    WHY THIS EXISTS. `crates/resin-py/src/logging.rs::install()` installs the logger and then sets
+    `log::set_max_level(LevelFilter::Off)` -- "off until a level is set" -- and `set_log_level` is the only
+    thing that raises it. The serving path calls it (`deploy/logs.py:78`, from each rank's
+    `setup_logging(rank)`), so the server sees native warnings; the bench never did, so EVERY native
+    `log::warn!` / `log::info!` on a bench run was silently dropped. That is how a drafter that produced
+    nothing for ~130 verify steps went unnoticed: the warning at `gaudi_ds41.rs:3261` fires at 32 consecutive
+    zero-accept steps and prints the column it is about, and the bench had muted it.
+
+    IT IS PROCESS-GLOBAL IN THE RUST CRATE, so it must be called in the PARENT (for anything the parent logs)
+    AND IN EACH RANK PROCESS. `resin.process.spawn` uses the `spawn` start method, which does not inherit a Rust
+    global: a parent-only call gives a bench log that still shows nothing, which is the worst outcome because it
+    looks fixed. `_rank` calls this at the top of the rank's process for exactly that reason.
+
+    The level is the crate's own scale -- a Python logging level int, which `set_log_level` maps to a Rust
+    filter (`10` debug, `20` info, `30` warn, `40` error, anything above error OFF). `CRITICAL` (50) therefore
+    SILENCES native records; it does not mean "critical only".
+    """
+    import logging
+
+    level = getattr(logging, name, None)
+    if not isinstance(level, int):
+        raise ValueError(f"log level {name!r} is not a Python logging level name")
+    resin.set_log_level(level)
+
+
 def _synapse_trace(*args, **kwargs):
     from resin_models_gaudi.synapse.trace import perfetto_trace as synapse_trace
 
@@ -516,6 +544,9 @@ def _rank(
 ):
     """A rank's process: it refuses a non-production configuration first, then takes a free visible card and
     binds to its node."""
+    # THE NATIVE LOG LEVEL, IN THIS PROCESS. `spawn` does not inherit a Rust global, so a parent-only call
+    # leaves the ranks blind -- which is the state this whole change exists to end. Before anything can log.
+    apply_log_level(options.get("native_log_level") or "WARNING")
     run = (rank, port, report_path, model, checkpoint, case_values, topology, options)
     from resin.bench import BenchCase
 
@@ -655,6 +686,10 @@ def _run_rank(
         # down is a result that silently answered a different question. `step_transport` is what was ASKED for
         # (possibly "auto"); `step_transport_resolved` is set below, from the object that was built.
         "step_transport": options.get("step_transport"),
+        # THE NATIVE LOG LEVEL THIS RUN RAN AT. A run whose native warnings were silenced must say so, for the
+        # same reason the transport is recorded: a number measured with the diagnostics off is a different
+        # question answered, and `CRITICAL` silences them entirely.
+        "native_log_level": options.get("native_log_level"),
         "prefill_chunk_size": options["prefill_chunk_size"],
         "context_capacity": capacity,
         "max_batch_tokens": prefill_budget,
@@ -968,6 +1003,11 @@ def _validate_configuration(model, cases, topology, options):
         raise ValueError("context_capacity must be an integer >= 1, or omitted")
     if not 0 < options["gpu_memory_utilization"] < 1:
         raise ValueError("gpu_memory_utilization must be between zero and one")
+    if options.get("native_log_level") not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+        raise ValueError(
+            "native_log_level must be one of DEBUG, INFO, WARNING, ERROR, CRITICAL, not "
+            f"{options.get('native_log_level')!r}"
+        )
     check_cache_types(spec, options.get("cache_types"))
     if topology.world_size != spec.world_size:
         raise ValueError(f"{model} runs on {spec.world_size} Gaudi cards")
@@ -1028,6 +1068,7 @@ def run_benchmark(
     progress_path: str | Path | None = None,
     text: dict | None = None,
     step_transport: Literal["auto", "gloo", "socket", "native"] = "auto",
+    native_log_level: str = "WARNING",
     cache_types: tuple[str | None, str | None] | None = None,
     grid: dict | None = None,
     prefix_cache: bool | None = None,
@@ -1062,6 +1103,7 @@ def run_benchmark(
         numa=numa,
         trace_dir=trace_dir,
         step_transport=step_transport,
+        native_log_level=native_log_level,
         grid=grid,
         prefix_cache=prefix_cache,
         context_capacity=context_capacity,
@@ -1398,8 +1440,7 @@ def argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--numa", choices=("auto", "off", "required"), default="auto")
     parser.add_argument(
-        "--step-transport",
-        choices=("auto", "gloo", "socket", "native"),
+        "--step-transport",        choices=("auto", "gloo", "socket", "native"),
         default="auto",
         help="how a multi-card model's ranks exchange each step: auto (the SERVER's default, and now this bench's: "
         "socket when every rank of a replica is on one Linux host with attention DP 1, else Gloo), socket (the "
@@ -1409,6 +1450,19 @@ def argument_parser() -> argparse.ArgumentParser:
         "measured the Gloo control plane while the server ships socket on this box -- a slower path, though the "
         "size of the gap is not settled (the two arms that exist are on different commits). The resolved "
         "transport is recorded in the artifact's metadata",
+    )
+    parser.add_argument(
+        "--native-log-level",
+        dest="native_log_level",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
+        default="WARNING",
+        help="the NATIVE crates' log level (the Python logging name; the crate maps it to a Rust filter). "
+        "Not to be confused with --log-level, which is Synapse's own integer level. The bench used to set no "
+        "level at all, and the crate defaults to Off, so every native warning was silently dropped on every "
+        "run -- a drafter producing nothing for 130 verify steps warned and the warning went nowhere. WARNING "
+        "shows those; INFO also shows the per-step native diagnostics; CRITICAL SILENCES native records "
+        "entirely (the crate maps anything above error to Off). The resolved level is recorded in the "
+        "artifact's metadata",
     )
     parser.add_argument(
         "--trace-dir",
@@ -1539,6 +1593,7 @@ def _configuration(args):
         numa=args.numa,
 
         step_transport=args.step_transport,
+        native_log_level=args.native_log_level,
         cache_types=(args.cache_type_k, args.cache_type_v),
         text=dict(
             tokenizer_checkpoint=None
@@ -1578,6 +1633,10 @@ def main(argv=None) -> None:
         spec, cases, topology, options = _configuration(args)
     except (ValueError, TypeError) as error:
         parser.error(str(error))
+    # THE PARENT SETS IT TOO, before any rank spawns: it covers anything the parent itself logs natively, and it
+    # is the one place a caller can see the level resolved. The RANKS need their own call (`_rank`) -- `spawn`
+    # does not inherit a Rust global -- so this line alone would still leave a blind bench log.
+    apply_log_level(options["native_log_level"])
     options["metadata"] = source_metadata()
     checkpoint = require_checkpoint(
         spec,
