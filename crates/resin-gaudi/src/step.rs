@@ -200,6 +200,165 @@ impl Op {
             op => op.is_collective(),
         }
     }
+
+    /// The op timer's bucket for this op. `Take`/`Select` are `Control`: the timer holds their own RESOLUTION
+    /// (the register read, the slice, the arm) and the ops inside them are walked separately into their own
+    /// buckets, so no bucket contains another and their sum is the walk.
+    fn kind(&self) -> OpKind {
+        match self {
+            Self::Launch(_) => OpKind::Launch,
+            Self::AllGather { .. } => OpKind::AllGather,
+            Self::AllReduce { .. } => OpKind::AllReduce,
+            Self::ReduceScatter { .. } => OpKind::ReduceScatter,
+            Self::Broadcast { .. } => OpKind::Broadcast,
+            Self::Copy { .. } => OpKind::Copy,
+            Self::CopyMulti { .. } => OpKind::CopyMulti,
+            Self::Upload { .. } => OpKind::Upload,
+            Self::UploadRing { .. } => OpKind::UploadRing,
+            Self::Download { .. } => OpKind::Download,
+            Self::Memset { .. } => OpKind::Memset,
+            Self::Record { .. } => OpKind::Record,
+            Self::Take { .. } | Self::Select { .. } => OpKind::Control,
+        }
+    }
+}
+
+/// The buckets of the step program's op timer (`RESIN_STEP_OP_PROF`): one per kind of op the walk issues.
+///
+/// WHY A KIND AND NOT AN OP. A prefill round walks hundreds of ops; a per-op line would be unreadable and a
+/// per-op accumulator would be 500 numbers nobody diffs. The question the timer answers is one sentence: of the
+/// `submit` region's time, how much is the host issuing device calls, and how much is the four HCCL calls' own
+/// bodies plus `upload_ring`'s synchronous host read? A kind is the coarsest split that still separates those.
+///
+/// WHAT A BUCKET IS NOT. It is the DURATION OF THE CALL, so a large `all_gather` bucket means "the time was
+/// inside the HCCL call" -- NOT "HCCL was busy", and not "the device was working". A call can block inside HCCL
+/// (buffer availability, a completion the library waits for) and this side cannot tell that from host CPU inside
+/// the library. Separating those two needs HCCL's own instrumentation; this instrument stops at the call
+/// boundary, and reading its collective buckets as device time is the same error as `ccl_kernel`, which was
+/// computed at ~9.3 ms and measured 0.0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpKind {
+    Launch,
+    AllGather,
+    AllReduce,
+    ReduceScatter,
+    Broadcast,
+    Copy,
+    CopyMulti,
+    Upload,
+    UploadRing,
+    Download,
+    Memset,
+    Record,
+    /// `Take`/`Select`: the resolution only (see `Op::kind`).
+    Control,
+}
+
+impl OpKind {
+    /// Every kind, in the order the report prints them -- the declaration order, which `index` relies on.
+    pub const ALL: [Self; 13] = [
+        Self::Launch,
+        Self::AllGather,
+        Self::AllReduce,
+        Self::ReduceScatter,
+        Self::Broadcast,
+        Self::Copy,
+        Self::CopyMulti,
+        Self::Upload,
+        Self::UploadRing,
+        Self::Download,
+        Self::Memset,
+        Self::Record,
+        Self::Control,
+    ];
+
+    /// The name the report prints: the same word the `Op` variant uses, so a bucket reads as the op it is.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Launch => "launch",
+            Self::AllGather => "all_gather",
+            Self::AllReduce => "all_reduce",
+            Self::ReduceScatter => "reduce_scatter",
+            Self::Broadcast => "broadcast",
+            Self::Copy => "copy",
+            Self::CopyMulti => "copy_multi",
+            Self::Upload => "upload",
+            Self::UploadRing => "upload_ring",
+            Self::Download => "download",
+            Self::Memset => "memset",
+            Self::Record => "record",
+            Self::Control => "control",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// The walk's per-kind accumulation: how many ops of each kind, and the host nanoseconds each kind took.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpTimes {
+    ns: [u64; OpKind::ALL.len()],
+    ops: [u64; OpKind::ALL.len()],
+}
+
+impl OpTimes {
+    fn add(&mut self, kind: OpKind, ns: u64) {
+        let at = kind.index();
+        self.ns[at] += ns;
+        self.ops[at] += 1;
+    }
+
+    /// The host nanoseconds this kind took, summed over the walk.
+    pub fn ns(&self, kind: OpKind) -> u64 {
+        self.ns[kind.index()]
+    }
+
+    /// How many ops of this kind the walk walked. For `Control`, a resolution -- not a stream call.
+    pub fn ops(&self, kind: OpKind) -> u64 {
+        self.ops[kind.index()]
+    }
+
+    pub fn total_ns(&self) -> u64 {
+        self.ns.iter().sum()
+    }
+
+    pub fn total_ops(&self) -> u64 {
+        self.ops.iter().sum()
+    }
+
+    /// The one line a program run prints. `walk_ns` is the whole walk and `calls` the number of stream calls it
+    /// made (`run_sequence`'s return), so a reader can check the arithmetic from the line alone: `kinds` is the
+    /// sum of the buckets, and `other` is `walk - kinds` -- the section loop and its `site` stores, which are not
+    /// ops and are the only part of the walk this timer does not bucket.
+    ///
+    /// A ZERO BUCKET IS PRINTED AS A ZERO, every time: a missing bucket and an empty one are different claims, and
+    /// the first thing to check when a number looks wrong is whether the instrument emitted at all.
+    pub fn line(&self, pid: u32, walk_ns: u64, calls: usize) -> String {
+        fn ms(ns: u64) -> f64 {
+            ns as f64 / 1e6
+        }
+        let mut out = format!(
+            "[stepop] pid {pid} walk {:.1} ms {calls} calls",
+            ms(walk_ns)
+        );
+        for kind in OpKind::ALL {
+            out.push_str(&format!(
+                " | {} {:.1} ms {}",
+                kind.name(),
+                ms(self.ns(kind)),
+                self.ops(kind)
+            ));
+        }
+        let kinds = self.total_ns();
+        out.push_str(&format!(
+            " | kinds {:.1} ms | other {:.1} ms",
+            ms(kinds),
+            ms(walk_ns.saturating_sub(kinds))
+        ));
+        out
+    }
 }
 
 /// A call on the stream, with every operand evaluated.
@@ -431,6 +590,11 @@ struct Debug {
     /// `RESIN_STEP_PROF=1`: time each launch on the device (now -> launch -> sync -> elapsed) and print
     /// `PROF\t<recipe_handle>\t<us>`; the caller maps the handle to a name via the compile order
     prof: bool,
+    /// `RESIN_STEP_OP_PROF=1`: time each op of the walk BY KIND and print one `[stepop]` line per program run
+    /// (`op_prof_line`). Off by default, and off costs one bool test per op: this project has been burned once by
+    /// a debug flag that inflated the very term it was measuring (`RESIN_DS41_CP4_DEBUG`'s `sample`, ~830 ms), so
+    /// the flag is on only for exactly `1` and the line reports the op count its own cost is proportional to.
+    op_prof: bool,
 }
 
 fn debug() -> &'static Debug {
@@ -450,6 +614,7 @@ fn debug() -> &'static Debug {
             })
             .unwrap_or_default(),
         prof: std::env::var("RESIN_STEP_PROF").map(|v| v == "1").unwrap_or(false),
+        op_prof: std::env::var("RESIN_STEP_OP_PROF").map(|v| v == "1").unwrap_or(false),
     })
 }
 
@@ -475,8 +640,49 @@ fn prof_line(recipe: i32, us: f64) {
     }
 }
 
-const FENCE_SLOT: c_int = 63;
-// The RESIN_STEP_SYNC waits' slot: a stream sync is now "record here, bounded-wait here" so that it
+/// One `[stepop]` line per program run, when `RESIN_STEP_OP_PROF=1` (see `OpTimes` for what it can and cannot
+/// claim).
+///
+/// THE PREFIX IS `[stepop]`, NOT `[cp4hprof]`: this is the step program's op walk (`step.rs`), which every model's
+/// submit goes through -- GLM, Qwen and DSv4.1 -- so a CP4 prefix would say the number is about a CP4 round, and a
+/// reader would file it as one of that line's phases. `[stepop]` names the layer it measures.
+///
+/// ONE WRITE A LINE. Four ranks share one stderr, and this project has already lost ~85 % of merged lines to
+/// interleaving, which is why the first decode decompositions could not be trusted. A single `write_all` of the
+/// whole line is atomic on a pipe below `PIPE_BUF` (4096), and `RESIN_STEP_OP_PROF_DIR` writes `stepop.<pid>.tsv`
+/// per rank instead -- the answer `prof_line` gives to the same problem. stderr is unbuffered in Rust, so the line
+/// survives a worker that leaves through `os._exit`, which skips `atexit` and any buffered flush.
+fn op_prof_line(times: &OpTimes, walk_ns: u64, calls: usize) {
+    use std::io::Write;
+    let line = times.line(std::process::id(), walk_ns, calls);
+    static SINK: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    let sink = SINK.get_or_init(|| {
+        let dir = std::env::var("RESIN_STEP_OP_PROF_DIR").ok()?;
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = format!("{dir}/stepop.{}.tsv", std::process::id());
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(std::sync::Mutex::new)
+    });
+    match sink {
+        Some(file) => {
+            if let Ok(mut file) = file.lock() {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+        None => {
+            let _ = std::io::stderr()
+                .lock()
+                .write_all(format!("{line}\n").as_bytes());
+        }
+    }
+}
+
+const FENCE_SLOT: c_int = 63;// The RESIN_STEP_SYNC waits' slot: a stream sync is now "record here, bounded-wait here" so that it
 // has the step waits' deadline and diag instead of an unbounded synStreamSynchronize (repro5 hung
 // in one and no rank wrote a diag).
 const SYNC_SLOT: c_int = 61;
@@ -788,11 +994,36 @@ impl Program {
 }
 
 /// Make the calls of several programs' sections in order, with one register array. Returns the number of calls.
+///
+/// With `RESIN_STEP_OP_PROF=1` this also prints one `[stepop]` line for the walk (see [`OpTimes`]); off, the only
+/// cost is the `debug()` read here and one bool test per op.
 pub fn run_sequence<S: Stream>(
     steps: &[(&Program, usize)],
     registers: &[u64],
     stream: &mut S,
 ) -> Result<usize, RunError> {
+    let prof = debug().op_prof;
+    let (issued, times, walk_ns) = walk_sequence(steps, registers, stream, prof)?;
+    if prof {
+        op_prof_line(&times, walk_ns, issued);
+    }
+    Ok(issued)
+}
+
+/// The walk `run_sequence` makes, with the per-kind accumulation RETURNED rather than printed, and the walk's own
+/// duration. `prof` off makes it the plain walk: no clock read, no count, and `walk_ns` 0 -- so a test can hold the
+/// two arms against each other and the off arm is provably free.
+fn walk_sequence<S: Stream>(
+    steps: &[(&Program, usize)],
+    registers: &[u64],
+    stream: &mut S,
+    prof: bool,
+) -> Result<(usize, OpTimes, u64), RunError> {
+    let started = if prof {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
     for &(program, section) in steps {
         if registers.len() < program.registers {
             return Err(RunError {
@@ -817,6 +1048,8 @@ pub fn run_sequence<S: Stream>(
         slots: Vec::new(),
         addresses: Vec::new(),
         issued: 0,
+        prof,
+        times: OpTimes::default(),
     };
     for &(program, section) in steps {
         // WHERE THE HOST IS, once per section, before its ops: the step wait's deadline line names it. The gate used
@@ -833,7 +1066,11 @@ pub fn run_sequence<S: Stream>(
                 issued: walk.issued,
             })?;
     }
-    Ok(walk.issued)
+    let walk_ns = match started {
+        Some(started) => u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        None => 0,
+    };
+    Ok((walk.issued, walk.times, walk_ns))
 }
 
 struct Walk<'a, S: Stream> {
@@ -843,14 +1080,37 @@ struct Walk<'a, S: Stream> {
     slots: Vec<c_int>,
     addresses: Vec<u64>,
     issued: usize,
+    /// `RESIN_STEP_OP_PROF`, read once for the whole walk by `walk_sequence`: one bool test per op when off.
+    prof: bool,
+    times: OpTimes,
 }
 
 impl<S: Stream> Walk<'_, S> {
+    /// Add one op's elapsed time to its kind's bucket. A no-op when the timer is off, where `t0` is `None` -- so
+    /// the off path is the branch that decided `t0` and this inlined test, and nothing else.
+    #[inline]
+    fn count(&mut self, kind: OpKind, t0: Option<std::time::Instant>) {
+        if let Some(t0) = t0 {
+            self.times.add(
+                kind,
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
+    }
+
     fn ops(&mut self, ops: &[Op]) -> Result<(), String> {
         ops.iter().try_for_each(|op| self.op(op))
     }
 
     fn op(&mut self, op: &Op) -> Result<(), String> {
+        // THE TIMER, AND WHAT IT COSTS WHEN OFF: one bool test. When on, one `Instant::now()` pair per op; the
+        // line reports the op count, so the perturbation is (2 x the clock's cost x that count) and is checkable
+        // rather than asserted. Nothing here reorders an op, adds a stream call, or touches the walk's meaning.
+        let t0 = if self.prof {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let registers = self.registers;
         let value = |operand: &Operand| operand.value(registers);
         match op {
@@ -933,6 +1193,9 @@ impl<S: Stream> Walk<'_, S> {
                     .ok_or_else(|| {
                         format!("register {register} takes {count} ops of {}", ops.len())
                     })?;
+                // THE RESOLUTION IS THIS OP'S TIME; the ops inside it are walked by `self.ops` and time
+                // themselves, so `control` never contains another bucket.
+                self.count(OpKind::Control, t0);
                 return self.ops(taken);
             }
             Op::Select { keys, table, arms } => {
@@ -953,9 +1216,11 @@ impl<S: Stream> Walk<'_, S> {
                         .collect();
                     format!("no arm for key values {values:?}")
                 })?;
+                self.count(OpKind::Control, t0);
                 return self.ops(&arms[arm]);
             }
         }
+        self.count(op.kind(), t0);
         self.issued += 1;
         Ok(())
     }
@@ -1901,5 +2166,238 @@ mod tests {
         });
         let calls = program.calls(&[0], &[0]).unwrap();
         assert_eq!(calls, [Call::Launch { recipe: 1, binds: Vec::new() }]);
+    }
+
+    /// A program that walks one op of EVERY kind the timer buckets, plus a `Take` and a `Select`. Registers are
+    /// `[1, 0]`: the take makes 1 of its 2 ops, and the select's key is 0 below a radix of 1, so its only arm.
+    fn every_kind_program() -> Program {
+        let mut builder = Builder::new(2);
+        builder.section("every kind").unwrap();
+        builder.push(launch(1)).unwrap();
+        builder
+            .push(Op::AllGather {
+                send: 1.into(),
+                recv: 2.into(),
+                count: 3.into(),
+                bf16: true,
+            })
+            .unwrap();
+        builder
+            .push(Op::AllReduce {
+                address: 1.into(),
+                count: 2.into(),
+                bf16: false,
+            })
+            .unwrap();
+        builder
+            .push(Op::ReduceScatter {
+                send: 1.into(),
+                recv: 2.into(),
+                count: 3.into(),
+                bf16: false,
+            })
+            .unwrap();
+        builder
+            .push(Op::Broadcast {
+                send: 1.into(),
+                recv: 2.into(),
+                count: 3.into(),
+                bf16: false,
+                root: 0,
+            })
+            .unwrap();
+        builder
+            .push(Op::Copy {
+                dst: 1.into(),
+                src: 2.into(),
+                bytes: 8.into(),
+            })
+            .unwrap();
+        builder
+            .push(Op::CopyMulti {
+                src: vec![1],
+                bytes: vec![8],
+                dst: vec![2],
+            })
+            .unwrap();
+        builder
+            .push(Op::Upload {
+                dst: 1.into(),
+                host: 2.into(),
+                bytes: 8.into(),
+            })
+            .unwrap();
+        builder
+            .push(Op::UploadRing {
+                dst: 1.into(),
+                host: 2.into(),
+                bytes: 8.into(),
+            })
+            .unwrap();
+        builder
+            .push(Op::Download {
+                host: 1.into(),
+                src: 2.into(),
+                bytes: 8.into(),
+            })
+            .unwrap();
+        builder
+            .push(Op::Memset {
+                dst: 1.into(),
+                value: 0,
+                count: 2.into(),
+            })
+            .unwrap();
+        builder.push(Op::Record { slot: 3 }).unwrap();
+        builder.take(0).unwrap();
+        builder.push(launch(2)).unwrap();
+        builder.push(launch(3)).unwrap();
+        builder.end().unwrap();
+        builder.select(vec![(1, 1)], vec![0]).unwrap();
+        builder.arm().unwrap();
+        builder.push(launch(4)).unwrap();
+        builder.end().unwrap();
+        builder.finish().unwrap()
+    }
+
+    /// THE TIMER COUNTS THE WALK, ONE BUCKET A KIND, AND IT ADDS NO CALL. Every leaf kind is walked once except
+    /// `launch`, which the section, the take and the select arm make three times; `control` is the two
+    /// resolutions and is NOT a stream call, so it is in the buckets but not in the walk's call count. The
+    /// recorded `Call` sequence is the one the timer-off walk makes, which is the whole safety property: this
+    /// adds an observation and changes nothing it observes.
+    #[test]
+    fn the_op_timer_counts_one_bucket_per_kind() {
+        let program = every_kind_program();
+        let mut recorder = Recorder::default();
+        let (calls, times, walk_ns) =
+            walk_sequence(&[(&program, 0)], &[1, 0], &mut recorder, true).unwrap();
+        for kind in OpKind::ALL {
+            let expected = if kind == OpKind::Launch {
+                3
+            } else if kind == OpKind::Control {
+                2
+            } else {
+                1
+            };
+            assert_eq!(times.ops(kind), expected, "bucket {}", kind.name());
+        }
+        // 3 launches + the 11 other leaf kinds walked once each; the take and the select are not calls
+        assert_eq!(calls, 14, "the walk's stream calls");
+        assert_eq!(recorder.calls.len(), calls, "the timer adds no call");
+        assert_eq!(
+            recipes(&recorder.calls),
+            [1, 2, 4],
+            "and does not reorder them"
+        );
+        // 14 calls + the 2 resolutions = every op the walk walked
+        assert_eq!(times.total_ops(), 16);
+        // the buckets are disjoint sub-intervals of the walk, so their sum cannot exceed it
+        assert!(
+            times.total_ns() <= walk_ns,
+            "the buckets sum to {} ns of a {walk_ns} ns walk: two buckets overlap",
+            times.total_ns()
+        );
+    }
+
+    /// OFF COUNTS NOTHING AND READS NO CLOCK, AND THE WALK IS THE SAME WALK. The flag is the difference between
+    /// an instrument and a tax: with it off there is no `Instant`, every bucket is zero, and the recorded calls are
+    /// byte for byte the ones the plain `run_sequence` makes.
+    #[test]
+    fn the_op_timer_off_counts_nothing_and_reads_no_clock() {
+        let program = every_kind_program();
+        let mut off = Recorder::default();
+        let (off_calls, times, walk_ns) =
+            walk_sequence(&[(&program, 0)], &[1, 0], &mut off, false).unwrap();
+        assert_eq!(
+            times,
+            OpTimes::default(),
+            "off counts nothing in any bucket"
+        );
+        assert_eq!(times.total_ops(), 0);
+        assert_eq!(times.total_ns(), 0);
+        assert_eq!(walk_ns, 0, "off takes no clock read at all");
+        // the same walk, and `run_sequence` (which decides `prof` from the environment, unset here) agrees
+        let mut plain = Recorder::default();
+        let plain_calls = program.run(&[0], &[1, 0], &mut plain).unwrap();
+        assert_eq!(plain_calls, off_calls);
+        assert_eq!(plain.calls, off.calls);
+    }
+
+    /// THE LINE IS THE INSTRUMENT, so its arithmetic has to be checkable from the line itself. Built by hand, so
+    /// every field is a number the test chose: `kinds` is the sum of the buckets, `other` is `walk - kinds`, and a
+    /// bucket that was never walked is printed as `0.0 ms 0` rather than left out.
+    #[test]
+    fn the_op_timer_line_names_every_kind_and_its_arithmetic_adds_up() {
+        let mut times = OpTimes::default();
+        times.add(OpKind::Launch, 2_000_000);
+        times.add(OpKind::Launch, 500_000);
+        times.add(OpKind::AllGather, 3_000_000);
+        times.add(OpKind::Control, 10_000);
+        assert_eq!(
+            times.line(4123, 10_000_000, 3),
+            "[stepop] pid 4123 walk 10.0 ms 3 calls \
+             | launch 2.5 ms 2 | all_gather 3.0 ms 1 | all_reduce 0.0 ms 0 | reduce_scatter 0.0 ms 0 \
+             | broadcast 0.0 ms 0 | copy 0.0 ms 0 | copy_multi 0.0 ms 0 | upload 0.0 ms 0 \
+             | upload_ring 0.0 ms 0 | download 0.0 ms 0 | memset 0.0 ms 0 | record 0.0 ms 0 \
+             | control 0.0 ms 1 | kinds 5.5 ms | other 4.5 ms"
+        );
+        // a walk shorter than its buckets (clock granularity, or a caller's own mistake) must not print a
+        // negative remainder: `other` saturates
+        assert!(
+            OpTimes::default()
+                .line(1, 0, 0)
+                .ends_with("| kinds 0.0 ms | other 0.0 ms")
+        );
+    }
+
+    /// EVERY KIND HAS ITS OWN BUCKET AND ITS OWN NAME. A duplicated name would merge two kinds in a reader's eye
+    /// while the array kept them apart; an `index` out of declaration order would write one kind's time into
+    /// another's; and an op whose `kind()` is wrong would land in the wrong bucket silently.
+    #[test]
+    fn every_kind_has_its_own_bucket_and_its_own_name() {
+        assert_eq!(OpKind::ALL.len(), 13);
+        let mut names: Vec<&str> = OpKind::ALL.iter().map(|kind| kind.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), OpKind::ALL.len(), "two kinds share a name");
+        for (at, kind) in OpKind::ALL.into_iter().enumerate() {
+            assert_eq!(kind.index(), at, "{} is not at its index", kind.name());
+            let mut times = OpTimes::default();
+            times.add(kind, 7);
+            assert_eq!(times.ops(kind), 1, "{} writes another bucket", kind.name());
+            assert_eq!(times.ns(kind), 7);
+            assert_eq!(times.total_ops(), 1);
+            assert_eq!(times.total_ns(), 7);
+        }
+        // the kind of an op is the bucket it is named: a leaf is itself, and both control ops are `Control`
+        assert_eq!(launch(1).kind(), OpKind::Launch);
+        assert_eq!(Op::Record { slot: 1 }.kind(), OpKind::Record);
+        assert_eq!(
+            Op::AllGather {
+                send: 1.into(),
+                recv: 2.into(),
+                count: 3.into(),
+                bf16: true
+            }
+            .kind(),
+            OpKind::AllGather
+        );
+        assert_eq!(
+            Op::Take {
+                register: 0,
+                ops: Vec::new()
+            }
+            .kind(),
+            OpKind::Control
+        );
+        assert_eq!(
+            Op::Select {
+                keys: Vec::new(),
+                table: Vec::new(),
+                arms: Vec::new()
+            }
+            .kind(),
+            OpKind::Control
+        );
     }
 }
