@@ -11,10 +11,17 @@
 // at the stall, before anything exits, into a file whose path the error line names. g_err is the
 // pointer; the file is the data.
 //
-// The order is the contract, and `on_deadline` is the only way to get it: capture, WRITE, and only
-// then publish the failure. A publish that runs before the file is on disk is the bug this file
-// exists to prevent, so the publish callback cannot be called by anything but `on_deadline`, and
-// the unit test's callback reads the file back.
+// The order is the contract, and `on_deadline` is the only way to get it: capture, WRITE, then publish the
+// failure, and only after the publish returns, open the `window`. A publish that runs before the file is on disk
+// is the bug this file exists to prevent, so the publish callback cannot be called by anything but `on_deadline`,
+// and the unit test's callback reads the file back.
+//
+// THE WINDOW COMES LAST, AND THAT ORDER IS ALSO EVIDENCE. The window is the DFA wait: a blocking
+// `synEventSynchronize` held open so SCAL's 600 s no-progress TDR can write its dump. It is deliberately longer
+// than the thing that kills the process (720 s against the TDR's 600 s), so a window that opens BEFORE the
+// message exists is a window that eats it. That is what happened on 2026-12-13: the deadline fired at 60 s and
+// wrote three ranks' captures, then `dfa_window` opened, then the TDR killed the process -- and the error line
+// never printed, because it was built after the window. Detection worked; publication did not.
 //
 // Everything here formats into exactly-sized buffers, never through a fixed intermediate: the
 // first version passed the ~6.6 KB ring dump through a 1024-byte snprintf and silently truncated
@@ -215,15 +222,17 @@ inline bool append(const std::string& path, const char* line) {
     return ok;
 }
 
-// Capture, WRITE, then publish -- in that order, which is the whole point. `publish` receives the
-// path written ("" if the write failed) and the failure reason (nullptr on success), so the error
-// line can name the file, or say why there is none: a capture that silently failed would be the
-// same evidence loss this file exists to stop.
+// Capture, WRITE, publish, then the window -- in that order, which is the whole point. `publish` receives the
+// path written ("" if the write failed) and the failure reason (nullptr on success), so the error line can name
+// the file, or say why there is none: a capture that silently failed would be the same evidence loss this file
+// exists to stop. `window` runs AFTER `publish` returns and receives nothing: everything it could need is already
+// durable, and a window that blocks for longer than the thing that kills the process must never run before the
+// message it would destroy. (See the header's "the window comes last".)
 //
 // Returns the path ("" if nothing was written).
-template <class Publish>
+template <class Publish, class Window>
 inline std::string on_deadline(const Context& ctx, const step_ring::Ring& ring, const char* probe,
-                               Publish publish) {
+                               Publish publish, Window window) {
     const std::string base = dir();
     std::string path;
     std::string err = ensure_dir(base);
@@ -235,7 +244,16 @@ inline std::string on_deadline(const Context& ctx, const step_ring::Ring& ring, 
         if (!write_file(path, body(ctx, ring, probe), err)) path.clear();
     }
     publish(path.empty() ? "" : path.c_str(), err.empty() ? nullptr : err.c_str());
+    window();
     return path;
+}
+
+// The same, with no window: the on-demand capture (`rg_diag_capture`) has none -- a rank that saw a peer's
+// failure is not waiting on a device and must not sit in one for 720 s.
+template <class Publish>
+inline std::string on_deadline(const Context& ctx, const step_ring::Ring& ring, const char* probe,
+                               Publish publish) {
+    return on_deadline(ctx, ring, probe, publish, [] {});
 }
 
 }  // namespace diag

@@ -719,31 +719,49 @@ static diag::Context diag_context(int slot, int64_t deadline_ns, int status) {
     return ctx;
 }
 
-// Capture, write, THEN fail -- in that order, for every way this wait can fail. The capture is the
-// evidence; a failure published first would take the process (and the device state) with it, which
-// is exactly what the 23:47 hang lost.
-//
-// `head` builds the error message; it runs only after the file is on disk, and receives the path
-// (or "" and the reason there is none, so a lost capture is never silent). `cap_ns` / `variable`:
-// the DFA window this wait takes after the capture -- RESIN_DFA_WAIT_S (default 720 s, so SCAL's TDR
-// dump lands). The gate had a second window defaulting to 0 and it went with the gate: the step wait
-// is the only deadline now, and it must never be the one that exits before the dump exists.
+// PUBLISH THE MESSAGE NOW, NOT WHEN THE PROCESS NEXT READS `g_err`. `g_err` is read by the host after this call
+// returns, and this call does not return until the DFA window closes -- 720 s against SCAL's 600 s no-progress
+// TDR. A message left in `g_err` is therefore a message the TDR destroys, which is exactly what the 2026-12-13
+// wedge did: the deadline fired at 60 s and wrote three ranks' captures, then `dfa_window` opened, then the TDR
+// killed the process -- and the error line, the one artifact that names where the host was, never printed.
+// stderr is used unbuffered because a bench worker leaves through `os._exit`, which skips `atexit` and any
+// buffered dump (the same reason the skew log is a file written as it goes), and the same line is appended to the
+// capture so the file is self-describing too.
+static void publish_now(const char* message) {
+    if (!message || !*message) return;
+    fputs(message, stderr);
+    fputc('\n', stderr);
+    fflush(stderr);
+    if (t_diag_path[0]) {
+        const std::string line = std::string("\n") + message + "\n";
+        diag::append(t_diag_path, line.c_str());
+    }
+}
+
+// Capture, write, PUBLISH, then the DFA window -- in that order, and the order is the fix. The window is last
+// because it deliberately outlasts the thing that kills the process (720 s against the TDR's 600 s): opened
+// first, it eats the message. `head` builds the message and publishes it through `publish_now`; `window` is the
+// block that keeps the rank alive for the dump.
 template <class Head>
 static int capture_then_fail(int slot, synEventHandle ev, int64_t deadline_ns, int status, int64_t cap_ns,
                              const char* variable, Head head) {
     const std::string probe = device_probe();
-    diag::on_deadline(diag_context(slot, deadline_ns, status), g_step_ring, probe.c_str(),
-                      [&](const char* path, const char* error) {
-                          if (path && *path) {
-                              snprintf(t_diag_path, sizeof(t_diag_path), "%s", path);
-                          } else {
-                              t_diag_path[0] = 0;
-                          }
-                          // The DFA first where this wait has a window (the rank has to stay alive
-                          // for Synapse's TDR to write it), then the message, which names the file.
-                          if (status == int(synBusy)) dfa_window(slot, ev, cap_ns, variable);
-                          head(path, error);
-                      });
+    diag::on_deadline(
+        diag_context(slot, deadline_ns, status), g_step_ring, probe.c_str(),
+        [&](const char* path, const char* error) {
+            if (path && *path) {
+                snprintf(t_diag_path, sizeof(t_diag_path), "%s", path);
+            } else {
+                t_diag_path[0] = 0;
+            }
+            head(path, error);
+        },
+        // The DFA window. It opens only after the message is out: the rank has to stay alive for Synapse's TDR
+        // to write the dump, and the dump is why the window exists -- but the message is why anyone will know to
+        // look for it.
+        [&] {
+            if (status == int(synBusy)) dfa_window(slot, ev, cap_ns, variable);
+        });
     return -1;
 }
 
@@ -789,6 +807,7 @@ static int event_wait_bounded(int slot) {
                     const size_t used = strnlen(g_err, sizeof(g_err));
                     snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s",
                              (path && *path) ? path : (error ? error : "not written"));
+                    publish_now(g_err);
                 });
             case wait::Verdict::Expired:
                 g_wait_timeouts.expired();
@@ -808,6 +827,10 @@ static int event_wait_bounded(int slot) {
                     used = strnlen(g_err, sizeof(g_err));
                     rg_step_ring_tail(g_err + used, sizeof(g_err) - used, step_ring::TAIL,
                                       "\n  step ring: ");
+                    // OUT BEFORE THE WINDOW OPENS. The next thing this call does is block for up to 720 s in
+                    // `dfa_window`, and the TDR kills the process at 600 s: a message still in `g_err` at that
+                    // point is the message the 2026-12-13 wedge lost.
+                    publish_now(g_err);
                 });
             case wait::Verdict::Pending: break;
         }

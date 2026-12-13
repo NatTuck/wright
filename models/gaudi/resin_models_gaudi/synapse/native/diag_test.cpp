@@ -209,6 +209,45 @@ static void the_directory_is_created_and_the_env_var_honoured() {
     CHECK(!diag::append("", "x"));
 }
 
+// THE WINDOW OPENS AFTER THE MESSAGE IS OUT. The window is the DFA wait: a blocking synEventSynchronize held for
+// 720 s so SCAL's 600 s no-progress TDR can write its dump. It is deliberately LONGER than the thing that kills
+// the process, so a window that opens before the message exists is a window that eats it -- which is the
+// 2026-12-13 wedge exactly: the deadline fired at 60 s and wrote three ranks' captures, `dfa_window` opened, the
+// TDR killed the process at 600 s, and the error line -- with the site and the kind, the only record of where the
+// host was -- never printed, because it was built after the window.
+static void the_window_opens_after_the_message_is_published() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/f";
+    const diag::Context ctx = context(dir.c_str());
+    step_ring::Ring ring;
+    ring.push(171, 6217, 1, 171);
+    std::vector<std::string> order;
+    std::string path_seen;
+    bool file_existed_at_publish = false;
+    bool message_visible_to_window = false;
+    diag::on_deadline(
+        ctx, ring, "",
+        [&](const char* path, const char*) {
+            order.push_back("publish");
+            path_seen = path ? path : "";
+            file_existed_at_publish = exists(path_seen);
+        },
+        [&] {
+            // everything the window could need must already be durable when it runs
+            message_visible_to_window = order.size() == 1 && order[0] == "publish";
+            order.push_back("window");
+        });
+    CHECK(order.size() == 2);
+    CHECK(order.size() == 2 && order[0] == "publish");
+    CHECK(order.size() == 2 && order[1] == "window");
+    CHECK(message_visible_to_window);
+    CHECK(!path_seen.empty());
+    CHECK(file_existed_at_publish);
+    // the four-argument form still exists, for the on-demand capture which has no window to open
+    std::string only;
+    diag::on_deadline(ctx, ring, "", [&](const char* p, const char*) { only = p ? p : ""; });
+    CHECK(!only.empty());
+}
+
 static void the_utc_stamp_is_utc_and_sortable() {
     CHECK(diag::utc_stamp(1796588014) == "20261206T201334Z");
     CHECK(diag::utc_stamp(0).size() == 16);  // now, formatted
@@ -222,6 +261,7 @@ int main() {
     an_on_demand_capture_states_its_reason_and_its_rank();
     an_unknown_rank_stays_minus_one();
     an_on_demand_capture_does_not_truncate_the_deadline_capture();
+    the_window_opens_after_the_message_is_published();
     the_utc_stamp_is_utc_and_sortable();
     if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
     printf("diag_test: ok\n");
