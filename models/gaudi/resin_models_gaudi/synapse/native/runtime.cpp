@@ -146,6 +146,32 @@ static const int kArrivals = 128;
 static std::atomic<uint64_t> g_arrival_ns[kArrivals];
 static std::atomic<uint64_t> g_arrival_ord[kArrivals];
 static std::atomic<uint64_t> g_arrival_head{0};
+// THE SKEW LOG, A FILE PER RANK, WRITTEN AS IT GOES. stderr lost three of four ranks: a bench worker leaves through
+// `os._exit`, which skips `atexit` and any buffered dump, which is the same reason the launch log is a mapped file
+// (`scripts/launch_timeline.py`). `RESIN_CCLSKEW_DIR` -> `skew.<pid>.tsv`, one line a gate, appended and flushed
+// per gate, so the file is complete whatever way the process leaves.
+static int g_skew_fd = -2;  // -2 unopened, -1 none
+static void skew_note(uint64_t ordinal, uint64_t ns) {
+    if (g_skew_fd == -2) {
+        const char* dir = getenv("RESIN_CCLSKEW_DIR");
+        if (!dir || !*dir) {
+            g_skew_fd = -1;
+        } else {
+            std::string path = std::string(dir) + "/skew." + std::to_string(getpid()) + ".tsv";
+            g_skew_fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        }
+    }
+    if (g_skew_fd >= 0)
+        dprintf(g_skew_fd, "%llu\t%llu\t%u\n", (unsigned long long)ordinal, (unsigned long long)ns, g_module);
+}
+// THE ADAPTIVE SPIN: a fixed 500 us spin leaves bs8 sleeping (86 sleeps x 50 us ~ 4.3 ms of quantization), because
+// its collectives exceed the window. The spin follows the last observed wait -- twice it, bounded -- so it covers
+// the collectives this shape actually has while a wedged one still falls through to the sleep and the deadline.
+static std::atomic<uint64_t> g_spin_ns{500'000};
+static uint64_t spin_window_ns() {
+    const uint64_t seen = g_spin_ns.load(std::memory_order_relaxed);
+    return seen < 500'000 ? 500'000 : (seen > 4'000'000 ? 4'000'000 : seen);
+}
 // The step ring's storage, here so the deadline path (below) can read it; the accessors are with
 // the rest of the ring further down.
 static step_ring::Ring g_step_ring;
@@ -796,7 +822,7 @@ static int collective_wait_bounded(int slot, synEventHandle ev, const char* kind
     // SPIN FIRST, THEN SLEEP. A `nanosleep(50 us)` rounds every completed collective up to the next boundary; with
     // 81 gates a step that is up to ~4 ms of quantization. The spin covers a collective that completes quickly and
     // the sleep still starts inside the deadline for one that does not.
-    const int64_t spin_until = rg_now_ns() + wait::COLLECTIVE_SPIN_NS;
+    const int64_t spin_until = rg_now_ns() + int64_t(spin_window_ns());
     const int64_t collective = int64_t(g_ccl_count.load(std::memory_order_relaxed));
     for (;;) {
         synStatus s = synEventQuery(ev);
@@ -1336,6 +1362,7 @@ RG_API int rg_ccl_gate(const char* kind) {
         const uint64_t at = g_arrival_head.fetch_add(1, std::memory_order_relaxed);
         g_arrival_ord[at % kArrivals].store(at, std::memory_order_relaxed);
         g_arrival_ns[at % kArrivals].store(uint64_t(t_gate), std::memory_order_relaxed);
+        skew_note(at, uint64_t(t_gate));
     }
     CHK(synEventRecord(c->ccl_ev, c->stream));
     const int rc = collective_wait_bounded(wait::COLLECTIVE_SLOT, c->ccl_ev, kind ? kind : "?");
@@ -1343,6 +1370,8 @@ RG_API int rg_ccl_gate(const char* kind) {
     g_ccl_wait_ns.fetch_add(waited, std::memory_order_relaxed);
     g_ccl_wait_count.fetch_add(1, std::memory_order_relaxed);
     // A "pre_*" gate is the kernel drain since the previous gate; anything else is the collective's own wait.
+    // the next gate's spin window follows this wait: twice it, floored at 500 us and capped at 4 ms
+    g_spin_ns.store(waited * 2, std::memory_order_relaxed);
     if (kind && strncmp(kind, "pre_", 4) == 0)
         g_ccl_kernel_ns.fetch_add(waited, std::memory_order_relaxed);
     else

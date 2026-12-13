@@ -207,11 +207,16 @@ def test_the_gate_spins_before_it_sleeps():
     runtime = (root / "models/gaudi/resin_models_gaudi/synapse/native/runtime.cpp").read_text()
     at = runtime.index("static int collective_wait_bounded(")
     body = runtime[at : runtime.index("RG_API int rg_event_wait(", at)]
-    assert "spin_until = rg_now_ns() + wait::COLLECTIVE_SPIN_NS" in body
+    assert "spin_until = rg_now_ns() + int64_t(spin_window_ns())" in body
     assert "if (rg_now_ns() >= spin_until)" in body, "the sleep is not gated on the spin window"
     assert body.index("if (rg_now_ns() >= spin_until)") < body.index("nanosleep(&ts, nullptr)")
     header = (root / "models/gaudi/resin_models_gaudi/synapse/native/wait.h").read_text()
     assert "COLLECTIVE_SPIN_NS" in header and "SLEEP_NS = 50'000" in header
+    # and the window ADAPTS: a fixed 500 us leaves bs8 sleeping (86 sleeps x 50 us), so it follows the last wait
+    gate = runtime[runtime.index("RG_API int rg_ccl_gate(") :]
+    assert "g_spin_ns.store(waited * 2" in gate, "the spin window does not follow the observed wait"
+    window = runtime[runtime.index("static uint64_t spin_window_ns()") :]
+    assert "4'000'000" in window[:400] and "500'000" in window[:400]
 
 
 def test_the_arrival_ring_is_dumped_for_the_skew_comparison():
@@ -226,11 +231,18 @@ def test_the_arrival_ring_is_dumped_for_the_skew_comparison():
     gate = gate[: gate.index("RG_API void rg_ccl_dump_arrivals")]
     assert "g_arrival_head.fetch_add" in gate, "the gate does not record its arrival"
     assert gate.index("g_arrival_ns[at % kArrivals].store") < gate.index("collective_wait_bounded")
+    # AND AS A FILE PER RANK: stderr lost three of four ranks, because a worker leaves through `os._exit`
+    assert "skew_note(at, uint64_t(t_gate))" in gate
+    assert "RESIN_CCLSKEW_DIR" in runtime
+    note = runtime[runtime.index("static void skew_note(") :]
+    assert '"/skew." + std::to_string(getpid())' in note[:900]
+    assert "O_APPEND" in note[:900], "the skew log is not appended per gate"
     dump = runtime[runtime.index("RG_API void rg_ccl_dump_arrivals() {") :]
     assert "CCLSKEW" in dump[:600]
     import scripts.bench as bench
 
-    assert "ccl_dump_arrivals" in inspect.getsource(bench._run_rank)
+    assert "_dump_arrivals(raw)" in inspect.getsource(bench._run_rank)
+    assert "ccl_dump_arrivals" in inspect.getsource(bench._dump_arrivals)
     from resin_models_gaudi.synapse import runtime as rt
 
     assert "rg_ccl_dump_arrivals" in rt._SIGNATURES
