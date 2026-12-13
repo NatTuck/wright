@@ -2333,6 +2333,20 @@ mod _resin {
     #[allow(non_upper_case_globals)]
     const __version__: &str = env!("CARGO_PKG_VERSION");
 
+    /// Whether the NATIVE runtime owns SIGTERM for the signalled capture. `resin.process._block_terminate`
+    /// reads it and stands down when it is true: the runtime masks SIGTERM at `rg_init` and waits in a native
+    /// thread, and that watcher cannot be defeated by the GIL (unlike a Python one). **Whichever `sigwait` is
+    /// already waiting owns the signal**, so the choice is made here rather than left to whichever thread
+    /// happened to start first.
+    ///
+    /// It is a compile-time constant because it describes this build: the runtime library that ships with this
+    /// extension is the one that installs the watcher.
+    #[cfg(feature = "gaudi")]
+    #[pymodule_export]
+    #[allow(non_upper_case_globals)]
+    const NATIVE_SIGTERM_WATCHER: bool = true;
+
+
     #[pymodule_init]
     fn init(_module: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
         crate::logging::install();

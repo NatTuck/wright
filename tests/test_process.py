@@ -558,3 +558,35 @@ def test_the_sigterm_watcher_still_runs_the_workers_own_handler(
         )
     assert seen.exists(), "the watcher swallowed SIGTERM and serving's handler never ran"
 
+
+
+def test_the_native_watcher_owns_the_signal_and_the_python_one_stands_down(monkeypatch):
+    """THE GIL-PROOF WATCHER, and the reason the Python one stands down.
+
+    `resin/process.py::capture_on_terminate`'s Python thread works unless the blocked call holds the GIL.
+    The runtime now masks SIGTERM at `rg_init` and waits in a native `sigwaitinfo` thread
+    (`install_sigterm_watcher`), which cannot be defeated by the GIL. Two `sigwait`s on one signal is a race with
+    one winner, so `_block_terminate` stands down when `_native_sigterm_watcher()` is true: the winner is decided
+    rather than raced, and the Python path remains for a process where the runtime is not loaded.
+
+    The second arm is the one that would have shipped a bug: with the flag true, the Python watcher must not mask
+    or start a thread, because a mask left behind by it would steal the signal from the native one.
+    """
+    import threading
+
+    def watcher_threads() -> list[str]:
+        return [t.name for t in threading.enumerate() if t.name == "resin-sigterm"]
+
+    before = watcher_threads()
+    # ARM 1: the native watcher is present -> nothing is installed here, and SIGTERM is not masked by us
+    monkeypatch.setattr(resin.process, "_native_sigterm_watcher", lambda: True)
+    resin.process._block_terminate()
+    assert watcher_threads() == before, "a Python watcher was started although the native one owns the signal"
+
+    # ARM 2: no native watcher -> the Python one is installed, as before
+    monkeypatch.setattr(resin.process, "_native_sigterm_watcher", lambda: False)
+    resin.process._block_terminate()
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and not watcher_threads():
+        time.sleep(0.01)
+    assert watcher_threads(), "the Python watcher was not installed when the native one is absent"

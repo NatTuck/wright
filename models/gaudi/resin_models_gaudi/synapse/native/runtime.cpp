@@ -21,6 +21,8 @@
 #include <cstring>
 #include <atomic>
 #include <mutex>
+#include <pthread.h>
+#include <signal.h>
 #include <unordered_map>
 #include <unistd.h>
 #include <time.h>
@@ -258,9 +260,58 @@ static void destroy_context(Context* c) {
     delete c;
 }
 
+// THE NATIVE SIGNALLED-CAPTURE WATCHER: the GIL-proof half of the pair.
+//
+// `resin/process.py::capture_on_terminate` installs a Python thread that `sigwait`s SIGTERM and then writes the
+// capture. It works for the case we actually hit -- `torch.distributed`'s `Work.wait()` releases the GIL, so a
+// Python thread can run -- but it needs the GIL, and a rank blocked in a C call that holds the GIL would never
+// reach it. This watcher cannot be defeated by the GIL: it is a native thread in `sigwaitinfo`, and the capture it
+// runs is the runtime's own `rg_diag_capture`.
+//
+// THE MASK MUST BE IN PLACE BEFORE THE THREAD EXISTS, and it is taken at `rg_init`, before the first Synapse call:
+// a thread created before the mask inherits an unblocked one and can take the signal itself, which is the default
+// action. That is also why the PYTHON watcher must stand down when this one is present -- see
+// `_block_terminate`, which defers on `_resin.NATIVE_SIGTERM_WATCHER` -- because whichever `sigwait` is already
+// waiting owns the signal, and an emergent winner is not a design.
+//
+// WHAT THE PAIR STILL DOES NOT COVER, said plainly: a SIGKILL (the launcher's last resort, and `die_with_parent`'s
+// PR_SET_PDEATHSIG) cannot be caught by anything, and an OOM kill is SIGKILL. A rank killed that way writes
+// nothing. The marker (`write_fail_marker`) is what makes the group's other ranks capture in that case; it is the
+// only path that covers a peer that dies without a deadline.
+static std::atomic<bool> g_sigterm_owned{false};
+
+static void install_sigterm_watcher() {
+    if (g_sigterm_owned.exchange(true)) return;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGTERM);
+    // BEFORE the thread: the new thread inherits the mask, and every thread created after this point does too.
+    pthread_sigmask(SIG_BLOCK, &set, nullptr);
+    std::thread([] {
+        sigset_t wait;
+        sigemptyset(&wait);
+        sigaddset(&wait, SIGTERM);
+        for (;;) {
+            if (sigwaitinfo(&wait, nullptr) < 0) continue;  // EINTR: wait again
+            // THE REASON SAYS WHERE IT CAME FROM and what it is not, so a capture's first line is never a claim
+            // about a deadline it did not hit.
+            rg_diag_capture(
+                "resin diag: signalled by the launcher after another rank failed (not a deadline), from the "
+                "native watcher");
+            _exit(1);
+        }
+    }).detach();
+}
+
+// Whether this process's SIGTERM belongs to the native watcher. Python asks before it installs its own, so the
+// winner is decided rather than raced.
+RG_API int rg_sigterm_owned() { return g_sigterm_owned.load() ? 1 : 0; }
+
 // Acquire accel `card` (its /sys/class/accel index). A busy card returns -1.
 RG_API int rg_init(int card) {
     if (g_init) return g_card;
+    // BEFORE the first Synapse call, so the mask precedes any thread Synapse starts.
+    install_sigterm_watcher();
     CHK(synInitialize());
     if (read_sys(card, "status") != "Operational") {
         synDestroy();

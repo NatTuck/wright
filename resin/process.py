@@ -91,6 +91,18 @@ SIGNALLED_CAPTURE_REASON = (
 _terminate_capture: Callable[[str], None] | None = None
 
 
+def _native_sigterm_watcher() -> bool:
+    """Whether the native runtime owns SIGTERM for the signalled capture.
+
+    This build's runtime masks SIGTERM at `rg_init` and waits in a native `sigwaitinfo` thread, which cannot be
+    defeated by the GIL. Two `sigwait`s on one signal is a race with one winner, so `_block_terminate` stands down
+    when this is true and the choice is made rather than raced. A function rather than a module constant because
+    `resin/__init__.py` imports this module before `_resin` exists; and a name a test can replace, so the Python
+    path stays exercisable on a build that has the native one.
+    """
+    return bool(getattr(getattr(resin, "_resin", None), "NATIVE_SIGTERM_WATCHER", False))
+
+
 def capture_on_terminate(capture: Callable[[str], None]) -> None:
     """Register the capture this rank writes when the launcher signals it after another rank failed.
 
@@ -106,16 +118,20 @@ def capture_on_terminate(capture: Callable[[str], None]) -> None:
     the handler never runs at all -- SIGTERM's default action then kills it with nothing written. `sigwait` in a
     dedicated thread has neither problem: the capture runs in an ordinary thread with a normal stack.
 
-    THE LIMIT, STATED PLAINLY. The watcher needs the GIL to run Python, so it works unless the blocked call
+    THE LIMIT, STATED PLAINLY. This watcher needs the GIL to run Python, so it works unless the blocked call
     holds the GIL. `torch.distributed`'s `broadcast` and `Work.wait` release it, which covers the wedge that
-    motivated this. A watcher in the native runtime -- `sigwaitinfo` in a `std::thread`, the signal blocked at
-    init -- would NOT be defeatable by the GIL. That is a named follow-up, not this change, and this one must
-    not be described as covering every blocked state.
+    motivated this -- but a rank blocked in a C call that holds the GIL would never reach it.
 
-    A SECOND NAMED FOLLOW-UP. `rg_diag_capture` builds its whole body, including `device_probe()`, and writes
-    once; `device_probe` `dlopen`s and ioctls on a wedged device, so a blocking probe loses the file when the
-    grace expires. Writing the context first, `fsync`, then appending the probe is the honest fix and belongs to
-    `diag::on_deadline`'s body/write split, not here.
+    THE NATIVE WATCHER REMOVES THAT LIMIT, AND OWNS THE SIGNAL WHEN IT IS THERE. The runtime masks SIGTERM at
+    `rg_init` and waits in a native `sigwaitinfo` thread (`install_sigterm_watcher`), which cannot be defeated by
+    the GIL. `_block_terminate` reads `_resin.NATIVE_SIGTERM_WATCHER` and STANDS DOWN when it is true: whichever
+    `sigwait` is already waiting owns the signal, so the winner is decided rather than raced. This Python path is
+    kept for a build or a process where the native runtime is not loaded.
+
+    WHAT THE PAIR STILL DOES NOT COVER: a SIGKILL. `ProcessContext._reap` escalates to it after the grace, and
+    `die_with_parent` uses `PR_SET_PDEATHSIG = SIGKILL`; an OOM kill is SIGKILL too. No watcher can catch one, so
+    a rank killed that way writes nothing -- and the failure marker (`write_fail_marker`) is the only path that
+    still gets the group's other ranks captured.
     """
     global _terminate_capture
     _terminate_capture = capture
@@ -126,7 +142,14 @@ def _block_terminate() -> None:
 
     Called at worker entry, before the worker runs and therefore before any thread it creates: a thread created
     before the mask inherits an unblocked one and can take the signal itself, which is the default action.
+
+    IT STANDS DOWN WHEN THE NATIVE WATCHER IS THERE. `_resin.NATIVE_SIGTERM_WATCHER` says this build's runtime
+    masks SIGTERM at `rg_init` and waits in a native thread, which is GIL-proof. Two `sigwait`s on one signal is a
+    race with one winner, so the choice is made here instead: the native one owns it, and this function returns
+    without masking or starting a thread. The Python path stays for a process where the runtime is not loaded.
     """
+    if _native_sigterm_watcher():
+        return
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 
     def watch() -> None:
