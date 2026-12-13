@@ -187,16 +187,23 @@ MARKER_POLL_SECONDS = 0.25
 #: The environment variable the deadline path writes its marker to, and the run token it stamps into it. `spawn`
 #: sets both in the children's environment; with no `RESIN_FAIL_MARKER` the native side writes nothing at all, so
 #: a binary that predates this change behaves exactly as before.
+#:
+#: THE TOKEN IS EVIDENCE, NOT A GUARD. It is the STEP CHANNEL's token (`resin/server/transport.py`), reused here
+#: because the native side already reads it; it is process-global, so a second `spawn` overwrites it and a marker
+#: stamped with an earlier spawn's token is still this run's marker -- the path says so. Comparing it rejected
+#: markers that were genuinely ours; it is now reported and not acted on.
 MARKER_ENV = "RESIN_FAIL_MARKER"
 TOKEN_ENV = "RESIN_RUN_TOKEN"
 
 
 def _run_token() -> str:
-    """A token that identifies THIS spawn, so a launcher ignores a marker it did not expect.
+    """A token stamped into the marker as EVIDENCE of which spawn wrote it.
 
-    A stale marker in a reused directory would otherwise make a healthy launcher reap a healthy group -- the same
-    class as the capture-filename collision that destroyed the gate's `slot: 62 / synBusy` field. The token is
-    compared exactly; no timestamp guessing.
+    It is NOT what a launcher compares: the marker's PATH is the identity (one `mkdtemp` a `spawn`), and the
+    token is process-global, so a second spawn overwrites it -- a marker carrying an earlier spawn's token is
+    still this run's marker. A stale marker in a reused directory cannot happen, because the directory is not
+    reused: `close` removes it, and `mkdtemp` never returns the same name twice. The token is recorded and
+    reported when it differs; it is never a reason to ignore a marker.
     """
     return secrets.token_hex(8)
 
