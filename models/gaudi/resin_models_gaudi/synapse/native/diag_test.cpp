@@ -2,6 +2,10 @@
 // Built and run by tests/test_synapse_wait.py::test_diag_capture.
 //   g++ -std=c++17 -Wall -I<native> diag_test.cpp -o diag_test && ./diag_test
 #include "diag.h"
+// `wait.h` is here for ONE test: the capture and the error message compose the same two facts, so the composition
+// has to be checked against the other implementation and not only against its own. Standard-library only, so this
+// adds no device dependency.
+#include "wait.h"
 
 #include <cstdlib>
 #include <string>
@@ -246,6 +250,45 @@ static void one_half_of_the_last_collective_is_printed_alone() {
     CHECK(diag::ccl_where("layer 36", "") == "layer 36");
 }
 
+// THE MESSAGE AND THE FILE COMPOSE "WHERE" THE SAME WAY, AND THIS IS THE ONLY PLACE THAT CAN CHECK IT. `diag::
+// ccl_where` and `wait::expire_message` are two copies of one rule -- "site: kind", either half alone with no
+// colon, `?` when neither is known -- each pinned by its own test and never against the other. A change to one
+// that is not made to the other would pass both tests and make the capture and the error line disagree about the
+// same stall, which is exactly the divergence the shared composition exists to prevent. So the substring after
+// `(last collective ` in the message must BE `ccl_where`'s answer, for every shape of the pair.
+static void the_message_and_the_file_compose_the_site_and_kind_the_same_way() {
+    struct Case {
+        const char* site;
+        const char* kind;
+    };
+    const Case cases[] = {
+        {"layer 36", "all_gather"},   // both: "layer 36: all_gather"
+        {"layer 36", nullptr},        // site alone
+        {nullptr, "all_gather"},      // kind alone
+        {nullptr, nullptr},           // neither: "?"
+        {"", ""},                     // empty strings are "unknown" too, not an empty name
+    };
+    for (const Case& c : cases) {
+        char message[512];
+        wait::expire_message(message, sizeof(message), 12, int64_t(60) * 1000000000, "recipe", 1063, 715536,
+                             c.site, c.kind);
+        const char* at = strstr(message, "(last collective ");
+        CHECK(at != nullptr);
+        if (!at) continue;
+        at += strlen("(last collective ");
+        const char* end = strstr(at, ";");
+        CHECK(end != nullptr);
+        if (!end) continue;
+        const std::string in_message(at, size_t(end - at));
+        const std::string in_file = diag::ccl_where(c.site, c.kind);
+        CHECK(in_message == in_file);
+        if (in_message != in_file) {
+            fprintf(stderr, "  the message said [%s], the file would say [%s]\n", in_message.c_str(),
+                    in_file.c_str());
+        }
+    }
+}
+
 static void the_directory_is_created_and_the_env_var_honoured() {
     const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/deep/er";
     setenv("RESIN_DIAG_DIR", dir.c_str(), 1);
@@ -318,6 +361,7 @@ int main() {
     the_capture_names_the_last_collective();
     an_unknown_site_and_kind_are_a_question_mark();
     one_half_of_the_last_collective_is_printed_alone();
+    the_message_and_the_file_compose_the_site_and_kind_the_same_way();
     the_window_opens_after_the_message_is_published();
     the_utc_stamp_is_utc_and_sortable();
     if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
