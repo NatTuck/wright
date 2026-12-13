@@ -83,6 +83,34 @@ def _dump_arrivals(raw) -> None:
         pass
 
 
+def _dump_draft_times(raw) -> None:
+    """Print the draft policy's own measured step times as one `DRAFTTIMES {json}` line per rank.
+
+    WHY IT IS DUMPED AT ALL. `Ds41Executor.draft_step_times` is `{(kind, bucket): (ms, samples)}` from the policy's
+    own `StepTimes` -- the same numbers `DraftChoice::rates` compares when it decides whether a step drafts. A
+    property nobody prints is not an instrument, and the question it answers cannot be answered from a step-time
+    histogram: `wedge3`'s decode steps were 12.1-13.2 ms, which is the PLAIN step at that shape, so either the policy
+    declined or it never ran -- and only the table's `kind` says which. `('verify', *)` absent means drafting never
+    happened; `('plain', 4)` is the plain step of the columns a verify step of 1 row costs, i.e. the number a verify
+    bucket must be compared against.
+
+    ENV-GATED (`RESIN_DS41_DRAFT_TIMES=1`) and the gate is first, so an unset boot pays nothing. Called on the same
+    two exit paths as `_dump_arrivals`: a follower leaves from `worker.serve()`, and the table must be printed there
+    too, not only at the end of `_run_rank`.
+    """
+    if not os.environ.get("RESIN_DS41_DRAFT_TIMES"):
+        return
+    try:
+        table = getattr(getattr(raw, "executor", None), "draft_step_times", None)
+        if table is None:
+            print("DRAFTTIMES {}", flush=True)
+            return
+        flat = {f"{kind}:{bucket}": [round(ms, 3), count] for (kind, bucket), (ms, count) in dict(table).items()}
+        print(f"DRAFTTIMES {json.dumps(flat, sort_keys=True)}", flush=True)
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must never decide the run's fate
+        print(f"DRAFTTIMES unavailable: {exc}", flush=True)
+
+
 def _result_callback(report_path):
     """Keep a valid snapshot of completed cases and print untimed progress."""
     records = []
@@ -641,6 +669,7 @@ def _run_rank(
     if groups is not None and worker is not None and not groups.is_driver:
         worker.serve()
         _dump_arrivals(raw)  # a follower leaves here, so its ring must be printed here
+        _dump_draft_times(raw)
         os._exit(0)
     metadata["production_check"] = production_check
     engine = (
@@ -802,6 +831,7 @@ def _run_rank(
     # THE SKEW, before this rank goes: its last 128 gate arrivals, so the four ranks' logs can be compared index by
     # index. A collective completes only when every rank has issued it, and no single rank's counters can show that.
     _dump_arrivals(raw)
+    _dump_draft_times(raw)
     # Every rank exits together, so the runners release their cards together.
     if native is not None:
         raw.close()  # the followers stop serving

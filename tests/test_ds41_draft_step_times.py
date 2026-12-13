@@ -63,3 +63,32 @@ def test_the_stub_declares_the_same_property():
         assert phrase in block, (
             f"{phrase!r} is missing from the stub's docstring: {block!r}"
         )
+
+
+def test_the_bench_dumps_the_table_on_every_exit_path_and_only_when_asked():
+    """A property nobody prints is not an instrument. The boot harness must print the table before a worker leaves
+    -- `DRAFTTIMES {json}` -- on the same two paths the arrival ring is dumped on, and only when
+    RESIN_DS41_DRAFT_TIMES is set: an unset boot must not pay for it, and a boot that forgets the variable must not
+    silently report an empty table as "the policy never drafted".
+
+    RED on the bench without the dump: `_dump_draft_times` does not exist, so the boot's only reader is the policy
+    itself -- which is exactly the state this test was written against.
+    """
+    bench = (ROOT / "scripts" / "bench.py").read_text()
+    assert "def _dump_draft_times(" in bench, "the harness has no draft-times dump"
+    # env-gated, and the gate is the FIRST thing it does: an unset boot must not touch the executor
+    start = bench.index("def _dump_draft_times(")
+    body = bench[start : bench.index("\ndef ", start + 1)]
+    assert 'os.environ.get("RESIN_DS41_DRAFT_TIMES")' in body, "the dump is not gated on RESIN_DS41_DRAFT_TIMES"
+    # THE ORDER CHECK IS OVER THE CODE, not the docstring: the docstring names `draft_step_times` before the gate
+    # does, and a check that cannot tell prose from code would fail on a correct function.
+    code = body[body.index('"""', body.index('"""') + 3) + 3 :]
+    assert code.index("RESIN_DS41_DRAFT_TIMES") < code.index("draft_step_times"), (
+        "the env gate must come before the read, or an unset boot pays for it"
+    )
+    assert '"DRAFTTIMES ' in body or "'DRAFTTIMES " in body, "the dump does not print a DRAFTTIMES line"
+    # called on both exit paths, beside the arrival ring's dump
+    # one definition each plus one call on each of the two exit paths (a follower leaves from `worker.serve()`)
+    assert bench.count("_dump_draft_times(raw)") == bench.count("_dump_arrivals(raw)") >= 3, (
+        "the dump must run on both exit paths, exactly as the arrival ring's does"
+    )
