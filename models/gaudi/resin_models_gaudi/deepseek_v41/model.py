@@ -72,9 +72,25 @@ DECODE_BUCKETS = (1, 2, 4, 8, 16, 32, 64)
 PREFILL_BUCKETS = (32, 128, 512, 1024, 2048)
 PAGED_T = 128  # prefill launches this wide decode each routed expert once per page of its rows
 MAX_T = DECODE_BUCKETS[-1]
-# steps of up to GATHER_T columns all-gather the ranks' partials and sum them in the next graph (one collective
-# that moves T x nranks columns); wider steps all-reduce them
-GATHER_T = 16
+# THE DECODE STEP'S PER-LAYER PARTIAL IS ALL-REDUCED, NOT ALL-GATHERED. This was 16: steps of up to 16 columns
+# all-gathered the ranks' partials and summed them in the next graph (one collective that moves T x nranks
+# columns, and the sum fused into `rg_mhc_res_f32`), on the theory that for a narrow step one gather plus a free
+# sum beats a reduce. The arithmetic was the same either way -- the same kernel sums the rank dimension, with
+# `ranks` values in the gathered arm and 1 in the reduced one -- but the COLLECTIVE was not: a bs1 decode step
+# issued 80 `hcclAllGather`s of 5,120 f32 (20 KB) a step, and on 2026-12-13 one of them lost its completion on
+# rank 1 (`hccl.log`: `ArchStream 0 is stuck on Long So value 0x1a51d`, 18 signals missing; the 9 compute
+# completions behind it queued and undispatched; the same two network queues stuck in an earlier boot at
+# 02:00:38). 0 makes every shape take the all-reduce arm, which is the arm every step wider than 16 columns and
+# every CP4 round already ran, and which `refs/Gaudi2-dsv41` uses for decode (`all_reduce_bf16/f32`, its host FAR
+# only for R <= 6 rows). A decode step now issues 80 `hcclAllReduce`s of the same 5,120 f32 IN PLACE plus the
+# head's ONE `hcclAllGather` (which gathers disjoint vocabulary slices, so a sum there would be wrong and it is
+# left alone). What changes besides the collective: the graphs lose their `_g{ranks}` form (the `p` input is
+# (H, T, 1) instead of (H, T, ranks)), the T <= 16 shapes compile as the non-gathered graphs, and the
+# Engram-on-card decode path stops sharding its wkv product (`eg_sharded` is gated on `gathered`; the production
+# preset is `engram="host"`, so it is inert there). The sum is the same 4-way f32 sum in a different association
+# order, which is not bit-exact across arms: the parity arm of the boot is the check, not this comment.
+# `tests/test_ds41_allreduce_partials.py` pins both arms call for call.
+GATHER_T = 0
 TMAX = PREFILL_BUCKETS[-1]
 # A prefill head computes only the columns the sampler/scorer asks for. The compact all-gather and
 # sampler use this window; a prompt-logprob chunk still runs the full head (scoring needs arbitrary
@@ -4396,7 +4412,7 @@ class DeepSeekV41Gaudi:
                 x1 = np.asarray(dev.d2h(self._pfcap[1] + 4 * 4 * H * layer, (4 * H,), np.float32))
                 # THE TWO PARTIALS at the same column, per layer: |p_attn| is what the ffn's post-mix
                 # applies and |p_ffn| is what the NEXT layer's attention applies, and both are AFTER the
-                # collective at a 2048-column step (GATHER_T is 16), so each is the complete sum -- directly
+                # collective at a 2048-column step (no step gathers: GATHER_T is 0), so each is the complete sum -- directly
                 # comparable to the round's per-layer `cap_pa`/`cap_pf`.
                 _pa = np.asarray(dev.d2h(self._pfcap[2] + 4 * H * layer, (H,), np.float32))
                 _pf = np.asarray(dev.d2h(self._pfcap[3] + 4 * H * layer, (H,), np.float32))
@@ -5540,7 +5556,7 @@ class DeepSeekV41Gaudi:
                     self._malloc(4 * COEF_LANES * T * self.n_layers),
                 ]
                 # THE ATTENTION'S PARTIAL at the capture column, per layer, AFTER the collective: at a 2048
-                # column step `gathered` is false (GATHER_T is 16), so `reduce` all-reduces in place and the
+                # column step `gathered` is false (GATHER_T is 0, so no step gathers), `reduce` all-reduces in place and the
                 # buffer holds the SUM -- which is what the post-mix reads, and so what the round's complete
                 # partial is directly comparable to.
                 self._pfpa = self._malloc(4 * self.d.hidden * self.n_layers)
