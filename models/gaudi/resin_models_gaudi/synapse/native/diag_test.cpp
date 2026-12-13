@@ -209,9 +209,13 @@ static void the_capture_names_the_last_collective() {
     diag::on_deadline(ctx, ring, "", [&](const char* p, const char*) { path = p ? p : ""; });
     const std::string text = read_all(path);
     CHECK(text.find("last collective issued: layer 36: all_gather") != std::string::npos);
-    // And the wait's OWN kind is labelled as the wait's. The file carries two kinds now, and an unlabelled one
-    // read as the collective's is a wrong answer rather than a missing one.
-    CHECK(text.find("wait kind: forward") != std::string::npos);
+    // And the STEP's kind is labelled as the last COMPLETED step's, not as this wait's. The file carries two kinds
+    // (`ccl_kind` and this one), and a label saying "wait" for a value that came from the step BEFORE this one is a
+    // wrong answer rather than a missing one: it sits on the same line as this step's `program run`, which invites
+    // exactly the pairing that is not true. Both halves are pinned -- the label it must carry, and the old one it
+    // must not.
+    CHECK(text.find("last completed step's kind: forward") != std::string::npos);
+    CHECK(text.find("wait kind:") == std::string::npos);
     CHECK(text.find("run: 1063   kind:") == std::string::npos);
 }
 

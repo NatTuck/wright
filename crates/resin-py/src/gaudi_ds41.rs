@@ -693,16 +693,73 @@ pub(crate) struct Ds41Executor {
     card_gate: Option<Py<CardGate>>,
 }
 
-/// The draft policy's step-cost prior (ms) for DSv4.1 on four cards at 512k: a plain step is
-/// `plain_0 + plain_row * rows`, and a verify step costs what a plain step of `rows * (k + 1)` columns
-/// costs -- the module's own verify form with `launch_row` scaled by the width, and one launch a step
-/// (`group` covers every row a speculative step takes).
+/// The draft policy's step-cost prior (ms) for DSv4.1 on four cards: a plain step is
+/// `plain_0 + plain_row * rows`, and a verify step costs what a plain step of `rows * (k + 1)` columns costs --
+/// the module's own verify form with `launch_row` scaled by the width, and one launch a step (`group` covers every
+/// row a speculative step takes). For `rows <= group` the two are one curve at two arguments:
+/// `verify(rows) == plain(rows * (k + 1))` exactly, because the intercepts are equal and
+/// `launch_row = plain_row * (k + 1)`.
 ///
-/// The two anchors are the measured decode steps on this box (TODO.md, four cards, 512k: width 1 =
-/// 16.5 ms, width 8 = 63.8 ms), so `plain_row = (63.8 - 16.5) / 7` and `plain_0 = 16.5 - plain_row`.
-/// `DraftChoice::measured` replaces both with this rank's own steps within a few steps of a bucket, so
-/// the prior decides only a bucket's first step -- and it is the one number here that a measurement run
-/// should confirm.
+/// The anchors are 16.5 ms at width 1 and 63.8 ms at width 8, decode steps measured at 512k on four cards
+/// (TODO.md), so `plain_row = (63.8 - 16.5) / 7` and `plain_0 = 16.5 - plain_row`.
+///
+/// WHAT IT IS FOR -- three things, all of them only before a bucket has its own measurements:
+///  * `DraftChoice::ms` returns the fit for a (kind, bucket) with no measurement, and for a bucket measured in
+///    the OTHER kind it scales the fit by the nearest measured bucket of this kind, so the fit's SHAPE (its
+///    slope) survives where its scale does not;
+///  * `DraftChoice::rates` divides tokens by it and `speculate` compares the two rates, so a bucket's FIRST step
+///    is decided by this fit's verify/plain RATIO, not by its scale;
+///  * `probe_after` takes the same ratio, which sets both the interval and the `1 + k <= ratio` guard that says
+///    a bucket cannot probe at all.
+/// Once a bucket has a measurement of each kind, nothing here is read again.
+///
+/// THE UNIT IS THE MEASURED SPAN; THIS FIT IS IN STEP TIMES. `measured_step` records the span from a step's
+/// submission to the read of its samples and `ms` returns it, so `rates` compares SPANS. These anchors are bench
+/// STEP times. At bucket 1, 16k, on `a1799e4`:
+///
+/// | | plain | verify | ratio |
+/// |---|---|---|---|
+/// | this fit (step times, 512k) | 16.50 | 36.77 | 2.229 |
+/// | the run's own steps (TIMINGS lines) | 12.90 | 27.60 | 2.140 |
+/// | the policy's spans (`draft_step_times`) | 21.45 | 54.11 | 2.523 |
+///
+/// The fit is 20 % high against a plain step (16.50 against 13.80, the bench median; 28 % against the 12.90
+/// wall) and 33-43 % high against a verify (36.77 against 27.60, a round; 25.66, the verify step alone). Its
+/// RATIO is within 4 % of the measured round/plain. THE SPANS IN THAT TABLE ARE THE BEFORE SIDE: they were
+/// measured while `step_started` was set at the top of a call, before `harvest` settled the previous step, so a
+/// span carried the previous step's device wait as well as its own -- the same wait counted twice. `start_step`
+/// sets it after the harvest now, so a span is a step's own cost and the middle and bottom rows should agree.
+/// The table is kept because it is what this prior was fitted against and what the boot that checks the fix is
+/// compared to.
+///
+/// A NUMBER THAT WAS WRONG HERE, since this note is the place to check it: an earlier report said this prior
+/// overstates a bs1 plain step by 2x. It does not -- that compared the fit against the INTERCEPT of a 16k fit
+/// (8.8 ms) rather than against a step (13.80), and an intercept is not a step. The prior is in the wrong UNIT,
+/// not the wrong size, and the table above is the correction.
+///
+/// WHAT THE GAP COST, with the arithmetic -- and what closing it does. `rates` divides tokens -- `1 + the row's
+/// expected accepted drafts`, 2.2 at the `0.4 * k = 1.2` prior -- by `ms`, so a bucket's first step drafts iff
+/// `2.2 * MARGIN >= verify/plain`, i.e. iff the ratio is at most 2.42. The three ratios above are 2.229, 2.140
+/// and 2.523: the fit and the measured STEPS draft, the SPANS declined. At the acceptance the 16k run achieved,
+/// 0.333 a draft = 1.0 accepted, the truth is `2.0 * 1.1 / 2.140 = 1.03` (draft) and the span was
+/// `2.0 * 1.1 / 2.523 = 0.87` (plain): the double count suppressed drafting AT THE OPERATING POINT, which is why
+/// the span was fixed rather than accommodated.
+///
+/// THE THROUGHPUT CONSEQUENCE IS NEGATIVE AND THAT IS EXPECTED. At that acceptance a round returns 2.0 tokens
+/// for ~28 ms -- 14.0 ms a token against a plain step's 13.54 -- so drafting is 0.97x there, and a measurement
+/// that stops suppressing it makes the policy draft more often at a small loss. `MARGIN` is 1.1, so the policy
+/// drafts while drafting is up to 10 % worse: at 0.97x it is behaving as designed. Do not read a small
+/// regression after the fix as a fault in the fix; read the acceptance.
+///
+/// WHY IT IS NOT REFITTED HERE. In step units it would leave the unit gap; in span units it would encode the
+/// double-counted wait and need redoing the moment the span is fixed. And this fit's ratio (2.229) is closer to
+/// the measured round/plain (2.140) than a refit to the 16k step table would be: that table (13.80 / 18.34 /
+/// 25.66 / 40.32 at 1 / 2 / 4 / 8 columns) fits `plain_0 = 10.0`, `plain_row = 3.79`, whose verify/plain ratio
+/// at bucket 1 is 1.82 -- 15 % LOW -- because the 512k slope is steeper relative to its intercept and because a
+/// round includes the draft step that `plain(rows * (k + 1))` does not. The order is: fix the span (done, in the
+/// commit that added `start_step`), read `draft_step_times` at bs 1, 2, 4 and 8 with it in, then refit to those
+/// numbers in that unit with the draft step folded into the verify side. `tests/test_ds41_draft_prior.py` pins the numbers in the table above and
+/// `a_measured_span_replaces_the_fit_in_rates` pins the unit, so neither can drift silently.
 fn draft_step_costs(k: usize, group: usize) -> StepCosts {
     let plain_row = (63.8 - 16.5) / 7.0;
     StepCosts {
@@ -1774,18 +1831,31 @@ impl Ds41Executor {
             }
         }
         self.decided_here = decision;
-        // The step's cost is measured from here to the read of its samples (`measured_step`), on the
-        // rank that decides: the read is what waits for the device, and the span is the step's own in
-        // the synchronous path.
-        if self.drafting.decided.is_none() {
-            self.step_started = Some((Instant::now(), rows));
-        }
+        // The step's span does NOT start here: this call runs before the previous step is harvested, and a
+        // span that starts here carries the previous step's device wait as well as its own -- the same wait
+        // counted twice. `start_step` starts it after the harvest, in each path that runs a decode step.
     }
 
-    /// The draft policy's `measured` for one step: the span from its submission to the read of its
-    /// samples, which is what waits for the device. With the engine reading each step at once (no
-    /// overlap) that span is the step's own cost; with overlap the read lags a step, so the span
-    /// includes the engine's work between the two calls.
+    /// Start the span `measured_step` records: the step's own cost, from here (the previous step is settled)
+    /// to the read of this step's samples. Called after the last `harvest`/`settle` of the previous step in
+    /// every path that runs a decode step -- `forward_native`, `forward_call`'s speculative branch, and both
+    /// branches of `enqueue_call` -- so the span is this step's and nothing else. `decide` only clears it.
+    ///
+    /// A step that does not measure (a prefill, a follower replaying the driver's decision) leaves it None,
+    /// and `measured_step` is skipped for it.
+    fn start_step(&mut self, plan: &BatchPlan) {
+        if plan.phase != BatchPhase::Decode || self.drafting.decided.is_some() {
+            return;
+        }
+        self.step_started = Some((Instant::now(), plan.sequence_ids.len()));
+    }
+
+    /// The draft policy's `measured` for one step: the span from `start_step` (after the previous step is
+    /// settled) to the read of this step's samples, which is what waits for the device. That is the step's
+    /// own cost: the previous step's device wait is behind the start and this step's is inside the span. The
+    /// end still lands in the NEXT call (the read is the next `harvest`/`settle`), so the span also carries
+    /// the engine's work between the two calls -- small, and it was the double count, not this, that made a
+    /// span 1.7-2x the step it measures.
     ///
     /// The lag is NOT identical for the two kinds, and the condition matters: a verification is settled
     /// by the next call's `harvest(0)`, while a plain completion is kept alive (`harvest(1)`) when the
@@ -2107,6 +2177,7 @@ impl Ds41Executor {
         let checked = self.check_plan(plan);
         self.gated(py, checked)?;
         self.harvest(py, 0)?;
+        self.start_step(plan);
         let params = self.params(plan)?;
         let mut out = Outputs::empty();
         let mut prompt = None;
@@ -2835,6 +2906,20 @@ impl Ds41Executor {
     /// here, and only the count tells them apart. A spike run shorter than `SPIKE_RUN` is not counted at
     /// all, so a run of periodic spikes reports low.
     ///
+    /// THE SPAN IS THE STEP'S OWN COST. `start_step` starts it after the previous step is settled,
+    /// so the previous step's device wait is behind it and this step's is inside it
+    /// (`measured_step`); the end still lands in the next call, so the span also carries the
+    /// engine's work between the two calls. The one exception is `engram="card"`, where a plain
+    /// completion is kept alive to `harvest(1)` and its span covers two calls. THE NUMBERS THIS
+    /// ACCESSOR WAS FIRST READ WITH ARE THE BEFORE SIDE: one 16k bs1 DSpark run read 21.45 ms for a
+    /// plain step and 54.11 ms for a verify -- 2.52x -- while its own steps were 12.9 and 27.6 ms
+    /// (225 plain, 81 verify, from the same run's TIMINGS lines), 2.14x, because the span then
+    /// started at the top of a call and carried the previous step's device wait as well. That
+    /// double count made the ratio the policy compares about a fifth too high, which suppressed
+    /// drafting; a run after the fix should read a ratio near the steps'. Read a bucket's number
+    /// against the bucket of the same COLUMNS (see below), and against the same build's
+    /// `step_seconds` or TIMINGS `wall` + `output_wait`.
+    ///
     /// A `verify` bucket is keyed by its ROWS and its columns are `rows * (draft_tokens + 1)`, so the
     /// number to compare a `plain` bucket against is the plain bucket of that many columns, not of that
     /// many rows. Only the rank that decides records a measurement (a follower replays the driver's
@@ -3441,6 +3526,7 @@ impl Ds41Executor {
             let checked = this.check_plan(p);
             this.gated(py, checked)?;
             this.harvest(py, 0)?;
+            this.start_step(p);
             let starts = p.context_lengths.iter().map(|&c| i64::from(c)).collect();
             let anchors = p.token_ids.iter().map(|&t| i64::from(t)).collect();
             let verification = this.speculate(py, &slf.clone().unbind(), p, starts, anchors)?;
@@ -3525,6 +3611,7 @@ impl Ds41Executor {
                     p.token_ids.iter().map(|&t| i64::from(t)).collect(),
                 ),
             };
+            this.start_step(p);
             let verification = this.speculate(py, &slf.clone().unbind(), p, starts, anchors)?;
             return Ok(verification.into_any());
         }
@@ -3576,6 +3663,7 @@ impl Ds41Executor {
                 usize::from(native_feedback.is_some())
             },
         )?;
+        this.start_step(p);
         let (positions, tokens) = match (&native_feedback, &settled) {
             // the settled verification's rows: their next positions and the tokens they committed
             (_, Some(done)) => (done.positions.clone(), Some(done.anchors.clone())),

@@ -590,6 +590,20 @@ class Ds41Executor:
         here, and only the count tells them apart. A spike run shorter than `SPIKE_RUN` is not counted at
         all, so a run of periodic spikes reports low.
 
+        THE SPAN IS THE STEP'S OWN COST. `start_step` starts it after the previous step is settled,
+        so the previous step's device wait is behind it and this step's is inside it
+        (`measured_step`); the end still lands in the next call, so the span also carries the
+        engine's work between the two calls. The one exception is `engram="card"`, where a plain
+        completion is kept alive to `harvest(1)` and its span covers two calls. THE NUMBERS THIS
+        ACCESSOR WAS FIRST READ WITH ARE THE BEFORE SIDE: one 16k bs1 DSpark run read 21.45 ms for a
+        plain step and 54.11 ms for a verify -- 2.52x -- while its own steps were 12.9 and 27.6 ms
+        (225 plain, 81 verify, from the same run's TIMINGS lines), 2.14x, because the span then
+        started at the top of a call and carried the previous step's device wait as well. That
+        double count made the ratio the policy compares about a fifth too high, which suppressed
+        drafting; a run after the fix should read a ratio near the steps'. Read a bucket's number
+        against the bucket of the same COLUMNS (see below), and against the same build's
+        `step_seconds` or TIMINGS `wall` + `output_wait`.
+
         A `verify` bucket is keyed by its ROWS and its columns are `rows * (draft_tokens + 1)`, so the
         number to compare a `plain` bucket against is the plain bucket of that many columns, not of that
         many rows. Only the rank that decides records a measurement (a follower replays the driver's

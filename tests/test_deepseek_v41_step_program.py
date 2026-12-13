@@ -93,12 +93,25 @@ def model(nranks: int):
     m.pbuf, m.pall = [0x10_0000, 0x20_0000], [0x30_0000, 0x40_0000]
     m.io = {"eg_emb": 0x50_0000, "eg_kv": 0x60_0000, "eg_kv_all": 0x70_0000}
     m._native_programs, m._registers = {}, np.zeros(M._REGISTERS, np.uint64)
-    # RESIN_DS41_CP4_DEBUG's per-layer capture, which `_run_layer` reads to decide whether to add the capture
-    # calls: None is the production value (the flag unset), and `DeepSeekV41Gaudi.__init__` sets exactly this.
+    # RESIN_DS41_CP4_DEBUG's per-layer capture: None is the production value (the flag unset), and
+    # `DeepSeekV41Gaudi.__init__` sets exactly this. The reader is the PROGRAM BUILDER under test,
+    # `DeepSeekV41Gaudi._step_program` (the buffers it allocates at `model.py:5496`, the capture calls it makes at
+    # 5686, 5719, 5811, 5821 and 5833) and `_pf_capture` (`model.py:5060`) -- NOT `Reference._run_layer`, which an
+    # earlier version of this comment named: `tests/ds41_reference.py` contains no `_pfcap` at all. The distinction
+    # is the test's whole shape: the program builder is what this gate exercises, and the reference launch loop
+    # (`_step_launches` -> `_run_layer`) is the arm it is compared against.
     # It was MISSING here from `3263239` (the commit that introduced it) until 2026-12-13, and the omission
     # failed all seven tests in this file with `AttributeError: 'ReferenceModel' object has no attribute
-    # '_pfcap'` -- a gate that was red for two days and nobody ran. Any field `_run_layer` reads belongs in this
-    # list; the list is the fixture's whole contract.
+    # '_pfcap'` -- a gate that was red for two days and nobody ran. Any field the program builder reads belongs in
+    # this list; the list is the fixture's whole contract.
+    # THE FLAG-SET PATH IS UNCOMPARABLE BY THIS GATE, not merely uncovered. The comparison here is the program
+    # against the reference launch loop, and that loop has no capture arm, so a fixture with `_pfcap` set would
+    # make the program emit `("copy", ...)` calls the reference never emits and the test would fail BY
+    # CONSTRUCTION -- a "second arm" cannot exist in this file. The capture's own node emission is pinned
+    # byte-exactly instead by `tests/test_gaudi_step_program.py`:
+    # `test_the_prefill_per_layer_capture_adds_no_call_when_its_flag_is_unset` (no call when unset; the exact two
+    # copies when set) and `test_the_per_layer_capture_slots_tile_its_buffer` (every layer's slot, and the last
+    # one inside `pfcap_bytes`).
     m._pfcap = None
 
     def layer(

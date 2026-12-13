@@ -1300,8 +1300,14 @@ RG_API int64_t rg_ccl_count() { return int64_t(g_ccl_count.load(std::memory_orde
 // read here, in the same translation unit as the counter, so a step costs one FFI call and the
 // two can never be read out of order by a caller.
 RG_API int rg_step_ring_push(int64_t programs, int kind) {
-    // The kind the capture prints. `rg_step_ring_push` is the one place a finished step's kind arrives, and it
-    // arrives with the count it belongs to, so the capture reads a pair rather than two racing stores.
+    // The kind the capture prints. `rg_step_ring_push` is the one place a finished step's kind arrives, and the
+    // RING ENTRY it writes holds that kind beside the count it belongs to (a seqlock record, step_ring.h).
+    // THE CAPTURE DOES NOT READ THAT ENTRY: `diag_context` takes `g_last_step_kind` and `g_ccl_count` as two
+    // independent relaxed loads, and they are two different steps' -- the kind is the last step that COMPLETED,
+    // the count is the running one, i.e. the current step's partial count -- so a capture taken during a step whose
+    // kind differs from the step before it pairs the two. Each load is adequate on its own (an independent single
+    // word, no ordering needed, an int cannot tear); the PAIRING is what the capture does not have, and the line's
+    // "program run" (this step's) beside a kind (the last one's) is that residual, stated where it is read.
     g_last_step_kind.store(kind, std::memory_order_relaxed);
     g_step_ring.push(programs, int64_t(g_ccl_count.load(std::memory_order_relaxed)), kind, rg_now_ns());
     return 0;

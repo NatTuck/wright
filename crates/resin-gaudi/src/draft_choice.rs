@@ -148,6 +148,11 @@ impl StepTimes {
 
 /// The fitted step times (ms) by rows a policy starts from (`step_costs`): plain steps `plain_0 + plain_row x
 /// rows`, verify steps `scale x launches x (launch_0 + launch_row x min(rows, group))` in launches of `group` rows.
+///
+/// IN THE UNIT `ms` RETURNS, which is the MEASURED SPAN (`measured_step`: a step's submission to the read of its
+/// samples) -- not a bench step time, which is a different and smaller number. A fit taken from step times is
+/// therefore in the wrong unit even when its numbers are right; see `draft_step_costs` in the DSv4.1 executor for
+/// the two units side by side and what the gap costs.
 #[derive(Clone, Copy, Debug)]
 pub struct StepCosts {
     pub plain_0: f64,
@@ -528,6 +533,28 @@ mod tests {
             times.measured_steps()[&(Kind::Verify, 4)].0,
             "the counts are the same measurement `table` reports"
         );
+    }
+
+    #[test]
+    fn a_measured_span_replaces_the_fit_in_rates() {
+        // THE UNIT `rates` COMPARES IN IS THE MEASURED SPAN. `ms` returns a bucket's measurement when it has one,
+        // in the same units a fit is in, and `rates` divides tokens by exactly that -- so a fit is a substitute
+        // for a span and must be in span units. This pins the substitution (not any particular fit): the numbers
+        // here are the ones a 16k bs1 DSv4.1 run measured, a plain span of 21.45 ms and a verify span of 54.11 ms.
+        let buckets = [1, 2, 4, 8];
+        let mut choice = DraftChoice::new(3, costs(), 8, 1.2, &buckets, false, Mode::Auto);
+        // no measurement yet: both rates come from the fit
+        let (spec, plain) = choice.rates(&[7]);
+        assert_eq!(plain, 1.0 / costs().plain(1));
+        assert!((spec - (1.0 + 1.2) / costs().verify(1)).abs() < 1e-12);
+        // a measurement replaces the fit 1:1 -- not blended, not scaled, and not in another unit
+        choice.measured(Kind::Plain, 1, 21.45);
+        choice.measured(Kind::Verify, 1, 54.111);
+        assert_eq!(choice.ms(Kind::Plain, 1), 21.45);
+        assert_eq!(choice.ms(Kind::Verify, 1), 54.111);
+        let (spec, plain) = choice.rates(&[7]);
+        assert_eq!(plain, 1.0 / 21.45);
+        assert!((spec - (1.0 + 1.2) / 54.111).abs() < 1e-12);
     }
 
     #[test]
