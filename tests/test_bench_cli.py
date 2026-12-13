@@ -328,22 +328,38 @@ def test_prefill_trace_uses_fresh_run_directory_and_appends_results(
     ]
 
 
-def test_the_bench_can_measure_the_transport_production_ships():
-    """A REAL GAP, closed: `--step-transport` offered only `gloo` and `native`, while `deploy/serving.py` defaults to
-    `auto`, which `create_step_transport` resolves to SOCKET on a one-host, attention-DP-1 replica -- the 4-card
-    preset. So every decode number this harness produced was measured on Gloo, and the transport the product ships
-    could not be measured at all. `auto`/`gloo`/`socket` are now accepted and reach the same factory the server
-    uses; the default stays `gloo` so an old artifact's numbers remain comparable."""
+def test_the_bench_measures_the_transport_production_ships():
+    """A REAL GAP, closed twice. `--step-transport` first offered only `gloo` and `native`, while `deploy/serving.py`
+    defaults to `auto`, which `create_step_transport` resolves to SOCKET on a one-host, attention-DP-1 replica --
+    the 4-card preset -- so the transport the product ships could not be measured at all. `auto`/`gloo`/`socket`
+    were then accepted, but the default stayed `gloo` for one more build: every decode number this harness produced
+    was measured on the Gloo control plane (18% pessimistic at batch 1, against the same build on socket) and
+    nothing in the artifact said which transport it was.
+
+    So the default is now the server's, and the artifact records what it got. `auto` is a REQUEST -- it resolves to
+    socket or Gloo depending on the box -- which is why the resolved class is recorded separately from the option."""
     import inspect
 
     parser = bench.argument_parser()
     base = ["--model", "qwen3_5-gaudi2"]
     for mode in ("auto", "gloo", "socket", "native"):
         assert parser.parse_args([*base, "--step-transport", mode]).step_transport == mode
-    assert parser.parse_args(base).step_transport == "gloo"
+    # THE DEFAULT IS THE SERVER'S, not the bench's old one: an artifact with no --step-transport on its command
+    # line must be a number about the transport that ships.
+    assert parser.parse_args(base).step_transport == "auto"
+    assert inspect.signature(bench.run_benchmark).parameters["step_transport"].default == "auto"
     with pytest.raises(SystemExit):
         parser.parse_args([*base, "--step-transport", "shm"])
     # and the value reaches the factory: the call site passes the option through, not a hard-coded gloo
     source = inspect.getsource(bench._run_rank)
     assert "create_step_transport(" in source, source
     assert 'options["step_transport"]' in source, source
+    # THE ARTIFACT SAYS WHICH TRANSPORT IT MEASURED. `auto` alone does not answer the question -- on a two-host
+    # replica it is Gloo and on the one-host box it is socket -- so the object that was built names itself.
+    assert '"step_transport": options.get("step_transport")' in source, source
+    assert 'metadata["step_transport_resolved"]' in source, source
+    assert "type(transport).__name__" in source, source
+    # ... and it is set where the transport exists, so it cannot be None on a distributed run by omission
+    assert source.index('metadata["step_transport_resolved"]') > source.index(
+        "create_step_transport("
+    ), source
