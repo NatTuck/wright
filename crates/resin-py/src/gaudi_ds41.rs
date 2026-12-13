@@ -693,16 +693,69 @@ pub(crate) struct Ds41Executor {
     card_gate: Option<Py<CardGate>>,
 }
 
-/// The draft policy's step-cost prior (ms) for DSv4.1 on four cards at 512k: a plain step is
-/// `plain_0 + plain_row * rows`, and a verify step costs what a plain step of `rows * (k + 1)` columns
-/// costs -- the module's own verify form with `launch_row` scaled by the width, and one launch a step
-/// (`group` covers every row a speculative step takes).
+/// The draft policy's step-cost prior (ms) for DSv4.1 on four cards: a plain step is
+/// `plain_0 + plain_row * rows`, and a verify step costs what a plain step of `rows * (k + 1)` columns costs --
+/// the module's own verify form with `launch_row` scaled by the width, and one launch a step (`group` covers every
+/// row a speculative step takes). For `rows <= group` the two are one curve at two arguments:
+/// `verify(rows) == plain(rows * (k + 1))` exactly, because the intercepts are equal and
+/// `launch_row = plain_row * (k + 1)`.
 ///
-/// The two anchors are the measured decode steps on this box (TODO.md, four cards, 512k: width 1 =
-/// 16.5 ms, width 8 = 63.8 ms), so `plain_row = (63.8 - 16.5) / 7` and `plain_0 = 16.5 - plain_row`.
-/// `DraftChoice::measured` replaces both with this rank's own steps within a few steps of a bucket, so
-/// the prior decides only a bucket's first step -- and it is the one number here that a measurement run
-/// should confirm.
+/// The anchors are 16.5 ms at width 1 and 63.8 ms at width 8, decode steps measured at 512k on four cards
+/// (TODO.md), so `plain_row = (63.8 - 16.5) / 7` and `plain_0 = 16.5 - plain_row`.
+///
+/// WHAT IT IS FOR -- three things, all of them only before a bucket has its own measurements:
+///  * `DraftChoice::ms` returns the fit for a (kind, bucket) with no measurement, and for a bucket measured in
+///    the OTHER kind it scales the fit by the nearest measured bucket of this kind, so the fit's SHAPE (its
+///    slope) survives where its scale does not;
+///  * `DraftChoice::rates` divides tokens by it and `speculate` compares the two rates, so a bucket's FIRST step
+///    is decided by this fit's verify/plain RATIO, not by its scale;
+///  * `probe_after` takes the same ratio, which sets both the interval and the `1 + k <= ratio` guard that says
+///    a bucket cannot probe at all.
+/// Once a bucket has a measurement of each kind, nothing here is read again.
+///
+/// THE UNIT IS THE MEASURED SPAN; THIS FIT IS IN STEP TIMES. `measured_step` records the span from a step's
+/// submission to the read of its samples and `ms` returns it, so `rates` compares SPANS. These anchors are bench
+/// STEP times. At bucket 1, 16k, on `a1799e4`:
+///
+/// | | plain | verify | ratio |
+/// |---|---|---|---|
+/// | this fit (step times, 512k) | 16.50 | 36.77 | 2.229 |
+/// | the run's own steps (TIMINGS lines) | 12.90 | 27.60 | 2.140 |
+/// | the policy's spans (`draft_step_times`) | 21.45 | 54.11 | 2.523 |
+///
+/// The fit is 20 % high against a plain step (16.50 against 13.80, the bench median; 28 % against the 12.90
+/// wall) and 33-43 % high against a verify (36.77 against 27.60, a round; 25.66, the verify step alone). Its
+/// RATIO is within 4 % of the measured round/plain. THE SPAN IS THE OUTLIER: `decide` sets `step_started` at the
+/// top of a call, before `harvest` settles the previous step, so a span carries the previous step's device wait
+/// as well as its own -- the same wait counted twice. Moving `step_started` after the harvest makes a span a
+/// step's own cost; that is a one-line change in the MEASUREMENT, not here, and it changes what the policy
+/// decides.
+///
+/// A NUMBER THAT WAS WRONG HERE, since this note is the place to check it: an earlier report said this prior
+/// overstates a bs1 plain step by 2x. It does not -- that compared the fit against the INTERCEPT of a 16k fit
+/// (8.8 ms) rather than against a step (13.80), and an intercept is not a step. The prior is in the wrong UNIT,
+/// not the wrong size, and the table above is the correction.
+///
+/// WHAT THE UNIT GAP COSTS TODAY, with the arithmetic. `rates` divides tokens -- `1 + the row's expected accepted
+/// drafts`, 2.2 at the `0.4 * k = 1.2` prior -- by `ms`, so a bucket's first step drafts iff
+/// `2.2 * MARGIN >= verify/plain`, i.e. iff the ratio is at most 2.42. The three ratios above are 2.229, 2.140
+/// and 2.523: the fit and the measured STEPS draft, the SPANS decline. The same gap decides the MIXED step (a
+/// verify measured, a plain not yet -- the fit sits 1.30x below the span it is compared against, 16.50 against
+/// 21.45, so the decision differs for a row accepting 1.29 to 1.98 of its 3 drafts) and the probe interval (27
+/// plain steps at this ratio, 50 at the span's). At the acceptance the 16k run actually achieved, 0.333 a draft
+/// = 1.0 accepted, the truth is `2.0 * 1.1 / 2.140 = 1.03` (draft) and the span is `2.0 * 1.1 / 2.523 = 0.87`
+/// (plain): the bias suppresses drafting AT THE OPERATING POINT. All of it is bounded by the first step or two
+/// of a bucket, which is why it is a note and not a fix here.
+///
+/// WHY IT IS NOT REFITTED HERE. In step units it would leave the unit gap; in span units it would encode the
+/// double-counted wait and need redoing the moment the span is fixed. And this fit's ratio (2.229) is closer to
+/// the measured round/plain (2.140) than a refit to the 16k step table would be: that table (13.80 / 18.34 /
+/// 25.66 / 40.32 at 1 / 2 / 4 / 8 columns) fits `plain_0 = 10.0`, `plain_row = 3.79`, whose verify/plain ratio
+/// at bucket 1 is 1.82 -- 15 % LOW -- because the 512k slope is steeper relative to its intercept and because a
+/// round includes the draft step that `plain(rows * (k + 1))` does not. The order is: fix the span, read
+/// `draft_step_times` at bs 1, 2, 4 and 8, then refit to those numbers in that unit, with the draft step folded
+/// into the verify side. `tests/test_ds41_draft_prior.py` pins the numbers in the table above and
+/// `a_measured_span_replaces_the_fit_in_rates` pins the unit, so neither can drift silently.
 fn draft_step_costs(k: usize, group: usize) -> StepCosts {
     let plain_row = (63.8 - 16.5) / 7.0;
     StepCosts {
