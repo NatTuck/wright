@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import multiprocessing as mp
 import os
 import secrets
@@ -21,6 +22,8 @@ from typing import Any, Literal
 
 import resin
 from resin.scratch import mkdtemp as scratch_mkdtemp
+
+logger = logging.getLogger(__name__)
 
 #: How long a peer that is failing on its own is given to finish before it is terminated. A
 #: worker writes its traceback and exits within microseconds of raising, but its teardown can be
@@ -184,16 +187,23 @@ MARKER_POLL_SECONDS = 0.25
 #: The environment variable the deadline path writes its marker to, and the run token it stamps into it. `spawn`
 #: sets both in the children's environment; with no `RESIN_FAIL_MARKER` the native side writes nothing at all, so
 #: a binary that predates this change behaves exactly as before.
+#:
+#: THE TOKEN IS EVIDENCE, NOT A GUARD. It is the STEP CHANNEL's token (`resin/server/transport.py`), reused here
+#: because the native side already reads it; it is process-global, so a second `spawn` overwrites it and a marker
+#: stamped with an earlier spawn's token is still this run's marker -- the path says so. Comparing it rejected
+#: markers that were genuinely ours; it is now reported and not acted on.
 MARKER_ENV = "RESIN_FAIL_MARKER"
 TOKEN_ENV = "RESIN_RUN_TOKEN"
 
 
 def _run_token() -> str:
-    """A token that identifies THIS spawn, so a launcher ignores a marker it did not expect.
+    """A token stamped into the marker as EVIDENCE of which spawn wrote it.
 
-    A stale marker in a reused directory would otherwise make a healthy launcher reap a healthy group -- the same
-    class as the capture-filename collision that destroyed the gate's `slot: 62 / synBusy` field. The token is
-    compared exactly; no timestamp guessing.
+    It is NOT what a launcher compares: the marker's PATH is the identity (one `mkdtemp` a `spawn`), and the
+    token is process-global, so a second spawn overwrites it -- a marker carrying an earlier spawn's token is
+    still this run's marker. A stale marker in a reused directory cannot happen, because the directory is not
+    reused: `close` removes it, and `mkdtemp` never returns the same name twice. The token is recorded and
+    reported when it differs; it is never a reason to ignore a marker.
     """
     return secrets.token_hex(8)
 
@@ -242,6 +252,13 @@ class ProcessContext:
         self.token: str | None = None
         # One signal per run: a marker that keeps matching must not re-terminate peers that are already gone.
         self._marker_signalled = False
+        # A PRESENT MARKER THAT PRODUCED NO SIGNAL, counted and logged once a reason. A guard that silently does
+        # nothing is how a wedge fails with no evidence twice: the poll wakes four times a second, so the count is
+        # what a post-mortem reads and the log line is what a reader sees.
+        self.marker_ignored = 0
+        # Markers honoured DESPITE carrying another run's token: expected, because the token is process-global.
+        self.marker_token_mismatch = 0
+        self._marker_complained: set[str] = set()
 
     def _signal_peers_on_marker(self) -> None:
         """Send the signalled-capture signal to the survivors if THIS run's marker says a rank is failing.
@@ -251,22 +268,58 @@ class ProcessContext:
         is exactly the signal `capture_on_terminate`'s watcher waits for, so the survivors write their captures
         while the failing rank is still inside its window -- and the window, and the DFA it exists for, both
         survive.
+
+        THE PATH IS THE IDENTITY, NOT THE TOKEN. ``self.marker`` is ``<this spawn's scratch directory>/failed``,
+        and that directory is a fresh ``mkdtemp`` per ``spawn`` (removed by ``close``), so a marker at this path is
+        this run's marker by construction. A token cannot add discrimination the path does not already give, and it
+        can REJECT a marker that is genuinely ours: ``RESIN_RUN_TOKEN`` is process-global, so a second ``spawn`` in
+        the launcher overwrites it, and a marker stamped with an earlier spawn's token would then be ignored with
+        the marker present, the poll running, nothing signalled and no error -- a false negative that can only
+        hide a real failure. The token stays in the file and a difference is REPORTED, not acted on.
+
+        EVERY OTHER WAY OUT OF THIS METHOD SAYS SO. A guard that silently does nothing is how a wedge fails with
+        no evidence twice; the unreadable marker and the marker with no rank line are counted and logged once each
+        (the poll wakes four times a second, so once, not per wakeup).
         """
         if self._marker_signalled or self.marker is None:
             return
         try:
             text = self.marker.read_text(encoding="utf-8")
-        except OSError:
+        except FileNotFoundError:
+            return  # the common case: no marker, and `stat` said so
+        except OSError as error:
+            self._marker_complaint(
+                "unreadable",
+                f"a failure marker exists at {self.marker} and cannot be read ({error}): the peers of a "
+                f"failing rank are NOT being signalled, and their captures will be lost",
+            )
             return
-        # A MARKER WE DID NOT EXPECT IS IGNORED, exactly rather than approximately.
-        if self.token is None or f"token={self.token}" not in text:
-            return
+        if self.token is not None and f"token={self.token}" not in text:
+            # EVIDENCE, NOT A GATE: this is the case the old guard refused, and refusing it loses the capture.
+            # It is counted apart from `marker_ignored` because the marker IS honoured -- an ignore count that
+            # also moved here would make the count unable to say whether anything was signalled.
+            self.marker_token_mismatch += 1
+            if "token" not in self._marker_complained:
+                self._marker_complained.add("token")
+                logger.warning(
+                    "resin.process: the failure marker at %s carries another run's token (this context's is "
+                    "%r); honouring it anyway, because the path is the identity and the token is process-global "
+                    "-- a second spawn overwrites it, so a mismatch is expected and is not evidence that this "
+                    "marker is not ours",
+                    self.marker,
+                    self.token,
+                )
         failing = -1
         for line in text.splitlines():
             if line.startswith("rank="):
                 try:
                     failing = int(line[5:])
                 except ValueError:
+                    self._marker_complaint(
+                        "rank",
+                        f"the failure marker at {self.marker} has an unreadable rank line {line!r}: the "
+                        f"peers of a failing rank are NOT being signalled",
+                    )
                     return
         self._marker_signalled = True
         for rank, process in enumerate(self.processes):
@@ -275,6 +328,14 @@ class ProcessContext:
             # Its exit code is a consequence of this signal, not a cause: `_failed` must not report it.
             self._terminated.add(rank)
             process.terminate()
+
+    def _marker_complaint(self, reason: str, message: str) -> None:
+        """Count and log one way a present marker did not produce a signal -- once a reason, not once a wakeup."""
+        self.marker_ignored += 1
+        if reason in self._marker_complained:
+            return
+        self._marker_complained.add(reason)
+        logger.warning("resin.process: %s", message)
 
     def _error_path(self, rank: int) -> Path:
         return self._directory / f"{rank}.txt"

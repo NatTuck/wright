@@ -710,9 +710,11 @@ static thread_local char t_diag_path[512] = {0};
 // proves the pattern works. `RESIN_FAIL_MARKER` has NO DEFAULT: unset means this writes nothing, so a binary that
 // predates the change, or a launcher that did not set it, behaves exactly as before.
 //
-// It carries rank, pid, THE RUN TOKEN and the diag path. The token is what lets the launcher ignore a marker it did
-// not expect -- a stale file in a reused directory must not make a healthy launcher reap a healthy group, which is the
-// capture-filename collision lesson applied before the bug rather than after it.
+// It carries rank, pid, THE RUN TOKEN and the diag path. THE TOKEN IS EVIDENCE, NOT A GUARD: the launcher keys on the
+// marker's PATH, which is unique per spawn, and `RESIN_RUN_TOKEN` is process-global (it is the step channel's token),
+// so a marker stamped with an earlier spawn's token is still this run's. Comparing it rejected markers that were
+// genuinely ours -- a false negative that could only hide a failure -- so the launcher reports a difference and acts
+// on the marker anyway. (This comment is the only change here; the write is unchanged.)
 static void write_fail_marker(const char* reason) {
     const char* path = getenv("RESIN_FAIL_MARKER");
     if (!path || !*path) return;
