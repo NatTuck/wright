@@ -32,6 +32,29 @@ struct Record {
     tokens: Vec<i64>,
 }
 
+/// How the most recent `before` or `seen` was answered, for the Engram trace
+/// (`RESIN_DS41_ENGRAM_LOG`; see `scripts/engram_trace.py`).
+///
+/// The three things a reader needs to tell a desynchronisation from a cold start: the position asked
+/// for, the record's range *before* the call (`None` when the sequence had no record at all), and
+/// whether `restore` served it. A `restore` for a sequence that HAD a record is the defect this trace
+/// exists to catch -- it is legitimate only for a sequence the Engine starts from cached blocks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Answer {
+    /// the position the call was made for
+    pub pos0: i64,
+    /// the tokens the call needed: `pos0 - min(n, pos0)`
+    pub from: i64,
+    /// the record's first position before the call, `None` if the sequence had no record
+    pub start: Option<i64>,
+    /// the record's end before the call
+    pub end: Option<i64>,
+    /// `restore` answered a `before` (or was attempted, and failed)
+    pub restored: bool,
+    /// the record after the call: first position and end
+    pub after: Option<(i64, i64)>,
+}
+
 impl Record {
     /// The position of `tokens[0]`.
     fn start(&self) -> i64 {
@@ -116,6 +139,8 @@ pub struct Context {
     windows: HashMap<u64, (i64, Vec<i64>)>,
     /// window block id -> the last `n` tokens of the block (-1: not recorded), `n` a block
     tails: Vec<i64>,
+    /// how the most recent `before`/`seen` was answered (the trace reads it; nothing else does)
+    answer: Answer,
 }
 
 impl Context {
@@ -131,11 +156,19 @@ impl Context {
             last: HashMap::new(),
             windows: HashMap::new(),
             tails: vec![-1; window_blocks * n],
+            answer: Answer::default(),
         })
     }
 
     pub fn n(&self) -> usize {
         self.n
+    }
+
+    /// How the most recent `before`/`seen` was answered. Nothing in this crate reads it: it exists for
+    /// the trace the executor writes under `RESIN_DS41_ENGRAM_LOG`, which is the only way to tell a
+    /// desynchronised record from a cold start after a boot has died.
+    pub fn answer(&self) -> Answer {
+        self.answer
     }
 
     /// Whether the sequence has a record (it is not released).
@@ -155,17 +188,39 @@ impl Context {
     ) -> Result<Vec<i64>, String> {
         self.windows.insert(sequence, (first, ids.to_vec()));
         if pos0 == 0 {
+            self.answer = Answer { pos0, ..Answer::default() };
             return Ok(Vec::new());
         }
         let from = pos0 - self.n.min(pos0 as usize) as i64;
+        let held = self.last.get(&sequence).map(|record| (record.start(), record.end));
+        let mut answer = Answer {
+            pos0,
+            from,
+            start: held.map(|(start, _)| start),
+            end: held.map(|(_, end)| end),
+            restored: false,
+            after: None,
+        };
         if let Some(record) = self.last.get(&sequence)
             && record.start() <= from
             && pos0 <= record.end
         {
             let at = (from - record.start()) as usize;
+            self.answer = Answer {
+                after: Some((record.start(), record.end)),
+                ..answer
+            };
             return Ok(record.tokens[at..at + (pos0 - from) as usize].to_vec());
         }
-        self.restore(sequence, pos0, first, ids)?;
+        // the record does not hold these positions: restore, and keep the pre-call state either way, so a
+        // failed restore is as legible in the trace as a successful one
+        answer.restored = true;
+        let restored = self.restore(sequence, pos0, first, ids);
+        if let Some(record) = self.last.get(&sequence) {
+            answer.after = Some((record.start(), record.end));
+        }
+        self.answer = answer;
+        restored?;
         Ok(self.last[&sequence].tokens.clone())
     }
 
@@ -240,6 +295,15 @@ impl Context {
         }
         let keep = (self.n + 1).min(full.len());
         full.drain(..full.len() - keep);
+        let recorded = end - keep as i64;
+        self.answer = Answer {
+            pos0,
+            from: pos0 - self.n.min(pos0 as usize) as i64,
+            start: None,
+            end: None,
+            restored: false,
+            after: Some((recorded, end)),
+        };
         self.last.insert(sequence, Record { end, tokens: full });
         Ok(())
     }
@@ -338,6 +402,47 @@ mod tests {
                 vec![125, 126, 127]
             );
         }
+    }
+
+    /// The trace's data source: `answer` reports the record's range *before* each call, whether `restore`
+    /// served it, and the range after. `scripts/engram_trace.py` flags a `restore` whose `rec_start` is
+    /// present as the desynchronisation, so that distinction has to be the one this reports -- and the case
+    /// that matters is the one that does NOT fail: a sequence whose record has fallen behind, asked for a
+    /// page-aligned position whose block tail some other sequence wrote. `restore` answers it with tokens
+    /// that have nothing to do with the sequence's own, silently.
+    #[test]
+    fn the_answer_reports_the_record_it_was_answered_from() {
+        let mut context = Context::new(3, 4, Vocabulary::Unhashed).unwrap();
+        let ids = [2, 0, 1];
+        // sequence 1 fills positions 0..299, so the tails of blocks 0 and 1 (window ids 2 and 0) exist
+        assert_eq!(context.before(1, 0, 0, &ids).unwrap(), Vec::<i64>::new());
+        assert_eq!(context.answer().start, None, "no record yet");
+        let tokens: Vec<i64> = (0..300).collect();
+        context.seen(1, 0, &tokens).unwrap();
+        assert_eq!(context.answer().after, Some((296, 300)), "seen keeps n + 1 tokens");
+        // a position the record holds: answered from the record, and the answer says which range it used
+        assert_eq!(context.before(1, 300, 0, &ids).unwrap(), vec![297, 298, 299]);
+        let answer = context.answer();
+        assert_eq!((answer.from, answer.start, answer.end), (297, Some(296), Some(300)));
+        assert!(!answer.restored, "the record held it");
+        // sequence 2 starts from cached blocks: COLD (no record), so its restore is the legitimate kind
+        assert_eq!(context.before(2, 128, 0, &ids).unwrap(), vec![125, 126, 127]);
+        let answer = context.answer();
+        assert!(answer.restored && answer.start.is_none(), "cold start");
+        context.seen(2, 128, &[200, 201, 202]).unwrap();
+        assert_eq!(context.answer().after, Some((127, 131)));
+        // ... and then its record falls behind (this is what a desynchronised position looks like), and it is
+        // asked for a PAGE-ALIGNED position whose block tail sequence 1 wrote: `restore` answers, silently,
+        // with sequence 1's tokens. THIS is the line the reader reports as a LATE restore.
+        assert_eq!(context.before(2, 256, 0, &ids).unwrap(), vec![253, 254, 255]);
+        let answer = context.answer();
+        assert!(answer.restored, "restore served it");
+        assert_eq!(answer.start, Some(127), "and it had a record: a LATE restore");
+        assert_eq!(answer.after, Some((253, 256)), "restore recreated the record at pos0");
+        // a sequence with no record, at an aligned position whose block nobody recorded: cold, and it fails
+        assert!(context.before(9, 512, 0, &[3]).is_err(), "no block 3 tail");
+        let answer = context.answer();
+        assert!(answer.restored && answer.start.is_none(), "cold, and it failed");
     }
 
     /// A record holds only tokens the Engram can compress, and `seen` is where that is enforced: a token outside
