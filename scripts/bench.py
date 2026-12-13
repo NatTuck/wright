@@ -638,10 +638,13 @@ def _run_rank(
         transport = create_step_transport(
             groups, options["step_transport"], timeout=3600.0
         )
-    # The resolved transport, by class name: `auto` is a request, not an answer, and the artifact has to say
-    # which of the two it got. None means no distributed worker at all (one card, nothing to transport).
+    # The resolved transport, BY NAME, for every mode. `auto` is a request, not an answer, and the artifact has to
+    # say which of the two it got -- so this is set from the thing that was actually built, not from the option.
+    # `native` has no `StepTransport` (rank 0's native executor sends every runner call), which is why it is named
+    # here rather than left to `None`: `None` means one card with no distributed worker at all, and a `native` run
+    # answering `None` would say "nothing was transported" about a run that transported every call.
     metadata["step_transport_resolved"] = (
-        None if transport is None else type(transport).__name__
+        "native" if native is not None else (None if transport is None else type(transport).__name__)
     )
     worker = (
         None
@@ -1348,9 +1351,10 @@ def argument_parser() -> argparse.ArgumentParser:
         "socket when every rank of a replica is on one Linux host with attention DP 1, else Gloo), socket (the "
         "host shared-memory transport, which is what production picks on a one-host box), gloo (the Python "
         "DistributedWorker over torch Gloo), or native (rank 0's native executor sends each runner call to the "
-        "others; Qwen3.5/3.8, DeepSeek-V4.1 and GLM-5.3-Flash). This defaulted to gloo until 2026-12-13, which "
-        "made every decode number here a Gloo number while the server ships socket on this box (18% pessimistic at "
-        "batch 1, same build, measured); the resolved transport is recorded in the artifact's metadata",
+        "others; Qwen3.5/3.8, DeepSeek-V4.1 and GLM-5.3-Flash). This defaulted to gloo, so a run with no flag "
+        "measured the Gloo control plane while the server ships socket on this box -- a slower path, though the "
+        "size of the gap is not settled (the two arms that exist are on different commits). The resolved "
+        "transport is recorded in the artifact's metadata",
     )
     parser.add_argument(
         "--trace-dir",
