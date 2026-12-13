@@ -261,6 +261,47 @@ def build_executor(runner):
 
 CP4_UNBUILT = ""
 
+# ------------------------------------------------------------------ the collectives' timing arm
+# `RESIN_CP4_NO_CCL=1` issues NO collective in a CP4 round: `cp4_program`'s `collective()` still counts its
+# ordinal (and still writes the trace line when `RESIN_DS41_CP4_TRACE` is set), so the round's section order and
+# its op count are unchanged, and then returns before anything reaches the stream. What it measures is the
+# round's wall with the collectives' cost removed and everything else -- the sections, the launches, the copies,
+# the ordering -- identical, so the difference against the real arm is the collectives' own cost.
+#
+# IT IS A TIMING ARM AND NEVER A CORRECTNESS CONFIGURATION. The round's tokens are MEANINGLESS: the MoE's four
+# gathers never happen, the KV seams never happen, and the head's logits are never gathered, so the sampler reads
+# whatever the buffer last held. Do not measure correctness, acceptance, a published rate or a token stream with
+# it on; `no_ccl()` announces itself on stderr at the first round for exactly that reason.
+#
+# Off by default, and `"0"` is off -- the tree's convention (`not in (None, "", "0")`), which `508e0a6` had to
+# fix once already. Read once and cached, so the real path's whole cost is one function call and one bool read a
+# collective (~50 ns of a 2.6 ms call).
+_NO_CCL: bool | None = None
+_NO_CCL_ANNOUNCED = False
+
+
+def no_ccl() -> bool:
+    """Whether this process runs the collectives' timing arm (`RESIN_CP4_NO_CCL=1`). Read once, then cached."""
+    global _NO_CCL
+    if _NO_CCL is None:
+        _NO_CCL = os.environ.get("RESIN_CP4_NO_CCL", "") not in ("", "0")
+    return _NO_CCL
+
+
+def _announce_no_ccl(rank: int) -> None:
+    """One line, once a process, naming the arm and saying the tokens are meaningless (see `no_ccl`)."""
+    global _NO_CCL_ANNOUNCED
+    if _NO_CCL_ANNOUNCED:
+        return
+    _NO_CCL_ANNOUNCED = True
+    print(
+        f"[cp4nocc] rank {rank}: RESIN_CP4_NO_CCL=1 -- THE COLLECTIVES' TIMING ARM. Every CP4 collective is a "
+        "no-op, so this round's tokens are MEANINGLESS: do not measure correctness, acceptance or a published "
+        "rate with it on. It exists to price the collectives against an otherwise identical round.",
+        file=__import__("sys").stderr,
+        flush=True,
+    )
+
 
 def _win_copy_source(m, layer: int, copy) -> int:
     """The base address a window copy's ``src`` row numbers index, by ``IndexCopy.base``.
@@ -314,6 +355,8 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
         raise NotImplementedError(
             "the CP4 prefill cannot run yet: " + CP4_UNBUILT + " (RESIN_DS41_CP4 stays off)"
         )
+    if no_ccl():
+        _announce_no_ccl(m.rank)
     prog = m._cp4_program(rnd)
     native = GaudiProgram(_REGISTERS)
 
@@ -362,6 +405,10 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                 os.environ.get("RESIN_DS41_CP4_TRACE", "cp4trace") + f".rank{m.rank}", "a"
             ) as handle:
                 handle.write(line)
+        if no_ccl():
+            # THE TIMING ARM (`no_ccl`): the ordinal and the trace line above still count this collective, so
+            # the round's ordering and its op count are exactly the real arm's; nothing reaches the stream.
+            return
         if kind == "allgather:window":
             seam = payload
             native.allgather(m.cp4.buf["win_tail_send"], m.cp4.buf["win_src"], seam.send_rows * C4.KV_ROW_BYTES // 4)
