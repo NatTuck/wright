@@ -362,8 +362,8 @@ MODEL_SPECS = {
         engram_prewarm=True,
     ),
     # The same 4-card 512k box as `-tp4` WITHOUT the vision tower. Everything else is identical (host Engram,
-    # mmap gather, prewarm, TP4, 512k, the CP4 round), so a paired A/B on this preset differs in the vision
-    # tower and nothing else -- which is what it is for: it measures what media costs.
+    # mmap gather, prewarm, TP4, 512k, the CP4 round), so a run on this preset against a run on `-tp4` differs in
+    # the vision tower and nothing else -- which is what it is for: it is the only way to measure what media costs.
     #
     # IT IS NOT AN ADMISSION WORKAROUND, and this comment said it was. The claim was that CP4 admission refuses
     # media by name (the tower's grid beyond the shared recipe-workspace slot) and admits text with 1.54 GiB to
@@ -371,8 +371,19 @@ MODEL_SPECS = {
     # `CP4 admission: available 10.30 GiB, needed 10.00 GiB -> fits` and the replication gate passed 40 layers
     # byte-for-byte (arena 5.7063 GiB). Whatever the tower's workspace costs, it is inside the 0.30 GiB the
     # ledger leaves, and a preset chosen to dodge a refusal that does not happen would have been a text-only
-    # arm masquerading as the product. The paired A/B measured on 2026-12-13 at 16k, batch 1, DSpark off:
-    # 34.5 ms/step here against 38.0 ms/step with media -- 3.5 ms, ~10 %, not the 3x gap that was being hunted.
+    # arm masquerading as the product.
+    #
+    # AND THE MEDIA COST THIS PRESET WAS BUILT TO MEASURE IS NOT DETECTABLE. The first pair on it -- 2026-12-13,
+    # 16k, batch 1, DSpark off, on a build whose step was 34.5 ms -- read 34.5 ms/step here against 38.0 ms/step
+    # with media, +3.5 ms, ~10 %, and that figure has been carried forward since as "what media costs". At
+    # `99acaf3` it is not there: 13.80 ms/step with media ON against 13.67 ms/step OFF at batch 1 (+0.13 ms,
+    # +0.9 %), and at batch 2 it is NEGATIVE (18.34 ON against 18.58 OFF, -1.3 %). A 3.5 ms cost on today's
+    # 13.8 ms step would be a quarter of it; what is measured is 0.13 ms, one percent.
+    #
+    # THOSE ARE TWO BOOTS ON DIFFERENT DAYS, NOT AN INTERLEAVED A/B, and the spread between runs of one build is
+    # ~16 %, so 0.13 ms is well inside it. The honest statement is "no media cost is detectable at this build",
+    # not "media is free". A true paired A/B -- interleaved A,B,A,B, at least 3 reps each, reporting the spread --
+    # has not been run, and until it is, no media-cost figure should be quoted from this preset.
     "deepseek_v41-gaudi2-tp4-text": ModelSpec(
         name="deepseek_v41-gaudi2-tp4-text",
         family="deepseek_v41",
