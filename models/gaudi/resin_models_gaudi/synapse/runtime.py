@@ -15,6 +15,7 @@ import os
 import signal
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,7 +32,7 @@ from resin_models_gaudi.synapse.build import (
     default_cache_root,
     synapse_build,
 )
-from resin_models_gaudi.synapse.cards import Card, visible_cards
+from resin_models_gaudi.synapse.cards import Card, parse_modules, visible_cards
 
 logger = logging.getLogger("wright")
 
@@ -650,22 +651,88 @@ class Claim:
     """The ``resin.numa.Binding`` this rank runs under, or None with ``numa="off"``."""
 
 
+CARD_MAP = "RESIN_CARD_MAP"
+"""``rank i takes card map[i]``: a comma-separated module list, such as ``0,1,2,3``.
+
+WHY IT EXISTS. Without it a rank's card is emergent: ``claim_card(rank)`` starts at the rank's own offset in
+the visible list and takes the first card ``rg_init`` accepts, so which of four rank processes lands on
+which card is decided by a race among them. Every ``.meta`` we have written records the rank and not the
+module, so a run cannot say which card it used -- and the two wedges that read "rank 1 on module 5" are
+consistent with spawn order rather than with a fact. A pin makes the mapping a decision, which is what a
+card-versus-code-path experiment needs before it can move a rank to a known different card and say so.
+
+UNSET IS TODAY'S BEHAVIOUR, unchanged. A pin that can silently degrade to "first accepted" would be worse
+than no pin, because the metadata would then claim a mapping the run did not use, so every bad map is an
+error at startup and a pinned rank never falls through to another card.
+"""
+
+
+def card_map(environ: Mapping[str, str] = os.environ) -> tuple[int, ...] | None:
+    """``RESIN_CARD_MAP`` as a module tuple, or None when it is unset (or empty, which is unset).
+
+    Syntax and duplicates are ``cards.parse_modules``' -- one parser for the two places a module list is
+    given, so a list the launcher rejects here is the list ``HABANA_VISIBLE_MODULES`` rejects too.
+    """
+    text = (environ.get(CARD_MAP) or "").strip()
+    if not text:
+        return None
+    try:
+        return parse_modules(text)
+    except ValueError as error:
+        raise ValueError(f"{CARD_MAP}={text!r}: {error}") from None
+
+
+def _pinned_module(rank: int, module: int | None, mapping: tuple[int, ...] | None) -> int | None:
+    """The module this rank must take: the pin's, checked against the argument and the rank count.
+
+    A disagreement is an error rather than a precedence rule: the caller passing ``module`` (a layout's
+    ``--gpu``) and the environment naming a different card for the same rank means the run has two pins,
+    and whichever one won, the artifact would describe the other.
+    """
+    if mapping is None:
+        return module
+    if rank >= len(mapping):
+        raise ValueError(
+            f"{CARD_MAP}={','.join(map(str, mapping))} names {len(mapping)} cards, and rank {rank} "
+            f"asked for one: give a card for every rank, or none"
+        )
+    pinned = mapping[rank]
+    if module is not None and module != pinned:
+        raise ValueError(
+            f"rank {rank} is pinned to module {pinned} by {CARD_MAP} and to module {module} by its "
+            f"caller: two pins for one rank, and a run cannot be recorded under both"
+        )
+    return pinned
+
+
 @contextmanager
 def claim_card(
     rank: int = 0, *, wait: float = 60.0, numa: str = "auto", module: int | None = None
 ):
     """Open a visible card for this rank, and stay on its NUMA node for the body.
 
-    The rank starts at its own position in the list and skips busy cards; with ``module``, it
-    takes only the card of that module. Each candidate is tried under its own binding. Yields a
-    :class:`Claim`, or None when no card came free within ``wait`` seconds.
+    The rank starts at its own position in the list and skips busy cards; with ``module`` -- given, or
+    named by ``RESIN_CARD_MAP`` for this rank (``card_map``) -- it takes only the card of that module.
+    Each candidate is tried under its own binding. Yields a :class:`Claim`, or None when no card came
+    free within ``wait`` seconds.
+
+    A PINNED rank never takes another card, and it fails loudly rather than degrade: a module that is not
+    visible, a map that does not reach this rank, and a map that disagrees with ``module`` are all errors
+    before the first ``rg_init``, and a pinned card that stays busy raises instead of yielding None.
     """
     from resin import numa as numa_module
 
+    pinned = _pinned_module(rank, module, card_map())
     cards = visible_cards()
     order = cards[rank % len(cards) :] + cards[: rank % len(cards)] if cards else []
-    if module is not None:
-        order = [card for card in cards if card.module == module]
+    if pinned is not None:
+        order = [card for card in cards if card.module == pinned]
+        if not order:
+            raise ValueError(
+                f"rank {rank} is pinned to module {pinned}, which is not among this process's visible "
+                f"cards ({','.join(str(card.module) for card in cards) or 'none'}): the pin cannot be "
+                f"honoured, and taking another card would record a mapping the run did not use"
+            )
     deadline = time.monotonic() + wait
     while True:
         for card in order:
@@ -682,6 +749,12 @@ def claim_card(
                 yield Claim(card, binding)
                 return
         if time.monotonic() >= deadline:
+            if pinned is not None:
+                raise SynapseError(
+                    f"rank {rank} is pinned to module {pinned} (accel {order[0].accel}) and it did not "
+                    f"come free in {wait:g} s: another process holds it. The pin is not allowed to fall "
+                    f"back to a different card, so this is the failure rather than a different mapping."
+                )
             yield None
             return
         time.sleep(1.0)

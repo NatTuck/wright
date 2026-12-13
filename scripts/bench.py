@@ -163,6 +163,51 @@ def _dump_draft_times(raw) -> None:
         _say(f"DRAFTTIMES unavailable: {exc}")
 
 
+def _asked_cards() -> list[int] | None:
+    """`RESIN_CARD_MAP` as a list, or None when unset -- the pin the run was ASKED for.
+
+    Read through the one parser the launcher uses (`runtime.card_map`), so a malformed map fails here with
+    the same message it fails with at the claim. Recorded beside what the device gave: `card_map` is the
+    request, `module`/`accel` are the fact.
+    """
+    from resin_models_gaudi.synapse.runtime import card_map
+
+    mapping = card_map()
+    return None if mapping is None else list(mapping)
+
+
+def _card_metadata(card) -> dict[str, Any]:
+    """The card fields of a rank's metadata: which card this rank ran on, and which map it was asked for.
+
+    `module` is read from the DEVICE -- the card this rank actually holds -- and not from the environment:
+    a pin that could silently degrade to "first accepted" is worse than no pin, and the only way to know it
+    did not is to record what the device gave. `card_map` is what was ASKED (`RESIN_CARD_MAP`, None when
+    unset), beside `step_transport` and `native_log_level` for the same reason: a run whose cards are not
+    recorded cannot be compared to one whose are.
+    """
+    return {
+        "card_map": _asked_cards(),
+        "module": None if card is None else card.module,
+        "accel": None if card is None else card.accel,
+    }
+
+
+def _card_module(output, rank: int) -> int | None:
+    """The module rank `rank` held, from the file it wrote before it ran, or None when it wrote none.
+
+    One file a rank, like `binding-{rank}.json`, and for the same reason: a rank that exits from the
+    dispatch, or never claimed a card, leaves no file, and a missing file is a fact about the run rather
+    than an error in the reader.
+    """
+    path = Path(output).with_name(f"card-{rank}.json")
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text()).get("module")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def _result_callback(report_path):
     """Keep a valid snapshot of completed cases and print untimed progress."""
     records = []
@@ -581,11 +626,19 @@ def _rank(
         Path(report_path).with_name(f"binding-{rank}.json").write_text(
             json.dumps(None if claim.binding is None else asdict(claim.binding))
         )
+        # THE CARD THIS RANK GOT, WHICH IS A DIFFERENT FACT FROM THE ONE IT ASKED FOR. `card-{rank}.json` is
+        # per rank like `binding-{rank}.json`, and the parent reads them all into one `cards` field: without
+        # it a run records its rank and not its module, so it cannot be compared to a run whose cards are
+        # known -- which is every card-versus-code-path question we have.
+        Path(report_path).with_name(f"card-{rank}.json").write_text(
+            json.dumps({"module": claim.card.module, "accel": claim.card.accel})
+        )
         return _run_rank(
             *run,
             device=f"hpu:{claim.card.accel}",
             context_capacity=context_capacity,
             production_check=production_check,
+            card=claim.card,
         )
 
 
@@ -602,6 +655,7 @@ def _run_rank(
     *,
     context_capacity,
     production_check,
+    card=None,
 ):
     """A rank's work, on its claimed card. `context_capacity` and `production_check` come from `_rank`, which ran
     the production gate BEFORE it claimed the card: the capacity the gate judged is the capacity the Engine is
@@ -701,6 +755,7 @@ def _run_rank(
         "prefill_chunk_size": options["prefill_chunk_size"],
         "context_capacity": capacity,
         "max_batch_tokens": prefill_budget,
+        **_card_metadata(card),
     }
     if options.get("grid"):
         metadata["grid"] = {
@@ -1178,8 +1233,19 @@ def run_benchmark(
         }
         for rank in range(topology.world_size):
             output.with_name(f"binding-{rank}.json").unlink(missing_ok=True)
+        # WHICH MODULE EACH RANK GOT, in one field: `map` is what was asked, `modules` what the device gave,
+        # rank by rank. Read the same way the bindings are -- one file a rank, written before the run and
+        # removed after it -- so a rank that never claimed a card reads None here instead of moving a column.
+        # A run whose cards are not recorded cannot be compared to one whose are.
+        cards = {
+            "map": _asked_cards(),
+            "modules": [_card_module(output, rank) for rank in range(topology.world_size)],
+        }
+        for rank in range(topology.world_size):
+            output.with_name(f"card-{rank}.json").unlink(missing_ok=True)
         for record in records:
             record["numa"] = placement
+            record["cards"] = cards
         if progress_path is not None:
             pending = output.with_suffix(output.suffix + ".tmp")
             pending.write_text(json.dumps(records))
