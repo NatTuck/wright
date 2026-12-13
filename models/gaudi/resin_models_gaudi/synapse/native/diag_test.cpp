@@ -7,8 +7,12 @@
 // adds no device dependency.
 #include "wait.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static int failures = 0;
@@ -69,19 +73,29 @@ static void the_capture_is_on_disk_before_the_failure_is_published() {
     CHECK(published);
     CHECK(err_seen.empty());
     CHECK(exists(path_seen));
-    // The file holds what the error line cannot: the context AND the whole ring.
+    // AT PUBLISH TIME THE CONTEXT IS DURABLE AND THE DEVICE BLOCK IS NOT: publishing happens after stage one and
+    // before the probe, because the probe is the part that can hang -- and a message published after it would be a
+    // message the launcher's grace destroys. So "complete before published" is now "the CONTEXT is complete before
+    // published, and the file says the probe is still collecting".
     CHECK(text_seen.find("rank: 3") != std::string::npos);
     CHECK(text_seen.find("event slot: 12") != std::string::npos);
     CHECK(text_seen.find("recipe: deepseek_v41.layers") != std::string::npos);
     CHECK(text_seen.find("program run: 1063") != std::string::npos);
     CHECK(text_seen.find("collectives issued: 715536") != std::string::npos);
     CHECK(text_seen.find("last synEventQuery status: 22") != std::string::npos);
-    CHECK(text_seen.find("device status: operational (0)") != std::string::npos);
     CHECK(text_seen.find("programs=1004 collectives=80004") != std::string::npos);
-    CHECK(text_seen.find("end of diag") != std::string::npos);
+    CHECK(text_seen.find("device state: COLLECTING") != std::string::npos);
+    CHECK(text_seen.find("device status: operational (0)") == std::string::npos);
+    CHECK(text_seen.find("end of diag") == std::string::npos);
     CHECK(path_seen.find("rank3-pid") != std::string::npos);
     CHECK(path_seen.find("run1063") != std::string::npos);
     CHECK(path_seen.find("20261206T") != std::string::npos);
+    // AND AFTER THE PROBE RETURNS THE FILE IS COMPLETE, with the block in it and the closing line.
+    const std::string finished = read_all(path_seen);
+    CHECK(finished.find("device status: operational (0)") != std::string::npos);
+    CHECK(finished.find("end of diag") != std::string::npos);
+    // the context is still above the probe block, not replaced by it
+    CHECK(finished.find("collectives issued: 715536") < finished.find("device status: operational"));
 }
 
 // The file must keep EVERY ring entry, not the 16 the error message carries: at the stall the
@@ -199,6 +213,86 @@ static void an_on_demand_capture_does_not_truncate_the_deadline_capture() {
 // THE CAPTURE NAMES WHERE THE HOST WAS. The step wait's message carries the section the host last named and the
 // kind of the collective it last issued (wait.h `expire_message`); the file is the artifact that survives the
 // process, so it must carry them too, composed the same way -- the two are read side by side against four ranks.
+// THE CONTEXT IS ON DISK BEFORE THE DEVICE IS TOUCHED. `device_probe` dlopens and ioctls on a device that has just
+// wedged, so it is the one part of a capture that can block; a single-stage write lost the whole file to one
+// blocking ioctl, and the boot staged to chase a wedge would have lost its own cause that way. Two arms:
+//   * a probe that returns appends its block and the file is complete;
+//   * a probe that never returns leaves the context complete, ending at the COLLECTING marker -- so a reader can
+//     tell "the probe hung" from "no probe was collected", which are different facts.
+static void the_context_is_on_disk_before_the_device_is_probed() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/j";
+    diag::Context ctx = context(dir.c_str());
+    step_ring::Ring ring;
+    ring.push(1063, 715536, 0, 1063);
+
+    // ARM 1: a probe that answers. Its block lands after the context, and the file is complete.
+    std::string path;
+    diag::on_deadline(
+        ctx, ring, [] { return std::string("  device status: operational (0)\n"); },
+        [&](const char* p, const char*) { path = p ? p : ""; });
+    const std::string whole = read_all(path);
+    CHECK(whole.find("device state: COLLECTING") != std::string::npos);
+    CHECK(whole.find("device status: operational (0)") != std::string::npos);
+    CHECK(whole.find("end of diag") != std::string::npos);
+    // the context is above the probe block, not after it
+    CHECK(whole.find("collectives issued: 715536") < whole.find("device status: operational"));
+
+    // ARM 2: a probe that never returns. The context must already be durable while it hangs, and the file must
+    // end at the marker rather than pretend the probe was collected.
+    const std::string dir2 = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/k";
+    diag::Context ctx2 = context(dir2.c_str());
+    std::atomic<bool> probing{false};
+    std::atomic<bool> release{false};
+    std::string path2;
+    std::thread hang([&] {
+        diag::on_deadline(
+            ctx2, ring,
+            [&] {
+                probing = true;
+                while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return std::string("  (released)\n");
+            },
+            [&](const char* p, const char*) { path2 = p ? p : ""; });
+    });
+    // wait until the probe is entered, i.e. the context has been written and fsynced
+    for (int i = 0; i < 5000 && !probing; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(probing);
+    const std::string hung = read_all(path2);
+    CHECK(!path2.empty());
+    // the context is complete and durable while the probe is still blocked
+    CHECK(hung.find("rank: 3") != std::string::npos);
+    CHECK(hung.find("collectives issued: 715536") != std::string::npos);
+    CHECK(hung.find("programs=1063 collectives=715536") != std::string::npos);
+    // and it says the probe did not return, rather than claiming it was never collected
+    CHECK(hung.find("device state: COLLECTING") != std::string::npos);
+    CHECK(hung.find("did not return") != std::string::npos);
+    CHECK(hung.find("end of diag") == std::string::npos);
+    CHECK(hung.find("(not collected)") == std::string::npos);
+    release = true;
+    hang.join();
+    // after it returns the block is appended and the file completes
+    const std::string finished = read_all(path2);
+    CHECK(finished.find("(released)") != std::string::npos);
+    CHECK(finished.find("end of diag") != std::string::npos);
+}
+
+// A PROBE THAT RAISES IS REPORTED, NOT SWALLOWED: the context survives and the file says the read did not
+// complete, so a failed device read is never silently the same as a device that reported nothing.
+static void a_probe_that_raises_still_leaves_the_context() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/l";
+    diag::Context ctx = context(dir.c_str());
+    step_ring::Ring ring;
+    ring.push(1063, 715536, 0, 1063);
+    std::string path;
+    diag::on_deadline(
+        ctx, ring, []() -> std::string { throw std::runtime_error("ioctl blocked"); },
+        [&](const char* p, const char*) { path = p ? p : ""; });
+    const std::string text = read_all(path);
+    CHECK(text.find("rank: 3") != std::string::npos);
+    CHECK(text.find("the probe raised") != std::string::npos);
+    CHECK(text.find("end of diag") != std::string::npos);
+}
+
 static void the_capture_names_the_last_collective() {
     const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/g";
     diag::Context ctx = context(dir.c_str());
@@ -363,6 +457,8 @@ int main() {
     an_unknown_rank_stays_minus_one();
     an_on_demand_capture_does_not_truncate_the_deadline_capture();
     the_capture_names_the_last_collective();
+    the_context_is_on_disk_before_the_device_is_probed();
+    a_probe_that_raises_still_leaves_the_context();
     an_unknown_site_and_kind_are_a_question_mark();
     one_half_of_the_last_collective_is_printed_alone();
     the_message_and_the_file_compose_the_site_and_kind_the_same_way();

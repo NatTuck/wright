@@ -155,10 +155,8 @@ inline std::string ccl_where(const char* site, const char* kind) {
     return out;
 }
 
-// The whole file body: the context, the FULL ring (all 128 entries -- the error message carries
-// only a tail, the file must not), and whatever device state the caller managed to read (a text
-// block; each line of it says what failed if a read did).
-inline std::string body(const Context& ctx, const step_ring::Ring& ring, const char* probe) {
+// The part that needs no device. Everything here is already in memory when the deadline fires.
+inline std::string body_context(const Context& ctx, const step_ring::Ring& ring) {
     std::string out;
     out.reserve(32 * 1024);
     addf(out, "%s\n",
@@ -194,8 +192,30 @@ inline std::string body(const Context& ctx, const step_ring::Ring& ring, const c
         addf(out, "  (entries written: %d of %d asked for)\n", written, step_ring::SIZE);
     }
     addf(out, "\n");
+    // THE SPLIT IS HERE, AND IT IS THE POINT. Everything above is already in memory when the deadline fires;
+    // nothing above touches the device. Below this line the capture asks the device, which is the one part that
+    // can BLOCK: `device_probe` dlopens `libhlml.so` and issues `hlthunk` ioctls (status, busy-engine mask,
+    // utilisation, sync manager, cs counters, reset counts) on a device that has just wedged. If one of those
+    // blocks, the launcher's grace SIGKILLs this rank -- so the file is written and fsynced with this marker
+    // standing BEFORE the probe is called, and a file that ends here is a file whose probe never returned.
+    //
+    // THAT IS A DIFFERENT FACT FROM "no probe was collected", and telling them apart is the whole reason for the
+    // split: "not collected" says the caller passed nothing, this marker says the device read hung.
+    addf(out,
+         "device state: COLLECTING -- a file that ends here means the probe did not return: the device read "
+         "blocked and the launcher's grace killed this rank before it finished. A file with a probe block below "
+         "is complete.\n");
+    return out;
+}
+
+// THE PART THAT ASKS THE DEVICE, appended AFTER the context above is durable (see `on_deadline`). `probe` is
+// whatever the caller's probe returned; empty means nothing was collected. It also carries the closing note and
+// "end of diag", so a file that lacks them is a file whose probe never returned.
+inline std::string body_tail(const Context& ctx, const std::string& probe) {
+    std::string out;
+    out.reserve(4 * 1024);
     addf(out, "device state (best effort; a read that failed says so instead of lying):\n");
-    addf(out, "%s\n", (probe && *probe) ? probe : "  (not collected)");
+    addf(out, "%s\n", probe.empty() ? "  (not collected)" : probe.c_str());
     // THE WINDOW IS THE DEADLINE'S, AND ONLY THE DEADLINE'S. This note used to promise a `synEventSynchronize`
     // block unconditionally, which is false for an on-demand capture: that one is written on the failure path by a
     // rank that is not waiting on a device (a follower has no step event to bound -- it is blocked in the
@@ -216,6 +236,12 @@ inline std::string body(const Context& ctx, const step_ring::Ring& ring, const c
     }
     addf(out, "\nend of diag\n");
     return out;
+}
+
+// The whole body in one string, for a caller that already has the probe text. `on_deadline` does NOT use this: it
+// writes `body_context` first, then probes, then appends `body_tail`.
+inline std::string body(const Context& ctx, const step_ring::Ring& ring, const char* probe) {
+    return body_context(ctx, ring) + body_tail(ctx, probe ? std::string(probe) : std::string());
 }
 
 // Write `content` to `path` and fsync it, and fsync the directory entry too: the file must be
@@ -268,16 +294,26 @@ inline bool append(const std::string& path, const char* line) {
     return ok;
 }
 
-// Capture, WRITE, publish, then the window -- in that order, which is the whole point. `publish` receives the
-// path written ("" if the write failed) and the failure reason (nullptr on success), so the error line can name
-// the file, or say why there is none: a capture that silently failed would be the same evidence loss this file
-// exists to stop. `window` runs AFTER `publish` returns and receives nothing: everything it could need is already
-// durable, and a window that blocks for longer than the thing that kills the process must never run before the
-// message it would destroy. (See the header's "the window comes last".)
+// Capture, WRITE the context, PROBE, append the probe, publish, then the window -- and the ORDER is the fix.
+//
+// TWO STAGES, because the probe is the only part that can block. `body_context` (everything already in memory)
+// is written and fsynced FIRST; only then is `probe()` called, and what it returns is appended. So a probe that
+// hangs on a wedged device leaves a complete context file ending at the "COLLECTING" marker, and the launcher's
+// grace can SIGKILL the rank with the evidence already on disk. A single-stage write lost all of it to one
+// blocking ioctl -- and the boot that was staged to chase a wedge is exactly the boot that would have lost its
+// own cause that way.
+//
+// `probe` is a CALLABLE, not a string, so it cannot be run before the context is durable: a caller cannot
+// accidentally evaluate it early, and a test can substitute one that blocks or raises. It returns the device
+// block as text; empty means nothing was collected.
+//
+// `publish` receives the path written ("" if the write failed) and the failure reason (nullptr on success), so the
+// error line can name the file, or say why there is none. `window` runs AFTER `publish` returns: a window that
+// blocks for longer than the thing that kills the process must never run before the message it would destroy.
 //
 // Returns the path ("" if nothing was written).
-template <class Publish, class Window>
-inline std::string on_deadline(const Context& ctx, const step_ring::Ring& ring, const char* probe,
+template <class Probe, class Publish, class Window>
+inline std::string on_deadline(const Context& ctx, const step_ring::Ring& ring, Probe probe,
                                Publish publish, Window window) {
     const std::string base = dir();
     std::string path;
@@ -287,15 +323,48 @@ inline std::string on_deadline(const Context& ctx, const step_ring::Ring& ring, 
         path = base + "/diag-" + stamp + "-rank" + std::to_string(ctx.rank) + "-pid" +
                std::to_string(ctx.pid) + "-run" + std::to_string(ctx.programs) +
                ((ctx.tag && *ctx.tag) ? std::string("-") + ctx.tag : std::string()) + ".txt";
-        if (!write_file(path, body(ctx, ring, probe), err)) path.clear();
+        // STAGE ONE: the context, durable before the device is touched. `write_file` fsyncs the file and its
+        // directory entry, so this is on disk, not merely in the page cache.
+        if (!write_file(path, body_context(ctx, ring), err)) path.clear();
     }
+    // PUBLISH AS SOON AS THE CONTEXT IS DURABLE, before the probe. The probe can hang, and a message published
+    // after it would be a message the launcher's grace destroys -- the same ordering bug this file has already
+    // been through once, one stage further out. It also means the file's name is known while the probe is still
+    // running, so an observer can read the context without waiting for the device.
     publish(path.empty() ? "" : path.c_str(), err.empty() ? nullptr : err.c_str());
+    if (!path.empty()) {
+        // STAGE TWO: ask the device, then append. A probe that raises is reported in the file rather than
+        // replacing the context with an exception, and a probe that never returns simply never appends -- which
+        // the marker above already explains.
+        std::string device;
+        try {
+            device = probe();
+        } catch (...) {
+            device = "  (the probe raised; the device read did not complete)";
+        }
+        append(path, body_tail(ctx, device).c_str());
+    }
     window();
     return path;
 }
 
+// A probe already read as text, for a caller that has it (and for tests). Same two stages: the text is appended
+// after the context is durable.
+template <class Publish, class Window>
+inline std::string on_deadline(const Context& ctx, const step_ring::Ring& ring, const char* probe,
+                               Publish publish, Window window) {
+    return on_deadline(
+        ctx, ring, [probe] { return probe ? std::string(probe) : std::string(); }, publish, window);
+}
+
 // The same, with no window: the on-demand capture (`rg_diag_capture`) has none -- a rank that saw a peer's
 // failure is not waiting on a device and must not sit in one for 720 s.
+template <class Probe, class Publish>
+inline std::string on_deadline(const Context& ctx, const step_ring::Ring& ring, Probe probe,
+                               Publish publish) {
+    return on_deadline(ctx, ring, probe, publish, [] {});
+}
+
 template <class Publish>
 inline std::string on_deadline(const Context& ctx, const step_ring::Ring& ring, const char* probe,
                                Publish publish) {

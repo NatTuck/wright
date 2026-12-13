@@ -784,9 +784,12 @@ static void publish_now(const char* message) {
 template <class Head>
 static int capture_then_fail(int slot, synEventHandle ev, int64_t deadline_ns, int status, int64_t cap_ns,
                              const char* variable, Head head) {
-    const std::string probe = device_probe();
+    // THE PROBE IS NOT READ HERE. `device_probe` dlopens `libhlml.so` and issues `hlthunk` ioctls on a device
+    // that has just wedged, so it is the one part of a capture that can block -- and if it blocks, a probe read
+    // here would lose the whole file when the launcher's grace expires. `on_deadline` writes and fsyncs the
+    // context first and only then calls this.
     diag::on_deadline(
-        diag_context(slot, deadline_ns, status, false), g_step_ring, probe.c_str(),
+        diag_context(slot, deadline_ns, status, false), g_step_ring, [] { return device_probe(); },
         [&](const char* path, const char* error) {
             if (path && *path) {
                 snprintf(t_diag_path, sizeof(t_diag_path), "%s", path);
@@ -811,8 +814,9 @@ static int capture_then_fail(int slot, synEventHandle ev, int64_t deadline_ns, i
 // counts") could not be followed. The launcher calls this on every rank's failure path: no collective, no lock, no
 // blocking, one file per rank and pid (`diag::on_deadline`'s name already carries both).
 //
-// It is the same body the deadline writes, with the reason as its first line, and the same order -- capture,
-// WRITE, then return -- because a file that is not durable is not evidence.
+// It is the same body the deadline writes, with the reason as its first line, and the same order -- capture the
+// context, WRITE and fsync it, then probe the device and append -- because a file that is not durable is not
+// evidence, and a probe that blocks must not be able to take the context with it.
 //
 // WHAT IS DELIBERATELY ABSENT: a follower has no bounded wait of its own. Its step event belongs to the driver's
 // step, the thing it is actually blocked in is the transport's receive, and a deadline there has no sensible
@@ -821,7 +825,6 @@ static int capture_then_fail(int slot, synEventHandle ev, int64_t deadline_ns, i
 // four-argument form): four captures do not always exist, and the two that carry the real cause may be the
 // on-demand ones. That is not a gap to close with a deadline on a receive; it is the reason this path exists.
 RG_API int rg_diag_capture(const char* reason) {
-    const std::string probe = device_probe();
     diag::Context ctx = diag_context(-1, 0, -1, true);
     ctx.reason = (reason && *reason) ? reason : "resin diag: step failure (captured on the failure path)";
     // ITS OWN FILENAME. The deadline capture and this one share (stamp, rank, pid, program run) and `write_file`
@@ -829,7 +832,10 @@ RG_API int rg_diag_capture(const char* reason) {
     // field that separates "the collective never completed" from "an earlier op wedged the stream".
     ctx.tag = "capture";
     bool written = false;
-    std::string path = diag::on_deadline(ctx, g_step_ring, probe.c_str(),
+    // THE SAME TWO STAGES, and this is the path the SIGNAL capture runs -- the three ranks that are not in a step
+    // wait, whose captures we have never had. The context is written and fsynced before the probe is called, so a
+    // blocking ioctl on the wedged device cannot take it.
+    std::string path = diag::on_deadline(ctx, g_step_ring, [] { return device_probe(); },
                                         [&](const char* p, const char*) { written = p && *p; });
     (void)path;
     return written ? 0 : -1;
