@@ -189,23 +189,75 @@ def _card_metadata(card) -> dict[str, Any]:
         "card_map": _asked_cards(),
         "module": None if card is None else card.module,
         "accel": None if card is None else card.accel,
+        "pci": None if card is None else card.pci,
     }
 
 
-def _card_module(output, rank: int) -> int | None:
-    """The module rank `rank` held, from the file it wrote before it ran, or None when it wrote none.
+def _card_identity(output, rank: int) -> dict[str, Any] | None:
+    """`(module, accel, pci)` of the card rank `rank` held, from the file it wrote before it ran.
 
     One file a rank, like `binding-{rank}.json`, and for the same reason: a rank that exits from the
     dispatch, or never claimed a card, leaves no file, and a missing file is a fact about the run rather
-    than an error in the reader.
+    than an error in the reader. All three fields are recorded because they are three different
+    numberings of one card: the module is the identity, the accel index is the `/sys/class/accel` path
+    `rg_init` is given, and the PCI address is what the NUMA binding and `hl-smi` name. A reader that has
+    only one of them has to convert, and converting between these is what `03-porting.md` §3.7 forbids.
     """
     path = Path(output).with_name(f"card-{rank}.json")
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text()).get("module")
-    except (OSError, ValueError, AttributeError):
+        found = json.loads(path.read_text())
+    except (OSError, ValueError):
         return None
+    if not isinstance(found, dict):
+        return None
+    return {key: found.get(key) for key in ("module", "accel", "pci")}
+
+
+def hl_smi_map(timeout: float = 10.0) -> dict[str, int] | None:
+    """The vendor tool's own `index -> module_id`, MEASURED once, or None when it cannot be read.
+
+    WHY THE LAUNCHER RECORDS IT. The module id is the identity, but every dump we compare a run against
+    (`hl-smi`, an operator's screenshot, a stall report) names cards by `hl-smi`'s **index**, which is a
+    host index in a different numbering: on this box `hl-smi -Q index,module_id` reads `0->6, 1->7, 2->4,
+    3->5`, so a rank pinned to module 4 is the card `hl-smi` calls index **2**. A `.meta` that does not
+    say that cannot be read beside an `hl-smi` dump without the reader converting -- which is the class of
+    mistake this exists to remove.
+
+    It is a `-Q` read-out and not a memory read, taken ONCE in the parent before any rank claims a card,
+    so it cannot land in a startup or teardown window; it is best effort and never fatal, and a run that
+    could not read it records `null` rather than a guess. The index numbering is NOT stable across a
+    reboot and the module ids are (`03-porting.md` §3.7), which is exactly why the measured map is
+    recorded with the run instead of being assumed from a document.
+    """
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["hl-smi", "-Q", "index,module_id", "-f", "csv"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    # STRING KEYS: the record is JSON, where an object's keys are strings, so a map that came back as
+    # `{0: 6}` would compare unequal to the same map after a round trip through the file -- and a record
+    # that changes shape when it is written down is a record two readers disagree about.
+    mapping: dict[str, int] = {}
+    for line in out.stdout.splitlines()[1:]:  # the first line is the header
+        fields = [field.strip() for field in line.split(",")]
+        if len(fields) < 2:
+            continue
+        try:
+            mapping[fields[0]] = int(fields[1])
+        except ValueError:
+            continue
+    return mapping or None
 
 
 def _result_callback(report_path):
@@ -631,7 +683,13 @@ def _rank(
         # it a run records its rank and not its module, so it cannot be compared to a run whose cards are
         # known -- which is every card-versus-code-path question we have.
         Path(report_path).with_name(f"card-{rank}.json").write_text(
-            json.dumps({"module": claim.card.module, "accel": claim.card.accel})
+            json.dumps(
+                {
+                    "module": claim.card.module,
+                    "accel": claim.card.accel,
+                    "pci": claim.card.pci,
+                }
+            )
         )
         return _run_rank(
             *run,
@@ -1237,9 +1295,19 @@ def run_benchmark(
         # rank by rank. Read the same way the bindings are -- one file a rank, written before the run and
         # removed after it -- so a rank that never claimed a card reads None here instead of moving a column.
         # A run whose cards are not recorded cannot be compared to one whose are.
+        devices = [
+            _card_identity(output, rank) for rank in range(topology.world_size)
+        ]
         cards = {
             "map": _asked_cards(),
-            "modules": [_card_module(output, rank) for rank in range(topology.world_size)],
+            "modules": [None if device is None else device["module"] for device in devices],
+            # THE FULL IDENTITY A RANK, so no reader has to convert between numberings: the module (the
+            # identity), the accel index `rg_init` was given, and the PCI address the NUMA binding and
+            # `hl-smi` name.
+            "devices": devices,
+            # THE VENDOR TOOL'S OWN NUMBERING, measured once: `{hl-smi index: module id}`. A dump names
+            # cards by that index, so a run recorded only in modules cannot be read beside one.
+            "hl_smi": hl_smi_map(),
         }
         for rank in range(topology.world_size):
             output.with_name(f"card-{rank}.json").unlink(missing_ok=True)

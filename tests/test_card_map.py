@@ -48,10 +48,15 @@ def device(monkeypatch):
 
     asked: list[int] = []
 
+    by_accel = {card.accel: card.module for card in CARDS}
+
     class Opened:
         def __init__(self, accel: int) -> None:
             self.card = accel
             self.driver_version = "test"
+            # the module the device actually acquired: `claim_card` refuses a device whose module is not
+            # the module of the card it asked for (an accel index and a module id are different numberings)
+            self.module_id = by_accel[accel]
 
         def close(self) -> None:
             pass
@@ -124,6 +129,7 @@ def test_without_a_map_a_rank_starts_at_its_own_offset(device):
             def __init__(self, accel):
                 self.card = accel
                 self.driver_version = "test"
+                self.module_id = {c.accel: c.module for c in CARDS}[accel]
         return Opened(card)
 
     runtime.open_device = open_device
@@ -210,19 +216,32 @@ def test_the_rank_metadata_records_the_card_it_got_and_the_map_it_was_asked_for(
 
     card = Card(accel=12, module=7, pci="0000:8c:00.0", operational=True)
     monkeypatch.delenv(CARD_MAP, raising=False)
-    assert bench._card_metadata(card) == {"card_map": None, "module": 7, "accel": 12}
-    assert bench._card_metadata(None) == {"card_map": None, "module": None, "accel": None}
+    assert bench._card_metadata(card) == {
+        "card_map": None,
+        "module": 7,
+        "accel": 12,
+        "pci": "0000:8c:00.0",
+    }
+    assert bench._card_metadata(None) == {
+        "card_map": None,
+        "module": None,
+        "accel": None,
+        "pci": None,
+    }
     monkeypatch.setenv(CARD_MAP, "5,6,7,8")
     assert bench._card_metadata(card)["card_map"] == [5, 6, 7, 8]
 
 
 def test_the_parent_reads_every_rank_s_module_and_removes_the_files(tmp_path):
     """The artifact's `cards` field: one file a rank, read after the run, and a rank that wrote none reads
-    None instead of moving a column."""
+    None instead of moving a column. `tests/test_device_identity.py` covers the full identity."""
     import scripts.bench as bench
 
     output = tmp_path / "results.jsonl"
     for rank, module in ((0, 5), (1, 6), (3, 8)):
         (tmp_path / f"card-{rank}.json").write_text(json.dumps({"module": module, "accel": 10 + rank}))
     (tmp_path / "card-2.json").write_text("not json")  # a rank that died mid-write
-    assert [bench._card_module(output, rank) for rank in range(4)] == [5, 6, None, 8]
+    assert [
+        (None if found is None else found["module"])
+        for found in (bench._card_identity(output, rank) for rank in range(4))
+    ] == [5, 6, None, 8]

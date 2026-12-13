@@ -510,7 +510,7 @@ def main(argv=None, on_error=None) -> None:
             if claim is None:
                 logger.error(f"{spec.name} needs 1 card, and none is free")
                 raise SystemExit(1)
-            logger.info(f"card: module {claim.card.module}")
+            logger.info(f"card: module {claim.card.module}, accel {claim.card.accel}, pci {claim.card.pci}")
             try:
                 _serve_one(args, spec, f"hpu:{claim.card.accel}")
             except KeyboardInterrupt:
@@ -1032,7 +1032,10 @@ def serve_card_models(
             if claim is None:
                 logger.error(f"{len(models)} models need 1 card, and none is free")
                 raise SystemExit(1)
-            logger.info(f"card: module {claim.card.module}, {len(models)} models")
+            logger.info(
+                f"card: module {claim.card.module}, accel {claim.card.accel}, pci {claim.card.pci}, "
+                f"{len(models)} models"
+            )
             for index, model in enumerate(models):
                 progress.attach(board, 0, index)
                 draft_tokens = (
@@ -1417,7 +1420,7 @@ def _serve_replica(model: int, index: int, options: dict) -> None:
         if claim is None:
             logger.error(f"{name}: no card of modules {served['modules']} is free")
             raise SystemExit(EXIT_REPORTED)
-        logger.info(f"card: module {claim.card.module}")
+        logger.info(f"card: module {claim.card.module}, accel {claim.card.accel}, pci {claim.card.pci}")
         device = f"hpu:{claim.card.accel}"
         with _one_card_engine(args, spec, device) as (engine, recipe, checkpoint):
             capabilities = model_capabilities(spec, recipe, checkpoint)
