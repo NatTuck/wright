@@ -54,7 +54,11 @@ def test_batch_view_derives_canonical_row_geometry() -> None:
     assert np.shares_memory(batch.token_ids, native.token_ids)
     assert np.shares_memory(batch.positions, native.positions)
     assert not batch.token_ids.flags.writeable
-    with pytest.raises(TypeError, match="init=False"):
+    # THE STDLIB RAISES ValueError HERE, NOT TypeError (`dataclasses.replace` refuses a field declared
+    # `init=False` with ValueError, dataclasses.py:1565). `BatchView` is a frozen dataclass whose every field is
+    # `init=False` and computed in `__post_init__`, which is the design; the property this pins is that `replace`
+    # cannot be used to smuggle a new array past it, and no production caller does that.
+    with pytest.raises(ValueError, match="init=False"):
         replace(batch, positions=np.zeros(3, dtype=np.uint32))
     with pytest.raises(FrozenInstanceError):
         setattr(batch, "positions", np.zeros(3, dtype=np.uint32))
