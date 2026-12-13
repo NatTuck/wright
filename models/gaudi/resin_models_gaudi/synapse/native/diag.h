@@ -53,6 +53,10 @@ struct Context {
     int64_t now_ns = 0;        // the runtime's monotonic clock
     int query_status = -1;     // the last synEventQuery status (22 = synBusy)
     int64_t wall_seconds = 0;  // 0: take the wall clock now
+    // The first line of the file. nullptr: the deadline's own ("event wait deadline"). An ON-DEMAND capture
+    // (`rg_diag_capture`, a rank that saw a peer's failure rather than its own deadline) states its reason here,
+    // so the file says why it exists instead of claiming a deadline it never hit.
+    const char* reason = nullptr;
 };
 
 // Append `format...` to `out`, sized exactly: no fixed intermediate, so nothing is truncated.
@@ -111,7 +115,9 @@ inline std::string utc_stamp(int64_t wall_seconds) {
 inline std::string body(const Context& ctx, const step_ring::Ring& ring, const char* probe) {
     std::string out;
     out.reserve(32 * 1024);
-    addf(out, "resin diag: event wait deadline (a step's event never completed)\n");
+    addf(out, "%s\n",
+         (ctx.reason && *ctx.reason) ? ctx.reason
+                                     : "resin diag: event wait deadline (a step's event never completed)");
     addf(out, "  utc: %s\n", utc_stamp(ctx.wall_seconds).c_str());
     addf(out, "  rank: %d   pid: %d   module: %u\n", ctx.rank, ctx.pid, ctx.module);
     addf(out, "  event slot: %d   last synEventQuery status: %d (22 = synBusy)\n", ctx.slot,

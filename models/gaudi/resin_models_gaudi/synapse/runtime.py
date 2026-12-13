@@ -59,6 +59,10 @@ _SIGNATURES: dict[str, tuple[object, list[object]]] = {
     "rg_last_error": (C.c_char_p, []),
     "rg_init": (C.c_int, [C.c_int]),
     "rg_module_id": (C.c_int, []),
+    # The diag's rank and the on-demand capture: this process's rank for the file name and body, and a way to write
+    # the file from a failure path that is not the rank's own deadline (a peer failed first).
+    "rg_set_rank": (None, [C.c_int]),
+    "rg_diag_capture": (C.c_int, [C.c_char_p]),
     "rg_driver_version": (C.c_int, [C.c_char_p, C.c_int]),
     "rg_sync": (C.c_int, []),
     "rg_sync_all": (C.c_int, []),
@@ -183,6 +187,24 @@ class Device:
         self._glue: Any = None
         self._compiles: dict[int, int] = {}
         self._compiles_lock = threading.Lock()
+
+    def set_rank(self, rank: int) -> None:
+        """State this process's rank for the diag: its file name and body carry it, so four ranks' captures from one
+        stall can be compared. The runtime keeps -1 (unknown) until this is called -- a guessed 0 would make the
+        ranks indistinguishable, which is the defect the capture exists to fix."""
+        self.lib.rg_set_rank(int(rank))
+
+    def diag_capture(self, reason: str) -> bool:
+        """Write this rank's diag NOW, from a failure path (best effort; never raises).
+
+        The deadline path already writes one, but only the rank whose gate expires: the ranks that were merely ahead
+        are killed by the launcher before their own deadlines fire, so a four-rank stall produced one file and the
+        error's advice -- "compare the ranks' collective counts" -- could not be followed. Every rank calls this when
+        it sees a step failure, so the capture is one file a rank, no collectives, no blocking."""
+        try:
+            return self.lib.rg_diag_capture(str(reason).encode()) == 0
+        except Exception:  # noqa: BLE001 - a capture must never mask the failure it is documenting
+            return False
 
     @property
     def glue(self) -> Any:

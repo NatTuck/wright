@@ -64,6 +64,16 @@ static synDeviceId g_dev;
 static bool g_init = false;
 static int g_card = -1;
 static unsigned g_module = 0;
+// THIS PROCESS'S RANK, for the diag's filename and body. The diag used to say `rank: -1` because nothing
+// plumbed it: the rank is a property of the LAUNCH (one process a card), so the launcher states it
+// (`rg_set_rank`) and the deadline path reads it. -1 stays "unknown", never a guessed 0.
+static int g_rank = -1;
+// The driver's reset counters AT DEVICE OPEN (`hlthunk_get_reset_count_info`, what the diag prints as
+// `resets: hard N`). They are cumulative since driver load, so a value alone cannot be attributed to a run: a
+// deadline prints the baseline beside the current count and the delta is the evidence. 0 = not read.
+static unsigned g_reset_baseline_hard = 0;
+static unsigned g_reset_baseline_soft = 0;
+static bool g_reset_baseline_known = false;
 static const int kContexts = 8;
 static std::atomic<Context*> g_contexts[kContexts] = {};
 static int g_context_count = 0;
@@ -83,6 +93,13 @@ static std::unordered_map<uint64_t, uint64_t> g_alloc;
 static std::mutex g_alloc_mu;
 
 RG_API int64_t rg_now_ns();
+// THIS PROCESS'S RANK (`rg_set_rank`), for the diag's filename and body; -1 until a launcher states it.
+RG_API void rg_set_rank(int rank);
+// The driver's per-card reset counters (defined with the device probe, below; read at open for the baseline).
+static bool reset_counts(unsigned* hard, unsigned* soft);
+// Write this rank's diag NOW, from the failure path (`rg_diag_capture`), for a rank that saw a peer's failure
+// rather than its own deadline. Best effort, no device call of its own beyond the probe, never blocks.
+RG_API int rg_diag_capture(const char* reason);
 
 // Bounded event waits. A host blocked in synEventSynchronize has no bound: a wedged device costs the
 // whole blind window before the container's restart policy notices (ten minutes, measured). The
@@ -167,6 +184,14 @@ RG_API int rg_init(int card) {
         return -1;
     }
     g_module = module;
+    // THE RESET BASELINE, taken at open: the driver's counters are cumulative since driver load, so a deadline
+    // prints this beside the current value and the delta is what belongs to the run.
+    {
+        unsigned hard = 0, soft = 0;
+        g_reset_baseline_known = reset_counts(&hard, &soft);
+        g_reset_baseline_hard = hard;
+        g_reset_baseline_soft = soft;
+    }
     Context* c = new_context(0);
     if (!c) return -1;
     CHK(synHostMalloc(g_dev, kStage, 0, &c->stage));
@@ -178,6 +203,8 @@ RG_API int rg_init(int card) {
 }
 
 RG_API int rg_module_id() { return g_init ? int(g_module) : -1; }
+
+RG_API void rg_set_rank(int rank) { g_rank = rank; }
 
 RG_API int rg_driver_version(char* out, int size) {
     CHK(synDriverGetVersion(out, unsigned(size)));
@@ -462,9 +489,22 @@ static std::string device_probe() {
     }
     if (auto reset = ResetCount(sym("hlthunk_get_reset_count_info"))) {
         struct hlthunk_reset_count_info info = {};
-        if (reset(fd, &info) == 0)
-            diag::addf(out, "  resets: hard %u, soft %u\n", info.hard_reset_count,
-                       info.soft_reset_count);
+        if (reset(fd, &info) == 0) {
+            // THE BASELINE AND THE DELTA, because the counters are cumulative since driver load: a `hard 1` that
+            // was already 1 when this process opened the device is not this run's fault, and without the pair the
+            // reader cannot tell (an earlier investigation attributed an inherited reset to a run).
+            if (g_reset_baseline_known) {
+                diag::addf(out,
+                           "  resets: hard %u (baseline %u, delta %d), soft %u (baseline %u, delta %d)\n",
+                           info.hard_reset_count, g_reset_baseline_hard,
+                           int(info.hard_reset_count) - int(g_reset_baseline_hard),
+                           info.soft_reset_count, g_reset_baseline_soft,
+                           int(info.soft_reset_count) - int(g_reset_baseline_soft));
+            } else {
+                diag::addf(out, "  resets: hard %u, soft %u (baseline not read at open)\n",
+                           info.hard_reset_count, info.soft_reset_count);
+            }
+        }
     }
     if (auto close_fd = Close(sym("hlthunk_close"))) close_fd(fd);
     dlclose(lib);
@@ -557,6 +597,36 @@ static void dfa_window(int slot, synEventHandle ev, int64_t cap_ns, const char* 
     diag::append(t_diag_path, line);
 }
 
+// The driver's per-card reset counters. Read at device open (the baseline) and again at a deadline (the current
+// value); `hlthunk_get_reset_count_info` is cumulative since driver load, so only the pair means anything.
+static bool reset_counts(unsigned* hard, unsigned* soft) {
+    void* lib = dlopen("libhlml.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) lib = dlopen("/usr/lib/habanalabs/libhlml.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libhlml.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return false;
+    using OpenByModule = int (*)(uint32_t);
+    using ResetCountFn = int (*)(int, struct hlthunk_reset_count_info*);
+    using CloseFn = int (*)(int);
+    auto open_by_module = OpenByModule(dlsym(lib, "hlthunk_open_control_by_module_id"));
+    auto reset = ResetCountFn(dlsym(lib, "hlthunk_get_reset_count_info"));
+    auto close_fd = CloseFn(dlsym(lib, "hlthunk_close"));
+    bool ok = false;
+    if (open_by_module && reset && close_fd) {
+        const int fd = open_by_module(g_module);
+        if (fd >= 0) {
+            struct hlthunk_reset_count_info info = {};
+            if (reset(fd, &info) == 0) {
+                *hard = info.hard_reset_count;
+                *soft = info.soft_reset_count;
+                ok = true;
+            }
+            close_fd(fd);
+        }
+    }
+    dlclose(lib);
+    return ok;
+}
+
 // ---------------------------------------------------------------- events
 // A small pool of reusable stream events (g_ev), for completions that wait on one step only. A slot records
 // the work issued so far on the current context.
@@ -571,6 +641,7 @@ RG_API int rg_event_record(int slot) {
 // The context the capture needs, from what this wait already holds.
 static diag::Context diag_context(int slot, int64_t deadline_ns, int status) {
     diag::Context ctx;
+    ctx.rank = g_rank;
     ctx.module = g_module;
     ctx.pid = int(getpid());
     ctx.slot = slot;
@@ -610,6 +681,26 @@ static int capture_then_fail(int slot, synEventHandle ev, int64_t deadline_ns, i
                           head(path, error);
                       });
     return -1;
+}
+
+// THE ON-DEMAND CAPTURE: this rank's diag, written NOW, for a failure this rank did not itself wait on a deadline
+// for. A stalled collective is a property of the GROUP, but only the rank whose gate expires writes a file, and the
+// ranks that were merely ahead are killed by the launcher before their own deadlines fire -- so a four-rank stall
+// produced one file, from the one rank that timed out, and the error's own advice ("compare the ranks' collective
+// counts") could not be followed. The launcher calls this on every rank's failure path: no collective, no lock, no
+// blocking, one file per rank and pid (`diag::on_deadline`'s name already carries both).
+//
+// It is the same body the deadline writes, with the reason as its first line, and the same order -- capture,
+// WRITE, then return -- because a file that is not durable is not evidence.
+RG_API int rg_diag_capture(const char* reason) {
+    const std::string probe = device_probe();
+    diag::Context ctx = diag_context(-1, 0, -1);
+    ctx.reason = (reason && *reason) ? reason : "resin diag: step failure (captured on the failure path)";
+    bool written = false;
+    std::string path = diag::on_deadline(ctx, g_step_ring, probe.c_str(),
+                                        [&](const char* p, const char*) { written = p && *p; });
+    (void)path;
+    return written ? 0 : -1;
 }
 
 // Poll the slot to the hard deadline. 0 done, -1 on an error (a failed query, or the deadline).

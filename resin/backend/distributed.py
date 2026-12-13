@@ -584,12 +584,29 @@ class DistributedWorker:
         except BaseException as exc:
             # the exception's message, not `Type: message`: a Python class name is not for a client
             error = str(exc) or type(exc).__name__
+            # THE EVIDENCE, ON EVERY RANK THAT SEES THE FAILURE. The deadline path writes a diag only on the rank
+            # whose gate expires; the ranks that were merely ahead are killed by the launcher before their own
+            # deadlines fire, so a group stall produced ONE file and the error's own advice -- "compare the ranks'
+            # collective counts" -- could not be followed. This is best effort and must never mask the failure.
+            self._capture_diag(error)
             # a refusal names its rows: the gate contains it only if every rank refused the same ones
             rows = getattr(exc, "_resin_failed_rows", None)
             if isinstance(rows, list) and rows:
                 error = refused_message(error, [int(row) for row in rows])
         self._step_gate(self._transport.finished, command["step_id"], error, interrupt)
         return result
+
+    def _capture_diag(self, reason: str) -> None:
+        """Write this rank's diag file for a step failure (best effort; never raises, never blocks)."""
+        device = getattr(self.runner, "device", None)
+        capture = getattr(device, "diag_capture", None)
+        if capture is None:
+            return
+        rank = getattr(self.groups, "rank", "?")
+        try:
+            capture(f"resin diag: step failure on rank {rank}: {reason}"[:400])
+        except Exception:  # noqa: BLE001 - a capture must never mask the failure it is documenting
+            pass
 
     def _step_gate(self, gate, step_id, error, interrupt):
         """A gate of a step. After Ctrl-C in this rank's step, the other ranks still learn at
@@ -629,6 +646,7 @@ class DistributedWorker:
                 else:
                     self._local_command(command)
             except DistributedExecutionError as exc:
+                self._capture_diag(str(exc))
                 self.failure = self.failure or str(exc)
 
 

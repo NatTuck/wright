@@ -178,6 +178,62 @@ class CollectiveRunner:
         )
 
 
+def test_a_step_failure_captures_this_ranks_diag_and_never_masks_it():
+    """THE FAILURE PATH'S EVIDENCE. A stalled collective is a property of the GROUP, but the deadline path writes a
+    diag only on the rank whose gate expires -- the ranks that were merely ahead are killed by the launcher before
+    their own deadlines fire, so a four-rank stall produced ONE file and the error's own advice ("compare the ranks'
+    collective counts") could not be followed. Every rank that sees a step failure now writes its own, and a capture
+    that fails must never mask the failure it documents."""
+    from types import SimpleNamespace
+
+    captured = []
+
+    class Device:
+        def diag_capture(self, reason):
+            captured.append(reason)
+            return True
+
+    worker = object.__new__(DistributedWorker)
+    worker.runner = SimpleNamespace(device=Device())
+    worker.groups = SimpleNamespace(rank=2)
+    worker._capture_diag("collective 3120 (all_gather) pending after 60 s")
+    assert len(captured) == 1
+    # the reason names the rank and the collective, which is what a cross-rank comparison needs
+    assert "rank 2" in captured[0] and "collective 3120" in captured[0]
+    # a runner with no device, or a device that offers no capture, is tolerated
+    worker.runner = SimpleNamespace()
+    worker._capture_diag("x")
+    worker.runner = SimpleNamespace(device=object())
+    worker._capture_diag("x")
+    # and a capture that raises is swallowed: the failure it documents is what must surface
+    class Broken:
+        def diag_capture(self, reason):
+            raise RuntimeError("no file")
+
+    worker.runner = SimpleNamespace(device=Broken())
+    worker._capture_diag("x")
+    assert len(captured) == 1
+
+
+def test_the_capture_is_on_the_failure_path_only():
+    """Instrument-only: the capture must not run on the success path. Both call sites in `distributed.py` sit inside
+    an `except` branch, so a healthy step pays nothing."""
+    from pathlib import Path
+
+    lines = Path("resin/backend/distributed.py").read_text().splitlines()
+    sites = [
+        at
+        for at, line in enumerate(lines)
+        if "_capture_diag(" in line and "def " not in line
+    ]
+    assert len(sites) == 2, sites
+    for at in sites:
+        window = [line.strip() for line in lines[max(0, at - 12) : at]]
+        assert any(line.startswith("except ") for line in window), (
+            f"the capture at line {at + 1} is not inside an except branch: {window}"
+        )
+
+
 def _run_case(groups, case, transport=None):
     runner = CollectiveRunner(groups, case)
     worker = DistributedWorker(runner, groups, transport=transport)

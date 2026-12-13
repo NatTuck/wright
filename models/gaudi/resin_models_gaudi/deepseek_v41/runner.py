@@ -247,6 +247,10 @@ class DeepSeekV41GaudiRunner:
         # Incremented where the round is TAKEN (`_forward_cp4`), exposed to the bench's records
         # (`resin/bench.py`, beside `compiles_after_start`) and to serving's log.
         self.cp4_rounds = 0
+        # THE DIAG'S RANK. A stall writes one diag file a rank, and the name has to say WHICH rank: `rank-1` (the
+        # unplumbed default) made four ranks' captures indistinguishable.
+        if self.device is not None and hasattr(self.device, "set_rank"):
+            self.device.set_rank(self.rank)
         cfg = DeepSeekV41Config.from_hugging_face(
             json.loads((Path(checkpoint) / "config.json").read_text())
         )

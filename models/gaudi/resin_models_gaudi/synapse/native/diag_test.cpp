@@ -115,6 +115,45 @@ static void a_failed_write_is_reported_not_swallowed() {
     CHECK(!err_seen.empty());    // and why
 }
 
+// AN ON-DEMAND CAPTURE SAYS WHY IT EXISTS. A rank that never hit its own deadline (it saw a peer's failure and was
+// killed by the launcher) must not write a file that claims "event wait deadline": the reason is the first line,
+// and the file name still carries the rank and pid, so four ranks' files sort and compare.
+static void an_on_demand_capture_states_its_reason_and_its_rank() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/c";
+    diag::Context ctx = context(dir.c_str());
+    ctx.slot = -1;               // no event slot: nothing was waited on
+    ctx.query_status = -1;
+    ctx.reason = "resin diag: step failure (captured on the failure path)";
+    step_ring::Ring ring;
+    ring.push(57, 3120, 0, 57);
+    std::string path;
+    diag::on_deadline(ctx, ring, "", [&](const char* p, const char*) { path = p ? p : ""; });
+    const std::string text = read_all(path);
+    // the reason, not the deadline's line
+    CHECK(text.find("resin diag: step failure (captured on the failure path)") != std::string::npos);
+    CHECK(text.find("resin diag: event wait deadline") == std::string::npos);
+    // and the rank is in the name AND the body, so the four ranks' captures can be compared
+    CHECK(path.find("rank3-pid") != std::string::npos);
+    CHECK(text.find("rank: 3") != std::string::npos);
+    // the counters that make a cross-rank comparison possible are present
+    CHECK(text.find("program run: 1063") != std::string::npos);
+    CHECK(text.find("collectives issued: 715536") != std::string::npos);
+    CHECK(text.find("programs=57 collectives=3120") != std::string::npos);
+}
+
+// AN UNKNOWN RANK IS -1, NEVER A GUESSED 0. The default context has no rank, and the file must say so: a `rank0`
+// invented by a default would silently make four ranks' captures indistinguishable.
+static void an_unknown_rank_stays_minus_one() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/d";
+    diag::Context ctx = context(dir.c_str());
+    ctx.rank = -1;
+    step_ring::Ring ring;
+    std::string path;
+    diag::on_deadline(ctx, ring, "", [&](const char* p, const char*) { path = p ? p : ""; });
+    CHECK(path.find("rank-1-pid") != std::string::npos);
+    CHECK(read_all(path).find("rank: -1") != std::string::npos);
+}
+
 static void the_directory_is_created_and_the_env_var_honoured() {
     const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/deep/er";
     setenv("RESIN_DIAG_DIR", dir.c_str(), 1);
@@ -142,6 +181,8 @@ int main() {
     the_file_keeps_the_whole_ring();
     a_failed_write_is_reported_not_swallowed();
     the_directory_is_created_and_the_env_var_honoured();
+    an_on_demand_capture_states_its_reason_and_its_rank();
+    an_unknown_rank_stays_minus_one();
     the_utc_stamp_is_utc_and_sortable();
     if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
     printf("diag_test: ok\n");
