@@ -241,6 +241,12 @@ class DeepSeekV41GaudiRunner:
         else:
             self.device, rank, nranks = ranks.open_rank(groups, card, "DeepSeek-V4.1-Flash")
         self.rank, self.nranks = rank, nranks
+        # THE CP4 ROUNDS THIS PROCESS HAS SERVED, as a NUMBER and not a debug print. `compiles_after_start` is a
+        # graph count, not rounds, and every other trace of a round lives behind `RESIN_DS41_CP4_DEBUG` or
+        # `HOST_PROF` -- so without this the claim "the 20k prompt ran CP4 rounds" had no evidence in an artifact.
+        # Incremented where the round is TAKEN (`_forward_cp4`), exposed to the bench's records
+        # (`resin/bench.py`, beside `compiles_after_start`) and to serving's log.
+        self.cp4_rounds = 0
         cfg = DeepSeekV41Config.from_hugging_face(
             json.loads((Path(checkpoint) / "config.json").read_text())
         )
@@ -349,6 +355,9 @@ class DeepSeekV41GaudiRunner:
             _cp4_refuse(plan, reason, self.rank)
         if rnd is None:
             return self.executor.forward(plan)
+        # A ROUND IS TAKEN (selection and an allowed tail returned above): count it before it runs, so a round
+        # that later fails is still visible as one that was attempted.
+        self.cp4_rounds += 1
 
         # AN ODD ROUND TAKES THE ROUND. It used to delegate to the ordinary path, because the ratio-2
         # compressor pairs consecutive positions and a round whose last real position is EVEN leaves a pending

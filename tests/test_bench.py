@@ -133,6 +133,36 @@ def test_prefill_measures_actual_chunked_inputs_and_keeps_engine_resident():
     )
 
 
+def test_a_runner_that_counts_cp4_rounds_reports_them_in_the_record():
+    """`cp4_rounds` beside `compiles_after_start`, because they answer different questions: a graph count says
+    whether anything compiled after warmup, a round count says whether the prefill actually took the CP4 path. A
+    runner with no counter (every non-CP4 model) has no such field, rather than a misleading zero."""
+    raw = Runner(chunked=True)
+    raw.cp4_rounds = 5
+    runner = BenchmarkRunner(raw)
+    engine = Engine(runner, max_running_requests=1, context_length=64)
+    record = run_sweep(
+        engine,
+        [BenchCase(phase="prefill", context_length=7, batch_size=1)],
+        runner=runner,
+        prompt_tokens=[1, 2, 3],
+        warmup_steps=1,
+        measure_steps=1,
+    )[0]
+    assert record["cp4_rounds"] == 5
+    plain = BenchmarkRunner(Runner(chunked=True))
+    engine = Engine(plain, max_running_requests=1, context_length=64)
+    other = run_sweep(
+        engine,
+        [BenchCase(phase="prefill", context_length=7, batch_size=1)],
+        runner=plain,
+        prompt_tokens=[1, 2, 3],
+        warmup_steps=1,
+        measure_steps=1,
+    )[0]
+    assert "cp4_rounds" not in other
+
+
 def test_decode_counts_real_steps_and_keeps_cohort_until_window_completes():
     runner = BenchmarkRunner(Runner())
     engine = Engine(runner, max_running_requests=2, context_length=64)

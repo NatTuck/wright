@@ -897,6 +897,11 @@ def run_sweep(
                         if hasattr(runner.runner, "compiles_after_start")
                         else {}
                     ),
+                    **(
+                        {"cp4_rounds": runner.runner.cp4_rounds}
+                        if hasattr(runner.runner, "cp4_rounds")
+                        else {}
+                    ),
                     "graph_counts": {
                         key: sum(s["graph_counts"].get(key, 0) for s in samples)
                         for key in {key for s in samples for key in s["graph_counts"]}
@@ -1300,6 +1305,11 @@ def run_grid(
                 if hasattr(runner.runner, "compiles_after_start")
                 else {}
             ),
+            **(
+                {"cp4_rounds": runner.runner.cp4_rounds}
+                if hasattr(runner.runner, "cp4_rounds")
+                else {}
+            ),
             "graph_counts": {},
             "overlap_counts": {"enqueues": 0, "continuations": 0},
             **host_fields(host_before, host_snapshot()),
@@ -1404,6 +1414,11 @@ def run_grid(
             **(
                 {"compiles_after_start": runner.runner.compiles_after_start}
                 if hasattr(runner.runner, "compiles_after_start")
+                else {}
+            ),
+            **(
+                {"cp4_rounds": runner.runner.cp4_rounds}
+                if hasattr(runner.runner, "cp4_rounds")
                 else {}
             ),
             "graph_counts": {

@@ -2038,6 +2038,11 @@ def _serve_claimed_rank(rank: int, options: dict, claim, replica=None) -> None:
         compiles = getattr(runner, "compiles_after_start", None)
         if compiles is not None:
             logger.info(f"graph compilations after startup: {compiles}")
+        # THE CP4 ROUNDS, in the same place and for the same reason: a serving log that says "0 compiles after
+        # startup" says nothing about whether the prefill took the CP4 path.
+        rounds = getattr(runner, "cp4_rounds", None)
+        if rounds is not None:
+            logger.info(f"CP4 prefill rounds: {rounds}")
         if replica is not None:
             replica.close()
         runner.close()

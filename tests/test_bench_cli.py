@@ -34,6 +34,129 @@ def test_model_defaults_build_valid_natural_sweeps(name):
     ] == [(8192, batch) for batch in (1, 2, 4, 8, 16, 32, 64)]
 
 
+def test_the_context_capacity_is_stated_on_its_own_without_prefilling_it(monkeypatch):
+    """THE POINT OF `--context-capacity`: a production configuration must ADMIT the shipping 512k capacity, and the
+    cases must stay SHORT. A case's `--context-lengths` is a prompt length -- the harness prefills it -- so
+    "capacity 512,000 with 3k and 20k prompts" is only expressible if the capacity is its own number. Without
+    this, the only way to reach 512k of capacity was a 511,956-token prompt, i.e. exactly the long run nobody
+    wants for a correctness check."""
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    monkeypatch.setenv("RESIN_DS41_CP4", "1")
+    spec, cases, _, options = bench._configuration(
+        bench.argument_parser().parse_args(
+            [
+                "--model", "deepseek_v41-gaudi2-tp4",
+                "--phases", "decode",
+                "--decode-context-lengths", "3000,20000",
+                "--decode-batch-sizes", "1",
+                "--context-capacity", "512000",
+                "--prefix-cache",
+            ]
+        )
+    )  # fmt: skip
+    # the PROMPTS are unchanged: 3k and 20k, nothing near the capacity
+    assert [case["context_length"] for case in cases] == [3000, 20000]
+    assert max(case["context_length"] for case in cases) == 20000
+    # and the Engine's capacity is the stated one, which is what the gate judged and what the runner is built for
+    from resin.bench import BenchCase
+
+    parsed = [BenchCase(**case) for case in cases]
+    assert bench._engine_capacity(parsed, options) == 512000
+    assert options["context_capacity"] == 512000
+
+
+def test_a_stated_capacity_below_512k_is_refused_without_the_env(monkeypatch):
+    """The other half: stating a capacity below the shipping one is the same fault as `--context-lengths 16384`,
+    and the gate must judge the STATED value (the Engine's), not the prompts' (which would pass, since 20k of
+    prompt needs only ~20k). 100,000 is above what the prompts need and below 512,000, so the ONLY thing wrong
+    with the configuration is the capacity -- which is exactly what the gate must catch."""
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    monkeypatch.setenv("RESIN_DS41_CP4", "1")
+    with pytest.raises(ValueError, match="context_capacity=100000 < 512000"):
+        bench._configuration(
+            bench.argument_parser().parse_args(
+                [
+                    "--model", "deepseek_v41-gaudi2-tp4",
+                    "--phases", "decode",
+                    "--decode-context-lengths", "3000,20000",
+                    "--decode-batch-sizes", "1",
+                    "--context-capacity", "100000",
+                    "--prefix-cache",
+                ]
+            )
+        )  # fmt: skip
+    # with the debug label it builds, and the metadata would say `debug_only_config`
+    monkeypatch.setenv("ENABLE_DEBUG_ONLY_CONFIGS", "1")
+    with pytest.warns(UserWarning, match="DEBUG-ONLY"):
+        _, cases, _, options = bench._configuration(
+            bench.argument_parser().parse_args(
+                [
+                    "--model", "deepseek_v41-gaudi2-tp4",
+                    "--phases", "decode",
+                    "--decode-context-lengths", "3000,20000",
+                    "--decode-batch-sizes", "1",
+                    "--context-capacity", "100000",
+                    "--prefix-cache",
+                ]
+            )
+        )  # fmt: skip
+    assert options["context_capacity"] == 100000
+    assert [case["context_length"] for case in cases] == [3000, 20000]
+
+
+def test_a_stated_capacity_below_the_prompts_is_refused():
+    """A capacity smaller than a prompt plus its generated positions is a run the Engine would refuse at admission
+    (or admit and overrun), so it is refused here, by name, and not left to the first step."""
+    from resin.bench import BenchCase
+
+    cases = [BenchCase(phase="decode", context_length=20000, batch_size=1)]
+    with pytest.raises(ValueError, match="is below what these cases need"):
+        bench._engine_capacity(cases, {"context_capacity": 20000, "warmup_steps": 5, "measure_steps": 20,
+                                       "draft_tokens": 0})  # fmt: skip
+    # equal to the derived value is fine (that is the ordinary sweep), and larger is the point of the flag
+    assert bench._engine_capacity(cases, {"warmup_steps": 5, "measure_steps": 20, "draft_tokens": 0}) == 20029
+    assert bench._engine_capacity(
+        cases, {"context_capacity": 20029, "warmup_steps": 5, "measure_steps": 20, "draft_tokens": 0}
+    ) == 20029
+
+
+def test_a_stated_capacity_reaches_the_gate_and_the_spawn_with_short_prompts(monkeypatch):
+    """END TO END, and the reason the option exists: a production configuration at the shipping 512k capacity with
+    3k and 20k prompts must pass the gate and reach the spawn -- no 512k prompt anywhere -- and the same run with
+    the capacity stated below 512k must be refused before the spawn."""
+    from resin import Parallelism
+
+    calls = []
+    monkeypatch.setattr(bench.resin.process, "spawn", lambda *a, **k: calls.append("spawn"))
+    monkeypatch.setattr(bench, "create_runner", lambda *a, **k: calls.append("runner"))
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    monkeypatch.setenv("RESIN_DS41_CP4", "1")
+    cases = [
+        dict(phase="decode", context_length=3000, batch_size=1),
+        dict(phase="decode", context_length=20000, batch_size=1),
+    ]
+    kwargs = dict(
+        parallelism=Parallelism(world_size=4, attn_tp=4),
+        prefill_chunk_size=4096,
+        draft_tokens=3,
+        prefix_cache=True,
+        warmup_steps=2,
+        measure_steps=5,
+    )
+    # the capacity below the shipping one is refused BEFORE a rank exists
+    with pytest.raises(ValueError, match="context_capacity=100000 < 512000"):
+        bench.run_benchmark(
+            "deepseek_v41-gaudi2-tp4", "/missing", cases, context_capacity=100000, **kwargs
+        )
+    assert calls == []
+    # the shipping capacity with the same short prompts passes the gate and spawns
+    with pytest.raises(FileNotFoundError):  # the stubbed spawn wrote no results file
+        bench.run_benchmark(
+            "deepseek_v41-gaudi2-tp4", "/missing", cases, context_capacity=512000, **kwargs
+        )
+    assert calls == ["spawn"]
+
+
 def test_the_natural_sweep_is_a_DEBUG_configuration_for_dsv41(monkeypatch):
     """The ladder above stops at 65,536 tokens: for a 512k model that is a debug sweep, and the bench must refuse
     it without the env var rather than measure it and label the artifact from memory. With the env var it builds,

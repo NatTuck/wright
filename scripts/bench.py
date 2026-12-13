@@ -118,6 +118,31 @@ def _context_capacity(cases, options):
     return max(case.context_length for case in cases) + headroom
 
 
+def _engine_capacity(cases, options) -> int:
+    """The Engine's ``context_length``: the cases' own capacity, or the stated ``--context-capacity`` when larger.
+
+    TWO QUANTITIES, TWO NAMES. A case's ``context_length`` is a PROMPT LENGTH -- the harness builds and prefills a
+    prompt that long -- while the Engine's capacity is how much context the KV arena and the scheduler admit. They
+    are equal in a sweep that walks up to its capacity, and they are NOT equal when the point of the run is to
+    admit the shipping 512k capacity without spending four minutes prefilling 512k tokens: a correctness boot at
+    512k capacity with 3k and 20k prompts states the capacity and leaves the prompts small.
+
+    It may never be SMALLER than the cases need: a capacity below the longest prompt plus its generated positions
+    is a run the Engine would refuse at admission (or worse, admit and overrun), so it is refused here, by name.
+    """
+    derived = _context_capacity(cases, options)
+    stated = options.get("context_capacity")
+    if stated is None:
+        return derived
+    if stated < derived:
+        raise ValueError(
+            f"--context-capacity {stated} is below what these cases need ({derived} = the longest prompt "
+            f"{max(case.context_length for case in cases)} + {derived - max(case.context_length for case in cases)}"
+            " generated positions)"
+        )
+    return stated
+
+
 def _resolved_prefix_cache(cases, options) -> bool:
     """The Engine's `prefix_cache` option, resolved once, so the production gate and the Engine cannot disagree.
 
@@ -438,7 +463,7 @@ def _rank(
     # Engine resolves it; the verdict is handed to `_run_rank`, so the refusal here and the artifact's
     # `production_check` metadata are ONE decision rather than two computations that could disagree.
     cases = [BenchCase(**case) for case in case_values]
-    context_capacity = _context_capacity(cases, options)
+    context_capacity = _engine_capacity(cases, options)
     production_check = check_production(
         get_model(model),
         draft_tokens=options["draft_tokens"],
@@ -839,6 +864,9 @@ def _validate_configuration(model, cases, topology, options):
             raise ValueError(f"{name} must be an integer >= {minimum}")
     if accepted_drafts is not None and type(accepted_drafts) is not int:
         raise ValueError("accepted_drafts must be an integer or None")
+    stated = options.get("context_capacity")
+    if stated is not None and (type(stated) is not int or stated < 1):
+        raise ValueError("context_capacity must be an integer >= 1, or omitted")
     if not 0 < options["gpu_memory_utilization"] < 1:
         raise ValueError("gpu_memory_utilization must be between zero and one")
     check_cache_types(spec, options.get("cache_types"))
@@ -870,10 +898,13 @@ def _validate_configuration(model, cases, topology, options):
     # `text` holds the knobs `run_benchmark` merges into the option names flat (`prompt_files`,
     # `text_output_tokens`), and the CLI path calls this before that merge; `_context_capacity` reads them flat, so
     # merge here too or the capacity the gate sees would differ from the capacity the runner is built for.
+    # THE CAPACITY THE ENGINE WILL ACTUALLY HAVE, which is not always the cases' own: `--context-capacity`
+    # states it on its own, and the gate must judge the value the Engine is built for, not the prompts'.
+    resolved = {**(options.get("text") or {}), **options}
     check_production(
         spec,
         draft_tokens=draft_tokens,
-        context_capacity=_context_capacity(parsed, {**(options.get("text") or {}), **options}),
+        context_capacity=_engine_capacity(parsed, resolved),
         prefix_cache=_resolved_prefix_cache(parsed, options),
     )
 
@@ -901,6 +932,7 @@ def run_benchmark(
     cache_types: tuple[str | None, str | None] | None = None,
     grid: dict | None = None,
     prefix_cache: bool | None = None,
+    context_capacity: int | None = None,
 ) -> list[dict]:
     """One load and graph catalog for all compatible points in this sweep.
 
@@ -933,6 +965,7 @@ def run_benchmark(
         step_transport=step_transport,
         grid=grid,
         prefix_cache=prefix_cache,
+        context_capacity=context_capacity,
         assistant_checkpoint=None
         if assistant_checkpoint is None
         else str(assistant_checkpoint),
@@ -1115,6 +1148,15 @@ def argument_parser() -> argparse.ArgumentParser:
         "--decode-context-lengths",
         type=_integers,
         help="initial decode context lengths (default: 8192)",
+    )
+    parser.add_argument(
+        "--context-capacity",
+        type=int,
+        metavar="TOKENS",
+        help="the Engine's context capacity, stated on its own (default: derived from the longest prompt plus "
+        "the generated positions the harness reserves). A case's --context-lengths is a PROMPT LENGTH and the "
+        "harness prefills it; the capacity is how much context the KV arena and the scheduler admit. Use this "
+        "to measure the shipping 512k capacity without prefilling 512k tokens",
     )
     parser.add_argument(
         "--batch-sizes",
@@ -1380,6 +1422,7 @@ def _configuration(args):
         draft_tokens=max(drafts),
         grid=grid,
         prefix_cache=args.prefix_cache,
+        context_capacity=args.context_capacity,
         accepted_drafts=args.accepted_drafts,
         warmup_steps=args.warmup_steps,
         measure_steps=args.measure_steps,

@@ -87,6 +87,7 @@ def runner(*, ordinary: bool = False):
     """
     stub = object.__new__(Runner)
     stub.rank = 0
+    stub.cp4_rounds = 0
     stub.called = []
 
     def forward(p, *a, **k):
@@ -317,6 +318,36 @@ def test_plan_route_agrees_with_the_planner():
                 else None
             )
             assert rnd == planned, (length, start)
+
+
+def test_a_served_round_is_counted_without_any_debug_switch(monkeypatch):
+    """THE COUNTER AN ARTIFACT NEEDS. `compiles_after_start` is a graph count, not rounds, and every other trace of
+    a round lives behind `RESIN_DS41_CP4_DEBUG`/`HOST_PROF` -- which a production boot does not set. So
+    `cp4_rounds` increments where a round is TAKEN, and it is what makes "the 20k prompt ran CP4 rounds" a fact in
+    a record rather than a claim about a log line that was never printed."""
+    monkeypatch.delenv("RESIN_DS41_CP4_DEBUG", raising=False)
+    monkeypatch.delenv("RESIN_DS41_CP4_HOST_PROF", raising=False)
+
+    class Reached(Exception):
+        """Stops `_forward_cp4` at the first thing a round does, so the count is observable without a device."""
+
+    def stop(*_args, **_kwargs):
+        raise Reached
+
+    stub = runner(ordinary=True)
+    assert stub.cp4_rounds == 0
+    stub._cp4_bind_window_page = stop
+    with pytest.raises(Reached):
+        Runner._forward_cp4(stub, plan(1, [DEEP], [ROUND]))
+    assert stub.cp4_rounds == 1, "a served round was not counted"
+    with pytest.raises(Reached):
+        Runner._forward_cp4(stub, plan(1, [DEEP + ROUND], [ROUND]))
+    assert stub.cp4_rounds == 2
+    # SELECTION and an ALLOWED TAIL are not rounds, and a decode step is not a round: none of them counts
+    assert Runner._forward_cp4(stub, plan(1, [0], [1000])) == "ordinary"
+    assert Runner._forward_cp4(stub, plan(1, [DEEP], [4])) == "ordinary"
+    assert Runner._forward_cp4(stub, plan(1, [0], [1], phase=BatchPhase.DECODE)) == "ordinary"
+    assert stub.cp4_rounds == 2, "something that is not a round was counted"
 
 
 # ---------------------------------------------------------------- the CP4-OFF arm
