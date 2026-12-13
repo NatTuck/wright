@@ -120,6 +120,38 @@ def _ordinary_prefill_allowed() -> bool:
     return os.environ.get(_ORDINARY_PREFILL_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _timed_calls(runner, inner, kind):
+    """``inner`` (a forward OR an enqueue) with one ``TIMINGS`` line per call: the executor's own host phases.
+
+    THE CALL INDEX IS THE POINT OF THE SECOND VERSION. The first version printed the phase deltas and nothing to
+    align them to, so a print could not be matched to a ``step_seconds`` entry, and it wrapped ``forward`` only
+    -- while a run with ``overlap`` (continuous completions, the bench's default and the server's) runs every
+    DECODE step through ``enqueue``. Both are fixed here: ``via`` says which path answered the plan, and ``call``
+    is a per-process monotonic index, so decode prints can be counted against the measured steps.
+
+    No behaviour change: the wrapped call's return value is passed through untouched, and nothing is installed
+    unless ``RESIN_DS41_TIMINGS`` is set.
+    """
+    import time as _t
+
+    def timed(plan, *args, **kwargs):
+        t0 = dict(runner.executor.timings)
+        w0 = _t.perf_counter()
+        out = inner(plan, *args, **kwargs)
+        w1 = _t.perf_counter()
+        t1 = runner.executor.timings
+        d = {k: round((t1[k] - t0[k]) / 1e6, 1) for k in t1}
+        d["wall"] = round((w1 - w0) * 1e3, 1)
+        d["phase"] = str(getattr(plan, "phase", "?"))
+        d["via"] = kind
+        runner._timing_calls = getattr(runner, "_timing_calls", 0) + 1
+        d["call"] = runner._timing_calls
+        print(f"TIMINGS {d}", flush=True)
+        return out
+
+    return timed
+
+
 def _ordinary_prefill_guard(inner, rank):
     """``inner`` with the CP4-OFF prefill rule enforced: no prefill above ``CP4_MIN_TOKENS`` runs ordinarily.
 
@@ -2025,21 +2057,6 @@ class DeepSeekV41GaudiRunner:
             # ordinary path with no round, no log and no error. (Unreachable today only because CP4 admission
             # refuses media by name; a silent discard one line from a refusal is not a design.)
             self.forward = self._forward_media(self.forward)
-        if __import__("os").environ.get("RESIN_DS41_TIMINGS"):
-            import time as _t
-            _fwd = self.forward
-            def _timed_forward(plan, *args, **kwargs):
-                t0 = dict(self.executor.timings)
-                w0 = _t.perf_counter()
-                out = _fwd(plan, *args, **kwargs)
-                w1 = _t.perf_counter()
-                t1 = self.executor.timings
-                d = {k: round((t1[k] - t0[k]) / 1e6, 1) for k in t1}
-                d["wall"] = round((w1 - w0) * 1e3, 1)
-                d["phase"] = str(getattr(plan, "phase", "?"))
-                print(f"TIMINGS {d}", flush=True)
-                return out
-            self.forward = _timed_forward
         if __import__("os").environ.get("RESIN_DS41_RANKCAP"):
             # EVERY RANK's copy of a per-layer capture: `dump_step` runs on rank 0 alone (the bench's followers
             # do not reach it), so the ordinary arm's ranks 1..3 have never been readable -- and a TP4 shard's
@@ -2113,6 +2130,15 @@ class DeepSeekV41GaudiRunner:
             # last step of the previous plan left in the executor. Wrapped on the runner, because
             # the executor's own attribute is read-only.
             self.enqueue = self._wrap_enqueue(self.enqueue)
+        # THE TIMINGS GO LAST, AND ON BOTH PATHS. `RESIN_DS41_TIMINGS` used to wrap `self.forward` only, and it
+        # was installed BEFORE `self.enqueue` existed -- so a run with `overlap`/continuous completions (which is
+        # the bench's default and the server's) printed nothing for decode: every decode step goes through
+        # `enqueue`, and the wrapper never saw one. A boot was spent on that (20 lines, all PREFILL, while
+        # `step_seconds` reported five measured decode steps). Both wrappers are installed here, after every
+        # other one, so neither can be discarded by a later assignment.
+        if __import__("os").environ.get("RESIN_DS41_TIMINGS"):
+            self.forward = _timed_calls(self, self.forward, "forward")
+            self.enqueue = _timed_calls(self, self.enqueue, "enqueue")
         # DIAGNOSTIC, NOT A FIX, AND IT MUST NOT BECOME ONE. `RESIN_DS41_SCRATCH_POISON=<i32>` overwrites the
         # step program's device scratch at the first step of each new request, so two runs that differ only
         # in the pattern differ only in the bytes the graph did NOT write. Invariant output under the pattern
