@@ -71,6 +71,18 @@ def _runner(
     )
 
 
+def _dump_arrivals(raw) -> None:
+    """Print this rank's gate arrivals (`CCLSKEW` lines) before it leaves. Every exit path calls it: a follower
+    leaves from `worker.serve()`, not from the end of `_run_rank`, and the skew needs all four rings."""
+    dump = getattr(getattr(raw, "device", None), "ccl_dump_arrivals", None)
+    if dump is None:
+        return
+    try:
+        dump()
+    except Exception:  # noqa: BLE001 - a diagnostic must never decide the run's fate
+        pass
+
+
 def _result_callback(report_path):
     """Keep a valid snapshot of completed cases and print untimed progress."""
     records = []
@@ -628,6 +640,7 @@ def _run_rank(
     )
     if groups is not None and worker is not None and not groups.is_driver:
         worker.serve()
+        _dump_arrivals(raw)  # a follower leaves here, so its ring must be printed here
         os._exit(0)
     metadata["production_check"] = production_check
     engine = (
@@ -788,12 +801,7 @@ def _run_rank(
                 raise
     # THE SKEW, before this rank goes: its last 128 gate arrivals, so the four ranks' logs can be compared index by
     # index. A collective completes only when every rank has issued it, and no single rank's counters can show that.
-    dump = getattr(getattr(raw, "device", None), "ccl_dump_arrivals", None)
-    if dump is not None:
-        try:
-            dump()
-        except Exception:  # noqa: BLE001 - a diagnostic must never decide the run's fate
-            pass
+    _dump_arrivals(raw)
     # Every rank exits together, so the runners release their cards together.
     if native is not None:
         raw.close()  # the followers stop serving
