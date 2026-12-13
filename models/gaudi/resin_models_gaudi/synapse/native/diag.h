@@ -192,12 +192,24 @@ inline std::string body(const Context& ctx, const step_ring::Ring& ring, const c
     addf(out, "\n");
     addf(out, "device state (best effort; a read that failed says so instead of lying):\n");
     addf(out, "%s\n", (probe && *probe) ? probe : "  (not collected)");
-    addf(out,
-         "\nnote: after this file is written the STEP wait blocks in synEventSynchronize for up to "
-         "RESIN_DFA_WAIT_S (default 720 s, wait.h DFA_CAP_DEFAULT_NS) so SCAL's 600 s no-progress TDR can "
-         "write its DFA (dfa_log.txt etc. under HABANA_LOGS); measured stall -> TDR: 601.2 s and 600.8 s "
-         "(notes/long-context/dfa-analysis.md). The window is opened AFTER the failure is published (see "
-         "on_deadline below): a window that runs first outlives the process and takes the message with it.\n");
+    // THE WINDOW IS THE DEADLINE'S, AND ONLY THE DEADLINE'S. This note used to promise a `synEventSynchronize`
+    // block unconditionally, which is false for an on-demand capture: that one is written on the failure path by a
+    // rank that is not waiting on a device (a follower has no step event to bound -- it is blocked in the
+    // transport's receive), so it takes no window and must not claim one.
+    if (ctx.reason == nullptr) {
+        addf(out,
+             "\nnote: after this file is written the STEP wait blocks in synEventSynchronize for up to "
+             "RESIN_DFA_WAIT_S (default 720 s, wait.h DFA_CAP_DEFAULT_NS) so SCAL's 600 s no-progress TDR can "
+             "write its DFA (dfa_log.txt etc. under HABANA_LOGS); measured stall -> TDR: 601.2 s and 600.8 s "
+             "(notes/long-context/dfa-analysis.md). The window is opened AFTER the failure is published (see "
+             "on_deadline below): a window that runs first outlives the process and takes the message with it.\n");
+    } else {
+        addf(out,
+             "\nnote: this is an ON-DEMAND capture, written on the failure path, so it took NO DFA window: the "
+             "rank is not waiting on a device (a follower is blocked in the transport's receive, which has no step "
+             "event to bound and no failure action of its own). The deadline's capture is the one that blocks for "
+             "RESIN_DFA_WAIT_S so SCAL's TDR can write its dump.\n");
+    }
     addf(out, "\nend of diag\n");
     return out;
 }

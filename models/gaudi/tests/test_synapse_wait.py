@@ -240,6 +240,42 @@ def test_the_busy_status_is_the_sdks_not_a_literal():
         assert int(declared.group(1)) not in (0, 1), "busy is neither success nor 1"
 
 
+def test_the_capture_is_FILLED_from_the_runtime_not_just_FORMATTED():
+    """`diag_test` proves the formatting with hand-set fields. Nothing proved that `diag_context` actually FILLS
+    them, and that is the line the whole capture exists for -- a regression dropping it leaves every test green
+    while the file says `?` forever. Live evidence that this is not hypothetical: all four 2026-12-13 captures say
+    `kind: ?` while the step ring in the same file says `kind=enqueue`, because `ctx.kind` was never assigned.
+
+    And the DFA window must be the WINDOW callable, not the publish one: the window blocks for up to 720 s against
+    a 600 s TDR, so a window that runs before the message is published destroys the message."""
+    runtime = (NATIVE / "runtime.cpp").read_text()
+    # THE THREE FIELDS, from the accessors and the ring, inside diag_context
+    context = runtime[runtime.index("static diag::Context diag_context(") :]
+    context = context[: context.index("\n}")]
+    assert "ctx.ccl_site = rg_ccl_last_site();" in context
+    assert "ctx.ccl_kind = rg_ccl_last_kind();" in context
+    # the wait's kind: recorded by the one place a finished step's kind arrives, read by the capture
+    assert "ctx.kind = g_last_step_kind.load(" in context
+    assert "g_last_step_kind.store(kind" in runtime
+    # the on-demand path must not pass off another thread's thread-local as this capture's step
+    assert "on_demand ? nullptr : t_wait_recipe" in context
+    assert "on_demand ? -1 : t_wait_step" in context
+    # AND THE WINDOW IS THE SECOND CALLABLE. `capture_then_fail` passes publish then window; `dfa_window` belongs
+    # in the window, after the publish lambda has closed.
+    capture = runtime[runtime.index("static int capture_then_fail(") :]
+    capture = capture[: capture.index("return -1;")]
+    publish_at = capture.index("head(path, error);")
+    window_at = capture.index("if (status == int(synBusy)) dfa_window(")
+    assert window_at > publish_at, "the DFA window runs before the message is published"
+    assert "}," in capture[publish_at:window_at], "the window is not a separate callable"
+    # and the on-demand capture takes NO window at all: a follower is blocked in the transport's receive, which
+    # has no step event to bound. (Anchored on the DEFINITION: the forward declaration at the top of the file
+    # would make this slice run through `dfa_window`'s own definition and always fail.)
+    on_demand = runtime[runtime.index("RG_API int rg_diag_capture(const char* reason) {") :]
+    on_demand = on_demand[: on_demand.index("return written ? 0 : -1;")]
+    assert "dfa_window" not in on_demand, "the on-demand capture opens a DFA window"
+
+
 def test_decision_headers_need_no_synapse():
     """The decision headers must stay free of Synapse, or the tests above cannot be built
     without the SDK and the module's premise is gone."""
