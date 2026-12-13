@@ -92,3 +92,16 @@ def test_both_paths_are_wrapped_and_the_enqueue_wrapper_is_installed_last():
         where = at(marker)
         if where is not None:
             assert enqueue > where, f"the timing wrapper hides `{marker}` instead of wrapping it"
+
+
+def test_the_prof_name_map_is_keyed_by_the_handle_not_by_compile_order():
+    """`PROF` lines carry the recipe HANDLE (`crates/resin-gaudi/src/step.rs`, `prof_line`), so `PROFNAME` must
+    key on the handle. The ordinary step map printed the position in the compile order instead, and the CP4 map's
+    own comment says that can drift -- the decode profile is exactly these recipes, so a drifted map would
+    misattribute the kernels the profile exists to rank."""
+    from resin_models_gaudi.deepseek_v41.model import DeepSeekV41Gaudi
+
+    source = inspect.getsource(DeepSeekV41Gaudi._compile)
+    line = next(line for line in source.splitlines() if "PROFNAME" in line)
+    assert "recipe.handle" in line, line
+    assert "_i}" not in line and "{_i}" not in line, line

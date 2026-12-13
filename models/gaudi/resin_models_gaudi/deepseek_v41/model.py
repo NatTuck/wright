@@ -3972,8 +3972,13 @@ class DeepSeekV41Gaudi:
         recipes = self.recipes.compile_many(list(graphs.values()), workers=1)
         self.r: dict[tuple, Recipe] = dict(zip(graphs.keys(), recipes, strict=True))
         if __import__("os").environ.get("RESIN_STEP_PROF"):
-            for _i, _k in enumerate(graphs.keys()):
-                print(f"PROFNAME\t{_i}\t{_k}", flush=True)
+            # THE HANDLE, NOT THE POSITION IN THE COMPILE ORDER. A `PROF` line carries the recipe HANDLE
+            # (`crates/resin-gaudi/src/step.rs`, `prof_line`), so a map keyed by compile position has to be
+            # trusted to agree with it -- and the CP4 map's own comment says that can drift. The decode profile
+            # is exactly these recipes, so a drifted map would misattribute the very kernels the profile exists
+            # to rank. Printed from the recipe itself, as `_cp4_compile` does, so it cannot drift.
+            for _k, _recipe in zip(graphs.keys(), recipes, strict=True):
+                print(f"PROFNAME\t{_recipe.handle}\t{_k}", flush=True)
         for g in graphs.values():
             g.destroy()
         self.compiles_at_start = self.device.compile_count
