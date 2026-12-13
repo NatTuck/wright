@@ -76,12 +76,15 @@ struct Timeouts {
 // program runs, not the engine's step id. Kept short: the message shares a 1024-byte buffer
 // with the tail, and the tail is the point.
 //
-// `site` and `kind` are WHERE THIS RANK HAD GOT TO: the section it last named (rg_ccl_site, e.g.
-// "layer 36") and the kind of the last collective it issued (rg_ccl_last_kind, e.g. "all_gather").
-// The wording is deliberately "last collective", NOT "the collective": the host runs ahead of the
-// device now (the per-collective gate is gone), so the collective that is stuck is AT OR BEFORE
-// this ordinal -- this names the region of the stream to look at, not the stuck op. Both are
-// null-safe, and composed so an absent half does not print a stray colon.
+// `site` and `kind` are WHERE THIS RANK HAD GOT TO: the section it was in when it issued the last
+// collective (rg_ccl_site, e.g. "layer 36") and that collective's kind (rg_ccl_last_kind, e.g.
+// "all_gather"). The site is recorded PER COLLECTIVE, not read from the section the host named most
+// recently: every program that walks a step names sections, including the sampler's io program after
+// the step's collectives, so the most recent name is where the host went NEXT. The wording is
+// deliberately "last collective", NOT "the collective": the host runs ahead of the device now (the
+// per-collective gate is gone), so the collective that is stuck is AT OR BEFORE this ordinal -- this
+// names the region of the stream to look at, not the stuck op. Both are null-safe, and composed so an
+// absent half does not print a stray colon.
 inline void expire_message(char* out, size_t size, int slot, int64_t deadline_ns,
                            const char* recipe, int64_t run, int64_t collectives,
                            const char* site, const char* kind) {

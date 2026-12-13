@@ -154,7 +154,7 @@ RUNTIME_SOURCES = ("runtime.cpp", "graph.cpp")
 GRAPH_SOURCES = ("graph.h", "graph.cpp")
 # Everything the runtime library is built from, headers included: the runtime's identity keys the
 # artifact cache, and a header that is not listed here would be served stale after an edit.
-RUNTIME_IDENTITY = ("graph.h", "wait.h", "step_ring.h", "diag.h", *RUNTIME_SOURCES)
+RUNTIME_IDENTITY = ("graph.h", "wait.h", "step_ring.h", "diag.h", "ccl_site.h", *RUNTIME_SOURCES)
 # The runtime alone includes hlthunk.h for the stall capture's device reads, and hlthunk.h includes
 # drm.h from /usr/include/drm. Runtime-only: it is not part of CXXFLAGS, so the recipe-keying graph
 # digest (and the recipe cache) is untouched -- only the runtime library recompiles.

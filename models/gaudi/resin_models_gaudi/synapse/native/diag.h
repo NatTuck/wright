@@ -57,10 +57,14 @@ struct Context {
     int64_t deadline_s = 0;    // the deadline that expired
     int64_t timeouts = 0;      // consecutive deadlines
     int64_t collectives = 0;   // the rank's collective count at the stall
-    // WHERE THE HOST WAS: the section it last named (`rg_ccl_site`, "layer 36") and the kind of the collective
-    // it last issued (`rg_ccl_last_kind`, "all_gather"). Both are the step wait's own facts -- the gate that
-    // used to print them per layer is gone -- and both are last ISSUED, not necessarily stuck: with the host
-    // able to run ahead, the stuck collective is at or before this ordinal. nullptr when unknown.
+    // WHERE THE HOST WAS: the section it was in WHEN IT ISSUED the last collective (`rg_ccl_site`, "layer 36")
+    // and that collective's kind (`rg_ccl_last_kind`, "all_gather"). Both are the step wait's own facts -- the
+    // gate that used to print them per layer is gone -- and both are last ISSUED, not necessarily stuck: with
+    // the host able to run ahead, the stuck collective is at or before this ordinal. nullptr when unknown.
+    //
+    // The site is NOT "the section named most recently": `rg_ccl_site` is called by every program that walks a
+    // step, including the sampler's io program after the step's collectives, so the most recent name is where
+    // the host went NEXT. `ccl_site.h` keeps one per collective and this reads the one at the last arrival.
     const char* ccl_site = nullptr;
     const char* ccl_kind = nullptr;
     int64_t now_ns = 0;        // the runtime's monotonic clock

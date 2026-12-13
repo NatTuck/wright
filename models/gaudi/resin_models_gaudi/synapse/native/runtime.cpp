@@ -6,6 +6,7 @@
 // context (rg_context_use); a thread starts on context 0, which rg_init creates. A process that serves several
 // models gives each model its own context.
 #include "diag.h"
+#include "ccl_site.h"
 #include "graph.h"
 #include "step_ring.h"
 #include "wait.h"
@@ -110,8 +111,9 @@ RG_API uint64_t rg_ccl_ccl_ns();
 RG_API uint64_t rg_ccl_polls();
 RG_API uint64_t rg_ccl_sleeps();
 // WHERE THIS RANK HAD GOT TO, for the step wait's deadline line: the kind of the last collective issued, and the
-// section the host last named (`rg_ccl_site`). "last collective", not "the collective": the host runs ahead of the
-// device now, so the stuck op is at or before this one.
+// section the host was in WHEN IT ISSUED IT (`rg_ccl_site`, recorded per collective in `ccl_site.h`). "last
+// collective", not "the collective": the host runs ahead of the device now, so the stuck op is at or before this
+// one.
 RG_API const char* rg_ccl_last_kind();
 RG_API const char* rg_ccl_last_site();
 RG_API int rg_ccl_site(const char* name);
@@ -175,13 +177,16 @@ static void skew_note(uint64_t ordinal, uint64_t ns) {
     if (g_skew_fd >= 0)
         dprintf(g_skew_fd, "%llu\t%llu\t%u\n", (unsigned long long)ordinal, (unsigned long long)ns, g_module);
 }
-// WHERE THE HOST IS IN THE STEP, for the step wait's deadline line: the kind of the last collective issued (a
-// string literal, so the pointer is stable) and the section the host last named, COPIED into this buffer because
-// the Rust `&str` does not outlive the call (`rg_ccl_site`). The gate printed "layer 36: collective gate after
-// all_gather"; with the gate gone this is where those two facts live -- last ISSUED, not necessarily stuck.
+// WHERE THE HOST WAS IN THE STEP, for the step wait's deadline line. THE SITE IS RECORDED PER COLLECTIVE, not as
+// one global: `rg_ccl_site` is called by every program that walks a step (the step program per section, and the
+// SAMPLER's io program after it), so a single buffer read at deadline time named where the host was going next,
+// not where the last collective was. A DFA read of a real stall caught it -- our line said `out: all_gather` when
+// the last collective issued was the head's logits all-gather. `ccl_site.h` holds the ring and its reasoning.
+static ccl_site::Ring g_ccl_site;
+static_assert(ccl_site::SIZE == kArrivals,
+              "the site ring and the arrival ring carry the same events and must keep the same count");
+// The kind of the last collective issued (a string literal, so the pointer is stable). Set beside the count.
 static std::atomic<const char*> g_last_ccl_kind{nullptr};
-static char g_ccl_site_buf[64];
-static std::atomic<const char*> g_last_ccl_site{nullptr};
 // Record this rank's arrival at a collective, at the moment it is ISSUED (the gate used to do this before its
 // wait). In memory always; the file only when RESIN_CCLSKEW_DIR is set.
 static void ccl_arrival() {
@@ -189,6 +194,9 @@ static void ccl_arrival() {
     const int64_t now = rg_now_ns();
     g_arrival_ord[at % kArrivals].store(at, std::memory_order_relaxed);
     g_arrival_ns[at % kArrivals].store(uint64_t(now), std::memory_order_relaxed);
+    // THE SITE AT THE ISSUE, beside the ordinal: a 64-byte copy and one atomic store, ~30-50 ns against a ~168 us
+    // collective. This is what `rg_ccl_last_site` reads; the current name alone is not published anywhere.
+    g_ccl_site.arrival(at);
     skew_note(at, uint64_t(now));
 }
 
@@ -732,15 +740,17 @@ static diag::Context diag_context(int slot, int64_t deadline_ns, int status, boo
     // for any repeated shape, and -1 before the first step completes -- `?` is still a possible answer, and is
     // printed as one rather than guessed.
     ctx.kind = g_last_step_kind.load(std::memory_order_relaxed);
-    // Where the host was, in the same two pieces the step wait's message prints: the section it last named and
-    // the kind of the collective it last issued. Both are relaxed atomic loads of pointers that are STABLE AND
-    // NEVER DANGLING -- a string literal for the kind, and a fixed `static char g_ccl_site_buf[64]` for the site.
-    // The site's BYTES are not atomic: `rg_ccl_site` rewrites that buffer in place with `snprintf`, so a reader on
-    // another thread (the on-demand path) can see one collective's prefix beside the next one's suffix. That is
-    // bounded and harmless -- the buffer is NUL-terminated within its 64 bytes before and after every write, so
-    // the read cannot run off it -- but it is not "a torn read is impossible", and the string may be half-written
-    // as well as one collective stale. Correcting it with a double buffer is not worth a second buffer in a
-    // diagnostic path; the string is used to say WHERE, and either the old or the new answer says where.
+    // Where the host was, in the same two pieces the step wait's message prints: the section it was in when it
+    // issued the last collective, and that collective's kind. Both are relaxed atomic loads of pointers that are
+    // STABLE AND NEVER DANGLING -- a string literal for the kind, and one of `ccl_site::Ring`'s 128 slots for the
+    // site (see `ccl_site.h`: the site is recorded per collective, because the section named most recently is
+    // where the host went NEXT).
+    // The site's BYTES are not atomic: a slot is rewritten in place when the ring wraps, so a reader on another
+    // thread (the on-demand path) can see one collective's prefix beside the next one's suffix. That is bounded
+    // and harmless -- the slot is NUL-terminated within its 64 bytes before and after every write, so the read
+    // cannot run off it -- but it is not "a torn read is impossible", and the string may be half-written as well
+    // as up to SIZE collectives stale. A double buffer is not worth it in a diagnostic path; the string is used
+    // to say WHERE, and either the old or the new answer says where.
     ctx.ccl_site = rg_ccl_last_site();
     ctx.ccl_kind = rg_ccl_last_kind();
     ctx.now_ns = rg_now_ns();
@@ -1395,16 +1405,21 @@ RG_API void rg_ccl_dump_arrivals() {
     fflush(stderr);
 }
 
-// The last collective's kind, and the section the host last named. Both are what the step wait's deadline line
-// prints; neither is a claim about which op is stuck (see wait.h, "the collective gate, and why it is gone").
+// The last collective's kind, and THE SITE IT WAS ISSUED AT. Both are what the step wait's deadline line prints;
+// neither is a claim about which op is stuck (see wait.h, "the collective gate, and why it is gone").
+//
+// `rg_ccl_last_site` MEANS "the section named when the last collective was issued" -- it used to return the
+// section the host named most recently, which is a different place by the time a deadline reads it, because the
+// sampler's io program names its own section after the step's collectives. That is the meaning the message always
+// claimed ("last issued, the stall is at or before it"), so this makes the field true rather than changing what
+// it promises. The current name is still kept for the next collective; it is not published.
 RG_API const char* rg_ccl_last_kind() { return g_last_ccl_kind.load(std::memory_order_relaxed); }
-RG_API const char* rg_ccl_last_site() { return g_last_ccl_site.load(std::memory_order_relaxed); }
+RG_API const char* rg_ccl_last_site() { return g_ccl_site.last_site(); }
 // Name the section the host is issuing: a COPY into a fixed buffer (the caller's `&str` does not outlive the call),
-// truncated rather than refused -- a long section name must not fail a step over a diagnostic.
+// truncated rather than refused -- a long section name must not fail a step over a diagnostic. It does NOT publish
+// the site: the deadline line reads the site recorded at the last collective's arrival.
 RG_API int rg_ccl_site(const char* name) {
-    if (!name) return 0;
-    snprintf(g_ccl_site_buf, sizeof(g_ccl_site_buf), "%s", name);
-    g_last_ccl_site.store(g_ccl_site_buf, std::memory_order_relaxed);
+    g_ccl_site.name(name);
     return 0;
 }
 RG_API uint64_t rg_ccl_wait_ns() { return g_ccl_wait_ns.load(std::memory_order_relaxed); }

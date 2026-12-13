@@ -41,6 +41,28 @@ def test_bounded_event_wait(tmp_path):
     assert result.stdout.strip() == "wait_test: ok"
 
 
+def test_the_collective_site_ring(tmp_path):
+    """THE SITE THE DEADLINE LINE NAMES IS THE ONE AT THE LAST COLLECTIVE, not the section named most recently.
+    `rg_ccl_site` used to be one process-global buffer that every program overwrote, and the sampler's io program
+    names its own section AFTER the step's collectives are issued -- so a deadline read the wrong place. A DFA
+    read of a real stall showed it: our line said `out: all_gather` when the last collective issued was the head's
+    logits all-gather. `ccl_site.h` records the site at each arrival instead. The test discriminates: with the
+    publish moved back into `name()` (the old behaviour) the first check fails."""
+    import subprocess
+
+    cxx = os.environ.get("CXX", "g++")
+    if shutil.which(cxx) is None:
+        pytest.skip(f"{cxx} is required to build the collective site test")
+    binary = tmp_path / "ccl_site_test"
+    subprocess.run(
+        [cxx, "-std=c++17", "-Wall", f"-I{NATIVE}", str(NATIVE / "ccl_site_test.cpp"), "-o", str(binary)],
+        check=True,
+    )
+    result = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ccl_site_test: ok"
+
+
 def test_step_ring(tmp_path):
     """The step ring: the last steps' collective counts kept in memory (no log) and formatted on
     demand -- by the bounded wait's failure path and by the diagnostic accessor. On a fake
