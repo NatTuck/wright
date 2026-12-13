@@ -247,6 +247,31 @@ class BenchmarkRunner:
         return (0, 0) if stats is None else (stats.drafts, stats.accepted)
 
 
+def draft_counts(samples) -> dict:
+    """The COUNTS a measured accept rate is derived from, so a record carries its own inputs.
+
+    `measured_accept_rate` is `accepted / drafts`, and until this existed a record carried the ratio with
+    neither number: `draft_tokens` is the CONFIGURATION (3), and `accepted_drafts` was the benchmark's OVERRIDE
+    hook (`BenchmarkRunner.accepted_drafts`, null unless `--accepted-drafts` was given). So a reader holding
+    `measured_accept_rate 0.3333` and `committed_tokens 375` over `measure_steps 300` had to reconstruct
+    `accepted = 375 - 300 = 75`, `drafts = 3v`, `75/(3v) = 1/3`, `v = 75` verify steps -- a derivation they had
+    to trust, not a check they could run. It cost two agents and a retraction.
+
+    `verify_steps` is the number of steps that DRAFTED at all (`drafts > 0`). It is not the denominator: that is
+    `drafts_total`, which is emitted raw because a verifying step need not draft the full width.
+
+    THE IDENTITY `accepted_total == committed_tokens - committed_rows` holds on a step where every row commits:
+    a plain step commits one token a row, a verify step one plus its accepted drafts. It does NOT hold where a
+    row commits nothing -- a terminal or refused row is still a row and commits zero -- so it is not asserted
+    here. The record carries the counts and the reader applies the identity to the shape in front of them.
+    """
+    return {
+        "drafts_total": sum(sample["drafts"] for sample in samples),
+        "accepted_total": sum(sample["accepted"] for sample in samples),
+        "verify_steps": sum(1 for sample in samples if sample["drafts"] > 0),
+    }
+
+
 def distributed_reducer(groups):
     """Reduce unique attention-replica driver counters after each timed step."""
 
@@ -824,6 +849,7 @@ def run_sweep(
                 else 0
             )
             drafts = sum(s["drafts"] for s in samples)
+            counts = draft_counts(samples)
             records.append(
                 {
                     "schema_version": 1,
@@ -846,8 +872,16 @@ def run_sweep(
                     "prefill_tokens": inputs / len(samples),
                     "input_tokens": inputs,
                     "draft_tokens": runner.draft_tokens,
-                    "accepted_drafts": runner.accepted_drafts,
-                    "measured_accept_rate": sum(s["accepted"] for s in samples) / drafts
+                    # THE MEASURED COUNTS, so `measured_accept_rate` has its own inputs in the same record.
+                    # `accepted_drafts` used to hold the OVERRIDE (`runner.accepted_drafts`) here, which is null
+                    # unless `--accepted-drafts` was given -- a derived rate with absent inputs, and the reason
+                    # `0.3333` took a derivation to reconcile with `committed_tokens`.
+                    "accepted_drafts": counts["accepted_total"],
+                    "drafts_total": counts["drafts_total"],
+                    "verify_steps": counts["verify_steps"],
+                    # the override, under the crate's own name for it (`SpeculativeStats.benchmark_accepted_drafts`)
+                    "benchmark_accepted_drafts": runner.accepted_drafts,
+                    "measured_accept_rate": counts["accepted_total"] / drafts
                     if drafts
                     else None,
                     "balanced_experts": runner.balanced_experts,
@@ -1252,7 +1286,12 @@ def run_grid(
         "shared_prefix_tokens": 0,
         "gpu_count": gpu_count,
         "attn_dp": 1,
+        # THE COUNTS, not just the rate: a grid cell used to carry `measured_accept_rate` and a null
+        # `accepted_drafts` placeholder, i.e. the ratio with neither of its numbers. A prefill cell drafts
+        # nothing, so all three are null there; a decode cell overrides them from `draft_counts`.
         "accepted_drafts": None,
+        "drafts_total": None,
+        "verify_steps": None,
         "balanced_experts": False,
         "balanced_experts_scope": None,
     }
@@ -1366,6 +1405,7 @@ def run_grid(
                         engine.cancel(lease)
         seconds = [sample["seconds"] for sample in samples]
         drafts = sum(s["drafts"] for s in samples)
+        counts = draft_counts(samples)
         names = [config.name, *(c.name for c in stands_for)]
         return {
             **common,
@@ -1385,9 +1425,11 @@ def run_grid(
             "draft_config": config.name,
             "configs": names,
             "drafting": config.drafts(streams),
-            "measured_accept_rate": sum(s["accepted"] for s in samples) / drafts
-            if drafts
-            else None,
+            # THE COUNTS THE RATE IS A RATIO OF, in the same cell as the rate
+            "accepted_drafts": counts["accepted_total"],
+            "drafts_total": counts["drafts_total"],
+            "verify_steps": counts["verify_steps"],
+            "measured_accept_rate": counts["accepted_total"] / drafts if drafts else None,
             "grown": grown == streams,
             "grown_rows": grown,
             "resident": resident,
