@@ -241,3 +241,103 @@ def test_the_coverage_gate_can_see_a_partial_table(m):
         "the coverage instrument does not see a table the fill never wrote, so the gate above cannot fail "
         "and is decoration"
     )
+
+
+# --------------------------------------------------------------- the upload's extent
+# The image is ONE contiguous pinned host copy and the io program used to upload all of it every step
+# (`native.py`, one `io.upload` of `E.R_BYTES`). At the shipped 512k capacity a decode step's image is
+# 1,692,672 B and the host writes 114,432 B of it -- 6.8 %. The rest is `ix{r}.rec`/`ix{r}.gb` (which
+# `ds_ix_gslot` publishes on the device) and, on a decode shape, `win_pos.{layer}` (which the fill writes
+# only `if tables.prefill` and which only the prefill tiled attention stream binds). `_Tables.host_written`
+# is the upload's extent; these three tests pin it against the provenance the coverage gate above maintains.
+
+# the families with no host writer, and why -- the same reasons `UNTOUCHED_OK` carries, restated here so a
+# family added to one list without the other fails a test rather than shipping bytes or, worse, dropping them
+DEVICE_OWNED: dict[str, str] = {
+    "ix1.rec": "DEVICE: ds_ix_gslot writes every group's slot records",
+    "ix2.rec": "DEVICE: ds_ix_gslot writes every group's slot records",
+    "ix1.gb": "DEVICE: ds_ix_gslot writes gbase[g] = g*tp*keys",
+    "ix2.gb": "DEVICE: ds_ix_gslot writes gbase[g] = g*tp*keys",
+    "win_pos": "STEP-CLASS: written for prefill shapes only, and no decode graph reads it",
+}
+
+
+def _spans(tb) -> dict[str, tuple[int, int]]:
+    """Each table's extent in the image: `[its offset, the next table's)`. `add` rounds every table up to
+    256 B, so the rounded end IS the next offset and these tile the image exactly."""
+    order = list(tb.spec)
+    return {
+        name: (tb.off[name], tb.off[order[i + 1]] if i + 1 < len(order) else tb.nbytes)
+        for i, name in enumerate(order)
+    }
+
+
+def _excluded_families(tb) -> set[str]:
+    spans = _spans(tb)
+    return {
+        _family(name)
+        for name, (lo, hi) in spans.items()
+        if any(a <= lo and hi <= b for a, b in tb.device_written)
+    }
+
+
+def test_the_upload_ranges_are_exactly_the_host_written_ones(m):
+    """`host_written` and `device_written` partition the image: no gap, no overlap, nothing outside it.
+
+    A gap would be bytes no upload carries and no kernel writes -- stale from the previous step. An overlap
+    would mean a range is in both lists, and the upload's extent would no longer be the complement of what
+    the device owns.
+    """
+    for shape, tb in m.tables.items():
+        assert tb.device_written, f"{shape}: nothing excluded, so the upload is still the whole image"
+        spans = sorted(tb.host_written + tb.device_written)
+        at = 0
+        for lo, hi in spans:
+            assert lo == at, f"{shape}: {lo} where the previous range ended at {at} (a gap or an overlap)"
+            assert hi > lo, f"{shape}: an empty range at {lo}"
+            at = hi
+        assert at == tb.nbytes, f"{shape}: the ranges end at {at}, not the image's {tb.nbytes}"
+
+
+def test_only_a_device_owned_family_is_excluded_from_the_upload(m):
+    """The exclusion set is exactly the device-owned families, and every one of them has a reviewed reason.
+
+    This is the guard that keeps the upload honest: a family dropped from the upload without a writer on the
+    device would be bytes the host computes and the device never receives, which is a wrong answer rather
+    than a slow step. `win_pos` is the only shape-dependent one -- the fill writes it `if tables.prefill`,
+    and only the prefill tiled attention stream binds it.
+    """
+    for shape, tb in m.tables.items():
+        families = _excluded_families(tb)
+        want = {"ix1.rec", "ix2.rec", "ix1.gb", "ix2.gb"}
+        if not shape.prefill:
+            want.add("win_pos")
+        assert families == want, (
+            f"{shape}: excluded {sorted(families)}, expected {sorted(want)}. A family added here without a "
+            f"writer on the device is a correctness bug; one added to `UNTOUCHED_OK` as DEVICE-WRITTEN "
+            f"belongs here too."
+        )
+        # and the reasons are the coverage gate's own, so the two lists cannot drift apart
+        for family in families:
+            assert family in UNTOUCHED_OK, f"{family} is excluded from the upload with no reviewed reason"
+            assert UNTOUCHED_OK[family] == DEVICE_OWNED[family], (
+                f"{family}: the upload's reason and the coverage gate's disagree -- "
+                f"{DEVICE_OWNED[family]!r} vs {UNTOUCHED_OK[family]!r}"
+            )
+
+
+def test_the_single_token_decode_upload_is_a_fraction_of_the_image(m):
+    """The hot shape -- one token, the decode step -- must upload a small fraction of its image.
+
+    Measured on this fixture's geometry: 195,840 B of image, 37,632 B host-written (19.2 %). At the shipped
+    512k capacity it is 1,692,672 B and 114,432 B (6.8 %), a 14.8x cut. The threshold is loose on purpose:
+    it is here to fail if the upload ever goes back to the whole image, not to pin a byte count.
+    """
+    from resin_models_gaudi.deepseek_v41.model import Shape
+
+    tb = m.tables[Shape(1, False)]
+    host = sum(hi - lo for lo, hi in tb.host_written)
+    assert host < tb.nbytes // 4, (
+        f"a one-token decode step uploads {host} of {tb.nbytes} B ({100 * host / tb.nbytes:.1f} %); the "
+        f"device-owned tables are back in the upload"
+    )

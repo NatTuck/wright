@@ -580,7 +580,62 @@ class _Tables:
         #
         # `test_the_zero_ranges_are_never_written` pins the invariant any future range must satisfy: no byte
         # of `zero` may be one the fill writes, because the device clear cannot tell them apart.
+        #
+        # `zero` is the DEVICE-CLEAR list (currently empty) and `host_written` below is the UPLOAD list. They
+        # are different questions and neither implies the other: a range can be written by neither (the
+        # device writes it itself), which is exactly the case the upload had been ignoring.
         self.zero: list[tuple[int, int]] = []
+
+        # WHICH RANGES OF THE IMAGE THE HOST WRITES — the io program's upload extent. The image is one
+        # contiguous pinned host copy, and the upload used to copy ALL of it every step. MEASURED on the
+        # checkpoint-free fixture (decode T=1): 195,840 B of image, 37,632 B host-written — 19.2 %; and
+        # arithmetically at the shipped capacity (kmax 516,096, pages 4,032): 1,692,672 B and 114,432 B —
+        # 6.8 %. Two families have no host writer:
+        #
+        #   DEVICE-WRITTEN, on every shape: `ix{r}.rec` and `ix{r}.gb`. `ds_ix_gslot` publishes every merge
+        #   group's slot records and its first keys on the device; the fill never touches them. That is the
+        #   same fact `tests/test_ds41_table_coverage.py`'s `UNTOUCHED_OK` records, which lists all four as
+        #   DEVICE-WRITTEN with that kernel named.
+        #
+        #   STEP-CLASS, decode shapes only: `win_pos.{layer}`. The fill writes it only `if tables.prefill`
+        #   (`crates/resin-gaudi/src/ds41/mod.rs`: "Prefill only ... decode keeps the small single-launch
+        #   path"), and the only graph that binds it is the prefill tiled attention stream — `_attn_tile_ops`
+        #   binds `win_pages`, it is reached `if s.prefill`, and the `out_tile` recipe it launches is built
+        #   `if s.prefill` too. So a decode shape neither writes nor reads it, and uploading it ships 43 full
+        #   page tables a step for nothing.
+        #
+        # Everything else stays host-written, INCLUDING the conditionally-written families (`ixsc.rec`,
+        # `eg_xh`/`eg_xl`, the DSpark tables, `cmp_lat`, the dense `cslots`). They are read only by the step
+        # that writes them, so shipping them is bytes and not a correctness risk — while a wrong EXCLUSION
+        # would be a wrong answer. The bias is deliberate and one-directional.
+        device_written = ["ix1.rec", "ix2.rec", "ix1.gb", "ix2.gb"]
+        if not shape.prefill:
+            device_written += [f"win_pos.{layer}" for layer in range(layers)]
+        # a table's extent in the image is [its offset, the next table's): `add` rounds every table up to
+        # 256 B, so the rounded end IS the next offset and the ranges below tile the image exactly
+        order = list(self.spec)
+        end_of = {
+            name: (self.off[order[i + 1]] if i + 1 < len(order) else self.nbytes)
+            for i, name in enumerate(order)
+        }
+        self.device_written: list[tuple[int, int]] = []
+        for name in sorted(device_written, key=lambda n: self.off.get(n, self.nbytes)):
+            if name not in self.off:
+                continue
+            lo, hi = self.off[name], end_of[name]
+            if self.device_written and lo <= self.device_written[-1][1]:
+                prev = self.device_written[-1]
+                self.device_written[-1] = (prev[0], max(hi, prev[1]))
+            else:
+                self.device_written.append((lo, hi))
+        self.host_written: list[tuple[int, int]] = []
+        at = 0
+        for lo, hi in self.device_written:
+            if lo > at:
+                self.host_written.append((at, lo))
+            at = max(at, hi)
+        if at < self.nbytes:
+            self.host_written.append((at, self.nbytes))
 
     def bind(self, host: np.ndarray) -> None:
         """Add views of every table in ``host`` (a host copy, at least ``nbytes``)."""

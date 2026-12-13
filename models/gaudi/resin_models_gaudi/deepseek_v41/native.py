@@ -107,7 +107,15 @@ def build_executor(runner):
         step = m._step_program(s, prog)
         io = GaudiProgram(E.REGISTERS)
         io.section("upload")
-        io.upload(m.table, (host.ctypes.data, E.R_IMAGE, stride), (0, E.R_BYTES, 1))
+        # ONE COPY PER HOST-WRITTEN RANGE. The image is one contiguous pinned host copy, and copying all of it
+        # every step shipped the device-written tables too (see `_Tables.host_written` in `model.py`, which
+        # names each excluded family and the writer that owns it). MEASURED on the checkpoint-free fixture's
+        # geometry at decode T=1, and arithmetically at the shipped capacity (kmax 516,096, pages 4,032):
+        # 1,692,672 B of image, 114,432 B written by the host -- 6.8 %, a 14.8x cut. The device trace put the
+        # whole image at ~2.02 ms of PDMA H2D per step (4,349 intervals, ~470 B each), ~10 % of a 19.9 ms
+        # decode step.
+        for _lo, _hi in m.tables[s].host_written:
+            io.upload(m.table + _lo, (host.ctypes.data + _lo, E.R_IMAGE, stride), _hi - _lo)
         # The fill no longer zeroes the host copy: the byte ranges it does not write whole are cleared here,
         # on the device, after the upload (so the upload cannot overwrite them) and before the step's sections.
         # A host zeroing pass was 40-49 ms of every prefill chunk, with the device idle (FILL_PROF `prep`).
