@@ -22,6 +22,8 @@ pub(crate) type EventSpin = unsafe extern "C" fn(c_int, i64) -> c_int;
 pub(crate) type WaitContext = unsafe extern "C" fn(*const c_char, i64) -> c_int;
 /// `rg_ccl_site(const char* name)`: name the section the step is issuing, for the wait's deadline line
 pub(crate) type CclSite = unsafe extern "C" fn(*const c_char) -> c_int;
+/// `rg_ccl_flush()`: ring HCL's collective doorbell, so a burst's last collective is submitted
+pub(crate) type CclFlush = unsafe extern "C" fn() -> c_int;
 /// `rg_step_ring_push`: record a finished step (program runs, kind); it reads the counter itself
 pub(crate) type StepRingPush = unsafe extern "C" fn(i64, c_int) -> c_int;
 /// `rg_step_ring_tail`: format the last `tail` steps into `buf` after `sep`; entries written
@@ -75,6 +77,8 @@ pub struct Glue {
     /// `rg_ccl_site`: the section this step is issuing, so a step-wait deadline names the layer. A store in the
     /// runtime's own buffer (it copies the name), never a wait
     pub(crate) site: CclSite,
+    /// `rg_ccl_flush`: submit HCL's accumulated collective work items. No wait; skipped when the driver has no flush
+    pub(crate) ccl_flush: CclFlush,
     /// `rg_slot`: the slot of a persistent tensor name in a recipe, or -1
     pub(crate) slot: SlotFn,
     pub(crate) ccl_id_size: Status,
@@ -145,6 +149,7 @@ impl Glue {
                 context_current: transmute::<*mut c_void, Status>(symbol(c"rg_context_current")?),
                 sync: transmute::<*mut c_void, Status>(symbol(c"rg_sync")?),
                 site: transmute::<*mut c_void, CclSite>(symbol(c"rg_ccl_site")?),
+                ccl_flush: transmute::<*mut c_void, CclFlush>(symbol(c"rg_ccl_flush")?),
                 slot: transmute::<*mut c_void, SlotFn>(symbol(c"rg_slot")?),
                 ccl_id_size: transmute::<*mut c_void, Status>(symbol(c"rg_ccl_id_size")?),
                 ccl_unique_id: transmute::<*mut c_void, CclId>(symbol(c"rg_ccl_unique_id")?),

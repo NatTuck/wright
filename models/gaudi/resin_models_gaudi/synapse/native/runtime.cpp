@@ -117,6 +117,8 @@ RG_API uint64_t rg_ccl_sleeps();
 RG_API const char* rg_ccl_last_kind();
 RG_API const char* rg_ccl_last_site();
 RG_API int rg_ccl_site(const char* name);
+// Submit HCL's accumulated collective work items (the flush at the end of a program run; see rg_ccl_flush).
+RG_API int rg_ccl_flush();
 // The arrival ring: `CCLSKEW` lines on stderr, for comparing the four ranks' collective arrivals (see the ring).
 RG_API void rg_ccl_dump_arrivals();
 
@@ -1478,6 +1480,31 @@ RG_API uint64_t rg_ccl_kernel_ns() { return g_ccl_kernel_ns.load(std::memory_ord
 RG_API uint64_t rg_ccl_ccl_ns() { return g_ccl_ccl_ns.load(std::memory_order_relaxed); }
 RG_API uint64_t rg_ccl_polls() { return g_ccl_polls.load(std::memory_order_relaxed); }
 RG_API uint64_t rg_ccl_sleeps() { return g_ccl_sleeps.load(std::memory_order_relaxed); }
+
+// RING THE DOORBELL. HCL accumulates a collective's work items in a host-side stream and submits them when its
+// counter reaches the configured threshold OR at the last iteration of a group; the TAIL of a burst can therefore sit
+// unsubmitted until something else submits it, and the host then waits on an event that can never fire. That is the
+// measured wedge: three boots, three different ranks, always the LAST collective issued in the run (`out: all_gather`,
+// then `draft: all_gather`). A stream `record` does NOT help -- it is a stream marker, not a collective -- so this
+// calls the driver's own flush. `hcclFlushSubmissionsAllStreams` is exported by libhcl but not declared in hccl.h, so
+// it is resolved by its mangled name and SKIPPED silently when absent: a driver without it behaves exactly as before.
+RG_API int rg_ccl_flush() {
+    static void (*flush)() = []() -> void (*)() {
+        auto resolve = [](void* handle) -> void (*)() {
+            if (!handle) return nullptr;
+            auto fn = reinterpret_cast<void (*)()>(dlsym(handle, "_Z30hcclFlushSubmissionsAllStreamsv"));
+            if (!fn) fn = reinterpret_cast<void (*)()>(dlsym(handle, "hcclFlushSubmissionsAllStreams"));
+            return fn;
+        };
+        if (auto fn = resolve(RTLD_DEFAULT)) return fn;
+        void* lib = dlopen("libhcl.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) lib = dlopen("/usr/lib/habanalabs/libhcl.so", RTLD_NOW | RTLD_LOCAL);
+        return resolve(lib);
+    }();
+    if (!flush) return 0;
+    flush();
+    return 0;
+}
 
 // Destroy every communicator of the process.
 RG_API int rg_ccl_destroy() {

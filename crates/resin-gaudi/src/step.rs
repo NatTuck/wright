@@ -443,6 +443,17 @@ pub trait Stream {
     fn site(&mut self, _name: &str) -> Result<(), String> {
         Ok(())
     }
+    /// RING THE DOORBELL AT THE END OF A PROGRAM RUN. HCL accumulates a collective's work items in a host-side stream
+    /// and submits them when its counter reaches the configured threshold OR at the last iteration of a group; the
+    /// TAIL of a burst can therefore sit unsubmitted until something else submits it, and the host then waits on an
+    /// event that can never fire. That is the measured wedge: three boots, three different ranks, always the LAST
+    /// collective issued in the run (`out: all_gather`, then `draft: all_gather`). A stream `record` does NOT help --
+    /// it is a stream marker, not a collective -- so this calls the driver's own flush.
+    ///
+    /// The default does nothing, so a `Recorder`'s `Call` sequence is unchanged.
+    fn flush_tail(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn copy(&mut self, dst: u64, src: u64, bytes: u64) -> Result<(), String>;
     fn copy_multi(&mut self, src: &[u64], bytes: &[u64], dst: &[u64]) -> Result<(), String>;
     fn upload(&mut self, dst: u64, host: u64, bytes: u64) -> Result<(), String>;
@@ -595,6 +606,11 @@ struct Debug {
     /// a debug flag that inflated the very term it was measuring (`RESIN_DS41_CP4_DEBUG`'s `sample`, ~830 ms), so
     /// the flag is on only for exactly `1` and the line reports the op count its own cost is proportional to.
     op_prof: bool,
+    /// `RESIN_STEP_FLUSH_WAIT=1`: after the run's flush, ALSO record the fence slot and bounded-wait it -- the
+    /// DETECTION half. It converts a lost completion into a named failure at the tail instead of a 60 s hang at the
+    /// step's end event, and it costs one wait a step and one step's run-ahead, so it is off by default: the flush
+    /// alone is the FIX, and this is the instrument that says whether the fix held.
+    flush_wait: bool,
 }
 
 fn debug() -> &'static Debug {
@@ -615,6 +631,7 @@ fn debug() -> &'static Debug {
             .unwrap_or_default(),
         prof: std::env::var("RESIN_STEP_PROF").map(|v| v == "1").unwrap_or(false),
         op_prof: std::env::var("RESIN_STEP_OP_PROF").map(|v| v == "1").unwrap_or(false),
+        flush_wait: std::env::var("RESIN_STEP_FLUSH_WAIT").map(|v| v == "1").unwrap_or(false),
     })
 }
 
@@ -870,6 +887,21 @@ impl Stream for CardStream<'_> {
         self.check(status, || format!("site {name}"))
     }
 
+    fn flush_tail(&mut self) -> Result<(), String> {
+        // THE FIX: submit the burst's accumulated collective work items. One call, no wait, and the runtime skips it
+        // silently when the driver exports no flush, so a driver without one behaves exactly as before.
+        // SAFETY: no arguments; the runtime owns the stream.
+        let status = unsafe { (self.glue.ccl_flush)() };
+        self.check(status, || "collective flush".to_owned())?;
+        // THE DETECTION, opt-in: a bounded wait HERE names a lost completion at the tail, where it happened, instead
+        // of at the step's end event 60 s later. Off by default because it costs one wait a step.
+        if self.debug.flush_wait {
+            self.glue.record(FENCE_SLOT)?;
+            self.glue.wait(FENCE_SLOT, 0)?;
+        }
+        Ok(())
+    }
+
     fn copy(&mut self, dst: u64, src: u64, bytes: u64) -> Result<(), String> {
         // SAFETY: device addresses, valid by `CardStream::new`.
         let status = unsafe { (self.glue.copy)(dst, src, bytes) };
@@ -1045,6 +1077,7 @@ fn walk_sequence<S: Stream>(
     let mut walk = Walk {
         registers,
         stream,
+        saw_collective: false,
         slots: Vec::new(),
         addresses: Vec::new(),
         issued: 0,
@@ -1066,6 +1099,15 @@ fn walk_sequence<S: Stream>(
                 issued: walk.issued,
             })?;
     }
+    // THE TAIL OF THE BURST. A run that issued any collective ends with a flush, so its last collective is submitted
+    // rather than left waiting for the next one -- the wedge is always at that collective, on every rank measured. A
+    // run with no collective pays one bool test.
+    if walk.saw_collective {
+        walk.stream.flush_tail().map_err(|message| RunError {
+            message: format!("flush: {message}"),
+            issued: walk.issued,
+        })?;
+    }
     let walk_ns = match started {
         Some(started) => u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
         None => 0,
@@ -1076,6 +1118,8 @@ fn walk_sequence<S: Stream>(
 struct Walk<'a, S: Stream> {
     registers: &'a [u64],
     stream: &'a mut S,
+    /// whether any collective was issued in this walk: the flush at the end is for a burst that had one
+    saw_collective: bool,
     /// a launch's fixed and step bindings together
     slots: Vec<c_int>,
     addresses: Vec<u64>,
@@ -1103,6 +1147,9 @@ impl<S: Stream> Walk<'_, S> {
     }
 
     fn op(&mut self, op: &Op) -> Result<(), String> {
+        if op.is_collective() {
+            self.saw_collective = true;
+        }
         // THE TIMER, AND WHAT IT COSTS WHEN OFF: one bool test. When on, one `Instant::now()` pair per op; the
         // line reports the op count, so the perturbation is (2 x the clock's cost x that count) and is checkable
         // rather than asserted. Nothing here reorders an op, adds a stream call, or touches the walk's meaning.
@@ -2074,6 +2121,110 @@ mod tests {
             }
         }
         assert_eq!(compared, 2 * 2 * 2 * 2 * 3 * 8 * 4 * 5);
+    }
+
+    /// A stream that keeps the calls, the sections named AND the tail flush. A separate stream for the same reason
+    /// `SiteRecorder` is one: the production `Recorder`'s `Call` sequence is what every pinned program test compares,
+    /// so neither `site` nor `flush_tail` may appear in it.
+    #[derive(Default)]
+    struct FlushRecorder {
+        calls: Recorder,
+        sites: Vec<String>,
+        flushes: usize,
+        after_last_call: Vec<usize>,
+    }
+
+    impl Stream for FlushRecorder {
+        fn site(&mut self, name: &str) -> Result<(), String> {
+            self.sites.push(name.to_owned());
+            Ok(())
+        }
+        fn flush_tail(&mut self) -> Result<(), String> {
+            self.flushes += 1;
+            self.after_last_call.push(self.calls.calls.len());
+            Ok(())
+        }
+        fn launch(&mut self, recipe: i32, slots: &[c_int], addresses: &[u64]) -> Result<(), String> {
+            self.calls.launch(recipe, slots, addresses)
+        }
+        fn all_gather(&mut self, send: u64, recv: u64, count: u64, bf16: bool) -> Result<(), String> {
+            self.calls.all_gather(send, recv, count, bf16)
+        }
+        fn all_reduce(&mut self, address: u64, count: u64, bf16: bool) -> Result<(), String> {
+            self.calls.all_reduce(address, count, bf16)
+        }
+        fn reduce_scatter(&mut self, send: u64, recv: u64, count: u64, bf16: bool) -> Result<(), String> {
+            self.calls.reduce_scatter(send, recv, count, bf16)
+        }
+        fn broadcast(&mut self, send: u64, recv: u64, count: u64, bf16: bool, root: u32) -> Result<(), String> {
+            self.calls.broadcast(send, recv, count, bf16, root)
+        }
+        fn copy(&mut self, dst: u64, src: u64, bytes: u64) -> Result<(), String> {
+            self.calls.copy(dst, src, bytes)
+        }
+        fn copy_multi(&mut self, src: &[u64], bytes: &[u64], dst: &[u64]) -> Result<(), String> {
+            self.calls.copy_multi(src, bytes, dst)
+        }
+        fn upload(&mut self, dst: u64, host: u64, bytes: u64) -> Result<(), String> {
+            self.calls.upload(dst, host, bytes)
+        }
+        fn upload_ring(&mut self, dst: u64, host: u64, bytes: u64) -> Result<(), String> {
+            self.calls.upload_ring(dst, host, bytes)
+        }
+        fn download(&mut self, host: u64, src: u64, bytes: u64) -> Result<(), String> {
+            self.calls.download(host, src, bytes)
+        }
+        fn memset(&mut self, dst: u64, value: u32, count: u64) -> Result<(), String> {
+            self.calls.memset(dst, value, count)
+        }
+        fn record(&mut self, slot: i32) -> Result<(), String> {
+            self.calls.record(slot)
+        }
+    }
+
+    /// THE TAIL FLUSH IS CALLED ONCE, AFTER THE LAST OP, and only by a run that issued a collective. The wedge is
+    /// always the LAST collective issued in a program run (three boots, three ranks: `out: all_gather`, then
+    /// `draft: all_gather`), and a stream `record` cannot submit HCL's work items -- it is a marker, not a
+    /// collective -- so the run ends with the driver's own flush.
+    #[test]
+    fn a_run_that_issues_a_collective_flushes_its_tail_once_after_the_last_op() {
+        let program = one_section(1, |b| {
+            b.push(launch(1)).unwrap();
+            b.push(Op::AllReduce {
+                address: 1.into(),
+                count: 2.into(),
+                bf16: false,
+            })
+            .unwrap();
+            b.push(launch(2)).unwrap();
+        });
+        let mut stream = FlushRecorder::default();
+        program.run(&[0], &[0], &mut stream).unwrap();
+        assert_eq!(stream.flushes, 1, "the tail is flushed exactly once");
+        assert_eq!(
+            stream.after_last_call,
+            [3],
+            "the flush comes AFTER the last recorded call, not in the middle"
+        );
+        assert_eq!(stream.calls.collectives(), 1);
+    }
+
+    /// AND A RUN WITH NO COLLECTIVE PAYS NOTHING: one bool test, no call, no flush. A program that only launches
+    /// must not start ringing a doorbell it never rang before.
+    #[test]
+    fn a_run_without_a_collective_does_not_flush() {
+        let program = one_section(1, |b| {
+            b.push(launch(1)).unwrap();
+            b.push(Op::Copy {
+                dst: 1.into(),
+                src: 2.into(),
+                bytes: 3.into(),
+            })
+            .unwrap();
+        });
+        let mut stream = FlushRecorder::default();
+        program.run(&[0], &[0], &mut stream).unwrap();
+        assert_eq!(stream.flushes, 0);
     }
 
     /// A stream that keeps the calls AND the sections named. A separate stream on purpose: the production
