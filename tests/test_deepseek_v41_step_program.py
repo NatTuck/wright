@@ -93,6 +93,13 @@ def model(nranks: int):
     m.pbuf, m.pall = [0x10_0000, 0x20_0000], [0x30_0000, 0x40_0000]
     m.io = {"eg_emb": 0x50_0000, "eg_kv": 0x60_0000, "eg_kv_all": 0x70_0000}
     m._native_programs, m._registers = {}, np.zeros(M._REGISTERS, np.uint64)
+    # RESIN_DS41_CP4_DEBUG's per-layer capture, which `_run_layer` reads to decide whether to add the capture
+    # calls: None is the production value (the flag unset), and `DeepSeekV41Gaudi.__init__` sets exactly this.
+    # It was MISSING here from `3263239` (the commit that introduced it) until 2026-12-13, and the omission
+    # failed all seven tests in this file with `AttributeError: 'ReferenceModel' object has no attribute
+    # '_pfcap'` -- a gate that was red for two days and nobody ran. Any field `_run_layer` reads belongs in this
+    # list; the list is the fixture's whole contract.
+    m._pfcap = None
 
     def layer(
         ix: int = 0,
