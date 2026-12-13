@@ -719,6 +719,13 @@ def claim_card(
     A PINNED rank never takes another card, and it fails loudly rather than degrade: a module that is not
     visible, a map that does not reach this rank, and a map that disagrees with ``module`` are all errors
     before the first ``rg_init``, and a pinned card that stays busy raises instead of yielding None.
+
+    THE CARD IS IDENTIFIED BY ITS MODULE, AND THE ACQUIRE IS CHECKED AGAINST IT. ``card.accel`` is only
+    the ``/sys/class/accel`` path used to read ``module_id``; ``rg_init`` acquires by that module
+    (``synDeviceAcquireByModuleId``), and the device reports back the module it holds (``Device.module_id``).
+    The two must be the same module, and a disagreement is refused here rather than served: an index and a
+    module id are different numberings (``03-porting.md`` §3.7 -- "card N == module N" is a coincidence when
+    it holds), so a mapping built from one and applied to the other is the failure this check exists for.
     """
     from resin import numa as numa_module
 
@@ -743,9 +750,16 @@ def claim_card(
             )
             with placement as binding:
                 try:
-                    open_device(card.accel, wait=0.0)
+                    device = open_device(card.accel, wait=0.0)
                 except SynapseError:
                     continue
+                if device.module_id != card.module:
+                    raise SynapseError(
+                        f"rank {rank} asked for the card at accel {card.accel}, whose module_id is "
+                        f"{card.module}, and the device acquired module {device.module_id}: an accel "
+                        f"index and a module id are different numberings, so this process would run on "
+                        f"a card other than the one it recorded"
+                    )
                 yield Claim(card, binding)
                 return
         if time.monotonic() >= deadline:

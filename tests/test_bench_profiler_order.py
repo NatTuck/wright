@@ -45,7 +45,10 @@ def test_rank_enables_the_profiler_before_it_claims_a_card(tmp_path, monkeypatch
     @contextmanager
     def claim_card(rank, **kwargs):
         calls.append("claim")  # claim_card opens the device
-        yield SimpleNamespace(card=SimpleNamespace(accel=3, module=7), binding=None)
+        yield SimpleNamespace(
+            card=SimpleNamespace(accel=3, module=7, pci="0000:cc:00.0"),
+            binding=None,
+        )
 
     monkeypatch.setattr("resin_models_gaudi.synapse.runtime.claim_card", claim_card)
     monkeypatch.setattr(bench, "_run_rank", lambda *args, **kwargs: calls.append("run"))
@@ -65,7 +68,7 @@ def test_rank_enables_the_profiler_before_it_claims_a_card(tmp_path, monkeypatch
     # THE CARD FILE THE PARENT READS INTO `cards.modules`: the module comes from the card this rank holds,
     # so a run records the mapping it used and not only the one it asked for.
     card = json.loads((tmp_path / "card-0.json").read_text())
-    assert card == {"module": 7, "accel": 3}
+    assert card == {"module": 7, "accel": 3, "pci": "0000:cc:00.0"}
 
 
 def test_no_profiler_without_a_trace_directory(tmp_path, monkeypatch):
@@ -78,7 +81,10 @@ def test_no_profiler_without_a_trace_directory(tmp_path, monkeypatch):
 
     @contextmanager
     def claim_card(rank, **kwargs):
-        yield SimpleNamespace(card=SimpleNamespace(accel=3, module=7), binding=None)
+        yield SimpleNamespace(
+            card=SimpleNamespace(accel=3, module=7, pci="0000:cc:00.0"),
+            binding=None,
+        )
 
     monkeypatch.setattr("resin_models_gaudi.synapse.runtime.claim_card", claim_card)
     monkeypatch.setattr(bench, "_run_rank", lambda *args, **kwargs: calls.append("run"))
@@ -105,7 +111,10 @@ def test_a_non_production_configuration_is_refused_before_the_card_is_claimed(tm
     @contextmanager
     def claim_card(rank, **kwargs):
         claimed.append("claim")
-        yield SimpleNamespace(card=SimpleNamespace(accel=3, module=7), binding=None)
+        yield SimpleNamespace(
+            card=SimpleNamespace(accel=3, module=7, pci="0000:cc:00.0"),
+            binding=None,
+        )
 
     monkeypatch.setattr("resin_models_gaudi.synapse.runtime.claim_card", claim_card)
     monkeypatch.setattr(bench, "_run_rank", lambda *args, **kwargs: claimed.append("run"))
