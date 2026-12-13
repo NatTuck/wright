@@ -376,14 +376,21 @@ MODEL_SPECS = {
     # AND THE MEDIA COST THIS PRESET WAS BUILT TO MEASURE IS NOT DETECTABLE. The first pair on it -- 2026-12-13,
     # 16k, batch 1, DSpark off, on a build whose step was 34.5 ms -- read 34.5 ms/step here against 38.0 ms/step
     # with media, +3.5 ms, ~10 %, and that figure has been carried forward since as "what media costs". At
-    # `99acaf3` it is not there: 13.80 ms/step with media ON against 13.67 ms/step OFF at batch 1 (+0.13 ms,
-    # +0.9 %), and at batch 2 it is NEGATIVE (18.34 ON against 18.58 OFF, -1.3 %). A 3.5 ms cost on today's
-    # 13.8 ms step would be a quarter of it; what is measured is 0.13 ms, one percent.
+    # `99acaf3` it is not there. The two runs are the SAME COMMIT, same day, same transport (socket), same
+    # `load_seconds` (221.4 s): media-OFF 20:29-20:37 UTC, media-ON 20:56-21:12 UTC, 19 minutes apart. That is
+    # about as close to a paired A/B as two boots get, and it is stronger than "two runs on different days" -- the
+    # first version of this paragraph said the latter, and it was wrong.
     #
-    # THOSE ARE TWO BOOTS ON DIFFERENT DAYS, NOT AN INTERLEAVED A/B, and the spread between runs of one build is
-    # ~16 %, so 0.13 ms is well inside it. The honest statement is "no media cost is detectable at this build",
-    # not "media is free". A true paired A/B -- interleaved A,B,A,B, at least 3 reps each, reporting the spread --
-    # has not been run, and until it is, no media-cost figure should be quoted from this preset.
+    # LIKE FOR LIKE, means on both sides (`median` and `mean` were mixed in the first version, which made the
+    # percentages reproduce from neither column): batch 1, 13.77 ms with media against 13.67 ms without,
+    # +0.10 ms / +0.73 %; batch 2, 18.22 against 18.58, -0.36 ms / -1.9 %. The medians agree (13.80 vs 13.70,
+    # +0.73 %; 18.34 vs 18.81, -2.5 %). A 3.5 ms cost on today's 13.8 ms step would be a quarter of it; what is
+    # measured is 0.1 ms, under one percent.
+    #
+    # AND THE SPREAD BETWEEN RUNS OF ONE BUILD IS ~16 %, so 0.1 ms is well inside it. The honest statement is "no
+    # media cost is detectable at this build", not "media is free". A true interleaved A/B -- A,B,A,B, at least 3
+    # reps each, reporting the spread -- has not been run, and until it is, no media-cost figure should be quoted
+    # from this preset.
     "deepseek_v41-gaudi2-tp4-text": ModelSpec(
         name="deepseek_v41-gaudi2-tp4-text",
         family="deepseek_v41",
