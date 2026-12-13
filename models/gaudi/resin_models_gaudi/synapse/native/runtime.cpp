@@ -195,6 +195,10 @@ static void ccl_arrival() {
 // The step ring's storage, here so the deadline path (below) can read it; the accessors are with
 // the rest of the ring further down.
 static step_ring::Ring g_step_ring;
+// The kind of the last step this rank recorded (0 forward, 1 enqueue, -1 before the first), set by
+// `rg_step_ring_push` and read by the capture. It lives beside the ring and not in the wait context because it
+// is PROCESS state, not thread state: the capture that needs it can run on a thread that never saw a step.
+static std::atomic<int> g_last_step_kind{-1};
 RG_API int rg_step_ring_tail(char* buf, size_t n, int tail, const char* sep);
 // What the calling thread is waiting for: set by the host around a step (rg_wait_context).
 static thread_local char t_wait_recipe[128] = {0};
@@ -703,47 +707,90 @@ RG_API int rg_event_record(int slot) {
     return 0;
 }
 // The context the capture needs, from what this wait already holds.
-static diag::Context diag_context(int slot, int64_t deadline_ns, int status) {
+//
+// `on_demand` is `rg_diag_capture`'s path: the recipe and the program run live in THREAD-LOCALS that
+// `rg_wait_context` sets around a step, so they describe whichever thread is asking. The deadline's caller IS that
+// thread, so they are right there; the on-demand caller is the failure path, which may be any thread, and the
+// thread-local it finds is stale or empty (a live 2026-12-13 capture said `program run: 162` while its own ring's
+// newest entry was `programs=163`). So the on-demand capture reports them as UNKNOWN rather than passing off an
+// unrelated thread's value: `-1` and `?` are true, and a plausible number that belongs to another step is not.
+// (Reading the newest ring entry instead would answer a different question -- the last step that COMPLETED -- so
+// it is not substituted either.)
+static diag::Context diag_context(int slot, int64_t deadline_ns, int status, bool on_demand) {
     diag::Context ctx;
     ctx.rank = g_rank;
     ctx.module = g_module;
     ctx.pid = int(getpid());
     ctx.slot = slot;
-    ctx.recipe = t_wait_recipe;
-    ctx.programs = t_wait_step;
+    ctx.recipe = on_demand ? nullptr : t_wait_recipe;
+    ctx.programs = on_demand ? -1 : t_wait_step;
     ctx.deadline_s = deadline_ns / 1000000000;
     ctx.timeouts = g_wait_timeouts.count;
     ctx.collectives = int64_t(g_ccl_count.load(std::memory_order_relaxed));
+    // The kind of the last step this rank RECORDED (see `rg_step_ring_push`): a step that completed, which is the
+    // datum that used to be `?` on every capture. On a deadline during the following step it is that step's kind
+    // for any repeated shape, and -1 before the first step completes -- `?` is still a possible answer, and is
+    // printed as one rather than guessed.
+    ctx.kind = g_last_step_kind.load(std::memory_order_relaxed);
+    // Where the host was, in the same two pieces the step wait's message prints: the section it last named and
+    // the kind of the collective it last issued. Both are relaxed atomic loads of pointers that are STABLE AND
+    // NEVER DANGLING -- a string literal for the kind, and a fixed `static char g_ccl_site_buf[64]` for the site.
+    // The site's BYTES are not atomic: `rg_ccl_site` rewrites that buffer in place with `snprintf`, so a reader on
+    // another thread (the on-demand path) can see one collective's prefix beside the next one's suffix. That is
+    // bounded and harmless -- the buffer is NUL-terminated within its 64 bytes before and after every write, so
+    // the read cannot run off it -- but it is not "a torn read is impossible", and the string may be half-written
+    // as well as one collective stale. Correcting it with a double buffer is not worth a second buffer in a
+    // diagnostic path; the string is used to say WHERE, and either the old or the new answer says where.
+    ctx.ccl_site = rg_ccl_last_site();
+    ctx.ccl_kind = rg_ccl_last_kind();
     ctx.now_ns = rg_now_ns();
     ctx.query_status = status;
     return ctx;
 }
 
-// Capture, write, THEN fail -- in that order, for every way this wait can fail. The capture is the
-// evidence; a failure published first would take the process (and the device state) with it, which
-// is exactly what the 23:47 hang lost.
-//
-// `head` builds the error message; it runs only after the file is on disk, and receives the path
-// (or "" and the reason there is none, so a lost capture is never silent). `cap_ns` / `variable`:
-// the DFA window this wait takes after the capture -- RESIN_DFA_WAIT_S (default 720 s, so SCAL's TDR
-// dump lands). The gate had a second window defaulting to 0 and it went with the gate: the step wait
-// is the only deadline now, and it must never be the one that exits before the dump exists.
+// PUBLISH THE MESSAGE NOW, NOT WHEN THE PROCESS NEXT READS `g_err`. `g_err` is read by the host after this call
+// returns, and this call does not return until the DFA window closes -- 720 s against SCAL's 600 s no-progress
+// TDR. A message left in `g_err` is therefore a message the TDR destroys, which is exactly what the 2026-12-13
+// wedge did: the deadline fired at 60 s and wrote three ranks' captures, then `dfa_window` opened, then the TDR
+// killed the process -- and the error line, the one artifact that names where the host was, never printed.
+// stderr is used unbuffered because a bench worker leaves through `os._exit`, which skips `atexit` and any
+// buffered dump (the same reason the skew log is a file written as it goes), and the same line is appended to the
+// capture so the file is self-describing too.
+static void publish_now(const char* message) {
+    if (!message || !*message) return;
+    fputs(message, stderr);
+    fputc('\n', stderr);
+    fflush(stderr);
+    if (t_diag_path[0]) {
+        const std::string line = std::string("\n") + message + "\n";
+        diag::append(t_diag_path, line.c_str());
+    }
+}
+
+// Capture, write, PUBLISH, then the DFA window -- in that order, and the order is the fix. The window is last
+// because it deliberately outlasts the thing that kills the process (720 s against the TDR's 600 s): opened
+// first, it eats the message. `head` builds the message and publishes it through `publish_now`; `window` is the
+// block that keeps the rank alive for the dump.
 template <class Head>
 static int capture_then_fail(int slot, synEventHandle ev, int64_t deadline_ns, int status, int64_t cap_ns,
                              const char* variable, Head head) {
     const std::string probe = device_probe();
-    diag::on_deadline(diag_context(slot, deadline_ns, status), g_step_ring, probe.c_str(),
-                      [&](const char* path, const char* error) {
-                          if (path && *path) {
-                              snprintf(t_diag_path, sizeof(t_diag_path), "%s", path);
-                          } else {
-                              t_diag_path[0] = 0;
-                          }
-                          // The DFA first where this wait has a window (the rank has to stay alive
-                          // for Synapse's TDR to write it), then the message, which names the file.
-                          if (status == int(synBusy)) dfa_window(slot, ev, cap_ns, variable);
-                          head(path, error);
-                      });
+    diag::on_deadline(
+        diag_context(slot, deadline_ns, status, false), g_step_ring, probe.c_str(),
+        [&](const char* path, const char* error) {
+            if (path && *path) {
+                snprintf(t_diag_path, sizeof(t_diag_path), "%s", path);
+            } else {
+                t_diag_path[0] = 0;
+            }
+            head(path, error);
+        },
+        // The DFA window. It opens only after the message is out: the rank has to stay alive for Synapse's TDR
+        // to write the dump, and the dump is why the window exists -- but the message is why anyone will know to
+        // look for it.
+        [&] {
+            if (status == int(synBusy)) dfa_window(slot, ev, cap_ns, variable);
+        });
     return -1;
 }
 
@@ -756,9 +803,16 @@ static int capture_then_fail(int slot, synEventHandle ev, int64_t deadline_ns, i
 //
 // It is the same body the deadline writes, with the reason as its first line, and the same order -- capture,
 // WRITE, then return -- because a file that is not durable is not evidence.
+//
+// WHAT IS DELIBERATELY ABSENT: a follower has no bounded wait of its own. Its step event belongs to the driver's
+// step, the thing it is actually blocked in is the transport's receive, and a deadline there has no sensible
+// failure action -- it cannot fail a step it has not been given. So the follower's capture is this on-demand one,
+// written when the launcher's failure path reaches it, and it takes NO window (see `diag::on_deadline`'s
+// four-argument form): four captures do not always exist, and the two that carry the real cause may be the
+// on-demand ones. That is not a gap to close with a deadline on a receive; it is the reason this path exists.
 RG_API int rg_diag_capture(const char* reason) {
     const std::string probe = device_probe();
-    diag::Context ctx = diag_context(-1, 0, -1);
+    diag::Context ctx = diag_context(-1, 0, -1, true);
     ctx.reason = (reason && *reason) ? reason : "resin diag: step failure (captured on the failure path)";
     // ITS OWN FILENAME. The deadline capture and this one share (stamp, rank, pid, program run) and `write_file`
     // truncates, so without the tag this writer DESTROYS the deadline's capture -- including `query_status`, the one
@@ -789,6 +843,7 @@ static int event_wait_bounded(int slot) {
                     const size_t used = strnlen(g_err, sizeof(g_err));
                     snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s",
                              (path && *path) ? path : (error ? error : "not written"));
+                    publish_now(g_err);
                 });
             case wait::Verdict::Expired:
                 g_wait_timeouts.expired();
@@ -808,6 +863,10 @@ static int event_wait_bounded(int slot) {
                     used = strnlen(g_err, sizeof(g_err));
                     rg_step_ring_tail(g_err + used, sizeof(g_err) - used, step_ring::TAIL,
                                       "\n  step ring: ");
+                    // OUT BEFORE THE WINDOW OPENS. The next thing this call does is block for up to 720 s in
+                    // `dfa_window`, and the TDR kills the process at 600 s: a message still in `g_err` at that
+                    // point is the message the 2026-12-13 wedge lost.
+                    publish_now(g_err);
                 });
             case wait::Verdict::Pending: break;
         }
@@ -1241,6 +1300,9 @@ RG_API int64_t rg_ccl_count() { return int64_t(g_ccl_count.load(std::memory_orde
 // read here, in the same translation unit as the counter, so a step costs one FFI call and the
 // two can never be read out of order by a caller.
 RG_API int rg_step_ring_push(int64_t programs, int kind) {
+    // The kind the capture prints. `rg_step_ring_push` is the one place a finished step's kind arrives, and it
+    // arrives with the count it belongs to, so the capture reads a pair rather than two racing stores.
+    g_last_step_kind.store(kind, std::memory_order_relaxed);
     g_step_ring.push(programs, int64_t(g_ccl_count.load(std::memory_order_relaxed)), kind, rg_now_ns());
     return 0;
 }

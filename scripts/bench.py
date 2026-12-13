@@ -626,6 +626,11 @@ def _run_rank(
         "load_seconds": loaded_seconds,
         "overlap": overlap,
         "timing": "continuous_completions" if overlap else "synchronized_steps",
+        # WHICH TRANSPORT THIS NUMBER WAS MEASURED ON, in the artifact and not only in the command line. The
+        # bench's default was Gloo while the server's was socket, so a result whose transport was not written
+        # down is a result that silently answered a different question. `step_transport` is what was ASKED for
+        # (possibly "auto"); `step_transport_resolved` is set below, from the object that was built.
+        "step_transport": options.get("step_transport"),
         "prefill_chunk_size": options["prefill_chunk_size"],
         "context_capacity": capacity,
         "max_batch_tokens": prefill_budget,
@@ -661,6 +666,14 @@ def _run_rank(
         transport = create_step_transport(
             groups, options["step_transport"], timeout=3600.0
         )
+    # The resolved transport, BY NAME, for every mode. `auto` is a request, not an answer, and the artifact has to
+    # say which of the two it got -- so this is set from the thing that was actually built, not from the option.
+    # `native` has no `StepTransport` (rank 0's native executor sends every runner call), which is why it is named
+    # here rather than left to `None`: `None` means one card with no distributed worker at all, and a `native` run
+    # answering `None` would say "nothing was transported" about a run that transported every call.
+    metadata["step_transport_resolved"] = (
+        "native" if native is not None else (None if transport is None else type(transport).__name__)
+    )
     worker = (
         None
         if groups is None
@@ -990,7 +1003,7 @@ def run_benchmark(
     assistant_checkpoint: str | Path | None = None,
     progress_path: str | Path | None = None,
     text: dict | None = None,
-    step_transport: Literal["auto", "gloo", "socket", "native"] = "gloo",
+    step_transport: Literal["auto", "gloo", "socket", "native"] = "auto",
     cache_types: tuple[str | None, str | None] | None = None,
     grid: dict | None = None,
     prefix_cache: bool | None = None,
@@ -1363,13 +1376,15 @@ def argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--step-transport",
         choices=("auto", "gloo", "socket", "native"),
-        default="gloo",
-        help="how a multi-card model's ranks exchange each step: auto (the SERVER's default: socket when every rank "
-        "of a replica is on one Linux host with attention DP 1, else Gloo), gloo (the Python DistributedWorker; "
-        "this bench's default, kept so an old artifact's numbers stay comparable), socket (the host shared-memory "
-        "transport, which is what production picks on a one-host box), or native (rank 0's native executor sends "
-        "each runner call to the others; Qwen3.5/3.8, DeepSeek-V4.1 and GLM-5.3-Flash). Before this, the bench "
-        "could only measure Gloo or native -- NOT the transport the server ships",
+        default="auto",
+        help="how a multi-card model's ranks exchange each step: auto (the SERVER's default, and now this bench's: "
+        "socket when every rank of a replica is on one Linux host with attention DP 1, else Gloo), socket (the "
+        "host shared-memory transport, which is what production picks on a one-host box), gloo (the Python "
+        "DistributedWorker over torch Gloo), or native (rank 0's native executor sends each runner call to the "
+        "others; Qwen3.5/3.8, DeepSeek-V4.1 and GLM-5.3-Flash). This defaulted to gloo, so a run with no flag "
+        "measured the Gloo control plane while the server ships socket on this box -- a slower path, though the "
+        "size of the gap is not settled (the two arms that exist are on different commits). The resolved "
+        "transport is recorded in the artifact's metadata",
     )
     parser.add_argument(
         "--trace-dir",

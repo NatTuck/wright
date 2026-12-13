@@ -2,6 +2,10 @@
 // Built and run by tests/test_synapse_wait.py::test_diag_capture.
 //   g++ -std=c++17 -Wall -I<native> diag_test.cpp -o diag_test && ./diag_test
 #include "diag.h"
+// `wait.h` is here for ONE test: the capture and the error message compose the same two facts, so the composition
+// has to be checked against the other implementation and not only against its own. Standard-library only, so this
+// adds no device dependency.
+#include "wait.h"
 
 #include <cstdlib>
 #include <string>
@@ -192,6 +196,99 @@ static void an_on_demand_capture_does_not_truncate_the_deadline_capture() {
     CHECK(capture_text.find("resin diag: step failure on rank 3") != std::string::npos);
 }
 
+// THE CAPTURE NAMES WHERE THE HOST WAS. The step wait's message carries the section the host last named and the
+// kind of the collective it last issued (wait.h `expire_message`); the file is the artifact that survives the
+// process, so it must carry them too, composed the same way -- the two are read side by side against four ranks.
+static void the_capture_names_the_last_collective() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/g";
+    diag::Context ctx = context(dir.c_str());
+    ctx.ccl_site = "layer 36";
+    ctx.ccl_kind = "all_gather";
+    step_ring::Ring ring;
+    std::string path;
+    diag::on_deadline(ctx, ring, "", [&](const char* p, const char*) { path = p ? p : ""; });
+    const std::string text = read_all(path);
+    CHECK(text.find("last collective issued: layer 36: all_gather") != std::string::npos);
+    // And the wait's OWN kind is labelled as the wait's. The file carries two kinds now, and an unlabelled one
+    // read as the collective's is a wrong answer rather than a missing one.
+    CHECK(text.find("wait kind: forward") != std::string::npos);
+    CHECK(text.find("run: 1063   kind:") == std::string::npos);
+}
+
+// NOTHING KNOWN IS `?`, AND NO STRAY COLON. A capture whose site and kind were never set must say so; it must not
+// print "layer 36: " with an empty right half, which reads as a collective whose name was lost rather than as one
+// that was never recorded.
+static void an_unknown_site_and_kind_are_a_question_mark() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/h";
+    const diag::Context ctx = context(dir.c_str());  // ccl_site / ccl_kind left nullptr
+    step_ring::Ring ring;
+    std::string path;
+    diag::on_deadline(ctx, ring, "", [&](const char* p, const char*) { path = p ? p : ""; });
+    const std::string text = read_all(path);
+    CHECK(text.find("last collective issued: ?") != std::string::npos);
+    CHECK(text.find("last collective issued: :") == std::string::npos);
+    CHECK(text.find("layer 36") == std::string::npos);
+    // an empty string is "unknown" too, not an empty name
+    CHECK(diag::ccl_where("", "") == "?");
+    CHECK(diag::ccl_where(nullptr, nullptr) == "?");
+}
+
+// ONE HALF IS ENOUGH, AND IT IS NOT PADDED. `rg_ccl_site` is called by the host between steps and
+// `rg_ccl_last_kind` by each collective as it is issued, so a stall between the two leaves exactly one set. The
+// line prints that half alone, with no colon -- the same rule as the error message.
+static void one_half_of_the_last_collective_is_printed_alone() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/i";
+    diag::Context ctx = context(dir.c_str());
+    ctx.ccl_site = "layer 36";
+    ctx.ccl_kind = nullptr;
+    step_ring::Ring ring;
+    std::string path;
+    diag::on_deadline(ctx, ring, "", [&](const char* p, const char*) { path = p ? p : ""; });
+    CHECK(read_all(path).find("last collective issued: layer 36\n") != std::string::npos);
+    CHECK(diag::ccl_where("layer 36", nullptr) == "layer 36");
+    CHECK(diag::ccl_where(nullptr, "all_gather") == "all_gather");
+    CHECK(diag::ccl_where("layer 36", "") == "layer 36");
+}
+
+// THE MESSAGE AND THE FILE COMPOSE "WHERE" THE SAME WAY, AND THIS IS THE ONLY PLACE THAT CAN CHECK IT. `diag::
+// ccl_where` and `wait::expire_message` are two copies of one rule -- "site: kind", either half alone with no
+// colon, `?` when neither is known -- each pinned by its own test and never against the other. A change to one
+// that is not made to the other would pass both tests and make the capture and the error line disagree about the
+// same stall, which is exactly the divergence the shared composition exists to prevent. So the substring after
+// `(last collective ` in the message must BE `ccl_where`'s answer, for every shape of the pair.
+static void the_message_and_the_file_compose_the_site_and_kind_the_same_way() {
+    struct Case {
+        const char* site;
+        const char* kind;
+    };
+    const Case cases[] = {
+        {"layer 36", "all_gather"},   // both: "layer 36: all_gather"
+        {"layer 36", nullptr},        // site alone
+        {nullptr, "all_gather"},      // kind alone
+        {nullptr, nullptr},           // neither: "?"
+        {"", ""},                     // empty strings are "unknown" too, not an empty name
+    };
+    for (const Case& c : cases) {
+        char message[512];
+        wait::expire_message(message, sizeof(message), 12, int64_t(60) * 1000000000, "recipe", 1063, 715536,
+                             c.site, c.kind);
+        const char* at = strstr(message, "(last collective ");
+        CHECK(at != nullptr);
+        if (!at) continue;
+        at += strlen("(last collective ");
+        const char* end = strstr(at, ";");
+        CHECK(end != nullptr);
+        if (!end) continue;
+        const std::string in_message(at, size_t(end - at));
+        const std::string in_file = diag::ccl_where(c.site, c.kind);
+        CHECK(in_message == in_file);
+        if (in_message != in_file) {
+            fprintf(stderr, "  the message said [%s], the file would say [%s]\n", in_message.c_str(),
+                    in_file.c_str());
+        }
+    }
+}
+
 static void the_directory_is_created_and_the_env_var_honoured() {
     const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/deep/er";
     setenv("RESIN_DIAG_DIR", dir.c_str(), 1);
@@ -209,6 +306,45 @@ static void the_directory_is_created_and_the_env_var_honoured() {
     CHECK(!diag::append("", "x"));
 }
 
+// THE WINDOW OPENS AFTER THE MESSAGE IS OUT. The window is the DFA wait: a blocking synEventSynchronize held for
+// 720 s so SCAL's 600 s no-progress TDR can write its dump. It is deliberately LONGER than the thing that kills
+// the process, so a window that opens before the message exists is a window that eats it -- which is the
+// 2026-12-13 wedge exactly: the deadline fired at 60 s and wrote three ranks' captures, `dfa_window` opened, the
+// TDR killed the process at 600 s, and the error line -- with the site and the kind, the only record of where the
+// host was -- never printed, because it was built after the window.
+static void the_window_opens_after_the_message_is_published() {
+    const std::string dir = std::string("/tmp/diag-test-") + std::to_string(getpid()) + "/f";
+    const diag::Context ctx = context(dir.c_str());
+    step_ring::Ring ring;
+    ring.push(171, 6217, 1, 171);
+    std::vector<std::string> order;
+    std::string path_seen;
+    bool file_existed_at_publish = false;
+    bool message_visible_to_window = false;
+    diag::on_deadline(
+        ctx, ring, "",
+        [&](const char* path, const char*) {
+            order.push_back("publish");
+            path_seen = path ? path : "";
+            file_existed_at_publish = exists(path_seen);
+        },
+        [&] {
+            // everything the window could need must already be durable when it runs
+            message_visible_to_window = order.size() == 1 && order[0] == "publish";
+            order.push_back("window");
+        });
+    CHECK(order.size() == 2);
+    CHECK(order.size() == 2 && order[0] == "publish");
+    CHECK(order.size() == 2 && order[1] == "window");
+    CHECK(message_visible_to_window);
+    CHECK(!path_seen.empty());
+    CHECK(file_existed_at_publish);
+    // the four-argument form still exists, for the on-demand capture which has no window to open
+    std::string only;
+    diag::on_deadline(ctx, ring, "", [&](const char* p, const char*) { only = p ? p : ""; });
+    CHECK(!only.empty());
+}
+
 static void the_utc_stamp_is_utc_and_sortable() {
     CHECK(diag::utc_stamp(1796588014) == "20261206T201334Z");
     CHECK(diag::utc_stamp(0).size() == 16);  // now, formatted
@@ -222,6 +358,11 @@ int main() {
     an_on_demand_capture_states_its_reason_and_its_rank();
     an_unknown_rank_stays_minus_one();
     an_on_demand_capture_does_not_truncate_the_deadline_capture();
+    the_capture_names_the_last_collective();
+    an_unknown_site_and_kind_are_a_question_mark();
+    one_half_of_the_last_collective_is_printed_alone();
+    the_message_and_the_file_compose_the_site_and_kind_the_same_way();
+    the_window_opens_after_the_message_is_published();
     the_utc_stamp_is_utc_and_sortable();
     if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
     printf("diag_test: ok\n");
