@@ -326,3 +326,24 @@ def test_prefill_trace_uses_fresh_run_directory_and_appends_results(
         {"prior": True},
         {"phase": "prefill", "input_tokens": 8192},
     ]
+
+
+def test_the_bench_can_measure_the_transport_production_ships():
+    """A REAL GAP, closed: `--step-transport` offered only `gloo` and `native`, while `deploy/serving.py` defaults to
+    `auto`, which `create_step_transport` resolves to SOCKET on a one-host, attention-DP-1 replica -- the 4-card
+    preset. So every decode number this harness produced was measured on Gloo, and the transport the product ships
+    could not be measured at all. `auto`/`gloo`/`socket` are now accepted and reach the same factory the server
+    uses; the default stays `gloo` so an old artifact's numbers remain comparable."""
+    import inspect
+
+    parser = bench.argument_parser()
+    base = ["--model", "qwen3_5-gaudi2"]
+    for mode in ("auto", "gloo", "socket", "native"):
+        assert parser.parse_args([*base, "--step-transport", mode]).step_transport == mode
+    assert parser.parse_args(base).step_transport == "gloo"
+    with pytest.raises(SystemExit):
+        parser.parse_args([*base, "--step-transport", "shm"])
+    # and the value reaches the factory: the call site passes the option through, not a hard-coded gloo
+    source = inspect.getsource(bench._run_rank)
+    assert "create_step_transport(" in source, source
+    assert 'options["step_transport"]' in source, source

@@ -609,7 +609,23 @@ def _run_rank(
     if native is not None and rank > 0:
         raw.serve()  # rank 0's native executor sends every runner call
         os._exit(0)
-    worker = None if groups is None else DistributedWorker(observed, groups)
+    # THE STEP TRANSPORT, INCLUDING THE ONE PRODUCTION SHIPS. `DistributedWorker(observed, groups)` with no
+    # transport makes a `GlooStepTransport` itself, and that was the bench's only non-native option -- so every
+    # decode number this harness produced was measured on Gloo while `deploy/serving.py` defaults to `auto`, which
+    # `create_step_transport` resolves to SOCKET on a one-host, attention-DP-1 replica (the 4-card preset). One
+    # factory call here, so `auto`/`socket`/`gloo` all reach the same construction the server uses.
+    transport = None
+    if groups is not None and options.get("step_transport") in ("auto", "gloo", "socket"):
+        from resin.backend.step_transport import create_step_transport
+
+        transport = create_step_transport(
+            groups, options["step_transport"], timeout=3600.0
+        )
+    worker = (
+        None
+        if groups is None
+        else DistributedWorker(observed, groups, transport=transport)
+    )
     if groups is not None and worker is not None and not groups.is_driver:
         worker.serve()
         os._exit(0)
@@ -928,7 +944,7 @@ def run_benchmark(
     assistant_checkpoint: str | Path | None = None,
     progress_path: str | Path | None = None,
     text: dict | None = None,
-    step_transport: Literal["gloo", "native"] = "gloo",
+    step_transport: Literal["auto", "gloo", "socket", "native"] = "gloo",
     cache_types: tuple[str | None, str | None] | None = None,
     grid: dict | None = None,
     prefix_cache: bool | None = None,
@@ -1300,10 +1316,14 @@ def argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--numa", choices=("auto", "off", "required"), default="auto")
     parser.add_argument(
         "--step-transport",
-        choices=("gloo", "native"),
+        choices=("auto", "gloo", "socket", "native"),
         default="gloo",
-        help="how a multi-card model's ranks exchange each step: Gloo (the Python DistributedWorker), or native: "
-        "rank 0's native executor sends each runner call to the others (Qwen3.5/3.8, DeepSeek-V4.1 and GLM-5.3-Flash)",
+        help="how a multi-card model's ranks exchange each step: auto (the SERVER's default: socket when every rank "
+        "of a replica is on one Linux host with attention DP 1, else Gloo), gloo (the Python DistributedWorker; "
+        "this bench's default, kept so an old artifact's numbers stay comparable), socket (the host shared-memory "
+        "transport, which is what production picks on a one-host box), or native (rank 0's native executor sends "
+        "each runner call to the others; Qwen3.5/3.8, DeepSeek-V4.1 and GLM-5.3-Flash). Before this, the bench "
+        "could only measure Gloo or native -- NOT the transport the server ships",
     )
     parser.add_argument(
         "--trace-dir",
