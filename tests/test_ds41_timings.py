@@ -11,6 +11,7 @@ pins the print's own contract.
 from __future__ import annotations
 
 import inspect
+from pathlib import Path
 from types import SimpleNamespace
 
 from resin_models_gaudi.deepseek_v41.runner import (
@@ -29,6 +30,15 @@ class _Executor:
             "gate": 0,
             "announce": 0,
         }
+
+
+class _Device:
+    def __init__(self) -> None:
+        self.wait_ns = 0
+        self.gates = 0
+
+    def ccl_wait(self):
+        return self.wait_ns, self.gates
 
 
 class _Runner:
@@ -105,3 +115,51 @@ def test_the_prof_name_map_is_keyed_by_the_handle_not_by_compile_order():
     line = next(line for line in source.splitlines() if "PROFNAME" in line)
     assert "recipe.handle" in line, line
     assert "_i}" not in line and "{_i}" not in line, line
+
+
+def test_the_collective_gates_block_time_reaches_the_timings_line(capsys):
+    """THE ONE SPLIT A LAUNCH-COUNT PROFILE CANNOT MAKE. The gate waits inside the step's launches, so its block
+    time is part of `submit`; the device's accumulator (two clock reads around a call that already blocks) is what
+    separates "the per-layer collective is most of the ~290 us between two launches" from "the kernel is".
+    """
+    runner = _Runner()
+    runner.device = _Device()
+    plan = SimpleNamespace(phase="DECODE")
+
+    def enqueue(p, *args, **kwargs):
+        runner.device.wait_ns += 3_000_000  # 3 ms of gate wait, 81 gates
+        runner.device.gates += 81
+        return "out"
+
+    wrapped = _timed_calls(runner, enqueue, "enqueue")
+    assert wrapped(plan) == "out"
+    out = capsys.readouterr().out
+    assert "'ccl_wait': 3.0" in out, out
+    assert "'ccl_gates': 81" in out, out
+    # a runner with no device (or a device without the accumulator) still prints the rest
+    plain = _Runner()
+    wrapped = _timed_calls(plain, lambda p, *a, **k: "x", "forward")
+    assert wrapped(plan) == "x"
+    out = capsys.readouterr().out
+    assert "TIMINGS" in out and "'ccl_wait'" not in out
+
+
+def test_the_gate_accumulator_is_readable_from_the_device():
+    """The binding exists and is wired: `Device.ccl_wait` reads `rg_ccl_wait_ns`/`rg_ccl_wait_count`, and
+    `rg_ccl_gate` reads the clock either side of `collective_wait_bounded` -- no sync, no extra wait."""
+    import inspect
+
+    from resin_models_gaudi.synapse import runtime as rt
+
+    assert "rg_ccl_wait_ns" in rt._SIGNATURES and "rg_ccl_wait_count" in rt._SIGNATURES
+    source = inspect.getsource(rt.Device.ccl_wait)
+    assert "rg_ccl_wait_ns" in source and "rg_ccl_wait_count" in source
+    native = (
+        Path(__file__).resolve().parents[1]
+        / "models/gaudi/resin_models_gaudi/synapse/native/runtime.cpp"
+    ).read_text()
+    gate = native[native.index("RG_API int rg_ccl_gate(") :]
+    gate = gate[: gate.index("RG_API uint64_t rg_ccl_wait_ns")]
+    assert "t_gate = rg_now_ns()" in gate and "g_ccl_wait_ns.fetch_add" in gate
+    assert gate.index("t_gate = rg_now_ns()") < gate.index("collective_wait_bounded")
+    assert gate.index("g_ccl_wait_ns.fetch_add") > gate.index("collective_wait_bounded")

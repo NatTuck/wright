@@ -63,6 +63,10 @@ _SIGNATURES: dict[str, tuple[object, list[object]]] = {
     # the file from a failure path that is not the rank's own deadline (a peer failed first).
     "rg_set_rank": (None, [C.c_int]),
     "rg_diag_capture": (C.c_int, [C.c_char_p]),
+    # the collective gate's accumulated block time and gate count (diagnostic; one clock read either side of a
+    # call that already blocks)
+    "rg_ccl_wait_ns": (C.c_uint64, []),
+    "rg_ccl_wait_count": (C.c_uint64, []),
     "rg_driver_version": (C.c_int, [C.c_char_p, C.c_int]),
     "rg_sync": (C.c_int, []),
     "rg_sync_all": (C.c_int, []),
@@ -193,6 +197,14 @@ class Device:
         stall can be compared. The runtime keeps -1 (unknown) until this is called -- a guessed 0 would make the
         ranks indistinguishable, which is the defect the capture exists to fix."""
         self.lib.rg_set_rank(int(rank))
+
+    def ccl_wait(self) -> tuple[int, int]:
+        """(the collective gate's accumulated block time in ns, the number of gates) since process start.
+
+        Diagnostic: `collective_wait_bounded` returns when the collective completes, so this is the collective's
+        latency on this rank, summed. It is the one measurement that separates "the per-layer collective is most
+        of the ~290 us between two recipe launches" from "the kernel is"."""
+        return int(self.lib.rg_ccl_wait_ns()), int(self.lib.rg_ccl_wait_count())
 
     def diag_capture(self, reason: str) -> bool:
         """Write this rank's diag NOW, from a failure path (best effort; never raises).

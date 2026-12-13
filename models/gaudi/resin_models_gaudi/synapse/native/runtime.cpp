@@ -100,6 +100,9 @@ static bool reset_counts(unsigned* hard, unsigned* soft);
 // Write this rank's diag NOW, from the failure path (`rg_diag_capture`), for a rank that saw a peer's failure
 // rather than its own deadline. Best effort, no device call of its own beyond the probe, never blocks.
 RG_API int rg_diag_capture(const char* reason);
+// The collective gate's accumulated block time and gate count (diagnostic; see `g_ccl_wait_ns`).
+RG_API uint64_t rg_ccl_wait_ns();
+RG_API uint64_t rg_ccl_wait_count();
 
 // Bounded event waits. A host blocked in synEventSynchronize has no bound: a wedged device costs the
 // whole blind window before the container's restart policy notices (ten minutes, measured). The
@@ -115,6 +118,12 @@ static long g_event_wait_ns() {
 static wait::Timeouts g_wait_timeouts;
 // Defined with the collectives below; read on a deadline for the hang discriminator.
 static std::atomic<uint64_t> g_ccl_count{0};
+// THE COLLECTIVE GATE'S OWN LATENCY, accumulated: how long `collective_wait_bounded` blocked, and how many gates
+// ran. DIAGNOSTIC ONLY -- two clock reads around a call that already blocks, no sync, no wait, no behaviour
+// change. It answers the one question a launch-count profile cannot: of the ~290 us between two recipe launches,
+// how much is the per-layer collective and how much is the kernel.
+static std::atomic<uint64_t> g_ccl_wait_ns{0};
+static std::atomic<uint64_t> g_ccl_wait_count{0};
 // The step ring's storage, here so the deadline path (below) can read it; the accessors are with
 // the rest of the ring further down.
 static step_ring::Ring g_step_ring;
@@ -1287,9 +1296,19 @@ RG_API int rg_ccl_gate(const char* kind) {
     // card, its gate and its contexts owned by one executor thread at a time); if that ever stops
     // holding, the create needs the contexts' lock.
     if (!c->ccl_ev) CHK(synEventCreate(&c->ccl_ev, g_dev, 0));
+    // THE GATE'S LATENCY, from two clock reads around work that already blocks. This is the only place the
+    // collective's cost is visible: the wait returns when the collective completes, so its duration IS the
+    // collective's latency on this rank.
+    const int64_t t_gate = rg_now_ns();
     CHK(synEventRecord(c->ccl_ev, c->stream));
-    return collective_wait_bounded(wait::COLLECTIVE_SLOT, c->ccl_ev, kind ? kind : "?");
+    const int rc = collective_wait_bounded(wait::COLLECTIVE_SLOT, c->ccl_ev, kind ? kind : "?");
+    g_ccl_wait_ns.fetch_add(uint64_t(rg_now_ns() - t_gate), std::memory_order_relaxed);
+    g_ccl_wait_count.fetch_add(1, std::memory_order_relaxed);
+    return rc;
 }
+
+RG_API uint64_t rg_ccl_wait_ns() { return g_ccl_wait_ns.load(std::memory_order_relaxed); }
+RG_API uint64_t rg_ccl_wait_count() { return g_ccl_wait_count.load(std::memory_order_relaxed); }
 
 // Destroy every communicator of the process.
 RG_API int rg_ccl_destroy() {

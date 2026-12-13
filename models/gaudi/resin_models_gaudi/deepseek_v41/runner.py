@@ -136,11 +136,20 @@ def _timed_calls(runner, inner, kind):
 
     def timed(plan, *args, **kwargs):
         t0 = dict(runner.executor.timings)
+        # THE COLLECTIVE GATE'S BLOCK TIME for this call, from the device's own accumulator (ns, count). The gate
+        # waits inside the step's launches, so this is the part of `submit` that is collectives rather than
+        # kernels -- the one split a launch-count profile cannot make.
+        device = getattr(runner, "device", None)
+        c0 = device.ccl_wait() if hasattr(device, "ccl_wait") else None
         w0 = _t.perf_counter()
         out = inner(plan, *args, **kwargs)
         w1 = _t.perf_counter()
         t1 = runner.executor.timings
         d = {k: round((t1[k] - t0[k]) / 1e6, 1) for k in t1}
+        if c0 is not None:
+            c1 = device.ccl_wait()
+            d["ccl_wait"] = round((c1[0] - c0[0]) / 1e6, 1)
+            d["ccl_gates"] = c1[1] - c0[1]
         d["wall"] = round((w1 - w0) * 1e3, 1)
         d["phase"] = str(getattr(plan, "phase", "?"))
         d["via"] = kind
