@@ -215,6 +215,10 @@ def test_the_gate_spins_before_it_sleeps():
     # and the window ADAPTS: a fixed 500 us leaves bs8 sleeping (86 sleeps x 50 us), so it follows the last wait
     gate = runtime[runtime.index("RG_API int rg_ccl_gate(") :]
     assert "g_spin_ns.store(waited * 2" in gate, "the spin window does not follow the observed wait"
+    # ONLY the collective's own wait sets it: a pre-gate waits for a drained stream (~0) and reset the window to the
+    # floor on every layer, which left bs8 sleeping (169 sleeps, worse than the fixed window)
+    pre_branch = gate[gate.index('strncmp(kind, "pre_", 4)') :]
+    assert pre_branch.index("g_ccl_kernel_ns.fetch_add") < pre_branch.index("g_spin_ns.store")
     window = runtime[runtime.index("static uint64_t spin_window_ns()") :]
     assert "4'000'000" in window[:400] and "500'000" in window[:400]
 

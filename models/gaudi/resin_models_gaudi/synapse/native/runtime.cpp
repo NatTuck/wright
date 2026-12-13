@@ -1370,12 +1370,16 @@ RG_API int rg_ccl_gate(const char* kind) {
     g_ccl_wait_ns.fetch_add(waited, std::memory_order_relaxed);
     g_ccl_wait_count.fetch_add(1, std::memory_order_relaxed);
     // A "pre_*" gate is the kernel drain since the previous gate; anything else is the collective's own wait.
-    // the next gate's spin window follows this wait: twice it, floored at 500 us and capped at 4 ms
-    g_spin_ns.store(waited * 2, std::memory_order_relaxed);
-    if (kind && strncmp(kind, "pre_", 4) == 0)
+    if (kind && strncmp(kind, "pre_", 4) == 0) {
         g_ccl_kernel_ns.fetch_add(waited, std::memory_order_relaxed);
-    else
+    } else {
         g_ccl_ccl_ns.fetch_add(waited, std::memory_order_relaxed);
+        // THE WINDOW FOLLOWS THE COLLECTIVE'S OWN WAIT, NOT A PRE-GATE'S. A pre-gate waits for a drained stream --
+        // ~0 -- and updating from it reset the window to the 500 us floor on every layer, so at bs8 (collectives
+        // over 500 us) the post-gate still slept: measured 169 sleeps and 55.9 ms of ccl_wait, WORSE than the
+        // fixed window's 86 sleeps and 40.2 ms. Only the collective's own wait says how long a collective takes.
+        g_spin_ns.store(waited * 2, std::memory_order_relaxed);
+    }
     return rc;
 }
 
