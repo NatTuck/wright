@@ -23,6 +23,11 @@ from deploy.production import check_production
 
 GLM53_ZAI_REVISION = "46a050bec13002ad29ee795c16e61cf4fa3c4a9c"
 ML4_GGUF_QUANT = "UD-Q4_K_XL"  # the GGUF quantization the Gaudi lq GEMVs run
+# THE CP4 ROUND: `4 * cp4.TP` = 4,096 tokens at the shipped 1,024 tokens per rank. A literal, because this module
+# is shared with CUDA deployments where the Gaudi package is not installed; `cp4.TP` is the one shipped width and
+# `test_the_preset_chunk_is_the_cp4_round` pins this equal to it, so the two cannot drift.
+CP4_TP = 1024
+CP4_ROUND = 4 * CP4_TP
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -384,19 +389,13 @@ MODEL_SPECS = {
         # DSpark on here too, so a diagnostic run cannot report a decode number that is silently
         # non-speculative. This preset stays TEXT-ONLY (`media=False`) and is not the production one.
         draft_tokens=3,
-        # One CP4 round a step: a round is 4 * Tp tokens, so the Engine hands the runner the round's whole span
-        # and the ORDINARY arm splits it into its own 2048-token chunks internally. Both arms therefore see the
-        # same prompt in one Engine step, which is what makes the paired comparison a paired one.
-        #
-        # Tp IS NOT ALWAYS 1024. This was a literal 4096, which silently pinned the round size to TP=1024 and
-        # made `bench.py` refuse any other -- the first thing a 4x round tripped was not memory and not the
-        # geometry, it was this constant. It now follows RESIN_DS41_CP4_TP exactly as the engine's own
-        # `CP4_WRITE` (model.py) does, so the harness and the engine cannot disagree about the round's span.
-        prefill_chunk_size=(
-            4 * int(os.environ.get("RESIN_DS41_CP4_TP", "1024"))
-            if os.environ.get("RESIN_DS41_CP4") not in (None, "", "0")
-            else 4096
-        ),
+        # One CP4 round a step: a round is `4 * cp4.TP` = 4,096 tokens, so the Engine hands the runner the
+        # round's whole span and the ORDINARY arm splits it into its own 2048-token chunks internally. Both arms
+        # therefore see the same prompt in one Engine step, which is what makes the paired comparison a paired
+        # one. `CP4_ROUND` is the same number in this process and in the engine, and neither reads an
+        # environment variable for it (`cp4.TP` is the one shipped width; the pinning test is
+        # `test_the_preset_chunk_is_the_cp4_round`).
+        prefill_chunk_size=CP4_ROUND,
         media=False,
         engram="host",
         engram_gather="mmap",

@@ -2270,7 +2270,7 @@ def test_the_banded_index_tables_hold_every_slice_at_every_cp4_tp():
     must be the round's `nsl * R` columns when that is wider than the step's `TMAX`.
 
     Slice `sl` of a round writes `ix_list` at `io['ix_list'] + 4*INDEX_TOP*R*sl` and the threshold at
-    `+ 4*64*R*sl`. Sized from `TMAX` alone, `RESIN_DS41_CP4_TP=4096` (8 slices) needs 8 MB of a 4 MB listing
+    `+ 4*64*R*sl`. Sized from `TMAX` alone, a 4,096-token width (8 slices) needs 8 MB of a 4 MB listing
     and 1 MB of a 512 KB threshold -- a refusal by name at launch (`_cp4_check_binds`), not corruption, but
     `TP_CHOICES` advertises that width. `TP=2048` fits exactly; `TP=1024` has 2x headroom.
 

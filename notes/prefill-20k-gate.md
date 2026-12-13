@@ -184,9 +184,11 @@ gap is left as a separate finding; nothing in the model was changed to make the 
    path calls it, so the split would have described a function that never runs. It now calls `C4.plan_route`
    (what `runner.py:290` calls), one row per plan, exactly as the runner does, and records a refusal as a
    refusal rather than as `cp4: False`.
-2. **`CP4_WRITE` depends on the environment.** It is `row_tokens(CP4_TP)` = 4096 in a CP4 process and `TMAX` =
-   2048 without `RESIN_DS41_CP4`, evaluated at import. A CPU check read 2048 and nearly sized both the row
-   split and the step budget from it.
+2. **`CP4_WRITE` depends on the environment.** It is `row_tokens(cp4.TP)` = 4,096 in a CP4 process and `TMAX`
+   = 2,048 without `RESIN_DS41_CP4`, evaluated at import. A CPU check read 2,048 and nearly sized both the row
+   split and the step budget from it. (`cp4.TP` itself is a shipped constant, 1,024 tokens a rank, and is no
+   longer an environment variable: an override on a geometry this load-bearing is a way to boot a
+   configuration nothing was measured on.)
 3. **A reference that exists is not a reference that is readable.** `gguf-oracle` writes results incrementally
    and closes the JSON only at the end, so `Path.exists()` is true for the whole run while the file is invalid.
    The gate treats an unparseable reference as absent, says so, and the report records the reference's sha256,

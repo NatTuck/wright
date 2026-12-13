@@ -359,7 +359,7 @@ def test_the_debug_only_gate_runs_before_any_card_is_claimed():
     assert "claim_card" not in source[:gate_at], "a card is claimed before the debug-only gate"
 
 
-# ---------------------------------------------------------------- the four production invariants
+# ---------------------------------------------------------------- the five production invariants
 
 def _prod():
     from deploy.models import MODEL_SPECS
@@ -367,9 +367,13 @@ def _prod():
     return MODEL_SPECS["deepseek_v41-gaudi2-tp4"]
 
 
-def test_the_production_configuration_passes_all_four_invariants():
+def test_the_production_configuration_passes_all_five_invariants(monkeypatch):
+    """All five: media, DSpark, 512k, the prefix cache AND the CP4 prefill. The last one is an environment switch,
+    so a production configuration is a preset AND an environment -- the preset alone is not the product."""
     from deploy.production import check_production
 
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    monkeypatch.setenv("RESIN_DS41_CP4", "1")
     assert check_production(_prod(), draft_tokens=3, context_capacity=512_000, prefix_cache=True) == {
         "production": True
     }
@@ -383,16 +387,28 @@ def test_each_invariant_fails_ALONE_and_is_named_exactly(monkeypatch):
     from deploy.production import check_production
 
     monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    # the CP4 switch is on for the first four, so each of them fails ALONE; the fifth turns it off
+    monkeypatch.setenv("RESIN_DS41_CP4", "1")
     cases = [
         (replace(_prod(), media=False), dict(draft_tokens=3, context_capacity=512_000, prefix_cache=True),
          "media=False"),
         (_prod(), dict(draft_tokens=0, context_capacity=512_000, prefix_cache=True), "draft_tokens=0"),
         (_prod(), dict(draft_tokens=3, context_capacity=511_999, prefix_cache=True), "context_capacity=511999"),
         (_prod(), dict(draft_tokens=3, context_capacity=512_000, prefix_cache=False), "prefix_cache=False"),
+        (_prod(), dict(draft_tokens=3, context_capacity=512_000, prefix_cache=True), "RESIN_DS41_CP4 is off"),
     ]
-    for spec, kwargs, needle in cases:
+    for index, (spec, kwargs, needle) in enumerate(cases):
+        if index == len(cases) - 1:  # the fifth invariant's own failure: the switch off
+            monkeypatch.delenv("RESIN_DS41_CP4")
         with pytest.raises(ValueError, match=needle):
             check_production(spec, **kwargs)
+        # and the message names ONLY that invariant: a gate that named three would hide which one to fix
+        try:
+            check_production(spec, **kwargs)
+        except ValueError as error:
+            # the violations are joined with "; ", so the part before the advice names exactly one
+            named = str(error).split(". Set ")[0]
+            assert "; " not in named, named
 
 
 def test_the_env_allows_a_debug_configuration_and_SAYS_SO_in_the_metadata(monkeypatch):
@@ -410,6 +426,39 @@ def test_the_env_allows_a_debug_configuration_and_SAYS_SO_in_the_metadata(monkey
     assert any("media=False" in v for v in meta["violations"])
 
 
+def test_a_media_dspark_512k_configuration_with_CP4_off_is_refused_before_any_claim(monkeypatch):
+    """The fifth invariant end to end: the production preset (media, DSpark 3, 512k, prefix cache) with
+    `RESIN_DS41_CP4` unset is refused by the pre-claim gate -- the smoke that ran 512k on the ordinary full-layer
+    path is exactly the fault this closes. The same configuration runs only when it is LABELLED debug, and the
+    metadata then names the CP4 violation so the artifact cannot be mistaken for a production one."""
+    from deploy.production import check_production
+
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    monkeypatch.delenv("RESIN_DS41_CP4", raising=False)
+    with pytest.raises(ValueError, match="RESIN_DS41_CP4 is off"):
+        check_production(_prod(), draft_tokens=3, context_capacity=512_000, prefix_cache=True)
+    # the debug label is the only way through, and it says so in the record
+    monkeypatch.setenv("ENABLE_DEBUG_ONLY_CONFIGS", "1")
+    with pytest.warns(UserWarning, match="DEBUG-ONLY"):
+        meta = check_production(_prod(), draft_tokens=3, context_capacity=512_000, prefix_cache=True)
+    assert meta["debug_only_config"] is True
+    assert len(meta["violations"]) == 1 and "RESIN_DS41_CP4" in meta["violations"][0]
+    # the switch on passes with no label at all -- and the round's WIDTH is not part of the decision: it is a
+    # shipped constant with no environment override, so there is nothing for a caller to get wrong
+    monkeypatch.setenv("RESIN_DS41_CP4", "1")
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS")
+    assert check_production(_prod(), draft_tokens=3, context_capacity=512_000, prefix_cache=True) == {
+        "production": True
+    }
+    # and the EIGHT-card preset does not require CP4: it is not the shipping shape, and the ordinary prefill is
+    # its design. Its own four invariants are what refuse it (media off, no DSpark, 128k), not this one.
+    from deploy.production import production_violations
+
+    eight = MODEL_SPECS["deepseek_v41-gaudi2"]
+    monkeypatch.delenv("RESIN_DS41_CP4")
+    assert [v for v in production_violations(eight) if "RESIN_DS41_CP4" in v] == []
+
+
 def test_other_model_families_are_untouched(monkeypatch):
     """The gate is for DSv4.1 only: a Qwen preset with media off must not be refused."""
     from dataclasses import replace
@@ -422,6 +471,29 @@ def test_other_model_families_are_untouched(monkeypatch):
     assert production_violations(other, draft_tokens=0, context_capacity=1024, prefix_cache=False) == []
 
 
+def test_the_preset_chunk_is_the_cp4_round_and_the_width_has_no_override(monkeypatch):
+    """One shipped width, three places that must agree: `cp4.TP` (the model package), the tp4 preset's chunk
+    (`deploy.models.CP4_ROUND`) and the text preset's chunk. And NO environment variable moves it -- an override
+    on a geometry this load-bearing is a way to boot a configuration nothing was measured on."""
+    from deploy import models
+    from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+    assert C4.TP == 1024 and C4.RANKS == 4 and C4.TP_CHOICES[0] == 1024
+    assert models.CP4_TP == C4.TP and models.CP4_ROUND == C4.RANKS * C4.TP == 4096
+    for name in ("deepseek_v41-gaudi2-tp4", "deepseek_v41-gaudi2-tp4-text"):
+        assert MODEL_SPECS[name].prefill_chunk_size == models.CP4_ROUND, name
+    # the model's own constant derives from the package's, and the environment cannot move it: a value set
+    # before import is ignored because nothing reads it any more
+    from resin_models_gaudi.deepseek_v41 import model as M
+
+    assert M.CP4_TP == C4.TP
+    monkeypatch.setenv("RESIN_DS41_CP4_TP", "4096")
+    import importlib
+
+    assert importlib.reload(M).CP4_TP == 1024, "an environment variable still moves the round width"
+    monkeypatch.delenv("RESIN_DS41_CP4_TP")
+
+
 def test_the_bench_cli_overrides_are_rejected_before_any_device_work(monkeypatch):
     """The two CLI paths that produced wrong artifacts tonight: a small `--context-lengths` (capacity below
     512k) and an omitted `--prefix-cache`. Both must be refused at bench startup, before the Engine claims a
@@ -429,6 +501,7 @@ def test_the_bench_cli_overrides_are_rejected_before_any_device_work(monkeypatch
     from deploy.production import check_production
 
     monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    monkeypatch.setenv("RESIN_DS41_CP4", "1")  # this test is about the two CLI overrides, not the CP4 switch
     prod = _prod()
     # `--context-lengths 16384` resolves to a capacity far below 512k
     with pytest.raises(ValueError, match="context_capacity=24576 < 512000"):
@@ -456,6 +529,7 @@ def test_the_bench_refuses_a_wrong_configuration_BEFORE_a_rank_or_a_runner_exist
     monkeypatch.setattr(bench.resin.process, "spawn", lambda *a, **k: calls.append("spawn"))
     monkeypatch.setattr(bench, "create_runner", lambda *a, **k: calls.append("runner"))
     monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    monkeypatch.setenv("RESIN_DS41_CP4", "1")  # a production environment, so only the prefix cache is wrong
     cases = [dict(phase="decode", context_length=512_000, batch_size=1)]
     kwargs = dict(
         parallelism=Parallelism(world_size=4, attn_tp=4),
@@ -504,6 +578,7 @@ def test_serving_checks_the_gate_with_the_PREFIX_CACHE(monkeypatch):
     from deploy.production import check_production, production_violations
 
     monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    monkeypatch.setenv("RESIN_DS41_CP4", "1")
     prod = _prod()
     assert production_violations(prod, draft_tokens=3, context_capacity=512_000, prefix_cache=False) == [
         "prefix_cache=False (mandatory)"
@@ -579,6 +654,7 @@ def test_serving_refuses_a_wrong_configuration_BEFORE_it_spawns_the_ranks(monkey
     monkeypatch.setattr(process, "spawn", lambda *a, **k: spawned.append("spawn"))
     monkeypatch.setattr(serving, "setup_logging", lambda *a, **k: None)
     monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    monkeypatch.setenv("RESIN_DS41_CP4", "1")  # a production environment, so only the prefix cache is wrong
 
     def usage(message):
         raise SystemExit(message)
@@ -606,6 +682,7 @@ def test_small_context_and_draft0_overrides_fail_at_the_SERVING_entry(monkeypatc
     from deploy.production import check_production
 
     monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    monkeypatch.setenv("RESIN_DS41_CP4", "1")
     with pytest.raises(ValueError, match="context_capacity=16384 < 512000"):
         check_production(_prod(), draft_tokens=3, context_capacity=16384, prefix_cache=True)
     with pytest.raises(ValueError, match="draft_tokens=0"):

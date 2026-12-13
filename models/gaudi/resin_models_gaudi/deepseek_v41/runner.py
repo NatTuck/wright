@@ -107,6 +107,63 @@ def _cp4_refuse(plan, reason: str, rank):
     )
 
 
+_ORDINARY_PREFILL_ENV = "ENABLE_DEBUG_ONLY_CONFIGS"
+
+
+def _ordinary_prefill_allowed() -> bool:
+    """Whether a prefill above ``CP4_MIN_TOKENS`` may take the ordinary path deliberately.
+
+    The same switch the production gate honours (`deploy.production.ENV`), read here because this package must
+    not import `deploy`; ``test_the_switch_and_debug_names_are_one_fact_across_the_packages`` keeps the two
+    spellings in step.
+    """
+    return os.environ.get(_ORDINARY_PREFILL_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _ordinary_prefill_guard(inner, rank):
+    """``inner`` with the CP4-OFF prefill rule enforced: no prefill above ``CP4_MIN_TOKENS`` runs ordinarily.
+
+    WHY A RUNNER GUARD AND NOT ONLY THE PRODUCTION GATE. The gate refuses a CP4-off DSv4.1 *configuration* before
+    a card is claimed, but a gate is only as good as its callers, and a prefill reaches the device through this
+    object: the Engine, the bench harness, a serving entry and a direct API all call ``forward``/``enqueue``
+    here. With ``RESIN_DS41_CP4`` unset, ``cp4.selected`` returns False for every prompt and each prefill ran the
+    ordinary full-layer path silently -- which is exactly how a 512k "production" smoke came to measure a
+    pipeline the product does not ship.
+
+    THE RULE IS THE DESIGN'S OWN, not a new policy: ``cp4.selected`` says a prompt at or below
+    ``CP4_MIN_TOKENS`` (8,192) takes the ordinary path BY POLICY because it is faster there. Above it, the
+    ordinary path is not the product's prefill at all, so a CP4-off process must refuse rather than answer.
+
+    ``ENABLE_DEBUG_ONLY_CONFIGS`` keeps the debug arm runnable -- the ordinary path is precisely what an A/B
+    measures -- so a run is either the production pipeline or explicitly labelled debug.
+
+    DECODE IS NOT A PREFILL: ``plan.phase`` decides, and a decode step passes straight through. That is the same
+    exclusion ``_forward_cp4`` makes, and for the same reason.
+    """
+    from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+    def guarded(plan, *args, **kwargs):
+        if (
+            plan is not None
+            and plan.phase == BatchPhase.PREFILL
+            and not _ordinary_prefill_allowed()
+        ):
+            rows, starts, lengths = _cp4_plan(plan)
+            total = sum(lengths)
+            span = max(lengths) if lengths else 0
+            if total > C4.CP4_MIN_TOKENS or span > C4.CP4_MIN_TOKENS:
+                raise RuntimeError(
+                    f"CP4 prefill is OFF on rank {rank} ({C4.SWITCH_ENV} is unset) and this prefill is above "
+                    f"{C4.CP4_MIN_TOKENS} tokens, where the ordinary full-layer path is not the production "
+                    f"prefill: {rows} row(s), starts {starts}, lengths {lengths} (total {total}, largest row "
+                    f"{span}), phase {plan.phase}. Set {C4.SWITCH_ENV}=1 for the production prefill, or "
+                    f"{_ORDINARY_PREFILL_ENV}=1 to run the ordinary path deliberately."
+                )
+        return inner(plan, *args, **kwargs)
+
+    return guarded
+
+
 def _validate_replay(replay: int | None) -> None:
     """Refuse every nonzero or malformed bounded-replay setting.
 
@@ -1934,7 +1991,7 @@ class DeepSeekV41GaudiRunner:
             if self.prefill_chunk_size != 4 * self.model.cp4_tp:
                 raise ValueError(
                     f"the CP4 prefill runs one round a step: prefill_chunk_size is {self.prefill_chunk_size}, "
-                    f"but a round is 4 * Tp = {4 * self.model.cp4_tp} tokens (RESIN_DS41_CP4_TP="
+                    f"but a round is 4 * Tp = {4 * self.model.cp4_tp} tokens (cp4.TP="
                     f"{self.model.cp4_tp})"
                 )
             self._cp4_upload_programs: dict = {}
@@ -1943,6 +2000,11 @@ class DeepSeekV41GaudiRunner:
             self._cp4_host: list = []
             self._cp4_host_ring: list = []
             self.forward = self._forward_cp4
+        else:
+            # CP4 IS OFF IN THIS PROCESS: the ordinary full-layer path may serve a prefill only at or below
+            # `CP4_MIN_TOKENS`. Above it, this is the one place that refuses -- see `_ordinary_prefill_guard`,
+            # and note that it sits where the CP4 switch is read so the two arms are decided together.
+            self.forward = _ordinary_prefill_guard(self.forward, self.rank)
         if self.media:
             # innermost, so the diagnostic wrappers below still see one call. It takes the forward it wraps:
             # calling `executor.forward` here would DISCARD whatever was installed above it, and in a CP4
@@ -2027,6 +2089,11 @@ class DeepSeekV41GaudiRunner:
             # full-layer path with no round, no log and no error -- the CP4 switch did not reach it. In a CP4
             # process that is now a raise. Decode is untouched: `enqueue` exists for it.
             self.enqueue = self._cp4_enqueue(self.enqueue)
+        else:
+            # THE ENQUEUE PATH IS A PREFILL PATH TOO, so the CP4-off rule is enforced here as well: a distributed
+            # step (`enqueue_distributed`) never calls `forward`, and an unwrapped enqueue would run its prefill
+            # on the ordinary path with no refusal and no log -- the same hole `_cp4_enqueue` closed for CP4.
+            self.enqueue = _ordinary_prefill_guard(self.enqueue, self.rank)
         if self.media:
             # `enqueue` is wrapped too: a distributed step (`enqueue_distributed`) never calls
             # `forward`, and an unwrapped enqueue would run its first step with whatever mask the

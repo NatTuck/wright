@@ -71,7 +71,9 @@ def run_tail_boundary(engine, raw, spec, checkpoint, options, arm: str) -> int:
             f"switch compares a path to itself"
         )
 
-    round_tokens = 4 * int(os.environ.get("RESIN_DS41_CP4_TP", "1024"))
+    from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+    round_tokens = C4.RANKS * C4.TP  # one round: the shipped 4 * 1,024, never an environment value
     tail = int(os.environ.get("RESIN_TAIL_BOUNDARY_TAIL", "64"))
     target = round_tokens + tail
     answer = int(os.environ.get("RESIN_TAIL_BOUNDARY_ANSWER", "16"))

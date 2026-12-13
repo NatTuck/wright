@@ -125,7 +125,8 @@ These three are **written but device-gated**: a graph needs an acquired card to 
 (`rg_graph_new` returns -1 without one), so nothing about them is host-verified beyond the module
 importing.
 
-**F. The oracle path and the selection — built.** `RESIN_DS41_CP4` (unset: off), `RESIN_DS41_CP4_TP`, and
+**F. The oracle path and the selection — built.** `RESIN_DS41_CP4` (unset: off; the round's width is the
+shipped constant `cp4.TP` = 1,024 tokens a rank, with no environment override), and
 `cp4.selected` / `cp4.plan_round`: CP4 serves a prompt of at least `4 * Tp` tokens, a continuation shorter
 than a round is padded, and a tail shorter than the window ring goes back to the ordinary path. The
 existing full-layer TP4 path is untouched and remains the oracle.

@@ -35,7 +35,9 @@ import pytest
 
 DUMP = Path(os.environ.get("RESIN_TAIL_BOUNDARY_OUT", "/tmp/ds41-tail-boundary"))
 TAIL = int(os.environ.get("RESIN_TAIL_BOUNDARY_TAIL", "64"))
-ROUND = 4 * int(os.environ.get("RESIN_DS41_CP4_TP", "1024"))
+from resin_models_gaudi.deepseek_v41 import cp4 as C4  # noqa: E402
+
+ROUND = C4.RANKS * C4.TP  # one round, the shipped 4,096: the width is a constant, not an environment value
 
 
 def _load(arm: str):
@@ -45,7 +47,7 @@ def _load(arm: str):
             f"{path} is missing: run the two arms, one process each, through the bench harness "
             f"(scripts/bench.py) -- it owns the ranks and the model load. Set "
             f"RESIN_TAIL_BOUNDARY_ARM={arm} and RESIN_TAIL_BOUNDARY_OUT={DUMP}, and for the cp4 arm also "
-            f"RESIN_DS41_CP4=1 RESIN_DS41_CP4_TP=1024. The mode refuses an arm whose switch disagrees with "
+            f"RESIN_DS41_CP4=1. The mode refuses an arm whose switch disagrees with "
             f"its name, so a mis-set environment fails instead of comparing a path to itself."
         )
     return json.loads(path.read_text())

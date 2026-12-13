@@ -103,6 +103,17 @@ NEEDS_DIRECT_UPLOAD = True
 RANKS = 4
 TP_CHOICES = (1024, 2048, 4096)
 MAX_TP = TP_CHOICES[-1]
+SWITCH_ENV = "RESIN_DS41_CP4"
+"""The switch's environment name, in one place: the runner's CP4-off guard and every refusal message quote it."""
+TP = 1024
+"""THE SHIPPED ROUND WIDTH: the tokens one rank owns of a round, so a round is ``RANKS * TP`` = 4,096 tokens.
+
+A FIXED NUMBER, NOT AN ENVIRONMENT KNOB. It used to be `RESIN_DS41_CP4_TP`, and an environment override on a
+geometry this load-bearing is a way to boot a configuration nothing was measured on: the round's span is also the
+Engine's prefill row (`model.CP4_WRITE`), the preset's chunk, and every collective's shape. The geometry below
+still takes ``tp`` as a PARAMETER -- the tests exercise 2,048 and 4,096 to check the derivations -- but a process
+has exactly one value, and it is this one.
+"""
 MIN_ROUND_TOKENS = WIN_RING
 """the reference refuses a padded round shorter than its window ring (``run_prefill_cp4_round``)"""
 
@@ -1821,7 +1832,7 @@ def requested(env: str | None) -> bool:
         return False
     if env not in ("1", "on", "yes", "true"):
         raise Cp4GeometryError(
-            f"RESIN_DS41_CP4={env!r} is not a switch: unset it for the ordinary path, or set 1 for CP4"
+            f"{SWITCH_ENV}={env!r} is not a switch: unset it for the ordinary path, or set 1 for CP4"
         )
     return True
 
@@ -1865,7 +1876,7 @@ def selected(
     if not requested(env):
         return False
     if tp not in TP_CHOICES:
-        raise Cp4GeometryError(f"RESIN_DS41_CP4_TP={tp} is not one of {TP_CHOICES}")
+        raise Cp4GeometryError(f"the CP4 round's tokens per rank is {tp}, not one of {TP_CHOICES}")
     return prompt_tokens >= min_prompt(None, tp, ranks, ordinary_max)
 
 
@@ -1898,7 +1909,7 @@ def plan_route(
     ``plan_round``'s own ``Round``, so the caller does not re-derive it.
     """
     if tp not in TP_CHOICES:
-        raise Cp4GeometryError(f"RESIN_DS41_CP4_TP={tp} is not one of {TP_CHOICES}")
+        raise Cp4GeometryError(f"the CP4 round's tokens per rank is {tp}, not one of {TP_CHOICES}")
     starts = [int(v) for v in starts]
     lengths = [int(v) for v in lengths]
     if rows != len(starts) or rows != len(lengths):

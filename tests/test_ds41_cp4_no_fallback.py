@@ -317,3 +317,182 @@ def test_plan_route_agrees_with_the_planner():
                 else None
             )
             assert rnd == planned, (length, start)
+
+
+# ---------------------------------------------------------------- the CP4-OFF arm
+
+# The tests above pin what a CP4 process may serve. This section pins the OTHER arm, which had the same defect in
+# a different disguise: with `RESIN_DS41_CP4` unset, `cp4.selected` returns False for every prompt, so every
+# prefill ran the ordinary full-layer path -- silently, with no log and no counter. That is how a 512k "production"
+# smoke came to measure a pipeline the product does not ship. The rule is the design's own: at or below
+# `CP4_MIN_TOKENS` the ordinary path is the cheaper answer BY POLICY; above it, the ordinary path is not the
+# product's prefill, and a CP4-off process must refuse rather than answer. `ENABLE_DEBUG_ONLY_CONFIGS` keeps the
+# debug arm runnable, because the ordinary path is exactly what an A/B measures.
+
+
+def _cp4_off(monkeypatch):
+    """A production process's environment: the CP4 switch unset and no debug label."""
+    monkeypatch.delenv(C4.SWITCH_ENV, raising=False)
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+
+
+def _guarded(reached):
+    from resin_models_gaudi.deepseek_v41.runner import _ordinary_prefill_guard
+
+    return _ordinary_prefill_guard(lambda p, *a, **k: reached.append(p) or "ordinary", 0)
+
+
+def test_cp4_off_refuses_a_prefill_above_the_threshold_before_execution(monkeypatch):
+    """The forbidden case, in the arm where CP4 is off: 8,193 tokens of prefill is CP4's business, so the
+    ordinary path must NOT run it -- and the refusal comes before the executor is called, not after."""
+    _cp4_off(monkeypatch)
+    assert C4.CP4_MIN_TOKENS == 8192, "the policy threshold moved; this test's boundary is now wrong"
+    reached = []
+    guarded = _guarded(reached)
+    with pytest.raises(RuntimeError) as caught:
+        guarded(plan(1, [0], [C4.CP4_MIN_TOKENS + 1]))
+    message = str(caught.value)
+    assert "CP4 prefill is OFF" in message and C4.SWITCH_ENV in message
+    assert "lengths [8193]" in message and "above 8192 tokens" in message
+    assert "ENABLE_DEBUG_ONLY_CONFIGS" in message
+    assert reached == [], "the ordinary path ran a prefill it must refuse"
+    # THE TOTAL IS REFUSED TOO, not only a single row: three 4,096-token rows in one step is 12,288 tokens
+    with pytest.raises(RuntimeError, match="total 12288"):
+        guarded(plan(3, [0, 0, 0], [ROUND, ROUND, ROUND]))
+    assert reached == []
+
+
+def test_cp4_off_serves_the_ordinary_path_at_or_below_the_threshold(monkeypatch):
+    """8,192 is the POLICY threshold, not a capability limit: at or below it the ordinary path IS the answer
+    (`cp4.selected` says so), so a CP4-off process serves it and the executor is reached. A refusal here would
+    break every short prompt."""
+    _cp4_off(monkeypatch)
+    reached = []
+    guarded = _guarded(reached)
+    assert guarded(plan(1, [0], [C4.CP4_MIN_TOKENS])) == "ordinary"
+    assert guarded(plan(1, [0], [TMAX])) == "ordinary"
+    # two rows whose TOTAL is exactly the threshold: also at it
+    assert guarded(plan(2, [0, 0], [ROUND, ROUND])) == "ordinary"
+    assert len(reached) == 3
+    # decode is not a prefill and is untouched, at any length
+    assert guarded(plan(1, [0], [1], phase=BatchPhase.DECODE)) == "ordinary"
+    assert len(reached) == 4
+
+
+def test_the_debug_env_keeps_the_ordinary_path_runnable(monkeypatch):
+    """The debug arm must stay measurable. `ENABLE_DEBUG_ONLY_CONFIGS` is the same switch the production gate
+    honours, so a 512k prefill on the ordinary path is an explicitly labelled debug run -- and the production
+    gate's own metadata says `debug_only_config` for it."""
+    monkeypatch.delenv(C4.SWITCH_ENV, raising=False)
+    monkeypatch.setenv("ENABLE_DEBUG_ONLY_CONFIGS", "1")
+    reached = []
+    guarded = _guarded(reached)
+    assert guarded(plan(1, [0], [512_000])) == "ordinary"
+    assert len(reached) == 1
+
+
+def test_with_cp4_on_a_20k_prefill_is_a_round_or_a_refusal_never_the_ordinary_path(monkeypatch):
+    """The other arm, at the same length. With the switch on, a 20k prompt is CP4's business: `plan_route` serves
+    rounds or refuses, and it never answers "the ordinary path" for a row above the threshold. The CP4-off guard
+    is not in this process's chain at all (the wiring test below pins that)."""
+    monkeypatch.setenv(C4.SWITCH_ENV, "1")
+    assert C4.selected("1", TP, 20_000, RANKS, TMAX), "20k is above the threshold, so CP4 must select it"
+    # a row longer than one round: refused, never delegated
+    with pytest.raises(RuntimeError) as caught:
+        Runner._forward_cp4(runner(), plan(1, [DEEP], [20_000]))
+    assert "longer than one round" in str(caught.value)
+    # round-sized rows at 20k: rounds, from `plan_route`'s own `plan_round`
+    for start in (DEEP, DEEP + ROUND):
+        rnd, reason = C4.plan_route(TP, RANKS, TMAX, 1, [start], [ROUND])
+        assert reason is None and rnd == C4.plan_round(TP, start, start + ROUND, RANKS)
+    # and the CP4-off guard would have refused this row outright, which is why the arms must not be confused
+    reached = []
+    with pytest.raises(RuntimeError, match="CP4 prefill is OFF"):
+        monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+        _guarded(reached)(plan(1, [DEEP], [20_000]))
+    assert reached == []
+
+
+def test_the_runner_installs_the_cp4_off_guard_on_both_prefill_paths():
+    """The guard has to be WIRED, on `forward` and on `enqueue`, in the arm where CP4 is off -- the same two
+    places `_forward_cp4`/`_cp4_enqueue` occupy when it is on, in `attach`, where the executor is built and the
+    switch is read. A guard that exists but is not installed is decoration, and this file exists because
+    decoration is what the previous version had."""
+    import inspect
+
+    source = inspect.getsource(Runner.attach).splitlines()
+    for path in ("forward", "enqueue"):
+        at = next(
+            (
+                i
+                for i, line in enumerate(source)
+                if f"_ordinary_prefill_guard(self.{path}" in line
+            ),
+            None,
+        )
+        assert at is not None, (
+            f"the CP4-off guard is not installed on `{path}`: with {C4.SWITCH_ENV} unset a prefill above "
+            f"{C4.CP4_MIN_TOKENS} tokens would run the ordinary full-layer path with no log and no error"
+        )
+        before = [
+            line.strip()
+            for line in source[:at]
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert before[-1] == "else:", (
+            f"the guard on `{path}` is not the CP4-off arm of the switch (it follows {before[-1]!r})"
+        )
+
+
+def test_the_switch_and_debug_names_are_one_fact_across_the_packages(monkeypatch):
+    """Three readers name the same switch -- `cp4.py` (the package), the runner's CP4-off guard and
+    `deploy.production` (the pre-claim gate) -- and they must agree on the name and on every spelling. A gate that
+    accepted "on" while the runner ignored it would refuse a labelled debug run; the reverse would let an
+    unlabelled one through.
+
+    The round's WIDTH is not among them any more: it is a shipped constant (`cp4.TP`), with no environment name
+    left to read, so the last assertion here is that setting one changes nothing."""
+    from deploy import production
+    from deploy.models import get_model
+    from resin_models_gaudi.deepseek_v41 import model as M
+    from resin_models_gaudi.deepseek_v41.runner import _ordinary_prefill_allowed
+
+    four = get_model("deepseek_v41-gaudi2-tp4")
+    eight = get_model("deepseek_v41-gaudi2")
+    assert C4.SWITCH_ENV == production.CP4_ENV == "RESIN_DS41_CP4"
+    assert C4.TP == TP == 1024 and production.CP4_RANKS == C4.RANKS == RANKS
+    assert M.CP4_TP == C4.TP, "the model's round width no longer derives from the package's"
+    assert not hasattr(C4, "TP_ENV") and not hasattr(production, "CP4_TP_ENV")
+    # the switch's spellings: the package's reader and the gate's agree, on every one
+    for value in ("1", "on", "yes", "true"):
+        monkeypatch.setenv(C4.SWITCH_ENV, value)
+        assert C4.requested(value) is True
+        assert production.cp4_violations(four) == [], value
+    for value in (None, "", "0"):
+        if value is None:
+            monkeypatch.delenv(C4.SWITCH_ENV, raising=False)
+        else:
+            monkeypatch.setenv(C4.SWITCH_ENV, value)
+        assert C4.requested(value) is False
+        assert production.cp4_violations(four), value
+        # the EIGHT-card shape does not require CP4: it is not the shipping shape, and the ordinary prefill is
+        # its design (its own four invariants are what refuse it as a production configuration)
+        assert production.cp4_violations(eight) == [], value
+    # an unknown value is refused by the package and named by the gate, never read as off
+    monkeypatch.setenv(C4.SWITCH_ENV, "2")
+    with pytest.raises(C4.Cp4GeometryError):
+        C4.requested("2")
+    assert "is not a switch" in production.cp4_violations(four)[0]
+    # the width is inert in the environment: setting it changes nothing, in the gate or in the package
+    monkeypatch.setenv(C4.SWITCH_ENV, "1")
+    assert production.cp4_violations(four) == []
+    monkeypatch.setenv("RESIN_DS41_CP4_TP", "2048")
+    assert production.cp4_violations(four) == [], "an environment value still moves the round width"
+    monkeypatch.delenv("RESIN_DS41_CP4_TP")
+    # and the debug switch's spellings are one fact too
+    for value in (None, "", "0", "1", "on", "yes", "true", "TRUE", " On ", "no", "2"):
+        if value is None:
+            monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+        else:
+            monkeypatch.setenv("ENABLE_DEBUG_ONLY_CONFIGS", value)
+        assert _ordinary_prefill_allowed() == production._enabled(), value

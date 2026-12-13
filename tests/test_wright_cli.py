@@ -380,9 +380,15 @@ def test_step_transport_reaches_the_server(monkeypatch, tmp_path):
 
 def test_multi_card_qwen_checks_its_step_transport(monkeypatch):
     """Only the Qwen3.5/3.8, DeepSeek-V4.1 and GLM-5.3-Flash families take --step-transport native, and in layouts
-    of several models DeepSeek-V4.1 and GLM-5.3-Flash only."""
+    of several models DeepSeek-V4.1 and GLM-5.3-Flash only.
+
+    The DeepSeek preset below is used to reach the MEDIA refusal, so the process must already be a production
+    configuration: the production gate runs first (that is the ordering it exists for), and with the CP4 switch
+    unset it would answer "CP4 is off" instead of the transport refusal this test is about.
+    """
     from deploy.models import get_model
 
+    monkeypatch.setenv("RESIN_DS41_CP4", "1")
     parser = serving.argument_parser()
 
     def error(message):

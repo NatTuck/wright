@@ -213,9 +213,11 @@ VISION_MAX_IMAGE_TOKENS = 1024
 # The CP4 prefill (deepseek_v41/cp4.py): a chunk-parallel prefill where rank r owns a contiguous slice of a
 # round's 4 * Tp global tokens, attention runs the full 64 heads locally with no collective, and the routed
 # MoE runs once per layer over the whole round. Unset: the ordinary full-layer TP4 path serves every prompt.
-# RESIN_DS41_CP4_TP is the round's tokens per rank (1024, 2048 or 4096).
+# The round's tokens per rank is a FIXED SHIPPED NUMBER (`cp4.TP`, 1,024), not an environment knob: the round's
+# span is the Engine's prefill row and every collective's shape, so an override is a way to boot a geometry
+# nothing was measured on. `CP4` alone decides WHETHER this process runs the CP4 prefill.
 CP4 = os.environ.get("RESIN_DS41_CP4")
-CP4_TP = int(os.environ.get("RESIN_DS41_CP4_TP", "1024"))
+CP4_TP = C4.TP
 # The tokens one Engine prefill row may write: a CP4 round is ranks * Tp tokens and the Engine caps a row at
 # the cache layout's window-group max_write_tokens, so a CP4 build declares the round's whole span (otherwise
 # the planner splits every round into 2048-token rows that are not rounds). Off, it stays the largest ordinary
@@ -894,7 +896,7 @@ class DeepSeekV41Gaudi:
             )
         if self.cp4_tp not in C4.TP_CHOICES:
             raise RuntimeError(
-                f"RESIN_DS41_CP4_TP={self.cp4_tp} is not one of {C4.TP_CHOICES}"
+                f"the CP4 round's tokens per rank is {self.cp4_tp}, not one of {C4.TP_CHOICES}"
             )
         want = C4.admission(
             free=left_after_arena,
