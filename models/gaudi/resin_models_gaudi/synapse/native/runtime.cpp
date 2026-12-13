@@ -26,6 +26,7 @@
 #include <thread>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
 #if defined(__x86_64__) || defined(__i386__)
 #include <x86intrin.h>
@@ -850,7 +851,13 @@ static int collective_wait_bounded(int slot, synEventHandle ev, const char* kind
             case wait::Verdict::Pending: break;
         }
         g_ccl_polls.fetch_add(1, std::memory_order_relaxed);
-        if (rg_now_ns() >= spin_until) {
+        // YIELD BETWEEN QUERIES, INSIDE THE SPIN WINDOW. The spin is a hard busy loop on the caller's core for up to
+        // the window (500 us - 4 ms), and HCCL drives the network side from the host: if its progress thread shares
+        // this core, our spin starves the very completion we are waiting for. `sched_yield` gives it the core back
+        // without sleeping (so the window still bounds the spin) and without changing the deadline.
+        if (rg_now_ns() < spin_until) {
+            sched_yield();
+        } else {
             g_ccl_sleeps.fetch_add(1, std::memory_order_relaxed);
             struct timespec ts = {0, wait::SLEEP_NS};
             nanosleep(&ts, nullptr);

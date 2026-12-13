@@ -208,8 +208,10 @@ def test_the_gate_spins_before_it_sleeps():
     at = runtime.index("static int collective_wait_bounded(")
     body = runtime[at : runtime.index("RG_API int rg_event_wait(", at)]
     assert "spin_until = rg_now_ns() + int64_t(spin_window_ns())" in body
-    assert "if (rg_now_ns() >= spin_until)" in body, "the sleep is not gated on the spin window"
-    assert body.index("if (rg_now_ns() >= spin_until)") < body.index("nanosleep(&ts, nullptr)")
+    assert "if (rg_now_ns() < spin_until)" in body, "the sleep is not gated on the spin window"
+    assert "sched_yield()" in body, "the spin does not yield the core between queries"
+    assert body.index("sched_yield()") < body.index("nanosleep(&ts, nullptr)")
+    assert body.index("if (rg_now_ns() < spin_until)") < body.index("nanosleep(&ts, nullptr)")
     header = (root / "models/gaudi/resin_models_gaudi/synapse/native/wait.h").read_text()
     assert "COLLECTIVE_SPIN_NS" in header and "SLEEP_NS = 50'000" in header
     # and the window ADAPTS: a fixed 500 us leaves bs8 sleeping (86 sleeps x 50 us), so it follows the last wait
