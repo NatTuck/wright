@@ -97,21 +97,44 @@ static void a_failed_query_is_not_a_deadline() {
     CHECK(polls == 1);
 }
 
-static void the_expiry_message_names_the_recipe_and_the_step() {
+static void the_expiry_message_names_the_recipe_the_step_the_site_and_the_kind() {
     char out[1024];
-    wait::expire_message(out, sizeof(out), 12, wait::DEFAULT_NS, "deepseek_v41.layers", 4242, 715'536);
+    wait::expire_message(out, sizeof(out), 12, wait::DEFAULT_NS, "deepseek_v41.layers", 4242, 715'536,
+                         "layer 36", "all_gather");
     std::string message(out);
     CHECK(message.find("slot 12") != std::string::npos);
     CHECK(message.find("after 60 s") != std::string::npos);
     CHECK(message.find("recipe deepseek_v41.layers") != std::string::npos);
     CHECK(message.find("program run 4242") != std::string::npos);
     CHECK(message.find("collectives 715536") != std::string::npos);
+    // THE SECTION AND THE KIND, because the step's end event is now the ONLY wait on a collective: the gate that
+    // used to name the collective per layer is gone (it cost 13.6 ms of a 19.9 ms bs1 decode step), and "layer 36:
+    // collective gate after all_gather" is the line the wedge diagnosis actually used.
+    CHECK(message.find("(last collective layer 36: all_gather") != std::string::npos);
+    // AND THE HONEST LABEL: the host runs ahead of the device now, so this is the last collective ISSUED, and the
+    // stuck one is at or before it. Nobody may read the line as the gate's exactness.
+    CHECK(message.find("last collective") != std::string::npos);
+    CHECK(message.find("the collective ") == std::string::npos);
+    CHECK(message.find("last issued, the stall is at or before it") != std::string::npos);
     // Without a context (a wait outside any step) the message says so rather than lying.
-    wait::expire_message(out, sizeof(out), 0, wait::DEFAULT_NS, "", -1, 0);
+    wait::expire_message(out, sizeof(out), 0, wait::DEFAULT_NS, "", -1, 0, "head", "reduce_scatter");
     message = out;
     CHECK(message.find("recipe ?") != std::string::npos);
     CHECK(message.find("program run -1") != std::string::npos);
-    CHECK(message.find("collectives 0)") != std::string::npos);
+    CHECK(message.find("collectives 0 (last collective head: reduce_scatter") != std::string::npos);
+    // EACH HALF ALONE, and neither: no stray colon, and no read through a null.
+    wait::expire_message(out, sizeof(out), 1, wait::DEFAULT_NS, "r", 0, 0, "layer 36", nullptr);
+    message = out;
+    CHECK(message.find("(last collective layer 36;") != std::string::npos);
+    wait::expire_message(out, sizeof(out), 1, wait::DEFAULT_NS, "r", 0, 0, nullptr, "all_reduce");
+    message = out;
+    CHECK(message.find("(last collective all_reduce;") != std::string::npos);
+    wait::expire_message(out, sizeof(out), 1, wait::DEFAULT_NS, "r", 0, 0, "", "");
+    message = out;
+    CHECK(message.find("(last collective ?;") != std::string::npos);
+    wait::expire_message(out, sizeof(out), 1, wait::DEFAULT_NS, "r", 0, 0, nullptr, nullptr);
+    message = out;
+    CHECK(message.find("(last collective ?;") != std::string::npos);
 }
 
 static void the_counter_counts_consecutive_deadlines_and_resets_on_success() {
@@ -142,58 +165,6 @@ static void the_deadline_is_overridable_but_never_unbounded() {
     CHECK(wait::deadline_ns_from_env("1.5x") == wait::DEFAULT_NS);
 }
 
-// The collective gate (issue #8's real fault: an HCCL AllGather whose network completion is lost on one
-// rank, scal_log 16:06 / 22:30 / 22:51). Every collective records COLLECTIVE_SLOT after itself and the host
-// waits on it through the same bounded poll as the step event, so a lost completion is a NAMED failure at
-// the collective within the deadline, not a 600 s no-progress TDR. The slot sits beside the fence's 63.
-static void the_collective_gate_slot_sits_beside_the_fence_and_inside_the_pool() {
-    CHECK(wait::COLLECTIVE_SLOT == 62);
-    CHECK(wait::COLLECTIVE_SLOT < 63);  // the fence's slot (step.rs FENCE_SLOT)
-    CHECK(wait::COLLECTIVE_SLOT >= 0 && wait::COLLECTIVE_SLOT < 64);  // runtime.cpp kEvents
-}
-
-// The gate's expiry line names the collective by its ordinal, the recipe and the program run -- so
-// the line says WHICH collective, not "a stream stalled". It names no rank (each rank waits on its
-// own collectives and fails with its own ordinal; the ranks' counts are compared across the per-rank
-// captures), and it hedges the cause (the gate cannot tell a lost completion from an earlier wedged
-// op or a slow peer).
-static void the_collective_expiry_message_names_the_ordinal_recipe_and_run() {
-    char out[1024];
-    wait::collective_expire_message(out, sizeof(out), wait::COLLECTIVE_SLOT, 2468, "all_gather",
-                                    wait::DEFAULT_NS, "deepseek_v41.layers", 74, 2468);
-    std::string message(out);
-    CHECK(message.find("collective 2468") != std::string::npos);
-    CHECK(message.find("all_gather") != std::string::npos);
-    CHECK(message.find("after 60 s") != std::string::npos);
-    CHECK(message.find("slot 62") != std::string::npos);
-    CHECK(message.find("recipe deepseek_v41.layers") != std::string::npos);
-    CHECK(message.find("program run 74") != std::string::npos);
-    CHECK(message.find("collectives 2468") != std::string::npos);
-    // The gate observes that the collective did not complete; it cannot know the cause, so the line
-    // hedges (a lost completion, an earlier wedged op, a slow peer) and does not claim a rank or that
-    // the peers will name one.
-    CHECK(message.find("did not complete") != std::string::npos);
-    CHECK(message.find("slow peer") != std::string::npos);
-    CHECK(message.find("on this rank") == std::string::npos);
-    CHECK(message.find("was lost on") == std::string::npos);
-    // Without a context the line says so, as the step wait's does.
-    wait::collective_expire_message(out, sizeof(out), wait::COLLECTIVE_SLOT, 5, "all_reduce",
-                                    wait::DEFAULT_NS, "", -1, 5);
-    message = out;
-    CHECK(message.find("recipe ?") != std::string::npos);
-    CHECK(message.find("all_reduce") != std::string::npos);
-}
-
-// The gate is a pending/done/expired decision on the collective's own event, same poll as the step event:
-// it must never turn a busy collective into a failure, and a done one must cost no more than one poll.
-static void the_collective_gate_poll_is_the_bounded_poll() {
-    const int64_t deadline = 1'000 + wait::DEFAULT_NS;
-    CHECK(wait::collective_gate_poll(kBusy, kBusy, 1'000, deadline) == wait::Verdict::Pending);
-    CHECK(wait::collective_gate_poll(wait::SUCCESS, kBusy, 1'000, deadline) == wait::Verdict::Done);
-    CHECK(wait::collective_gate_poll(kBusy, kBusy, deadline, deadline) == wait::Verdict::Expired);
-    CHECK(wait::collective_gate_poll(1, kBusy, 1'000, deadline) == wait::Verdict::Failed);
-}
-
 // The DFA window's cap must outlast the dump it waits for: a 56 MB dfa_log + a 284 MB synapse log took
 // ~100 s past the TDR on 2026-12-08 22:31, and the 660 s cap left only that. Default 720 or more; the
 // variable still overrides; never negative.
@@ -215,46 +186,15 @@ static void the_dfa_window_cap_outlasts_a_large_dump() {
     CHECK(wait::dfa_cap_ns_from_env("1e300") >= 720'000'000'000ll);
 }
 
-// The collective gate's own window: 0 by default, so a collective deadline publishes its failure at
-// RESIN_EVENT_WAIT_S and does not block for SCAL's 600 s TDR -- the capture already holds the
-// discriminator. A deployment can opt back into the dump with >= 600.
-static void the_collective_gate_has_no_dfa_window_by_default() {
-    CHECK(wait::collective_dfa_cap_ns_from_env(nullptr) == 0);
-    CHECK(wait::collective_dfa_cap_ns_from_env("") == 0);
-    CHECK(wait::collective_dfa_cap_ns_from_env("0") == 0);
-    CHECK(wait::collective_dfa_cap_ns_from_env("720") == 720'000'000'000ll);
-    CHECK(wait::collective_dfa_cap_ns_from_env("-9") == 0);
-    CHECK(wait::collective_dfa_cap_ns_from_env("720s") == 0);
-    CHECK(wait::collective_dfa_cap_ns_from_env(" 660 ") == 660'000'000'000ll);
-    // The same <= 1e9 bound: a huge value must not wrap negative and skip the window.
-    CHECK(wait::collective_dfa_cap_ns_from_env("1e10") == 0);
-    CHECK(wait::collective_dfa_cap_ns_from_env("1e300") == 0);
-}
-
-// The gate's device guard. synDeviceId is a uint32_t and an acquired card can be id 0 (module 4 on
-// this box is), so `!g_dev` is NOT "no device": the first per-context gate refused every collective
-// at the first warm-up step (repro9, ee6bd38). The runtime's entry points guard on the acquire flag.
-static void the_gate_guard_reads_the_acquire_flag_not_the_device_id() {
-    CHECK(wait::gate_device_open(true, 0) == true);    // acquired, id 0: open
-    CHECK(wait::gate_device_open(true, 7) == true);
-    CHECK(wait::gate_device_open(false, 0) == false);  // never acquired: closed, whatever the id
-    CHECK(wait::gate_device_open(false, 7) == false);
-}
-
 int main() {
     the_real_busy_status_is_pending_not_a_failure();
     a_pending_event_within_the_deadline_completes();
     a_wedged_event_expires_at_the_deadline_not_before();
     a_failed_query_is_not_a_deadline();
-    the_expiry_message_names_the_recipe_and_the_step();
+    the_expiry_message_names_the_recipe_the_step_the_site_and_the_kind();
     the_counter_counts_consecutive_deadlines_and_resets_on_success();
     the_deadline_is_overridable_but_never_unbounded();
-    the_collective_gate_slot_sits_beside_the_fence_and_inside_the_pool();
-    the_collective_expiry_message_names_the_ordinal_recipe_and_run();
-    the_collective_gate_poll_is_the_bounded_poll();
     the_dfa_window_cap_outlasts_a_large_dump();
-    the_collective_gate_has_no_dfa_window_by_default();
-    the_gate_guard_reads_the_acquire_flag_not_the_device_id();
     if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
     printf("wait_test: ok\n");
     return 0;

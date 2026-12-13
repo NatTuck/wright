@@ -58,7 +58,6 @@ struct Context {
     bool ring_used[kRing] = {};
     int ring_i = 0;
     hcclComm_t comm = nullptr;            // this context's communicator (rg_ccl_init), else the process default
-    synEventHandle ccl_ev = nullptr;      // the collective gate's event, PER CONTEXT (see rg_ccl_gate)
 };
 
 static synDeviceId g_dev;
@@ -101,14 +100,22 @@ static bool reset_counts(unsigned* hard, unsigned* soft);
 // Write this rank's diag NOW, from the failure path (`rg_diag_capture`), for a rank that saw a peer's failure
 // rather than its own deadline. Best effort, no device call of its own beyond the probe, never blocks.
 RG_API int rg_diag_capture(const char* reason);
-// The collective gate's accumulated block time and gate count (diagnostic; see `g_ccl_wait_ns`).
+// The collective gate's counters, KEPT WITH NOTHING TO INCREMENT THEM. The gate is removed (it cost 13.6 ms of
+// a 19.9 ms bs1 decode step, 81 x ~168 us); these six getters stay for one boot so the boot can PROVE the
+// removal -- `ccl_gates` must read 0 -- and they are dead the moment that boot is in. They read 0 now, always.
 RG_API uint64_t rg_ccl_wait_ns();
 RG_API uint64_t rg_ccl_wait_count();
 RG_API uint64_t rg_ccl_kernel_ns();
 RG_API uint64_t rg_ccl_ccl_ns();
 RG_API uint64_t rg_ccl_polls();
 RG_API uint64_t rg_ccl_sleeps();
-// The arrival ring: `CCLSKEW` lines on stderr, for comparing the four ranks' gate arrivals (see the ring).
+// WHERE THIS RANK HAD GOT TO, for the step wait's deadline line: the kind of the last collective issued, and the
+// section the host last named (`rg_ccl_site`). "last collective", not "the collective": the host runs ahead of the
+// device now, so the stuck op is at or before this one.
+RG_API const char* rg_ccl_last_kind();
+RG_API const char* rg_ccl_last_site();
+RG_API int rg_ccl_site(const char* name);
+// The arrival ring: `CCLSKEW` lines on stderr, for comparing the four ranks' collective arrivals (see the ring).
 RG_API void rg_ccl_dump_arrivals();
 
 // Bounded event waits. A host blocked in synEventSynchronize has no bound: a wedged device costs the
@@ -125,32 +132,35 @@ static long g_event_wait_ns() {
 static wait::Timeouts g_wait_timeouts;
 // Defined with the collectives below; read on a deadline for the hang discriminator.
 static std::atomic<uint64_t> g_ccl_count{0};
-// THE COLLECTIVE GATE'S OWN LATENCY, accumulated: how long `collective_wait_bounded` blocked, and how many gates
-// ran. DIAGNOSTIC ONLY -- two clock reads around a call that already blocks, no sync, no wait, no behaviour
-// change. It answers the one question a launch-count profile cannot: of the ~290 us between two recipe launches,
-// how much is the per-layer collective and how much is the kernel.
+// THE COLLECTIVE GATE'S OWN LATENCY, accumulated: how long its per-collective wait blocked, and how many gates
+// ran. KEPT WITH NOTHING TO INCREMENT THEM, for one boot: the gate is removed, so a reading of 0 is the removal's
+// own evidence (`ccl_gates`), and the counters are dead once that boot is in. When they were live they answered
+// the one question a launch-count profile cannot: of the ~290 us between two recipe launches, how much was the
+// per-layer collective and how much the kernel -- and the answer (ccl_kernel 0.0, ccl_ccl 13.6 ms a step at bs1)
+// is what removed the gate.
 static std::atomic<uint64_t> g_ccl_wait_ns{0};
 static std::atomic<uint64_t> g_ccl_wait_count{0};
-// THE SPLIT: a gate named "pre_*" is the KERNEL DRAIN since the previous gate (the launch between them); a gate named
-// after a collective is that collective's own wait. Two counters, because the ratio is the question: is the ~205 us
-// between two gates the kernel or the collective? And how much of either is OUR poll (SLEEP_NS = 50 us a pending
-// poll) rather than the device.
+// THE SPLIT, from when the gate was live: a "pre_*" gate was the KERNEL DRAIN since the previous gate (the launch
+// between them), a gate after a collective was that collective's own wait. The ratio was the question -- is the
+// ~205 us between two launches the kernel or the collective? -- and the answer is why the gate is gone
+// (`ccl_kernel` 0.0 at every gate, `ccl_ccl` 13.6 ms a step). Kept, unincremented, for the one proving boot.
 static std::atomic<uint64_t> g_ccl_kernel_ns{0};
 static std::atomic<uint64_t> g_ccl_ccl_ns{0};
 static std::atomic<uint64_t> g_ccl_polls{0};
 static std::atomic<uint64_t> g_ccl_sleeps{0};
-// THE ARRIVAL RING: when this rank reached the gate, per gate, for the last 128 gates. A collective cannot complete
-// until EVERY rank has issued it, so if one rank reaches gate N 130 us after another, every rank's gate N lasts at
-// least 130 us -- and that is invisible in a single rank's counters. The four ranks' rings, compared index by
-// index, are the skew.
+// THE ARRIVAL RING: when this rank ISSUED each collective, for the last 128. A collective cannot complete until
+// EVERY rank has issued it, so if one rank issues collective N 130 us after another, every rank's N lasts at least
+// 130 us -- invisible in a single rank's counters. The four ranks' rings, compared index by index, are the skew.
+// (It was written inside the gate; the gate is gone, so the same instant is recorded where the collective is
+// issued. MEASURED cost: one clock read and three relaxed stores, ~25 ns a collective, ~2 us a step.)
 static const int kArrivals = 128;
 static std::atomic<uint64_t> g_arrival_ns[kArrivals];
 static std::atomic<uint64_t> g_arrival_ord[kArrivals];
 static std::atomic<uint64_t> g_arrival_head{0};
 // THE SKEW LOG, A FILE PER RANK, WRITTEN AS IT GOES. stderr lost three of four ranks: a bench worker leaves through
 // `os._exit`, which skips `atexit` and any buffered dump, which is the same reason the launch log is a mapped file
-// (`scripts/launch_timeline.py`). `RESIN_CCLSKEW_DIR` -> `skew.<pid>.tsv`, one line a gate, appended and flushed
-// per gate, so the file is complete whatever way the process leaves.
+// (`scripts/launch_timeline.py`). `RESIN_CCLSKEW_DIR` -> `skew.<pid>.tsv`, one line a collective, appended per
+// collective, so the file is complete whatever way the process leaves. Env-gated: unset costs one cached int test.
 static int g_skew_fd = -2;  // -2 unopened, -1 none
 static void skew_note(uint64_t ordinal, uint64_t ns) {
     if (g_skew_fd == -2) {
@@ -165,14 +175,23 @@ static void skew_note(uint64_t ordinal, uint64_t ns) {
     if (g_skew_fd >= 0)
         dprintf(g_skew_fd, "%llu\t%llu\t%u\n", (unsigned long long)ordinal, (unsigned long long)ns, g_module);
 }
-// THE ADAPTIVE SPIN: a fixed 500 us spin leaves bs8 sleeping (86 sleeps x 50 us ~ 4.3 ms of quantization), because
-// its collectives exceed the window. The spin follows the last observed wait -- twice it, bounded -- so it covers
-// the collectives this shape actually has while a wedged one still falls through to the sleep and the deadline.
-static std::atomic<uint64_t> g_spin_ns{500'000};
-static uint64_t spin_window_ns() {
-    const uint64_t seen = g_spin_ns.load(std::memory_order_relaxed);
-    return seen < 500'000 ? 500'000 : (seen > 4'000'000 ? 4'000'000 : seen);
+// WHERE THE HOST IS IN THE STEP, for the step wait's deadline line: the kind of the last collective issued (a
+// string literal, so the pointer is stable) and the section the host last named, COPIED into this buffer because
+// the Rust `&str` does not outlive the call (`rg_ccl_site`). The gate printed "layer 36: collective gate after
+// all_gather"; with the gate gone this is where those two facts live -- last ISSUED, not necessarily stuck.
+static std::atomic<const char*> g_last_ccl_kind{nullptr};
+static char g_ccl_site_buf[64];
+static std::atomic<const char*> g_last_ccl_site{nullptr};
+// Record this rank's arrival at a collective, at the moment it is ISSUED (the gate used to do this before its
+// wait). In memory always; the file only when RESIN_CCLSKEW_DIR is set.
+static void ccl_arrival() {
+    const uint64_t at = g_arrival_head.fetch_add(1, std::memory_order_relaxed);
+    const int64_t now = rg_now_ns();
+    g_arrival_ord[at % kArrivals].store(at, std::memory_order_relaxed);
+    g_arrival_ns[at % kArrivals].store(uint64_t(now), std::memory_order_relaxed);
+    skew_note(at, uint64_t(now));
 }
+
 // The step ring's storage, here so the deadline path (below) can read it; the accessors are with
 // the rest of the ring further down.
 static step_ring::Ring g_step_ring;
@@ -221,7 +240,6 @@ static void destroy_context(Context* c) {
     if (c->ring) synHostFree(g_dev, c->ring, 0);
     for (auto& e : c->h2d_ev) if (e) synEventDestroy(e);
     for (auto& e : c->ring_ev) if (e) synEventDestroy(e);
-    if (c->ccl_ev) synEventDestroy(c->ccl_ev);
     synStreamDestroy(c->stream);
     delete c;
 }
@@ -611,18 +629,6 @@ static int64_t dfa_cap_ns() {
     return ns;
 }
 
-// The collective gate's own cap (wait.h COLLECTIVE_DFA_CAP_DEFAULT_NS): a collective deadline names
-// the collective and its own capture holds what the device probe can see (idle/busy engines, sync
-// indices, drop/reset counters -- NOT the per-queue outstanding counts the DFA carries), so by
-// default it does NOT wait for SCAL's TDR -- the step wait's window is a 600 s block before the
-// process goes, which for a collective is the ten-minute hang this gate exists to end. A recurrence
-// that needs the DFA's queue counters must set RESIN_COLLECTIVE_DFA_WAIT_S >= 660 so the window
-// outlasts the TDR that writes them.
-static int64_t collective_dfa_cap_ns() {
-    static int64_t ns = wait::collective_dfa_cap_ns_from_env(getenv("RESIN_COLLECTIVE_DFA_WAIT_S"));
-    return ns;
-}
-
 // The capture file the DFA window appends its outcome to (thread-local: one wait at a time).
 static thread_local char t_diag_path[512] = {0};
 
@@ -719,9 +725,9 @@ static diag::Context diag_context(int slot, int64_t deadline_ns, int status) {
 //
 // `head` builds the error message; it runs only after the file is on disk, and receives the path
 // (or "" and the reason there is none, so a lost capture is never silent). `cap_ns` / `variable`:
-// the DFA window this wait takes after the capture -- the step wait's RESIN_DFA_WAIT_S (default
-// 720 s, so SCAL's TDR dump lands) or the collective gate's RESIN_COLLECTIVE_DFA_WAIT_S (default 0:
-// the capture holds the discriminator and the failure is published at the deadline, not 600 s later).
+// the DFA window this wait takes after the capture -- RESIN_DFA_WAIT_S (default 720 s, so SCAL's TDR
+// dump lands). The gate had a second window defaulting to 0 and it went with the gate: the step wait
+// is the only deadline now, and it must never be the one that exits before the dump exists.
 template <class Head>
 static int capture_then_fail(int slot, synEventHandle ev, int64_t deadline_ns, int status, int64_t cap_ns,
                              const char* variable, Head head) {
@@ -742,7 +748,7 @@ static int capture_then_fail(int slot, synEventHandle ev, int64_t deadline_ns, i
 }
 
 // THE ON-DEMAND CAPTURE: this rank's diag, written NOW, for a failure this rank did not itself wait on a deadline
-// for. A stalled collective is a property of the GROUP, but only the rank whose gate expires writes a file, and the
+// for. A stalled collective is a property of the GROUP, but only the rank whose WAIT expires writes a file, and the
 // ranks that were merely ahead are killed by the launcher before their own deadlines fire -- so a four-rank stall
 // produced one file, from the one rank that timed out, and the error's own advice ("compare the ranks' collective
 // counts") could not be followed. The launcher calls this on every rank's failure path: no collective, no lock, no
@@ -755,7 +761,7 @@ RG_API int rg_diag_capture(const char* reason) {
     diag::Context ctx = diag_context(-1, 0, -1);
     ctx.reason = (reason && *reason) ? reason : "resin diag: step failure (captured on the failure path)";
     // ITS OWN FILENAME. The deadline capture and this one share (stamp, rank, pid, program run) and `write_file`
-    // truncates, so without the tag this writer DESTROYS the gate's capture -- including `query_status`, the one
+    // truncates, so without the tag this writer DESTROYS the deadline's capture -- including `query_status`, the one
     // field that separates "the collective never completed" from "an earlier op wedged the stream".
     ctx.tag = "capture";
     bool written = false;
@@ -787,11 +793,15 @@ static int event_wait_bounded(int slot) {
             case wait::Verdict::Expired:
                 g_wait_timeouts.expired();
                 return capture_then_fail(slot, g_ev[slot], deadline_ns, int(s), dfa_cap_ns(), "RESIN_DFA_WAIT_S", [&](const char* path, const char* error) {
-                    // The collective count at the stall is the cross-rank discriminator, and the
-                    // ring's tail puts the last steps' counts on the line too (see `the step ring`).
+                    // The collective count at the stall is the cross-rank discriminator (the ring's tail
+                    // puts the last steps' counts on the line too, see `the step ring`); the site and the
+                    // kind say WHERE this rank had got to -- "last collective layer 36: all_gather" is the
+                    // line the gate's per-layer message used to carry, and the step wait is the only
+                    // deadline left that can carry it.
                     wait::expire_message(g_err, sizeof(g_err), slot, deadline_ns, t_wait_recipe,
                                          t_wait_step,
-                                         int64_t(g_ccl_count.load(std::memory_order_relaxed)));
+                                         int64_t(g_ccl_count.load(std::memory_order_relaxed)),
+                                         rg_ccl_last_site(), rg_ccl_last_kind());
                     size_t used = strnlen(g_err, sizeof(g_err));
                     snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s",
                              (path && *path) ? path : (error ? error : "not written"));
@@ -806,64 +816,6 @@ static int event_wait_bounded(int slot) {
     }
 }
 
-// The collective gate's wait (wait.h, "the collective gate"): the same bounded poll as the step event,
-// on the CONTEXT's own gate event, and on the deadline the error names the collective -- its ordinal
-// and kind. The gate observes one fact, that this collective did not complete in time; it does not
-// know the cause (a lost completion, an earlier wedged op on the stream, a slow peer read the same
-// here), and what tells them apart is the capture's device state (idle/busy engines, sync indices,
-// drop/reset counters) read against the step ring's tail -- not per-queue counters, which only the
-// DFA holds. The capture and the ring tail are the step wait's; the DFA window is the gate's own
-// (RESIN_COLLECTIVE_DFA_WAIT_S, default 0), so the failure is published at the deadline rather than
-// after SCAL's 600 s. Every path that records
-// evidence still records it. `collective` is read at the wait, the ordinal just issued (the caller
-// increments g_ccl_count inside the HCCL call, before this).
-static int collective_wait_bounded(int slot, synEventHandle ev, const char* kind) {
-    const int64_t deadline_ns = g_event_wait_ns();
-    const int64_t deadline = rg_now_ns() + deadline_ns;
-    // SPIN FIRST, THEN SLEEP. A `nanosleep(50 us)` rounds every completed collective up to the next boundary; with
-    // 81 gates a step that is up to ~4 ms of quantization. The spin covers a collective that completes quickly and
-    // the sleep still starts inside the deadline for one that does not.
-    const int64_t spin_until = rg_now_ns() + int64_t(spin_window_ns());
-    const int64_t collective = int64_t(g_ccl_count.load(std::memory_order_relaxed));
-    for (;;) {
-        synStatus s = synEventQuery(ev);
-        switch (wait::collective_gate_poll(int(s), int(synBusy), rg_now_ns(), deadline)) {
-            case wait::Verdict::Done: g_wait_timeouts.done(); return 0;
-            case wait::Verdict::Failed:
-                return capture_then_fail(slot, ev, deadline_ns, int(s), collective_dfa_cap_ns(), "RESIN_COLLECTIVE_DFA_WAIT_S", [&](const char* path, const char* error) {
-                    fail(s, "synEventQuery (collective gate)");
-                    const size_t used = strnlen(g_err, sizeof(g_err));
-                    snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s",
-                             (path && *path) ? path : (error ? error : "not written"));
-                });
-            case wait::Verdict::Expired:
-                g_wait_timeouts.expired();
-                return capture_then_fail(slot, ev, deadline_ns, int(s), collective_dfa_cap_ns(), "RESIN_COLLECTIVE_DFA_WAIT_S", [&](const char* path, const char* error) {
-                    wait::collective_expire_message(g_err, sizeof(g_err), slot, collective, kind, deadline_ns,
-                                                    t_wait_recipe, t_wait_step, collective);
-                    size_t used = strnlen(g_err, sizeof(g_err));
-                    snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s",
-                             (path && *path) ? path : (error ? error : "not written"));
-                    used = strnlen(g_err, sizeof(g_err));
-                    rg_step_ring_tail(g_err + used, sizeof(g_err) - used, step_ring::TAIL,
-                                      "\n  step ring: ");
-                });
-            case wait::Verdict::Pending: break;
-        }
-        g_ccl_polls.fetch_add(1, std::memory_order_relaxed);
-        // YIELD BETWEEN QUERIES, INSIDE THE SPIN WINDOW. The spin is a hard busy loop on the caller's core for up to
-        // the window (500 us - 4 ms), and HCCL drives the network side from the host: if its progress thread shares
-        // this core, our spin starves the very completion we are waiting for. `sched_yield` gives it the core back
-        // without sleeping (so the window still bounds the spin) and without changing the deadline.
-        if (rg_now_ns() < spin_until) {
-            sched_yield();
-        } else {
-            g_ccl_sleeps.fetch_add(1, std::memory_order_relaxed);
-            struct timespec ts = {0, wait::SLEEP_NS};
-            nanosleep(&ts, nullptr);
-        }
-    }
-}
 RG_API int rg_event_wait(int slot) {
     if (slot < 0 || slot >= kEvents || !g_ev[slot]) { snprintf(g_err, sizeof(g_err), "event: slot %d not recorded", slot); return -1; }
     return event_wait_bounded(slot);
@@ -1307,7 +1259,11 @@ RG_API int rg_ccl_allreduce(uint64_t send, uint64_t recv, uint64_t count, int dt
     hcclResult_t r = hcclAllReduce((const void*)send, (void*)recv, count, dtype ? hcclBfloat16 : hcclFloat32,
                                    hcclSum, comm, c->stream);
     if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclAllReduce failed: %d", int(r)); return -1; }
+    // The count (the cross-rank discriminator), the kind and the arrival, all beside the issue: a collective that
+    // failed above was never issued and names nothing.
     g_ccl_count.fetch_add(1, std::memory_order_relaxed);
+    g_last_ccl_kind.store("all_reduce", std::memory_order_relaxed);
+    ccl_arrival();
     return 0;
 }
 
@@ -1318,7 +1274,11 @@ RG_API int rg_ccl_allgather(uint64_t send, uint64_t recv, uint64_t count, int dt
     hcclResult_t r = hcclAllGather((const void*)send, (void*)recv, count, dtype ? hcclBfloat16 : hcclFloat32,
                                    comm, c->stream);
     if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclAllGather failed: %d", int(r)); return -1; }
+    // The count (the cross-rank discriminator), the kind and the arrival, all beside the issue: a collective that
+    // failed above was never issued and names nothing.
     g_ccl_count.fetch_add(1, std::memory_order_relaxed);
+    g_last_ccl_kind.store("all_gather", std::memory_order_relaxed);
+    ccl_arrival();
     return 0;
 }
 
@@ -1331,7 +1291,11 @@ RG_API int rg_ccl_reduce_scatter(uint64_t send, uint64_t recv, uint64_t count, i
     hcclResult_t r = hcclReduceScatter((const void*)send, (void*)recv, count, dtype ? hcclBfloat16 : hcclFloat32,
                                        hcclSum, comm, c->stream);
     if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclReduceScatter failed: %d", int(r)); return -1; }
+    // The count (the cross-rank discriminator), the kind and the arrival, all beside the issue: a collective that
+    // failed above was never issued and names nothing.
     g_ccl_count.fetch_add(1, std::memory_order_relaxed);
+    g_last_ccl_kind.store("reduce_scatter", std::memory_order_relaxed);
+    ccl_arrival();
     return 0;
 }
 
@@ -1343,55 +1307,16 @@ RG_API int rg_ccl_broadcast(uint64_t send, uint64_t recv, uint64_t count, int dt
     hcclResult_t r = hcclBroadcast((const void*)send, (void*)recv, count, dtype ? hcclBfloat16 : hcclFloat32,
                                    root, comm, c->stream);
     if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclBroadcast failed: %d", int(r)); return -1; }
+    // The count (the cross-rank discriminator), the kind and the arrival, all beside the issue: a collective that
+    // failed above was never issued and names nothing.
     g_ccl_count.fetch_add(1, std::memory_order_relaxed);
+    g_last_ccl_kind.store("broadcast", std::memory_order_relaxed);
+    ccl_arrival();
     return 0;
 }
 
-RG_API int rg_ccl_gate(const char* kind) {
-    // The acquire's flag, never the device id's truthiness: the id is a uint32_t and an acquired card can be 0
-    // (repro9: the first per-context gate refused every collective on module 4 with "no device").
-    if (!wait::gate_device_open(g_init, g_dev)) { snprintf(g_err, sizeof(g_err), "collective gate: no Gaudi device is open"); return -1; }
-    CTX(c);
-    // PER CONTEXT, like h2d_ev and ring_ev, not a process-global g_ev slot: two models on one card
-    // (two contexts) would otherwise record over each other's event and one could read the other's
-    // completion as its own -- a lost completion silently missed. `slot` is only the name on the line.
-    // The lazy create below assumes the same serialised context use the h2d/ring events assume (one
-    // card, its gate and its contexts owned by one executor thread at a time); if that ever stops
-    // holding, the create needs the contexts' lock.
-    if (!c->ccl_ev) CHK(synEventCreate(&c->ccl_ev, g_dev, 0));
-    // THE GATE'S LATENCY, from two clock reads around work that already blocks. This is the only place the
-    // collective's cost is visible: the wait returns when the collective completes, so its duration IS the
-    // collective's latency on this rank.
-    const int64_t t_gate = rg_now_ns();
-    {
-        // the arrival, before the wait: gate ordinal and monotonic ns (CLOCK_MONOTONIC is process-independent, so
-        // the four ranks' values compare directly)
-        const uint64_t at = g_arrival_head.fetch_add(1, std::memory_order_relaxed);
-        g_arrival_ord[at % kArrivals].store(at, std::memory_order_relaxed);
-        g_arrival_ns[at % kArrivals].store(uint64_t(t_gate), std::memory_order_relaxed);
-        skew_note(at, uint64_t(t_gate));
-    }
-    CHK(synEventRecord(c->ccl_ev, c->stream));
-    const int rc = collective_wait_bounded(wait::COLLECTIVE_SLOT, c->ccl_ev, kind ? kind : "?");
-    const uint64_t waited = uint64_t(rg_now_ns() - t_gate);
-    g_ccl_wait_ns.fetch_add(waited, std::memory_order_relaxed);
-    g_ccl_wait_count.fetch_add(1, std::memory_order_relaxed);
-    // A "pre_*" gate is the kernel drain since the previous gate; anything else is the collective's own wait.
-    if (kind && strncmp(kind, "pre_", 4) == 0) {
-        g_ccl_kernel_ns.fetch_add(waited, std::memory_order_relaxed);
-    } else {
-        g_ccl_ccl_ns.fetch_add(waited, std::memory_order_relaxed);
-        // THE WINDOW FOLLOWS THE COLLECTIVE'S OWN WAIT, NOT A PRE-GATE'S. A pre-gate waits for a drained stream --
-        // ~0 -- and updating from it reset the window to the 500 us floor on every layer, so at bs8 (collectives
-        // over 500 us) the post-gate still slept: measured 169 sleeps and 55.9 ms of ccl_wait, WORSE than the
-        // fixed window's 86 sleeps and 40.2 ms. Only the collective's own wait says how long a collective takes.
-        g_spin_ns.store(waited * 2, std::memory_order_relaxed);
-    }
-    return rc;
-}
-
 // Print the arrival ring to stderr, oldest first, as `CCLSKEW\t<ordinal>\t<ns>`: the four ranks' logs, compared
-// index by index, give the per-gate skew. Diagnostics only.
+// index by index, give the per-collective skew. Diagnostics only.
 RG_API void rg_ccl_dump_arrivals() {
     const uint64_t head = g_arrival_head.load(std::memory_order_relaxed);
     const uint64_t first = head > uint64_t(kArrivals) ? head - uint64_t(kArrivals) : 0;
@@ -1402,6 +1327,18 @@ RG_API void rg_ccl_dump_arrivals() {
     fflush(stderr);
 }
 
+// The last collective's kind, and the section the host last named. Both are what the step wait's deadline line
+// prints; neither is a claim about which op is stuck (see wait.h, "the collective gate, and why it is gone").
+RG_API const char* rg_ccl_last_kind() { return g_last_ccl_kind.load(std::memory_order_relaxed); }
+RG_API const char* rg_ccl_last_site() { return g_last_ccl_site.load(std::memory_order_relaxed); }
+// Name the section the host is issuing: a COPY into a fixed buffer (the caller's `&str` does not outlive the call),
+// truncated rather than refused -- a long section name must not fail a step over a diagnostic.
+RG_API int rg_ccl_site(const char* name) {
+    if (!name) return 0;
+    snprintf(g_ccl_site_buf, sizeof(g_ccl_site_buf), "%s", name);
+    g_last_ccl_site.store(g_ccl_site_buf, std::memory_order_relaxed);
+    return 0;
+}
 RG_API uint64_t rg_ccl_wait_ns() { return g_ccl_wait_ns.load(std::memory_order_relaxed); }
 RG_API uint64_t rg_ccl_wait_count() { return g_ccl_wait_count.load(std::memory_order_relaxed); }
 RG_API uint64_t rg_ccl_kernel_ns() { return g_ccl_kernel_ns.load(std::memory_order_relaxed); }

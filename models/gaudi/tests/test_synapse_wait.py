@@ -108,38 +108,49 @@ def test_the_capture_is_written_before_the_failure_is_published():
         "capture file is written"
     )
     assert "diag::on_deadline" in runtime[capture : runtime.index("// Poll the slot to the hard deadline")]
-    # Both ways a wait can fail capture first: a deadline, and a query that fails outright -- and
-    # there are two bounded waits now: the step event's (event_wait_bounded) and the collective
-    # gate's (collective_wait_bounded, wait.h "the collective gate"). Each captures on both of its
-    # failing paths, so four, and the gate's deadline message is built in its own publish callback.
-    assert runtime.count("return capture_then_fail(") == 4, (
-        "the step wait and the collective gate each capture before failing, on a deadline and on a "
-        "failed query"
+    # Both ways a wait can fail capture first: a deadline, and a query that fails outright. There is ONE
+    # bounded wait now -- the step event's (event_wait_bounded): the collective gate and its own bounded wait
+    # went with the gate, so two capture sites, and the step wait's is the only deadline message.
+    assert runtime.count("return capture_then_fail(") == 2, (
+        "the step wait captures before failing, on a deadline and on a failed query"
     )
-    gate = runtime.index("static int collective_wait_bounded")
-    assert runtime.index("wait::collective_expire_message(") > gate, (
-        "the collective's deadline message is built in its capture_then_fail publish callback, "
-        "after the capture file is written"
-    )
-    assert runtime.count("wait::collective_expire_message(") == 1, "one place names a lost collective"
+    assert "collective_wait_bounded" not in runtime, "the collective gate's wait is back"
     # And the file is the pointer the error line carries.
     assert r'snprintf(g_err + used, sizeof(g_err) - used, "\n  diag: %s"' in runtime
 
 
-def test_the_collective_gate_guards_on_the_acquire_flag_not_the_device_id():
-    """`synDeviceId` is a uint32_t and an acquired card can be id 0 (module 4 on this box is). The
-    first per-context gate tested `!g_dev` and refused every collective at the first warm-up step
-    (repro9, ee6bd38): "collective gate: no device" on a healthy device. The gate must guard on the
-    acquire's flag, through wait.h's predicate, like every other entry point."""
+def test_the_step_wait_names_the_last_collective():
+    """The gate named the collective per layer; it is gone (13.6 ms of a 19.9 ms bs1 decode step, 81 x ~168 us,
+    with `ccl_kernel` 0.0 at every gate: the host arriving after the device was already done). The step's end
+    event is now the ONLY wait on a collective, so the line it prints on a deadline has to say which collective
+    this rank last issued: `expire_message` takes the kind and runtime.cpp passes `rg_ccl_last_kind()`, set by
+    each of the four collectives beside its count. The message itself is pinned in wait_test.cpp."""
     runtime = (NATIVE / "runtime.cpp").read_text()
-    gate = runtime[runtime.index("RG_API int rg_ccl_gate"):]
-    gate = gate[: gate.index("\n}")]
-    assert "!g_dev" not in gate, "the gate must not test the device id's value"
-    assert "wait::gate_device_open(g_init, g_dev)" in gate
-    # The spelling grep is the tripwire, not the protection: the protection is the g_init convention
-    # every entry point follows, held by wait.h's gate_device_open predicate and its fake-clock test
-    # (id 0 acquired is open). This assertion exists to catch the literal returning, nothing more.
-    assert (NATIVE / "wait.h").read_text().count("inline bool gate_device_open(bool init, uint32_t dev)") == 1
+    assert "rg_ccl_gate" not in runtime, "the gate's entry point is still in the runtime"
+    assert "collective_wait_bounded" not in runtime, "the gate's wait is still in the runtime"
+    assert "RG_API const char* rg_ccl_last_kind()" in runtime, "no accessor for the last collective's kind"
+    for entry, kind in (
+        ("RG_API int rg_ccl_allreduce(", "all_reduce"),
+        ("RG_API int rg_ccl_allgather(", "all_gather"),
+        ("RG_API int rg_ccl_reduce_scatter(", "reduce_scatter"),
+        ("RG_API int rg_ccl_broadcast(", "broadcast"),
+    ):
+        body = runtime[runtime.index(entry) :]
+        body = body[: body.index("\n}")]
+        assert "g_ccl_count.fetch_add(1" in body, entry
+        assert f'g_last_ccl_kind.store("{kind}"' in body, (entry, kind)
+        # BESIDE the count, after the call succeeded: a collective that failed was never issued
+        assert body.index("g_ccl_count.fetch_add(1") < body.index("g_last_ccl_kind.store"), entry
+    wait = runtime[runtime.index("static int event_wait_bounded(") :]
+    body = wait[: wait.index("RG_API int rg_event_wait(", 0)]
+    expire = body[body.index("wait::expire_message(") :]
+    expire = expire[: expire.index(");")]
+    assert "rg_ccl_last_kind()" in expire, "the step wait does not name the last collective on a deadline"
+    # AND THE STEP WAIT KEEPS ITS OWN DFA WINDOW. The gate's window defaulted to 0 (publish at the deadline,
+    # no 600 s block); the step wait must keep RESIN_DFA_WAIT_S (720 s), or the TDR's dump is lost -- the worst
+    # possible trade, since the dump is the only evidence that separates a lost completion from a wedged op.
+    assert 'dfa_cap_ns(), "RESIN_DFA_WAIT_S"' in body
+    assert "collective_dfa_cap_ns" not in runtime, "the gate's 0-second window is still reachable"
 
 
 def test_the_dfa_window_outlasts_the_no_progress_tdr():

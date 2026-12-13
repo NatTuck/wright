@@ -1,7 +1,20 @@
 # The collective gate
 
-Every HCCL collective on the step path (each per-layer all-reduce and the head's all-gather) is
-followed by a **gate**: the host records the calling context's gate event on the stream and waits
+> **STATUS: REMOVED (2026-12-13).** The per-collective wait cost **13.6 ms of a 19.9 ms bs1 decode step** (81
+> collectives x ~168 us), with `ccl_kernel` **0.0** at every gate — the host arriving after the device was already
+> done. Upstream wright reaches 70+ tok/s at bs1 with the same HCCL collectives and no per-collective wait, so the
+> wait, not the collective, was the cost. The step's own end event is the wait again (one bounded poll a step, not
+> 81). What the gate's line carried is now carried by the step wait: the collective count (the cross-rank
+> divergence discriminator), the recipe, the program run, the **section** (`rg_ccl_site`: "layer 36") and the kind
+> of the **last collective issued** (`rg_ccl_last_kind`), the step ring's tail, the diag capture, and
+> `RESIN_DFA_WAIT_S`'s 720 s window. The wording is "last collective", not "the collective": with the host able to
+> run ahead, the stuck collective is **at or before** that ordinal. The gate's own 0-second DFA window went with it.
+> This document is kept as the record of the fault, the mechanism and the evidence; read it as history, not as the
+> current contract. The current contract is `wait.h`'s expire_message and `crates/resin-gaudi/src/step.rs`'s
+> `no_call_sits_between_a_collective_and_the_next_launch`.
+
+Every HCCL collective on the step path (each per-layer all-reduce and the head's all-gather) was
+followed by a **gate**: the host recorded the calling context's gate event on the stream and waited
 for it through the same bounded poll as the step event (`RESIN_EVENT_WAIT_S`, default 60 s). This
 document is the operator's summary; the mechanism and its evidence are in
 `models/gaudi/resin_models_gaudi/synapse/native/wait.h` ("the collective gate") and the commits

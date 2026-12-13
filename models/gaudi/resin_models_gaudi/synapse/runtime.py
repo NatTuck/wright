@@ -205,26 +205,30 @@ class Device:
         self.lib.rg_set_rank(int(rank))
 
     def ccl_wait(self) -> tuple[int, int]:
-        """(the collective gate's accumulated block time in ns, the number of gates) since process start.
+        """(the removed collective gate's accumulated block time in ns, the number of gates) since process start.
 
-        Diagnostic: `collective_wait_bounded` returns when the collective completes, so this is the collective's
-        latency on this rank, summed. It is the one measurement that separates "the per-layer collective is most
-        of the ~290 us between two recipe launches" from "the kernel is"."""
+        THE COUNTERS ARE KEPT, AND NOTHING INCREMENTS THEM: the gate is gone (it cost 13.6 ms of a 19.9 ms bs1
+        decode step, 81 x ~168 us), so this reads (0, 0) -- which is the removal's own evidence on a boot's
+        TIMINGS line (`ccl_gates`). Dead once that boot is in. When the gate was live it was the one measurement
+        that separated "the per-layer collective is most of the ~290 us between two recipe launches" from "the
+        kernel is", and the answer (kernel 0.0) is why the gate went."""
         return int(self.lib.rg_ccl_wait_ns()), int(self.lib.rg_ccl_wait_count())
 
     def ccl_dump_arrivals(self) -> None:
-        """Print this rank's last 128 gate arrivals to stderr as `CCLSKEW` lines (ordinal, monotonic ns).
+        """Print this rank's last 128 collective arrivals to stderr as `CCLSKEW` lines (ordinal, monotonic ns).
 
         A collective cannot complete until every rank has issued it, so the spread across the four ranks' rings at
-        the same ordinal is the skew -- the one cost a single rank's counters cannot show."""
+        the same ordinal is the skew -- the one cost a single rank's counters cannot show. Recorded where each
+        collective is ISSUED (it was recorded inside the gate, which is gone)."""
         self.lib.rg_ccl_dump_arrivals()
 
     def ccl_split(self) -> tuple[int, int, int, int]:
-        """(kernel drain ns, collective ns, polls, sleeps) accumulated by the collective gate.
+        """(kernel drain ns, collective ns, polls, sleeps) accumulated by the removed collective gate.
 
-        A gate named `pre_*` (issued before the collective) measures the kernel drain since the previous gate; a
-        gate after the collective measures the collective itself. The polls and sleeps say how much of either is
-        our own 50 us poll quantization rather than the device."""
+        Kept for one boot with nothing to increment them, so they read (0, 0, 0, 0) -- the gate's removal, on the
+        boot's own TIMINGS line. When the gate was live: a `pre_*` gate measured the kernel drain since the
+        previous gate, a gate after the collective measured the collective, and the polls and sleeps said how much
+        of either was our own 50 us poll quantization rather than the device."""
         lib = self.lib
         return (
             int(lib.rg_ccl_kernel_ns()),
@@ -408,9 +412,10 @@ class Device:
     """The runtime's event slots (``kEvents`` in runtime.cpp), all handed out by ``event_slots``."""
     RESERVED_EVENT_SLOTS = 3
     """The step path's own slots at the top of the pool, which no model may take: 61 is the
-    ``RESIN_STEP_SYNC`` wait's, 62 the collective gate's (``wait.h`` COLLECTIVE_SLOT), 63 the fence's
-    (``step.rs`` FENCE_SLOT). A model that recorded one of these could overwrite a gate's event and a
-    lost collective completion would be silently missed."""
+    ``RESIN_STEP_SYNC`` wait's, 62 was the collective gate's (unused now that the gate is gone, and still
+    reserved: a model that took it would collide with a gate the moment one came back), 63 the fence's
+    (``step.rs`` FENCE_SLOT). A model that recorded one of these could overwrite the step path's event and a
+    lost completion would be silently missed."""
 
     def event_slots(self, count: int) -> int:
         """The first of ``count`` event slots that no other model of this process uses, below the

@@ -36,18 +36,16 @@ class Library:
         self.calls.append(("launch", [recipe, *self.binds]))
         return 0
 
-    # The collective gate (wait.h): every collective on the recorded stream is followed by its gate.
-    # Both fakes state it -- the Library (the glue the program's Rust stream records through) and the
-    # Device (the reference's Python path) -- so the reference and the program agree on the contract.
+    # NO GATE: the per-collective wait is gone (it cost 13.6 ms of a 19.9 ms bs1 decode step), so neither
+    # fake appends anything after a collective -- the Library (the glue the program's Rust stream records
+    # through) and the Device (the reference's Python path) must still agree on the contract.
     def rg_ccl_allgather(self, send: int, recv: int, count: int, dtype: int) -> int:
         self.calls.append(("allgather", [send, recv, count, dtype]))
-        self.calls.append(("gate:all_gather", []))
         return 0
 
     def rg_ccl_allreduce(self, send: int, recv: int, count: int, dtype: int) -> int:
         assert send == recv, "the residual all-reduce is in place"
         self.calls.append(("allreduce", [send, count, dtype]))
-        self.calls.append(("gate:all_reduce", []))
         return 0
 
 
@@ -61,8 +59,6 @@ class Device:
         self, send: int, recv: int, count: int, *, bf16: bool = False
     ) -> None:
         self.lib.calls.append(("allgather", [send, recv, count, int(bf16)]))
-        # the collective gate (wait.h) follows every collective on the recorded stream
-        self.lib.calls.append(("gate:all_gather", []))
 
     def check(self, status: int, what: str) -> None:
         raise AssertionError(what)

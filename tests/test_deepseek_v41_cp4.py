@@ -1302,10 +1302,12 @@ def test_the_round_program_makes_exactly_the_plans_collectives_in_its_order():
     assert got.count("allgather") == 40 + 4 + 40 * 4 + 1
     assert got.count("broadcast") == 3
     assert got.count("reduce_scatter") == 40
-    # and every collective is immediately gated, so a lost completion is named at the collective
-    from tests.test_gaudi_step_program import assert_every_collective_is_gated
+    # and nothing is waited for between a collective and the next launch: the step's end event is the wait
+    from tests.test_gaudi_step_program import (
+        assert_no_call_between_a_collective_and_the_next_launch,
+    )
 
-    assert_every_collective_is_gated(calls)
+    assert_no_call_between_a_collective_and_the_next_launch(calls)
 
 
 def test_the_rounds_one_ownership_exchange_is_after_every_tile_and_before_every_combine():
@@ -1322,7 +1324,8 @@ def test_the_rounds_one_ownership_exchange_is_after_every_tile_and_before_every_
             if kind == "reduce_scatter"
         )
         assert names[rs - 1] == "launch", "the reduce-scatter must follow the tiles"
-        assert names[rs + 1] == "gate:reduce_scatter"
+        # and the next call is a launch or a collective, never the gate that used to sit here
+        assert names[rs + 1] in ("launch", "allgather", "reduce_scatter", "broadcast")
         break
     # 40 reduce-scatters, one a layer, and 80 combines after them
     assert names.count("reduce_scatter") == 40

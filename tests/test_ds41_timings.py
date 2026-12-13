@@ -151,9 +151,11 @@ def test_the_collective_gates_block_time_reaches_the_timings_line(capsys):
     assert "TIMINGS" in out and "'ccl_wait'" not in out
 
 
-def test_the_gate_accumulator_is_readable_from_the_device():
-    """The binding exists and is wired: `Device.ccl_wait` reads `rg_ccl_wait_ns`/`rg_ccl_wait_count`, and
-    `rg_ccl_gate` reads the clock either side of `collective_wait_bounded` -- no sync, no extra wait."""
+def test_the_gate_counters_are_kept_as_the_removals_own_evidence():
+    """The gate is gone (`rg_ccl_gate`, `collective_wait_bounded`) and its counters are kept for one boot so the
+    boot can PROVE the removal: `ccl_gates` must read 0. The bindings and the TIMINGS fields stay -- a non-zero
+    reading now means a gate came back, and a missing binding would make the boot's line fail to resolve instead
+    of reading zero."""
     import inspect
 
     from resin_models_gaudi.synapse import runtime as rt
@@ -165,11 +167,30 @@ def test_the_gate_accumulator_is_readable_from_the_device():
         Path(__file__).resolve().parents[1]
         / "models/gaudi/resin_models_gaudi/synapse/native/runtime.cpp"
     ).read_text()
-    gate = native[native.index("RG_API int rg_ccl_gate(") :]
-    gate = gate[: gate.index("RG_API uint64_t rg_ccl_wait_ns")]
-    assert "t_gate = rg_now_ns()" in gate and "g_ccl_wait_ns.fetch_add" in gate
-    assert gate.index("t_gate = rg_now_ns()") < gate.index("collective_wait_bounded")
-    assert gate.index("g_ccl_wait_ns.fetch_add") > gate.index("collective_wait_bounded")
+    assert "rg_ccl_gate" not in native, "the gate's entry point is back"
+    assert "collective_wait_bounded" not in native, "the gate's per-collective wait is back"
+    # NOTHING INCREMENTS THEM. Each of these was a line inside the gate or its wait; any of them returning is the
+    # gate returning, and the boot's `ccl_gates: 0` would become a false claim.
+    for increment in (
+        "g_ccl_wait_ns.fetch_add",
+        "g_ccl_wait_count.fetch_add",
+        "g_ccl_kernel_ns.fetch_add",
+        "g_ccl_ccl_ns.fetch_add",
+        "g_ccl_polls.fetch_add",
+        "g_ccl_sleeps.fetch_add",
+        "g_spin_ns.store",
+    ):
+        assert increment not in native, increment
+    # and the getters resolve, so the boot prints zeros rather than failing the line
+    for getter in (
+        "rg_ccl_wait_ns",
+        "rg_ccl_wait_count",
+        "rg_ccl_kernel_ns",
+        "rg_ccl_ccl_ns",
+        "rg_ccl_polls",
+        "rg_ccl_sleeps",
+    ):
+        assert f"RG_API uint64_t {getter}() {{" in native, getter
 
 
 def test_the_gate_split_reaches_the_timings_line(capsys):
@@ -198,51 +219,33 @@ def test_the_gate_split_reaches_the_timings_line(capsys):
         assert field in out, (field, out)
 
 
-def test_the_gate_spins_before_it_sleeps():
-    """A `nanosleep(50 us)` rounds every completed collective up to the next boundary -- ~4 ms a step at 81 gates.
-    The spin removes that for a collective that finishes quickly and still sleeps (and still honours the deadline)
-    for one that does not."""
-
-    root = Path(__file__).resolve().parents[1]
-    runtime = (root / "models/gaudi/resin_models_gaudi/synapse/native/runtime.cpp").read_text()
-    at = runtime.index("static int collective_wait_bounded(")
-    body = runtime[at : runtime.index("RG_API int rg_event_wait(", at)]
-    assert "spin_until = rg_now_ns() + int64_t(spin_window_ns())" in body
-    assert "if (rg_now_ns() < spin_until)" in body, "the sleep is not gated on the spin window"
-    assert "sched_yield()" in body, "the spin does not yield the core between queries"
-    assert body.index("sched_yield()") < body.index("nanosleep(&ts, nullptr)")
-    assert body.index("if (rg_now_ns() < spin_until)") < body.index("nanosleep(&ts, nullptr)")
-    header = (root / "models/gaudi/resin_models_gaudi/synapse/native/wait.h").read_text()
-    assert "COLLECTIVE_SPIN_NS" in header and "SLEEP_NS = 50'000" in header
-    # and the window ADAPTS: a fixed 500 us leaves bs8 sleeping (86 sleeps x 50 us), so it follows the last wait
-    gate = runtime[runtime.index("RG_API int rg_ccl_gate(") :]
-    assert "g_spin_ns.store(waited * 2" in gate, "the spin window does not follow the observed wait"
-    # ONLY the collective's own wait sets it: a pre-gate waits for a drained stream (~0) and reset the window to the
-    # floor on every layer, which left bs8 sleeping (169 sleeps, worse than the fixed window)
-    pre_branch = gate[gate.index('strncmp(kind, "pre_", 4)') :]
-    assert pre_branch.index("g_ccl_kernel_ns.fetch_add") < pre_branch.index("g_spin_ns.store")
-    window = runtime[runtime.index("static uint64_t spin_window_ns()") :]
-    assert "4'000'000" in window[:400] and "500'000" in window[:400]
-
-
-def test_the_arrival_ring_is_dumped_for_the_skew_comparison():
-    """A collective completes only when EVERY rank has issued it, so the four ranks' gate arrivals, compared at the
-    same ordinal, are the skew -- the one cost a single rank's counters cannot show. The ring is written as
-    `CCLSKEW` lines on stderr and dumped before the rank exits."""
+def test_the_arrival_ring_is_recorded_where_the_collective_is_issued():
+    """A collective completes only when EVERY rank has issued it, so the four ranks' arrivals, compared at the
+    same ordinal, are the skew -- the one cost a single rank's counters cannot show. The ring used to be written
+    inside the gate; with the gate gone, the same instant is the moment the collective is issued, so each of the
+    four entry points records it: one clock read and three relaxed stores, ~25 ns a collective, ~2 us a step."""
     import inspect
 
     root = Path(__file__).resolve().parents[1]
     runtime = (root / "models/gaudi/resin_models_gaudi/synapse/native/runtime.cpp").read_text()
-    gate = runtime[runtime.index("RG_API int rg_ccl_gate(") :]
-    gate = gate[: gate.index("RG_API void rg_ccl_dump_arrivals")]
-    assert "g_arrival_head.fetch_add" in gate, "the gate does not record its arrival"
-    assert gate.index("g_arrival_ns[at % kArrivals].store") < gate.index("collective_wait_bounded")
+    for entry in (
+        "RG_API int rg_ccl_allreduce(",
+        "RG_API int rg_ccl_allgather(",
+        "RG_API int rg_ccl_reduce_scatter(",
+        "RG_API int rg_ccl_broadcast(",
+    ):
+        body = runtime[runtime.index(entry) :]
+        body = body[: body.index("\n}")]
+        assert "ccl_arrival();" in body, f"{entry} does not record its arrival"
+    helper = runtime[runtime.index("static void ccl_arrival()") :]
+    assert "g_arrival_head.fetch_add" in helper[:700]
+    assert "g_arrival_ns[at % kArrivals].store" in helper[:700]
+    assert "skew_note(at, uint64_t(now))" in helper[:700]
     # AND AS A FILE PER RANK: stderr lost three of four ranks, because a worker leaves through `os._exit`
-    assert "skew_note(at, uint64_t(t_gate))" in gate
     assert "RESIN_CCLSKEW_DIR" in runtime
     note = runtime[runtime.index("static void skew_note(") :]
     assert '"/skew." + std::to_string(getpid())' in note[:900]
-    assert "O_APPEND" in note[:900], "the skew log is not appended per gate"
+    assert "O_APPEND" in note[:900], "the skew log is not appended per collective"
     dump = runtime[runtime.index("RG_API void rg_ccl_dump_arrivals() {") :]
     assert "CCLSKEW" in dump[:600]
     import scripts.bench as bench

@@ -46,44 +46,41 @@ def test_a_step_makes_the_calls_its_registers_choose():
     assert calls == [
         ("launch", [7, 0, 0x1000, 1, 0x2000, 1, 0x9000 + 3 * 4096]),
         ("allreduce", [0x1000, 3 * 1024, 1]),
-        # the collective gate (wait.h) follows every collective on the recorded stream
-        ("gate:all_reduce", []),
+        # NO WAIT follows a collective: the gate that used to be recorded here is gone (step.rs, and the
+        # `ccl_kernel` 0.0 measurement that removed it)
         ("launch", [10]),
         ("launch", [11]),
         ("launch", [21]),
         ("download", [0x7000, 0x3000, 12]),
         ("record", [5]),
     ]
-    # The contract, stated as the property: every collective entry is IMMEDIATELY followed by its gate,
-    # and no gate stands without its collective. This holds the Python-visible recording to the Rust
-    # Recorder test (step.rs: every_collective_is_followed_by_its_gate_and_no_gate_stands_alone).
+    # The contract, stated as the property: no call sits between a collective and the next launch. This
+    # holds the Python-visible recording to the Rust Recorder test
+    # (step.rs: no_call_sits_between_a_collective_and_the_next_launch).
     assert any(k in COLLECTIVES for k, _ in calls), (
-        "this fixture must exercise a collective, or the pairing property tests nothing"
+        "this fixture must exercise a collective, or the property tests nothing"
     )
-    assert_every_collective_is_gated(calls)
+    assert_no_call_between_a_collective_and_the_next_launch(calls)
     assert [c[1][0] for c in p.calls([0, 0, 1], [0]) if c[0] == "launch"] == [7, 20]
 
 
-COLLECTIVES = {
-    "allreduce": "gate:all_reduce",
-    "allgather": "gate:all_gather",
-    "reduce_scatter": "gate:reduce_scatter",
-    "broadcast": "gate:broadcast",
-}
+COLLECTIVES = {"allreduce", "allgather", "reduce_scatter", "broadcast"}
 
 
-def assert_every_collective_is_gated(calls) -> None:
-    """Each allreduce/allgather entry is followed by exactly one gate of its kind, and each gate follows
-    its own collective: a lost network completion is named at the collective (wait.h), never unobserved."""
+def assert_no_call_between_a_collective_and_the_next_launch(calls) -> None:
+    """The gate was recorded right after every collective -- a bounded wait per collective -- and it cost 13.6 ms
+    of a 19.9 ms bs1 decode step (81 x ~168 us, `ccl_kernel` 0.0 at every gate: the host arriving after the device
+    was already done). Upstream's shape, which this pins: a collective is followed by the next collective, the next
+    launch, or the end of the step -- never by a wait. The INVERTED form of the test that held every collective to
+    its gate; it fails on the gated code."""
     for i, (kind, _) in enumerate(calls):
-        if kind in COLLECTIVES:
-            assert i + 1 < len(calls) and calls[i + 1] == (COLLECTIVES[kind], []), (
-                f"collective at {i} ({kind}) is not immediately gated: {calls[i + 1 : i + 2]}"
-            )
-        elif kind.startswith("gate:"):
-            assert i > 0 and COLLECTIVES.get(calls[i - 1][0]) == kind, (
-                f"gate at {i} does not follow its own collective"
-            )
+        if kind not in COLLECTIVES:
+            continue
+        following = calls[i + 1][0] if i + 1 < len(calls) else None
+        assert following is None or following in COLLECTIVES or following == "launch", (
+            f"a call was recorded between the collective at {i} ({kind}) and the next launch: "
+            f"{calls[i + 1 : i + 2]}"
+        )
 
 
 def test_the_two_new_collectives_obey_the_same_take_rule():
@@ -96,7 +93,7 @@ def test_the_two_new_collectives_obey_the_same_take_rule():
         q.take(0)
         with pytest.raises(ValueError, match="collective inside a take"):
             getattr(q, call)(1, 2, 3)
-    # and both are gated, so a lost network completion is named at the collective
+    # and neither is waited for on the stream: the step's end event is the wait
     p2 = native.GaudiProgram(1)
     p2.section("round")
     p2.reduce_scatter(1, 2, 3, True)
@@ -105,11 +102,9 @@ def test_the_two_new_collectives_obey_the_same_take_rule():
     calls = p2.calls([0], ["round"])
     assert calls == [
         ("reduce_scatter", [1, 2, 3, 1]),
-        ("gate:reduce_scatter", []),
         ("broadcast", [4, 4, 5, 0, 3]),
-        ("gate:broadcast", []),
     ]
-    assert_every_collective_is_gated(calls)
+    assert_no_call_between_a_collective_and_the_next_launch(calls)
 
 
 def test_collectives_are_refused_where_ranks_could_disagree():

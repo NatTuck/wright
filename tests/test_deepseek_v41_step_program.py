@@ -14,7 +14,10 @@ import numpy as np
 import pytest
 
 import resin._resin as native
-from tests.test_gaudi_step_program import COLLECTIVES, assert_every_collective_is_gated
+from tests.test_gaudi_step_program import (
+    COLLECTIVES,
+    assert_no_call_between_a_collective_and_the_next_launch,
+)
 
 pytestmark = pytest.mark.skipif(
     not hasattr(native, "GaudiProgram"), reason="resin built without the gaudi feature"
@@ -45,14 +48,11 @@ class Device:
 
     def allreduce(self, address: int, count: int, *, bf16: bool = False) -> None:
         self.lib.calls.append(("allreduce", [address, count, int(bf16)]))
-        # the collective gate (wait.h) follows every collective on the recorded stream
-        self.lib.calls.append(("gate:all_reduce", []))
 
     def allgather(
         self, send: int, recv: int, count: int, *, bf16: bool = False
     ) -> None:
         self.lib.calls.append(("allgather", [send, recv, count, int(bf16)]))
-        self.lib.calls.append(("gate:all_gather", []))
 
     def copy(self, dst: int, src: int, bytes: int) -> None:
         self.lib.calls.append(("copy", [dst, src, bytes]))
@@ -216,11 +216,10 @@ def test_the_step_program_makes_the_launch_loops_calls(nranks: int, T: int):
                 counts,
                 logits,
             )
-            # The new contract as a property, not just a sequence: the fake Device appends the gate
-            # after each collective (as the Rust Recorder does), so `expected` carries it; this holds
-            # the real program's recording to the pairing, across every arm of every select.
+            # The contract as a property, not just a sequence: nothing sits between a collective and the
+            # next launch (the gate that used to is gone), across every arm of every select.
             calls = program.calls(registers(M, m, counts, logits), got)
-            assert_every_collective_is_gated(calls)
+            assert_no_call_between_a_collective_and_the_next_launch(calls)
             saw_collective |= any(k in COLLECTIVES for k, _ in calls)
         compared += 1
     assert compared == 2 ** len(FLAGS)

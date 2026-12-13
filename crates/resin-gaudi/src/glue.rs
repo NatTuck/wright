@@ -20,8 +20,8 @@ pub(crate) type EventFn = unsafe extern "C" fn(c_int) -> c_int;
 pub(crate) type EventSpin = unsafe extern "C" fn(c_int, i64) -> c_int;
 /// `rg_wait_context`: name the recipe and engine step the thread's event waits are for
 pub(crate) type WaitContext = unsafe extern "C" fn(*const c_char, i64) -> c_int;
-/// `rg_ccl_gate(const char* kind)`: the collective gate's entry (wait.h).
-pub(crate) type CclGate = unsafe extern "C" fn(*const c_char) -> c_int;
+/// `rg_ccl_site(const char* name)`: name the section the step is issuing, for the wait's deadline line
+pub(crate) type CclSite = unsafe extern "C" fn(*const c_char) -> c_int;
 /// `rg_step_ring_push`: record a finished step (program runs, kind); it reads the counter itself
 pub(crate) type StepRingPush = unsafe extern "C" fn(i64, c_int) -> c_int;
 /// `rg_step_ring_tail`: format the last `tail` steps into `buf` after `sep`; entries written
@@ -72,9 +72,9 @@ pub struct Glue {
     pub(crate) context_current: Status,
     /// `rg_sync`: wait for the current context's work
     pub(crate) sync: Status,
-    /// `rg_ccl_gate`: the collective gate (wait.h) -- record COLLECTIVE_SLOT after an issued collective
-    /// and wait for it through the bounded poll; the kind names the collective on the error line
-    pub(crate) ccl_gate: CclGate,
+    /// `rg_ccl_site`: the section this step is issuing, so a step-wait deadline names the layer. A store in the
+    /// runtime's own buffer (it copies the name), never a wait
+    pub(crate) site: CclSite,
     /// `rg_slot`: the slot of a persistent tensor name in a recipe, or -1
     pub(crate) slot: SlotFn,
     pub(crate) ccl_id_size: Status,
@@ -144,7 +144,7 @@ impl Glue {
                 context_use: transmute::<*mut c_void, EventFn>(symbol(c"rg_context_use")?),
                 context_current: transmute::<*mut c_void, Status>(symbol(c"rg_context_current")?),
                 sync: transmute::<*mut c_void, Status>(symbol(c"rg_sync")?),
-                ccl_gate: transmute::<*mut c_void, CclGate>(symbol(c"rg_ccl_gate")?),
+                site: transmute::<*mut c_void, CclSite>(symbol(c"rg_ccl_site")?),
                 slot: transmute::<*mut c_void, SlotFn>(symbol(c"rg_slot")?),
                 ccl_id_size: transmute::<*mut c_void, Status>(symbol(c"rg_ccl_id_size")?),
                 ccl_unique_id: transmute::<*mut c_void, CclId>(symbol(c"rg_ccl_unique_id")?),

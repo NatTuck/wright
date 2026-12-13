@@ -30,13 +30,12 @@ def rg_run_program(ops) -> list:
         if collective is not None:
             kind, src, dst, count = collective
             bf16 = kind >> 2 & 1
+            # NO GATE follows a collective: the per-collective wait is gone (it cost 13.6 ms of a 19.9 ms
+            # bs1 decode step), so the recorded stream goes straight on to the next launch
             if kind & 3 == 1:
                 calls.append(("allreduce", [src, count, bf16]))
-                # the collective gate (wait.h) follows every collective on the recorded stream
-                calls.append(("gate:all_reduce", []))
             elif kind & 3 == 2:
                 calls.append(("allgather", [src, dst, count, bf16]))
-                calls.append(("gate:all_gather", []))
     return calls
 
 

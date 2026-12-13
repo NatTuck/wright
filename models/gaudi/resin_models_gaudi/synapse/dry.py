@@ -318,9 +318,6 @@ class DryLib:
         self._call(("broadcast", send, recv, count, bf16, root))
         return 0
 
-    def rg_ccl_gate(self, kind) -> int:
-        return 0
-
     def rg_ccl_count(self) -> int:
         return sum(
             1
