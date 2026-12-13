@@ -576,6 +576,26 @@ class Ds41Executor:
         """
     @drafting.setter
     def drafting(self, /, on: bool) -> None: ...
+    @property
+    def draft_step_times(self, /) -> dict[tuple[str, int], tuple[float, int]]:
+        """
+        The draft policy's own view of the steps it decides with: `(kind, bucket) -> (ms, samples)`, this
+        rank's measurements (`DraftChoice::times`), which `measured_step` fills. It is NOT a benchmark: it is
+        the number `DraftChoice::rates` compares when it decides whether a decode step drafts, so it is the
+        one to read when a run's drafting has to be explained rather than predicted.
+
+        A step's span is its submission to the read of its samples -- what waits for the device -- and `ms`
+        is the average the policy keeps (the first steps of a bucket equally, then the latest by `BETA`),
+        with `samples` the steps that counted: a bucket's first step and its thousandth are both one row
+        here, and only the count tells them apart. A spike run shorter than `SPIKE_RUN` is not counted at
+        all, so a run of periodic spikes reports low.
+
+        A `verify` bucket is keyed by its ROWS and its columns are `rows * (draft_tokens + 1)`, so the
+        number to compare a `plain` bucket against is the plain bucket of that many columns, not of that
+        many rows. Only the rank that decides records a measurement (a follower replays the driver's
+        decision), and a run with drafting off still fills the `plain` buckets -- which is where a plain
+        baseline for the same boot comes from.
+        """
     def enqueue(self, /, plan: BatchPlan, *, feedback: Any |None = None) -> Any:
         """
         Submit a decode step and return without waiting for it: a continuation (`feedback`) reads its tokens from
