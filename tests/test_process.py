@@ -590,3 +590,169 @@ def test_the_native_watcher_owns_the_signal_and_the_python_one_stands_down(monke
     while time.monotonic() < deadline and not watcher_threads():
         time.sleep(0.01)
     assert watcher_threads(), "the Python watcher was not installed when the native one is absent"
+
+
+def _window_holder_foreign_token(
+    rank: int, capture_path: str, blocked_path: str, window_seconds: float
+) -> None:
+    """`_window_holder`, except that rank 2 stamps a token that is NOT this context's.
+
+    That is what a second `spawn` in the launcher produces: `RESIN_RUN_TOKEN` is process-global, so the second
+    spawn overwrites it and a marker written afterwards carries the wrong token while sitting at exactly the right
+    path. Ranks 0 and 1 register the signalled capture and block.
+    """
+    from resin.process import capture_on_terminate
+
+    if rank == 2:
+        _wait_for(Path(blocked_path), "the peers never reached their blocking call")
+        marker = os.environ[resin.process.MARKER_ENV]
+        Path(marker).write_text(
+            f"rank=2\npid={os.getpid()}\ntoken=not-this-runs-token\ndiag=/nonexistent\nreason=test\n",
+            encoding="utf-8",
+        )
+        time.sleep(window_seconds)
+        return
+    capture_on_terminate(lambda reason: Path(capture_path).write_text(reason, encoding="utf-8"))
+    if rank == 0:
+        Path(blocked_path).touch()
+    threading.Event().wait()
+
+
+def test_a_marker_at_our_own_path_is_honoured_whatever_token_it_carries(tmp_path: Path):
+    """THE PATH IS THE IDENTITY.
+
+    `context.marker` is `<this spawn's scratch directory>/failed`, and that directory is a fresh `mkdtemp` per
+    `spawn`, so a marker at that path is this run's marker by construction. A token cannot add discrimination the
+    path does not already give, and it can only REJECT a marker that is genuinely ours -- which is what happened
+    here: the marker is at the right path, the poll is running, and the old token comparison returned early, so the
+    survivors were never signalled and wrote nothing.
+
+    This is written as the rule rather than as a regression against a token comparison, so it survives a later
+    decision that tokens are a good idea: whatever a marker at OUR path says about itself, it is ours.
+    """
+    capture = tmp_path / "capture.txt"
+    blocked = tmp_path / "blocked"
+    context = resin.process.spawn(
+        _window_holder_foreign_token,
+        (str(capture), str(blocked), 2.0),
+        devices=["cpu", "cpu", "cpu"],
+        numa="off",
+        join=False,
+    )
+    try:
+        outcome: dict[str, bool] = {}
+
+        def joining() -> None:
+            outcome["ok"] = context.join(timeout=10)
+
+        launcher = threading.Thread(target=joining, daemon=True)
+        launcher.start()
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and not capture.exists():
+            time.sleep(0.01)
+        assert capture.exists(), (
+            "a marker at our own path was ignored because of its token: the path is the identity and the "
+            "token is process-global, so this is a false negative that loses the survivors' captures"
+        )
+        assert capture.read_text(encoding="utf-8") == resin.process.SIGNALLED_CAPTURE_REASON
+        # the difference is EVIDENCE: counted, not acted on
+        assert context.marker_token_mismatch >= 1
+        launcher.join(timeout=10)
+        assert outcome.get("ok") is True
+    finally:
+        context.close()
+
+
+class _FakeProcess:
+    """A peer that is alive until it is terminated. `_signal_peers_on_marker` touches nothing else."""
+
+    def __init__(self) -> None:
+        self.terminated = 0
+
+    def is_alive(self) -> bool:
+        return self.terminated == 0
+
+    def terminate(self) -> None:
+        self.terminated += 1
+
+
+def _context(directory: Path, token: str, peers: int = 3) -> resin.process.ProcessContext:
+    context = resin.process.ProcessContext(directory)
+    context.marker = directory / "failed"
+    context.token = token
+    context.processes = [_FakeProcess() for _ in range(peers)]  # type: ignore[list-item]
+    return context
+
+
+def test_two_spawns_in_one_process_do_not_confuse_each_other(tmp_path: Path):
+    """THE PROPERTY THE TOKEN WAS TRYING TO GIVE, and the path gives it for free: a context honours the marker at
+    ITS path and no other. The two contexts here share a token, which is what a second `spawn` in the launcher
+    produces -- the environment is process-global, so the token cannot be what tells them apart, and a comparison
+    on it would honour BOTH markers or NEITHER depending on which spawn wrote the environment last.
+    """
+    first = _context(tmp_path / "first", token="one")
+    second = _context(tmp_path / "second", token="two")
+    first.marker.parent.mkdir()
+    second.marker.parent.mkdir()
+    # a marker at the SECOND context's path, carrying the FIRST context's token
+    second.marker.write_text("rank=1\npid=0\ntoken=one\nreason=test\n", encoding="utf-8")
+    first._signal_peers_on_marker()
+    second._signal_peers_on_marker()
+    assert [p.terminated for p in first.processes] == [0, 0, 0], (
+        "the first context acted on the second's marker: the path is the identity and it did not use it"
+    )
+    assert [p.terminated for p in second.processes] == [1, 0, 1], "the second context's own marker was honoured"
+    # and the reverse: a marker at the first context's path
+    third = _context(tmp_path / "third", token="two")
+    first.marker.write_text("rank=0\npid=0\ntoken=two\nreason=test\n", encoding="utf-8")
+    third._signal_peers_on_marker()
+    assert [p.terminated for p in third.processes] == [0, 0, 0]
+
+
+def test_a_marker_that_does_not_say_which_rank_signals_every_peer(tmp_path: Path):
+    """A MARKER WITH NO `rank=` LINE IS NOT AN IGNORE: it says a rank is failing and not which one, so every live
+    peer is signalled. One extra capture is cheap; a missing one is the whole reason the marker exists."""
+    context = _context(tmp_path, token="abc")
+    tmp_path.mkdir(exist_ok=True)
+    context.marker.write_text("pid=0\ntoken=abc\nreason=test\n", encoding="utf-8")
+    context._signal_peers_on_marker()
+    assert [p.terminated for p in context.processes] == [1, 1, 1]
+    assert context.marker_ignored == 0, "nothing was ignored"
+
+
+def test_a_marker_with_an_unreadable_rank_line_is_counted_and_logged(tmp_path: Path, caplog):
+    """A GUARD THAT SILENTLY DOES NOTHING IS HOW A WEDGE FAILS WITH NO EVIDENCE TWICE. This is the one marker that
+    cannot be acted on: it names a rank and the name is not a number. It is counted and said once -- the poll
+    wakes four times a second, so once a reason and not once a wakeup."""
+    import logging
+
+    context = _context(tmp_path, token="abc")
+    tmp_path.mkdir(exist_ok=True)
+    context.marker.write_text("rank=notanumber\npid=0\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="resin.process"):
+        for _ in range(4):  # four poll wakeups
+            context._signal_peers_on_marker()
+    assert [p.terminated for p in context.processes] == [0, 0, 0]
+    assert context.marker_ignored == 4, "counted on every wakeup"
+    ignored = [r for r in caplog.records if "NOT being signalled" in r.getMessage()]
+    assert len(ignored) == 1, "logged once, not once a wakeup"
+    assert str(context.marker) in ignored[0].getMessage(), "the line names the marker"
+
+
+def test_an_unreadable_marker_is_counted_and_logged(tmp_path: Path, caplog):
+    """The other silent early return: a marker that exists and cannot be read. A `stat` that says yes and a read
+    that says no is not "no marker"."""
+    import logging
+
+    context = _context(tmp_path, token="abc")
+    tmp_path.mkdir(exist_ok=True)
+    context.marker.write_text("rank=1\ntoken=abc\n", encoding="utf-8")
+    context.marker.chmod(0o000)
+    try:
+        with caplog.at_level(logging.WARNING, logger="resin.process"):
+            context._signal_peers_on_marker()
+    finally:
+        context.marker.chmod(0o600)
+    assert context.marker_ignored == 1
+    assert [p.terminated for p in context.processes] == [0, 0, 0]
+    assert any("cannot be read" in record.getMessage() for record in caplog.records)
