@@ -107,6 +107,8 @@ RG_API uint64_t rg_ccl_kernel_ns();
 RG_API uint64_t rg_ccl_ccl_ns();
 RG_API uint64_t rg_ccl_polls();
 RG_API uint64_t rg_ccl_sleeps();
+// The arrival ring: `CCLSKEW` lines on stderr, for comparing the four ranks' gate arrivals (see the ring).
+RG_API void rg_ccl_dump_arrivals();
 
 // Bounded event waits. A host blocked in synEventSynchronize has no bound: a wedged device costs the
 // whole blind window before the container's restart policy notices (ten minutes, measured). The
@@ -136,6 +138,14 @@ static std::atomic<uint64_t> g_ccl_kernel_ns{0};
 static std::atomic<uint64_t> g_ccl_ccl_ns{0};
 static std::atomic<uint64_t> g_ccl_polls{0};
 static std::atomic<uint64_t> g_ccl_sleeps{0};
+// THE ARRIVAL RING: when this rank reached the gate, per gate, for the last 128 gates. A collective cannot complete
+// until EVERY rank has issued it, so if one rank reaches gate N 130 us after another, every rank's gate N lasts at
+// least 130 us -- and that is invisible in a single rank's counters. The four ranks' rings, compared index by
+// index, are the skew.
+static const int kArrivals = 128;
+static std::atomic<uint64_t> g_arrival_ns[kArrivals];
+static std::atomic<uint64_t> g_arrival_ord[kArrivals];
+static std::atomic<uint64_t> g_arrival_head{0};
 // The step ring's storage, here so the deadline path (below) can read it; the accessors are with
 // the rest of the ring further down.
 static step_ring::Ring g_step_ring;
@@ -1320,6 +1330,13 @@ RG_API int rg_ccl_gate(const char* kind) {
     // collective's cost is visible: the wait returns when the collective completes, so its duration IS the
     // collective's latency on this rank.
     const int64_t t_gate = rg_now_ns();
+    {
+        // the arrival, before the wait: gate ordinal and monotonic ns (CLOCK_MONOTONIC is process-independent, so
+        // the four ranks' values compare directly)
+        const uint64_t at = g_arrival_head.fetch_add(1, std::memory_order_relaxed);
+        g_arrival_ord[at % kArrivals].store(at, std::memory_order_relaxed);
+        g_arrival_ns[at % kArrivals].store(uint64_t(t_gate), std::memory_order_relaxed);
+    }
     CHK(synEventRecord(c->ccl_ev, c->stream));
     const int rc = collective_wait_bounded(wait::COLLECTIVE_SLOT, c->ccl_ev, kind ? kind : "?");
     const uint64_t waited = uint64_t(rg_now_ns() - t_gate);
@@ -1331,6 +1348,18 @@ RG_API int rg_ccl_gate(const char* kind) {
     else
         g_ccl_ccl_ns.fetch_add(waited, std::memory_order_relaxed);
     return rc;
+}
+
+// Print the arrival ring to stderr, oldest first, as `CCLSKEW\t<ordinal>\t<ns>`: the four ranks' logs, compared
+// index by index, give the per-gate skew. Diagnostics only.
+RG_API void rg_ccl_dump_arrivals() {
+    const uint64_t head = g_arrival_head.load(std::memory_order_relaxed);
+    const uint64_t first = head > uint64_t(kArrivals) ? head - uint64_t(kArrivals) : 0;
+    for (uint64_t at = first; at < head; at++) {
+        fprintf(stderr, "CCLSKEW\t%llu\t%llu\n", (unsigned long long)g_arrival_ord[at % kArrivals].load(std::memory_order_relaxed),
+                (unsigned long long)g_arrival_ns[at % kArrivals].load(std::memory_order_relaxed));
+    }
+    fflush(stderr);
 }
 
 RG_API uint64_t rg_ccl_wait_ns() { return g_ccl_wait_ns.load(std::memory_order_relaxed); }

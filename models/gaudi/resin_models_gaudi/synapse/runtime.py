@@ -72,6 +72,7 @@ _SIGNATURES: dict[str, tuple[object, list[object]]] = {
     "rg_ccl_ccl_ns": (C.c_uint64, []),
     "rg_ccl_polls": (C.c_uint64, []),
     "rg_ccl_sleeps": (C.c_uint64, []),
+    "rg_ccl_dump_arrivals": (None, []),
     "rg_driver_version": (C.c_int, [C.c_char_p, C.c_int]),
     "rg_sync": (C.c_int, []),
     "rg_sync_all": (C.c_int, []),
@@ -210,6 +211,13 @@ class Device:
         latency on this rank, summed. It is the one measurement that separates "the per-layer collective is most
         of the ~290 us between two recipe launches" from "the kernel is"."""
         return int(self.lib.rg_ccl_wait_ns()), int(self.lib.rg_ccl_wait_count())
+
+    def ccl_dump_arrivals(self) -> None:
+        """Print this rank's last 128 gate arrivals to stderr as `CCLSKEW` lines (ordinal, monotonic ns).
+
+        A collective cannot complete until every rank has issued it, so the spread across the four ranks' rings at
+        the same ordinal is the skew -- the one cost a single rank's counters cannot show."""
+        self.lib.rg_ccl_dump_arrivals()
 
     def ccl_split(self) -> tuple[int, int, int, int]:
         """(kernel drain ns, collective ns, polls, sleeps) accumulated by the collective gate.

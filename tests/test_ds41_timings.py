@@ -202,9 +202,6 @@ def test_the_gate_spins_before_it_sleeps():
     """A `nanosleep(50 us)` rounds every completed collective up to the next boundary -- ~4 ms a step at 81 gates.
     The spin removes that for a collective that finishes quickly and still sleeps (and still honours the deadline)
     for one that does not."""
-    import inspect
-
-    from resin_models_gaudi.synapse import native  # noqa: F401  (the C++ is read as text)
 
     root = Path(__file__).resolve().parents[1]
     runtime = (root / "models/gaudi/resin_models_gaudi/synapse/native/runtime.cpp").read_text()
@@ -215,3 +212,25 @@ def test_the_gate_spins_before_it_sleeps():
     assert body.index("if (rg_now_ns() >= spin_until)") < body.index("nanosleep(&ts, nullptr)")
     header = (root / "models/gaudi/resin_models_gaudi/synapse/native/wait.h").read_text()
     assert "COLLECTIVE_SPIN_NS" in header and "SLEEP_NS = 50'000" in header
+
+
+def test_the_arrival_ring_is_dumped_for_the_skew_comparison():
+    """A collective completes only when EVERY rank has issued it, so the four ranks' gate arrivals, compared at the
+    same ordinal, are the skew -- the one cost a single rank's counters cannot show. The ring is written as
+    `CCLSKEW` lines on stderr and dumped before the rank exits."""
+    import inspect
+
+    root = Path(__file__).resolve().parents[1]
+    runtime = (root / "models/gaudi/resin_models_gaudi/synapse/native/runtime.cpp").read_text()
+    gate = runtime[runtime.index("RG_API int rg_ccl_gate(") :]
+    gate = gate[: gate.index("RG_API void rg_ccl_dump_arrivals")]
+    assert "g_arrival_head.fetch_add" in gate, "the gate does not record its arrival"
+    assert gate.index("g_arrival_ns[at % kArrivals].store") < gate.index("collective_wait_bounded")
+    dump = runtime[runtime.index("RG_API void rg_ccl_dump_arrivals() {") :]
+    assert "CCLSKEW" in dump[:600]
+    import scripts.bench as bench
+
+    assert "ccl_dump_arrivals" in inspect.getsource(bench._run_rank)
+    from resin_models_gaudi.synapse import runtime as rt
+
+    assert "rg_ccl_dump_arrivals" in rt._SIGNATURES

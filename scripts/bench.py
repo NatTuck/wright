@@ -786,6 +786,14 @@ def _run_rank(
         except Exception:
             if not failed:
                 raise
+    # THE SKEW, before this rank goes: its last 128 gate arrivals, so the four ranks' logs can be compared index by
+    # index. A collective completes only when every rank has issued it, and no single rank's counters can show that.
+    dump = getattr(getattr(raw, "device", None), "ccl_dump_arrivals", None)
+    if dump is not None:
+        try:
+            dump()
+        except Exception:  # noqa: BLE001 - a diagnostic must never decide the run's fate
+            pass
     # Every rank exits together, so the runners release their cards together.
     if native is not None:
         raw.close()  # the followers stop serving
