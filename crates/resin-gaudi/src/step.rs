@@ -677,6 +677,9 @@ impl Stream for CardStream<'_> {
 
     fn broadcast(&mut self, send: u64, recv: u64, count: u64, bf16: bool, root: u32) -> Result<(), String> {
         self.fence(1)?;
+        // THE PRE-GATE, for the same reason as the all-gather's: the CP4 prefill's ratio-2 compressor state travels
+        // as a broadcast, and without this its kernel drain would be attributed to the collective and overstate it.
+        self.gate("pre_broadcast")?;
         // SAFETY: device addresses, valid by `CardStream::new`.
         let status = unsafe {
             (self.glue.broadcast)(send, recv, count, c_int::from(bf16), c_int::try_from(root).unwrap_or(0))
