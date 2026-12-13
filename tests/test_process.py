@@ -15,6 +15,23 @@ import pytest
 import resin
 
 
+@pytest.fixture(autouse=True)
+def _python_sigterm_watcher(monkeypatch):
+    """Every test in this module exercises the PYTHON watcher unless it says otherwise.
+
+    The workers are separate PROCESSES, so a monkeypatch of `resin.process` changes the parent and not the
+    children -- an environment variable reaches both, which is why `_native_sigterm_watcher` reads one. Without
+    this fixture, every test here fails on a build whose runtime carries the native `sigwaitinfo` watcher, because
+    `_block_terminate` stands down and the fake workers install no watcher at all: a failure for a reason that is
+    not a defect, and one that only appeared when the extension was first rebuilt with that watcher in it.
+
+    `test_the_native_watcher_owns_the_signal_and_the_python_one_stands_down` deletes it, because that test is
+    about the native path.
+    """
+    monkeypatch.setenv("RESIN_NO_NATIVE_SIGTERM_WATCHER", "1")
+
+
+
 def _record_rank(rank: int, directory: str, value: str) -> None:
     Path(directory, f"{rank}.txt").write_text(value)
 
@@ -382,7 +399,9 @@ def _window_holder(rank: int, capture_path: str, blocked_path: str, window_secon
     threading.Event().wait()
 
 
-def test_a_failing_ranks_marker_reaches_the_survivors_while_it_is_in_its_window(tmp_path: Path):
+def test_a_failing_ranks_marker_reaches_the_survivors_while_it_is_in_its_window(
+    tmp_path: Path, monkeypatch
+):
     """THE GAP. The deadline path writes its capture and then opens a 720 s window, and the launcher only learned of
     a failure when a worker EXITED -- so a rank in its window left its peers blocked in the receive and the TDR
     killed all four with the survivors having written nothing. Two wedges cost three ranks' evidence that way.
@@ -390,7 +409,15 @@ def test_a_failing_ranks_marker_reaches_the_survivors_while_it_is_in_its_window(
     Here rank 2 writes the marker and then stays alive, exactly as a rank in its window does. The two blocked ranks
     must be signalled and must write their captures WHILE rank 2 is still alive -- that is the assertion, not merely
     that they eventually write.
+
+    THE PYTHON WATCHER IS PINNED ON, because this test exercises IT. A build whose runtime carries the native
+    `sigwaitinfo` watcher makes `_block_terminate` stand down (two `sigwait`s on one signal is a race with one
+    winner), so on such a build these fake workers would install no watcher at all and the test would fail for a
+    reason that is not a defect -- which is what it did the first time a boot-capable `.so` was rebuilt. The pin is
+    the whole point of `_native_sigterm_watcher` being a function a test can replace.
     """
+    pass  # the module-level fixture below sets the variable for every test
+
     capture = tmp_path / "capture.txt"
     blocked = tmp_path / "blocked"
     context = resin.process.spawn(
@@ -501,6 +528,10 @@ def test_a_signalled_rank_captures_before_the_launcher_kills_it(
     blocked = tmp_path / "blocked"
     # the parent's settle window before SIGTERM; the reaping happens in THIS process, so this is the knob
     monkeypatch.setattr(resin.process, "FAILURE_SETTLE_SECONDS", 0.2)
+    # THE PYTHON WATCHER IS PINNED ON, because this test exercises IT: on a build whose runtime carries the
+    # native `sigwaitinfo` watcher, `_block_terminate` stands down and these fake workers install no watcher at
+    # all -- a failure for a reason that is not a defect. See the sibling test's note.
+    pass  # the module-level fixture below sets the variable for every test
     with pytest.raises(resin.process.ProcessError, match="rank 1 failed"):
         resin.process.spawn(
             _capture_then_block,

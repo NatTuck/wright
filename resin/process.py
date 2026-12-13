@@ -99,11 +99,19 @@ def _native_sigterm_watcher() -> bool:
 
     This build's runtime masks SIGTERM at `rg_init` and waits in a native `sigwaitinfo` thread, which cannot be
     defeated by the GIL. Two `sigwait`s on one signal is a race with one winner, so `_block_terminate` stands down
-    when this is true and the choice is made rather than raced. A function rather than a module constant because
-    `resin/__init__.py` imports this module before `_resin` exists; and a name a test can replace, so the Python
-    path stays exercisable on a build that has the native one.
+    when this is true and the choice is made rather than raced.
+
+    `RESIN_NO_NATIVE_SIGTERM_WATCHER` forces the Python watcher, and it is an ENVIRONMENT variable rather than a
+    module constant for a reason a test found: the workers are separate PROCESSES, so a test that monkeypatches
+    this module changes the parent and not the children. The variable reaches both, which is what makes the Python
+    path exercisable on a build whose runtime carries the native watcher -- and without it those tests fail for a
+    reason that is not a defect. The tree's convention applies: unset, empty or "0" means the native watcher wins
+    if the build has it.
     """
+    if os.environ.get("RESIN_NO_NATIVE_SIGTERM_WATCHER", "") not in ("", "0"):
+        return False
     return bool(getattr(getattr(resin, "_resin", None), "NATIVE_SIGTERM_WATCHER", False))
+
 
 
 def capture_on_terminate(capture: Callable[[str], None]) -> None:
