@@ -132,6 +132,18 @@ impl StepTimes {
     pub fn table(&self) -> BTreeMap<(Kind, usize), f64> {
         self.stats.iter().map(|(k, s)| (*k, s.1)).collect()
     }
+
+    /// `table`'s rows with the samples behind each: `(kind, bucket) -> (ms, samples)`.
+    ///
+    /// `ms` is the average `record` keeps, NOT a median -- the first steps of a bucket equally, then each
+    /// later step weighted by `BETA` -- and a spike run shorter than `SPIKE_RUN` is not in it at all. So a
+    /// bucket's number describes the recent steps that counted, and the count says how many there were:
+    /// an average of 2 and an average of 2,000 are not the same measurement, and a caller that quotes one
+    /// as the other is quoting something this does not say. `table` is this without the counts, which is
+    /// all the policy itself needs.
+    pub fn measured_steps(&self) -> BTreeMap<(Kind, usize), (f64, u64)> {
+        self.stats.iter().map(|(k, s)| (*k, (s.1, s.0))).collect()
+    }
 }
 
 /// The fitted step times (ms) by rows a policy starts from (`step_costs`): plain steps `plain_0 + plain_row x
@@ -487,6 +499,35 @@ mod tests {
         times.record(Kind::Plain, 1, 50.0);
         times.record(Kind::Plain, 1, 50.0);
         assert!(times.table()[&(Kind::Plain, 1)] > 10.0);
+    }
+
+    #[test]
+    fn measured_steps_carry_the_samples_behind_each_average() {
+        let mut times = StepTimes::default();
+        // nothing measured: no rows at all, and no zero-sample row either
+        assert!(times.measured_steps().is_empty());
+        for ms in [10.0, 10.0, 10.0, 10.0] {
+            times.record(Kind::Plain, 1, ms);
+        }
+        // the first steps count equally (`BETA` is below 1/n), so four 10s average to 10
+        assert_eq!(
+            times.measured_steps()[&(Kind::Plain, 1)],
+            (10.0, 4),
+            "a bucket's average with the steps behind it"
+        );
+        // a second kind and bucket is its own row, keyed by the bucket it was recorded at
+        times.record(Kind::Verify, 4, 24.0);
+        let rows = times.measured_steps();
+        assert_eq!(rows.len(), 2, "one row a (kind, bucket): {rows:?}");
+        assert_eq!(rows[&(Kind::Verify, 4)], (24.0, 1));
+        // a skipped spike is not a sample: `table` and `measured_steps` agree on what counted
+        times.record(Kind::Verify, 4, 100.0); // 4x the average: a spike, not counted
+        assert_eq!(times.measured_steps()[&(Kind::Verify, 4)], (24.0, 1));
+        assert_eq!(
+            times.table()[&(Kind::Verify, 4)],
+            times.measured_steps()[&(Kind::Verify, 4)].0,
+            "the counts are the same measurement `table` reports"
+        );
     }
 
     #[test]
