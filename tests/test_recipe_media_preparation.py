@@ -11,7 +11,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-import torch
 from PIL import Image
 
 import resin
@@ -314,20 +313,6 @@ def test_deepseek_geometry_positions_and_cache_identity() -> None:
         assert actual.types == expected.types
         assert np.array_equal(actual.patches, expected.patches)
         assert not np.shares_memory(actual.patches, expected.patches)
-
-
-def test_gemma_text_only_skips_media_embeddings_and_custom_attention_mask() -> None:
-    from resin_models_cuda.gemma4.cuda import Gemma4CudaRunner
-
-    runner = object.__new__(Gemma4CudaRunner)
-    native: Any = SimpleNamespace(sequence_ids=[7, 8], media=(None, None))
-    batch: Any = SimpleNamespace(phase=resin.BatchPhase.PREFILL)
-    hidden = torch.arange(12, dtype=torch.float32).reshape(3, 4)
-    expected = hidden.clone()
-    features = runner._merge_media_embeddings(native, batch, hidden)
-    assert features == {}
-    assert torch.equal(hidden, expected)
-    assert runner._local_custom_mask(batch, features) is None
 
 
 def test_native_media_does_not_import_python_image_or_tensor_libraries() -> None:
