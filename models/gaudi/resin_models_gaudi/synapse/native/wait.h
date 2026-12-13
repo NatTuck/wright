@@ -12,6 +12,12 @@ namespace wait {
 // Poll cadence between checks: ~50 us. Short enough that a completed wait is noticed promptly
 // beside a ~1 ms step; long enough to keep the host idle rather than spinning a core.
 constexpr int64_t SLEEP_NS = 50'000;
+/// The COLLECTIVE gate spins this long before it starts sleeping. Every `nanosleep(SLEEP_NS)` rounds a completed
+/// collective up to the next 50 us boundary, and at 81 collectives a step that is up to ~4 ms of pure
+/// quantization (measured: `ccl_wait` 16.6 ms at bs1, 205 us a gate, ~1.96 polls a gate). Spinning briefly
+/// removes the rounding for a collective that completes quickly while still yielding the CPU -- and the wedge
+/// deadline still works -- for one that does not.
+constexpr int64_t COLLECTIVE_SPIN_NS = 500'000;
 // Default deadline, in nanoseconds. 60 s is ~60x the worst step observed: a cold 232k prefill is
 // many ~1 s steps, not one long one, so no legitimate step waits a minute. RESIN_EVENT_WAIT_S
 // overrides it (read once, by the caller). The time of one prefill CHUNK at the longest context

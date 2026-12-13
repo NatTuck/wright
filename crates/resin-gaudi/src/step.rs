@@ -630,6 +630,11 @@ impl Stream for CardStream<'_> {
 
     fn all_gather(&mut self, send: u64, recv: u64, count: u64, bf16: bool) -> Result<(), String> {
         self.fence(1)?;
+        // THE PRE-GATE: the kernel drain since the previous gate -- the launch between them -- so the
+        // split between kernel and collective is MEASURED, not assumed. It costs an extra wait (and its
+        // 50 us poll quantization), which is why only the RATIO of the two counters is load-bearing and
+        // this run's absolute step time is not comparable to an ungated one.
+        self.gate("pre_all_gather")?;
         // SAFETY: device addresses, valid by `CardStream::new`.
         let status = unsafe { (self.glue.allgather)(send, recv, count, c_int::from(bf16)) };
         self.check(status, || "allgather".to_owned())?;
@@ -642,6 +647,11 @@ impl Stream for CardStream<'_> {
 
     fn all_reduce(&mut self, address: u64, count: u64, bf16: bool) -> Result<(), String> {
         self.fence(1)?;
+        // THE PRE-GATE: the kernel drain since the previous gate -- the launch between them -- so the
+        // split between kernel and collective is MEASURED, not assumed. It costs an extra wait (and its
+        // 50 us poll quantization), which is why only the RATIO of the two counters is load-bearing and
+        // this run's absolute step time is not comparable to an ungated one.
+        self.gate("pre_all_reduce")?;
         // SAFETY: a device address, valid by `CardStream::new`.
         let status = unsafe { (self.glue.allreduce)(address, address, count, c_int::from(bf16)) };
         self.check(status, || "allreduce".to_owned())?;
@@ -652,6 +662,11 @@ impl Stream for CardStream<'_> {
 
     fn reduce_scatter(&mut self, send: u64, recv: u64, count: u64, bf16: bool) -> Result<(), String> {
         self.fence(1)?;
+        // THE PRE-GATE: the kernel drain since the previous gate -- the launch between them -- so the
+        // split between kernel and collective is MEASURED, not assumed. It costs an extra wait (and its
+        // 50 us poll quantization), which is why only the RATIO of the two counters is load-bearing and
+        // this run's absolute step time is not comparable to an ungated one.
+        self.gate("pre_reduce_scatter")?;
         // SAFETY: device addresses, valid by `CardStream::new`.
         let status = unsafe { (self.glue.reduce_scatter)(send, recv, count, c_int::from(bf16)) };
         self.check(status, || "reduce_scatter".to_owned())?;

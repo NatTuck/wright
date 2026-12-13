@@ -67,6 +67,11 @@ _SIGNATURES: dict[str, tuple[object, list[object]]] = {
     # call that already blocks)
     "rg_ccl_wait_ns": (C.c_uint64, []),
     "rg_ccl_wait_count": (C.c_uint64, []),
+    # the split: the pre-collective kernel drain vs the collective's own wait, plus how many polls and sleeps
+    "rg_ccl_kernel_ns": (C.c_uint64, []),
+    "rg_ccl_ccl_ns": (C.c_uint64, []),
+    "rg_ccl_polls": (C.c_uint64, []),
+    "rg_ccl_sleeps": (C.c_uint64, []),
     "rg_driver_version": (C.c_int, [C.c_char_p, C.c_int]),
     "rg_sync": (C.c_int, []),
     "rg_sync_all": (C.c_int, []),
@@ -205,6 +210,20 @@ class Device:
         latency on this rank, summed. It is the one measurement that separates "the per-layer collective is most
         of the ~290 us between two recipe launches" from "the kernel is"."""
         return int(self.lib.rg_ccl_wait_ns()), int(self.lib.rg_ccl_wait_count())
+
+    def ccl_split(self) -> tuple[int, int, int, int]:
+        """(kernel drain ns, collective ns, polls, sleeps) accumulated by the collective gate.
+
+        A gate named `pre_*` (issued before the collective) measures the kernel drain since the previous gate; a
+        gate after the collective measures the collective itself. The polls and sleeps say how much of either is
+        our own 50 us poll quantization rather than the device."""
+        lib = self.lib
+        return (
+            int(lib.rg_ccl_kernel_ns()),
+            int(lib.rg_ccl_ccl_ns()),
+            int(lib.rg_ccl_polls()),
+            int(lib.rg_ccl_sleeps()),
+        )
 
     def diag_capture(self, reason: str) -> bool:
         """Write this rank's diag NOW, from a failure path (best effort; never raises).

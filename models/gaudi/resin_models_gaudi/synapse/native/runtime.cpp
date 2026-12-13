@@ -103,6 +103,10 @@ RG_API int rg_diag_capture(const char* reason);
 // The collective gate's accumulated block time and gate count (diagnostic; see `g_ccl_wait_ns`).
 RG_API uint64_t rg_ccl_wait_ns();
 RG_API uint64_t rg_ccl_wait_count();
+RG_API uint64_t rg_ccl_kernel_ns();
+RG_API uint64_t rg_ccl_ccl_ns();
+RG_API uint64_t rg_ccl_polls();
+RG_API uint64_t rg_ccl_sleeps();
 
 // Bounded event waits. A host blocked in synEventSynchronize has no bound: a wedged device costs the
 // whole blind window before the container's restart policy notices (ten minutes, measured). The
@@ -124,6 +128,14 @@ static std::atomic<uint64_t> g_ccl_count{0};
 // how much is the per-layer collective and how much is the kernel.
 static std::atomic<uint64_t> g_ccl_wait_ns{0};
 static std::atomic<uint64_t> g_ccl_wait_count{0};
+// THE SPLIT: a gate named "pre_*" is the KERNEL DRAIN since the previous gate (the launch between them); a gate named
+// after a collective is that collective's own wait. Two counters, because the ratio is the question: is the ~205 us
+// between two gates the kernel or the collective? And how much of either is OUR poll (SLEEP_NS = 50 us a pending
+// poll) rather than the device.
+static std::atomic<uint64_t> g_ccl_kernel_ns{0};
+static std::atomic<uint64_t> g_ccl_ccl_ns{0};
+static std::atomic<uint64_t> g_ccl_polls{0};
+static std::atomic<uint64_t> g_ccl_sleeps{0};
 // The step ring's storage, here so the deadline path (below) can read it; the accessors are with
 // the rest of the ring further down.
 static step_ring::Ring g_step_ring;
@@ -771,6 +783,10 @@ static int event_wait_bounded(int slot) {
 static int collective_wait_bounded(int slot, synEventHandle ev, const char* kind) {
     const int64_t deadline_ns = g_event_wait_ns();
     const int64_t deadline = rg_now_ns() + deadline_ns;
+    // SPIN FIRST, THEN SLEEP. A `nanosleep(50 us)` rounds every completed collective up to the next boundary; with
+    // 81 gates a step that is up to ~4 ms of quantization. The spin covers a collective that completes quickly and
+    // the sleep still starts inside the deadline for one that does not.
+    const int64_t spin_until = rg_now_ns() + wait::COLLECTIVE_SPIN_NS;
     const int64_t collective = int64_t(g_ccl_count.load(std::memory_order_relaxed));
     for (;;) {
         synStatus s = synEventQuery(ev);
@@ -797,8 +813,12 @@ static int collective_wait_bounded(int slot, synEventHandle ev, const char* kind
                 });
             case wait::Verdict::Pending: break;
         }
-        struct timespec ts = {0, wait::SLEEP_NS};
-        nanosleep(&ts, nullptr);
+        g_ccl_polls.fetch_add(1, std::memory_order_relaxed);
+        if (rg_now_ns() >= spin_until) {
+            g_ccl_sleeps.fetch_add(1, std::memory_order_relaxed);
+            struct timespec ts = {0, wait::SLEEP_NS};
+            nanosleep(&ts, nullptr);
+        }
     }
 }
 RG_API int rg_event_wait(int slot) {
@@ -1302,13 +1322,23 @@ RG_API int rg_ccl_gate(const char* kind) {
     const int64_t t_gate = rg_now_ns();
     CHK(synEventRecord(c->ccl_ev, c->stream));
     const int rc = collective_wait_bounded(wait::COLLECTIVE_SLOT, c->ccl_ev, kind ? kind : "?");
-    g_ccl_wait_ns.fetch_add(uint64_t(rg_now_ns() - t_gate), std::memory_order_relaxed);
+    const uint64_t waited = uint64_t(rg_now_ns() - t_gate);
+    g_ccl_wait_ns.fetch_add(waited, std::memory_order_relaxed);
     g_ccl_wait_count.fetch_add(1, std::memory_order_relaxed);
+    // A "pre_*" gate is the kernel drain since the previous gate; anything else is the collective's own wait.
+    if (kind && strncmp(kind, "pre_", 4) == 0)
+        g_ccl_kernel_ns.fetch_add(waited, std::memory_order_relaxed);
+    else
+        g_ccl_ccl_ns.fetch_add(waited, std::memory_order_relaxed);
     return rc;
 }
 
 RG_API uint64_t rg_ccl_wait_ns() { return g_ccl_wait_ns.load(std::memory_order_relaxed); }
 RG_API uint64_t rg_ccl_wait_count() { return g_ccl_wait_count.load(std::memory_order_relaxed); }
+RG_API uint64_t rg_ccl_kernel_ns() { return g_ccl_kernel_ns.load(std::memory_order_relaxed); }
+RG_API uint64_t rg_ccl_ccl_ns() { return g_ccl_ccl_ns.load(std::memory_order_relaxed); }
+RG_API uint64_t rg_ccl_polls() { return g_ccl_polls.load(std::memory_order_relaxed); }
+RG_API uint64_t rg_ccl_sleeps() { return g_ccl_sleeps.load(std::memory_order_relaxed); }
 
 // Destroy every communicator of the process.
 RG_API int rg_ccl_destroy() {

@@ -141,6 +141,7 @@ def _timed_calls(runner, inner, kind):
         # kernels -- the one split a launch-count profile cannot make.
         device = getattr(runner, "device", None)
         c0 = device.ccl_wait() if hasattr(device, "ccl_wait") else None
+        s0 = device.ccl_split() if hasattr(device, "ccl_split") else None
         w0 = _t.perf_counter()
         out = inner(plan, *args, **kwargs)
         w1 = _t.perf_counter()
@@ -150,6 +151,12 @@ def _timed_calls(runner, inner, kind):
             c1 = device.ccl_wait()
             d["ccl_wait"] = round((c1[0] - c0[0]) / 1e6, 1)
             d["ccl_gates"] = c1[1] - c0[1]
+        if s0 is not None:
+            s1 = device.ccl_split()
+            d["ccl_kernel"] = round((s1[0] - s0[0]) / 1e6, 1)
+            d["ccl_ccl"] = round((s1[1] - s0[1]) / 1e6, 1)
+            d["ccl_polls"] = s1[2] - s0[2]
+            d["ccl_sleeps"] = s1[3] - s0[3]
         d["wall"] = round((w1 - w0) * 1e3, 1)
         d["phase"] = str(getattr(plan, "phase", "?"))
         d["via"] = kind

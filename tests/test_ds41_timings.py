@@ -36,9 +36,16 @@ class _Device:
     def __init__(self) -> None:
         self.wait_ns = 0
         self.gates = 0
+        self.kernel_ns = 0
+        self.ccl_ns = 0
+        self.polls = 0
+        self.sleeps = 0
 
     def ccl_wait(self):
         return self.wait_ns, self.gates
+
+    def ccl_split(self):
+        return self.kernel_ns, self.ccl_ns, self.polls, self.sleeps
 
 
 class _Runner:
@@ -163,3 +170,48 @@ def test_the_gate_accumulator_is_readable_from_the_device():
     assert "t_gate = rg_now_ns()" in gate and "g_ccl_wait_ns.fetch_add" in gate
     assert gate.index("t_gate = rg_now_ns()") < gate.index("collective_wait_bounded")
     assert gate.index("g_ccl_wait_ns.fetch_add") > gate.index("collective_wait_bounded")
+
+
+def test_the_gate_split_reaches_the_timings_line(capsys):
+    """The pre-gate (`pre_*`) measures the kernel drain since the previous gate; the post-gate measures the
+    collective. Their ratio is what decides whether the collective or the kernel is the cost -- and the poll and
+    sleep counts say how much of either is our own 50 us quantization."""
+    runner = _Runner()
+    runner.device = _Device()
+    plan = SimpleNamespace(phase="DECODE")
+
+    def enqueue(p, *args, **kwargs):
+        runner.device.kernel_ns += 4_000_000   # 4 ms of kernel drain
+        runner.device.ccl_ns += 12_000_000     # 12 ms of collective
+        runner.device.polls += 160
+        runner.device.sleeps += 80
+        return "out"
+
+    assert _timed_calls(runner, enqueue, "enqueue")(plan) == "out"
+    out = capsys.readouterr().out
+    for field, value in (
+        ("'ccl_kernel': 4.0", None),
+        ("'ccl_ccl': 12.0", None),
+        ("'ccl_polls': 160", None),
+        ("'ccl_sleeps': 80", None),
+    ):
+        assert field in out, (field, out)
+
+
+def test_the_gate_spins_before_it_sleeps():
+    """A `nanosleep(50 us)` rounds every completed collective up to the next boundary -- ~4 ms a step at 81 gates.
+    The spin removes that for a collective that finishes quickly and still sleeps (and still honours the deadline)
+    for one that does not."""
+    import inspect
+
+    from resin_models_gaudi.synapse import native  # noqa: F401  (the C++ is read as text)
+
+    root = Path(__file__).resolve().parents[1]
+    runtime = (root / "models/gaudi/resin_models_gaudi/synapse/native/runtime.cpp").read_text()
+    at = runtime.index("static int collective_wait_bounded(")
+    body = runtime[at : runtime.index("RG_API int rg_event_wait(", at)]
+    assert "spin_until = rg_now_ns() + wait::COLLECTIVE_SPIN_NS" in body
+    assert "if (rg_now_ns() >= spin_until)" in body, "the sleep is not gated on the spin window"
+    assert body.index("if (rg_now_ns() >= spin_until)") < body.index("nanosleep(&ts, nullptr)")
+    header = (root / "models/gaudi/resin_models_gaudi/synapse/native/wait.h").read_text()
+    assert "COLLECTIVE_SPIN_NS" in header and "SLEEP_NS = 50'000" in header
