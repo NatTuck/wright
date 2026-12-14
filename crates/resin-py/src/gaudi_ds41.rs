@@ -754,11 +754,13 @@ pub(crate) struct Ds41Executor {
 /// THE THROUGHPUT CONSEQUENCE IS NEGATIVE AND THAT IS EXPECTED -- AND IT IS NOW UNCONDITIONAL. At the acceptance
 /// the 16k run achieved (0.333 a draft = 1.0 accepted) a round returns 2.0 tokens for ~28 ms: 14.0 ms a token
 /// against a plain step's 13.54, so drafting is 0.97x there. `MARGIN` is 1.1, so the policy drafts while
-/// drafting is up to 10 % worse, and at bucket 1 the fit's ratio (2.229) is under the 2.42 break-even, so a
-/// bs1 bucket drafts for as long as its rows accept anything at all. Before the fix a rank-local measurement
-/// could turn that off on one rank and not another, which is a deadlock rather than a throughput choice: the
-/// policy now pays ~3 % at bs1 in exchange for the ranks agreeing. Do not read that 3 % as a fault in the fix;
-/// read the acceptance, and refit this ratio if it is the thing to change.
+/// drafting is up to 10 % worse. At bucket 1 the rule is `1 + accepted >= verify/plain / MARGIN`, i.e. the rows'
+/// average accepted drafts must reach `2.229 / 1.1 - 1 = 1.03` of 3: the prior (1.2) clears it, so a fresh bs1
+/// bucket drafts on its first step, and one whose acceptance falls below 1.03 turns off as before. Before the
+/// fix a rank-local measurement could turn that off on one rank and not another, which is a deadlock rather than
+/// a throughput choice: the policy now pays ~3 % at bs1 while the acceptance holds, in exchange for the ranks
+/// agreeing. Do not read that 3 % as a fault in the fix; read the acceptance, and refit this ratio if it is the
+/// thing to change.
 ///
 /// WHY IT IS NOT REFITTED HERE. The ratio is the only number that decides, so a refit is a real option and the
 /// honest order is: read `draft_step_times` at bs 1, 2, 4 and 8 from a boot on the fixed policy, then refit to
@@ -2007,9 +2009,11 @@ impl Ds41Executor {
     /// The lag is NOT identical for the two kinds, and the condition matters: a verification is settled
     /// by the next call's `harvest(0)`, while a plain completion is kept alive (`harvest(1)`) when the
     /// host Engram gather needs its sample -- so with `engram="card"` a plain step's span covers two
-    /// calls and its rate reads about half, which biases the policy toward drafting. With
-    /// `engram="host"` (the deployment shape) a plain continuation harvests at 0 as well, and the two
-    /// kinds are alike. Only the rank that decides records a measurement.
+    /// calls and its rate reads about half. THAT WOULD BIAS A POLICY THAT DECIDED FROM IT, and this one
+    /// cannot: `rates` and `probe_after` read the fitted costs, not `times` (`draft_choice.rs`'s module
+    /// doc). Read the bias as a property of this number, not of the decision. With `engram="host"` (the
+    /// deployment shape) a plain continuation harvests at 0 as well, and the two kinds are alike. Only
+    /// the rank that decides records a measurement.
     fn measured_step(&mut self, kind: Kind, rows: usize, started: Instant) {
         if self.drafting.decided.is_some() {
             return;

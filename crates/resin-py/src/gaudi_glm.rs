@@ -957,12 +957,11 @@ impl GlmExecutor {
     /// `_speculating`: whether this decode step verifies drafts, once a step (the policy's `speculate`). The
     /// policy reads no measurement, so every rank computes the same decision and there is nothing to share; a
     /// follower takes the driver's (`forced`).
-    fn speculating(&mut self, py: Python<'_>, plan: &BatchPlan) -> PyResult<bool> {
-        let _ = py;
+    fn speculating(&mut self, plan: &BatchPlan) -> bool {
         if let Some(decision) = self.forced {
-            return Ok(decision); // a follower takes the driver's
+            return decision; // a follower takes the driver's
         }
-        Ok(self.choice.speculate(&plan.sequence_ids))
+        self.choice.speculate(&plan.sequence_ids)
     }
 
     /// `_time_step`: at this decode step's choice, the time since the last step's choice is the last step's time
@@ -1484,7 +1483,7 @@ impl GlmExecutor {
             Some(s) => s,
             None if decode => {
                 self.settle_open(py, None)?; // the last step's acceptance comes before this step's choice
-                self.speculating(py, plan)?
+                self.speculating(plan)
             }
             None => false,
         };
@@ -2550,7 +2549,7 @@ impl GlmExecutor {
                 return Ok(None);
             }
             this.settle_open(py, None)?; // the last step's acceptance comes before this step's choice
-            Ok(Some(this.speculating(py, p)?))
+            Ok(Some(this.speculating(p)))
         });
         let mine = matches!(prepared, Ok(Some(true)));
         let (decoded, decision) = this.gated_decision(py, prepared, mine)?;
@@ -2615,7 +2614,7 @@ impl GlmExecutor {
                 None => None,
             };
             step_trace::mark("settled", 0);
-            let speculating = decode && this.speculating(py, p)?;
+            let speculating = decode && this.speculating(p);
             step_trace::mark("decided", i64::from(speculating));
             Ok((done, speculating))
         });

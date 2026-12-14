@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **The draft policy reads no measured step time, so a tensor-parallel replica cannot disagree about drafting.**
+  Whether a decode step verifies drafts decides how many collectives the step issues, so every rank must answer it
+  the same way. It divided by each rank's own measured step time, and the ranks' clocks differ: a four-card boot
+  wedged with the ranks' last collective ordinals at 33,329 / 33,403 / 33,403 / 33,403 — one plain decode step's
+  82 collectives less one draft run's 8 — and a `RESIN_DRAFT_TRACE` caught the decision splitting, one rank true at
+  step 2294 against three false. The decision now reads only the fitted step costs and each row's acceptance, both
+  identical on every rank, so nothing has to be sent between them. `DraftChoice.ms` and the sharing that fed it
+  (`shared`, `sync_due`, `set_shared`, `decide_alone`, `share`, `SYNC_FIRST`/`SYNC_STEPS`, `native._share`) are
+  deleted rather than left dead. Step times are still measured and reported (`draft_step_times`); they no longer
+  reach a decision, and both languages have a test that fails if one does.
+  This **reverses** the 0.3.0 note below that the policy "selects with the step times that it measures". It also
+  costs ~3 % at one stream: at bucket 1 the fit's verify/plain ratio is 2.229 against a break-even that needs an
+  acceptance of 1.03 of 3, so a bs1 bucket drafts while its acceptance holds where a rank-local measurement could
+  previously turn it off. That is the trade for the ranks agreeing.
+- **`RESIN_DRAFT_TRACE=<dir>` records every draft decision, per rank**, with the inputs beside the answer — the
+  step's rows, the fitted ratio, the acceptance, this rank's own measured step times, and its probe counter.
+  `scripts/draft_trace_agree.py <dir>` names every step at which the ranks disagree, and its test is validated on
+  the trace of the boot above (it reports run 2294). The skew log (`RESIN_CCLSKEW_DIR`) gained the collective's
+  kind as a fourth column, which is what separated "one rank behind on the same sequence" from "a different
+  sequence" — the two causes that write identical lines without it.
 - **Build scratch and worker failure reports survive a removed temporary directory.** Build staging,
   trace staging, progress boards, socket directories, and per-rank failure reports now use a resilient
   scratch root. `RESIN_SCRATCH_DIR` selects it explicitly; `TMPDIR` still takes precedence over the
