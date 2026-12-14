@@ -33,12 +33,30 @@ constexpr int64_t DEFAULT_NS = int64_t(60) * 1'000'000'000;
 // It does not return: a stuck stream has no recovery, and a caller that could carry on would carry on into the
 // same block.
 //
-// WHY 5 s AND NOT 60. These waits are not steps. The longest legitimate one is a stream drain behind one prefill
-// chunk (~1.6-2.9 s measured) or a 32 MiB staging copy (~71 ms at the measured ~450 MB/s); 5 s is above every
-// measured healthy value and below the point where a human would call it a hang. The two waits that must stay
-// longer are deliberately NOT on this deadline: the step wait (60 s, because a legitimate step measured 5,842 ms
-// and because it is the one path that opens the DFA window) and `dfa_window` itself (720 s, because holding the
-// rank open is its entire job).
+// WHY 5 s, AND WHAT THAT ARGUMENT IS ACTUALLY WORTH.
+//
+// The bound is on a STREAM POSITION, not on a copy. Every one of these waits is "record where the stream is, then
+// wait for it", so it waits for the copy AND for everything queued ahead of it. That matters: the safety of 5 s
+// depends on how much work can legitimately be ahead, not on how long a copy takes.
+//
+// The largest measured queue-ahead is ONE PREFILL CHUNK. wedge8's own TIMINGS line for a chunk reads `wall 2903.0`
+// ms (and 2144.5, 1705.3, 2883.9 for the others in that round), and the engine's lookahead is one chunk. 5 s is
+// ~1.7x that. The copies themselves are far below it (a 32 MiB staging copy is ~71 ms at the measured ~450 MB/s).
+//
+// THAT IS A MARGIN OVER A MEASURED MAXIMUM, NOT A PROOF, and the difference matters to whoever reads this next: a
+// slower configuration -- a longer chunk, a bigger batch, a busier host -- can put more than 5 s in the queue and
+// fire this on a healthy rank. `RESIN_BLOCK_WAIT_S` is the answer to that, and a run that expects long chunks
+// should raise it. An earlier version of this comment claimed a legitimate step had measured 5,842 ms; that figure
+// was the delta between two entries of the step ring six program runs apart, not one step, and it is withdrawn.
+//
+// The two waits that must stay longer are deliberately NOT on this deadline: the step wait (60 s -- its bound is a
+// whole step plus its collectives, not one chunk, and it is the one path that opens the DFA window) and
+// `dfa_window` itself (720 s, because holding the rank open for Synapse's dump is its entire job).
+//
+// AND IT IS NOT A LATENCY WIN. Waiting on an event instead of calling `synStreamSynchronize` waits for the SAME set
+// of operations -- the event completes when everything ahead of it completes. What changes is the mechanism: a
+// blocking driver call becomes a 50 us polled query, which is what lets the wait have a deadline, a kind and a
+// caller line at all. It is not a cheaper drain, and nothing here should be read as one.
 //
 // WHAT IT IS NOT. It is not a fix and it is not a diagnosis. It converts a silent 600 s death into a named
 // 5 s failure with a file beside it, which is what makes the next stall attributable at all.

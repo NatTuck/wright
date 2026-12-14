@@ -313,8 +313,16 @@ def test_decision_headers_need_no_synapse():
 
 
 def _runtime_code() -> str:
-    """runtime.cpp with its comments removed: prose mentions the calls this gate is about."""
-    return re.sub(r"//[^\n]*", "", (NATIVE / "runtime.cpp").read_text())
+    """runtime.cpp with its string literals blanked and its comments removed.
+
+    BOTH, and in that order, because prose mentions the calls this gate is about AND a `//` inside a string literal
+    would otherwise start a comment that swallowed real code. A future `dlopen("http://...")` on the same line as a
+    `synStreamSynchronize` would hide it from the gate -- no such line exists today, and this is what keeps it that
+    way.
+    """
+    code = (NATIVE / "runtime.cpp").read_text()
+    code = re.sub(r'"(?:[^"\\]|\\.)*"', '""', code)  # blank string literals
+    return re.sub(r"//[^\n]*", "", code)  # then drop line comments
 
 
 def test_no_blocking_wait_on_the_serving_path_is_left_unbounded():
@@ -372,6 +380,13 @@ def test_every_copy_and_drain_goes_through_the_block_deadline():
         ("static void destroy_context(", "BK_DESTROY"),
     ):
         assert kind in body(entry), f"{entry} does not bound its wait with {kind}"
+    # BOTH of rg_h2d's waits, and the second is the one that matters: an edit that dropped the final wait would
+    # return before the last chunk's copy completed -- the whole correctness argument of replacing the drain -- and
+    # every other test would stay green.
+    assert "BK_H2D_DRAIN" in body("RG_API int rg_h2d("), (
+        "rg_h2d no longer waits for its last chunk's copy on return; the caller's staging halves and its bytes on "
+        "the device are no longer guaranteed"
+    )
     sync_all = code[code.index("RG_API int rg_sync_all()") :]
     assert "BK_SYNC_ALL" in sync_all[: sync_all.index("\n}\n")]
 

@@ -62,12 +62,12 @@ struct Context {
     int ring_i = 0;
     hcclComm_t comm = nullptr;            // this context's communicator (rg_ccl_init), else the process default
     uint64_t tail_buf = 0;                // 4 bytes, for the tail collective (rg_ccl_tail): a real op after the tail
-    // THE TWO EVENTS THE BLOCK DEADLINE NEEDS. `block_ev` is a stream drain done as an event (record the stream's
-    // position here, poll there) -- the same wait the step path uses, and `synEventQuery` is the quiet poller
-    // whereas `synStreamQuery` returning busy is the call the reference engine suppresses logging for, because it
-    // floods. `d2h_ev` is one download chunk's own completion, so `rg_d2h` no longer has to drain the whole
-    // stream once per 64 MiB. Per context for the same reason `stage` is: a context owns one staging buffer and
-    // one stream, so a caller that shares it already serialises on the buffer.
+    // CONCURRENT USE OF A CONTEXT IS UNSUPPORTED, and `d2h_ev` sharpens the reason rather than repeating `stage`'s.
+    // Two threads sharing a context already corrupt the staging buffer; the event adds a SILENT failure mode on top:
+    // A records it, B re-records it, A's wait then completes on B's copy, and A returns and memcpys stale data having
+    // waited for a completion that was never its own. Not more likely than the buffer race -- it is the same
+    // unsupported configuration -- but much worse to diagnose, so it is stated rather than glossed as "already
+    // serialises on the buffer".
     synEventHandle block_ev = nullptr;
     synEventHandle d2h_ev = nullptr;
 };
@@ -556,12 +556,19 @@ RG_API int rg_h2d(uint64_t dst, const void* src, uint64_t bytes) {
         last_n = n;
         s += n; dst += n; bytes -= n;
     }
-    // THE FULL STREAM DRAIN IS GONE, and it was never what this call needed. `synStreamSynchronize` waited for every
-    // op ahead of this copy -- kernels, collectives, unrelated copies -- once per call. The LAST CHUNK'S OWN EVENT is
-    // exactly this copy's completion, and every earlier chunk is earlier in the same stream, so waiting for it is
-    // precisely equivalent and strictly tighter. It is also what makes a 5 s bound safe here: a 32 MiB chunk is
-    // ~71 ms at the measured rate, where a drain behind a whole CP4 arena replication (5.7 GiB) would have needed
-    // ~13 s and made the bound a false positive.
+    // THE DRAIN IS REPLACED, NOT REMOVED, AND THE DIFFERENCE MATTERS. `synStreamSynchronize` waited for every op
+    // ahead of this copy; the LAST CHUNK'S OWN EVENT waits for exactly the same set, because an event completes when
+    // everything ahead of it on the stream does. So this is NOT a cheaper wait and it is NOT "strictly tighter" --
+    // an earlier version of this comment claimed both, and both are wrong. What changes is the MECHANISM: a blocking
+    // driver call with no bound and no way to report becomes a polled query that can have a deadline, a kind and a
+    // caller line. That is the whole point, and it is enough.
+    //
+    // What it does guarantee, and the old drain did too: on return every chunk's copy is complete, so the staging
+    // halves are free and the caller's bytes are on the device.
+    //
+    // A ZERO-BYTE UPLOAD IS NO LONGER A BARRIER. With `bytes == 0` the loop never runs and nothing is waited for,
+    // where the old drain would have drained the stream. No caller in this tree passes zero; say so here so that a
+    // future one does not rely on it.
     if (last >= 0) BLOCK_WAIT_EVENT(BK_H2D_DRAIN, c->h2d_ev[last], int64_t(last_n));
     return 0;
 }
@@ -590,11 +597,13 @@ RG_API int rg_h2d_nb(uint64_t dst, const void* src, uint64_t bytes) {
 RG_API int rg_d2h(void* dst, uint64_t src, uint64_t bytes) {
     CTX(c);
     if (stage(c)) return -1;
-    // ONE EVENT FOR THE CHUNK, NOT A DRAIN OF THE STREAM. The drain that used to be inside this loop was the worst
-    // of the eight: a full `synStreamSynchronize` per 64 MiB, each waiting for every kernel and collective ahead of
-    // it. The CP4 startup verification alone makes 1,040 of these calls, so this is plausibly a large part of a
-    // boot's load time as well as an unbounded wait. The chunk's own event is its completion, which is both tighter
-    // and correct -- and it is what makes a 5 s bound safe, since a 64 MiB chunk is ~142 ms at the measured rate.
+    // ONE EVENT FOR THE CHUNK, NOT A DRAIN OF THE STREAM -- and, as at rg_h2d, that is a change of MECHANISM, not a
+    // cheaper wait: the chunk's event waits for the same set of operations the drain did. What it buys is a bound, a
+    // kind and a caller line; what it does NOT buy is time. An earlier version of this comment claimed the 1,040 CP4
+    // verification calls were "plausibly a large part of a boot's ~187 s"; that was an assumption with no measurement
+    // behind it, and it is withdrawn. The load time is still unattributed.
+    //
+    // What it does guarantee, and the drain did too: the host `memcpy` below reads completed device data.
     if (!c->d2h_ev) CHK(synEventCreate(&c->d2h_ev, g_dev, 0));
     char* d = (char*)dst;
     while (bytes) {
@@ -1061,6 +1070,12 @@ static std::string arrivals_text() {
 
 // Capture, publish, tell the group, exit. Never returns. `bytes` is the size of the operation when the call site
 // knows it (a copy always does), and 0 when it does not (a stream drain waits for whatever happens to be queued).
+//
+// THE EXIT IS NOT ITSELF BOUNDED, and the honest sentence is "5 s to the deadline, then capture, publish, probe,
+// exit". The probe is an unbounded `dlopen` + `hlthunk` ioctl on a device that has just stopped, and that is a
+// deliberate trade: `on_deadline` puts the context on disk BEFORE the probe, so a probe that hangs loses the device
+// block and nothing else. Anyone reading "exits in 5 s" as a wall-clock guarantee should read it as a bound on the
+// WAIT, not on the teardown.
 [[noreturn]] static void block_expire(BlockKind kind, int64_t bytes, const char* file, int line, int status) {
     const int64_t deadline_ns = block_deadline_ns();
     // Both strings live for the whole call, and the call never returns, so the pointers cannot dangle.
