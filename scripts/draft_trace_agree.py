@@ -13,7 +13,7 @@ is made of. So the check runs on the artifacts, after the fact, on the same prin
 
 THE COLUMNS. Each line is tab separated::
 
-    at  run  decided_here  frame  result  rows  ratio  tokens  p_ms  v_ms  probe
+    at  run  decided_here  frame  result  rows  ratio  tokens  p_ms  v_ms  probe  records
 
 ``ratio`` and ``tokens`` are the decision's two inputs (the fitted verify/plain cost, and the acceptance), so a
 difference in either is the defect itself rather than a symptom. ``p_ms``/``v_ms`` are each rank's own measured
@@ -57,9 +57,13 @@ COLUMNS = (
     "p_ms",
     "v_ms",
     "probe",
+    "records",
 )
-# the columns every rank must agree on at a given (at, run). `p_ms`/`v_ms` are deliberately not here.
+# the columns every rank must agree on at a given (at, run). `p_ms`/`v_ms` are deliberately not here, and
+# `records` is not either: it is the column that CLASSIFIES a `tokens` difference (below).
 AGREED = ("result", "rows", "ratio", "tokens")
+# the column that says whether a rank has applied one more acceptance record than its peers
+PHASE = "records"
 # the columns that are a rank's own measurement, expected to differ
 OWN = ("p_ms", "v_ms")
 # `DraftChoice::MARGIN` (`crates/resin-gaudi/src/draft_choice.rs`). A step drafts while
@@ -118,7 +122,26 @@ def compare(directory: Path) -> tuple[list[str], list[str]]:
                 shown = ", ".join(
                     f"{name}={line[column]}" for name, line in sorted(by_rank.items()) if column in line.fields
                 )
-                disagreements.append(f"DISAGREE at={at} run={run} {column}: {shown}")
+                # A `tokens` difference is one of two very different things, and the record counts say which: the
+                # ranks applied different NUMBERS of acceptance records (a phase/ordering defect -- the same data,
+                # read at different points), or the same number and still differ (different data, a correctness
+                # defect upstream of the policy). Reporting both as "DISAGREE tokens" hides the distinction that
+                # decides who fixes it, so name it.
+                phase = ""
+                if column == "tokens":
+                    counts = {
+                        line[PHASE]
+                        for line in by_rank.values()
+                        if PHASE in line.fields and line[PHASE] != ""
+                    }
+                    if len(counts) > 1:
+                        phase = (
+                            "  [PHASE: the ranks have applied different numbers of acceptance records "
+                            f"({', '.join(sorted(counts))}); the same data read at different points]"
+                        )
+                    elif counts:
+                        phase = "  [DATA: the record counts agree, so the acceptance itself differs]"
+                disagreements.append(f"DISAGREE at={at} run={run} {column}: {shown}{phase}")
         for column in OWN:
             values = {
                 line[column]

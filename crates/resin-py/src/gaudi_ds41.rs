@@ -821,6 +821,12 @@ struct Pass {
 ///    trace is the same columns before it, where `result` split instead.
 ///  `probe` -- verify steps left in this rank's probe. A `probe` that differs while `result` agrees is harmless
 ///    for one step and is a divergence one step later, so read it beside `result`.
+///  `records` -- how many verify steps have recorded their acceptance on this rank. THIS IS THE COLUMN THAT TELLS
+///    A PHASE FROM A DISAGREEMENT: two ranks one record apart with the same values one step apart are reading the
+///    same data at different points (an ordering defect), while two ranks with the SAME count and different
+///    `tokens` have different data (a correctness defect upstream). Boot 4 showed the first kind -- rank 0 applied
+///    a record at run 728 whose value the other three reached at run 731 -- and this column is what proves it
+///    instead of inferring it.
 ///
 /// `scripts/draft_trace_agree.py` reads a directory of these and reports every `run` at which the ranks
 /// disagree about `ratio`, `tokens` or `result` -- that is the check to run on a boot, and it is a check on the
@@ -1938,7 +1944,7 @@ impl Ds41Executor {
     fn draft_facts(&self, sequences: &[u64]) -> String {
         let rows = sequences.len();
         if rows == 0 {
-            return "\t0\t-\t-\t-\t-\t-".to_owned();
+            return "\t0\t-\t-\t-\t-\t-\t-".to_owned();
         }
         let costs = &self.choice.costs;
         let ratio = costs.verify(rows) / costs.plain(rows);
@@ -1955,10 +1961,11 @@ impl Ds41Executor {
                 .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.3}"))
         };
         format!(
-            "\t{rows}\t{ratio:.6}\t{tokens:.6}\t{}\t{}\t{}",
+            "\t{rows}\t{ratio:.6}\t{tokens:.6}\t{}\t{}\t{}\t{}",
             ms(Kind::Plain),
             ms(Kind::Verify),
-            self.choice.probe_left()
+            self.choice.probe_left(),
+            self.choice.recorded()
         )
     }
 

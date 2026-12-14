@@ -239,6 +239,11 @@ pub struct DraftChoice {
     plain_run: HashMap<usize, u64>,
     /// verify steps left in a probe
     probe: u64,
+    /// how many times `verified` has recorded this rank's acceptance: the draft trace's `records` column, which
+    /// is how a one-step phase difference in WHEN a verify step's acceptance lands is told from a difference in
+    /// what it says. Two ranks that hold the same number of records and still disagree have different data; two
+    /// ranks one record apart have the same data read at different points, which is a different bug.
+    recorded: u64,
 }
 
 impl DraftChoice {
@@ -274,6 +279,7 @@ impl DraftChoice {
             drafting: HashMap::new(),
             plain_run: HashMap::new(),
             probe: 0,
+            recorded: 0,
         }
     }
 
@@ -366,6 +372,13 @@ impl DraftChoice {
         self.times.record(kind, b, ms);
     }
 
+    /// How many verify steps have recorded their acceptance on this rank (`verified`). The draft trace prints it
+    /// beside the decision, because the decision reads the acceptance and the acceptance arrives at a point in the
+    /// call that is not the same on every rank.
+    pub fn recorded(&self) -> u64 {
+        self.recorded
+    }
+
     /// The verify steps left in a probe. A probe is `PROBE_STEPS` verify steps and the counter is the policy's
     /// only state that is not a function of (fit, rows, acceptance), so a diagnostic that reports decisions
     /// beside their inputs reports this too: a `probe` that differs between two ranks shows up as a run of
@@ -377,6 +390,7 @@ impl DraftChoice {
     /// A finished verify step: each row's accepted drafts; `own`: the rows that verified drafts of their own (None:
     /// all).
     pub fn verified(&mut self, sequences: &[u64], accepted: &[i64], own: Option<&[bool]>) {
+        self.recorded += 1;
         for (r, &sequence) in sequences.iter().enumerate() {
             if own.is_none_or(|own| own[r]) {
                 self.acceptance.record(sequence, accepted[r]);

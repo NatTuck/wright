@@ -33,9 +33,9 @@ def write(directory: Path, name: str, rows: list[list[str]]) -> None:
     (directory / name).write_text("".join("\t".join(row) + "\n" for row in rows))
 
 
-def full(run: int, result: bool, ratio: str, tokens: str, p_ms: str = "-", v_ms: str = "-", probe: str = "0"):
+def full(run: int, result: bool, ratio: str, tokens: str, p_ms: str = "-", v_ms: str = "-", probe: str = "0", records: str = "0"):
     """A decision line with every column `draft_trace` writes."""
-    return ["speculating", str(run), "None", "None", str(result).lower(), "1", ratio, tokens, p_ms, v_ms, probe]
+    return ["speculating", str(run), "None", "None", str(result).lower(), "1", ratio, tokens, p_ms, v_ms, probe, records]
 
 
 def test_the_wedged_boots_own_trace_is_caught(tmp_path: Path) -> None:
@@ -126,8 +126,40 @@ def test_the_margin_mirrors_the_policy() -> None:
     start = source.index("fn draft_facts(")
     body = source[start : source.index("\n    }\n", start)]
     # the format string's own columns, in order
-    assert '"\\t{rows}\\t{ratio:.6}\\t{tokens:.6}\\t{}\\t{}\\t{}"' in body, body
+    assert '"\\t{rows}\\t{ratio:.6}\\t{tokens:.6}\\t{}\\t{}\\t{}\\t{}"' in body, body
     assert '"{at}\\t{run}\\t{decided_here:?}\\t{frame:?}\\t{result}{extra}"' in source
     assert COLUMNS == (
         "at", "run", "decided_here", "frame", "result", "rows", "ratio", "tokens", "p_ms", "v_ms", "probe",
+        "records",
     ), COLUMNS
+    assert '"\\t{rows}\\t{ratio:.6}\\t{tokens:.6}\\t{}\\t{}\\t{}\\t{}"' in body, body
+
+
+def test_a_tokens_split_is_classified_as_phase_or_data(tmp_path: Path) -> None:
+    """A differing `tokens` is one of two very different defects, and the record counts say which.
+
+    Boot 4 showed the phase kind: rank 0's value at run 728 was exactly the value the other three reached at run
+    731, i.e. the same data read one acceptance record apart. That is an ordering defect. A split at the SAME
+    record count would be different data -- a correctness defect upstream of the policy -- and the checker has to
+    tell them apart, because the two are fixed in different places.
+    """
+    # the same record count, different tokens: the DATA differs
+    write(tmp_path / "data", "drafttrace.1.tsv", [full(9, True, "2.228571", "2.500000", "15.0", "30.0")])
+    write(tmp_path / "data", "drafttrace.2.tsv", [full(9, True, "2.228571", "2.700000", "15.1", "30.1")])
+    disagreements, _ = compare(tmp_path / "data")
+    assert len(disagreements) == 1 and "DATA" in disagreements[0], disagreements
+    assert "PHASE" not in disagreements[0], disagreements
+    # one rank a record ahead, and the values one step apart: the PHASE kind
+    write(
+        tmp_path / "phase",
+        "drafttrace.1.tsv",
+        [full(9, True, "2.228571", "2.960362", "15.0", "30.0", "0", "7")],
+    )
+    write(
+        tmp_path / "phase",
+        "drafttrace.2.tsv",
+        [full(9, True, "2.228571", "2.700453", "15.1", "30.1", "0", "6")],
+    )
+    disagreements, _ = compare(tmp_path / "phase")
+    assert len(disagreements) == 1 and "PHASE" in disagreements[0], disagreements
+    assert "7, 6" in disagreements[0] or "6, 7" in disagreements[0], disagreements
