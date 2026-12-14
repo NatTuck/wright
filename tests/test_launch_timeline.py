@@ -1,9 +1,11 @@
 """``scripts/launch_timeline.py`` over a synthetic launch log.
 
-The log is what ``runtime.cpp`` maps under ``RESIN_LAUNCH_LOG``: a 48-byte header, then one 16-byte record
+The log is what ``runtime.cpp`` maps under ``RESIN_LAUNCH_LOG``: a header (version 2: 48 bytes, with the
+monotonic anchor ``origin_ns``; version 1: 40 bytes, without it), then one 16-byte record
 ``(ticks u64, recipe u32, pad u32)`` per launch, with a ``names.<pid>.tsv`` sidecar for the identities. These
 gates check the tool reads that, ranks recipes, and finds a host gap — the thing the timeline exists for. The
-gap gate is RED-provable: widen the hole and the reported gap must widen with it.
+gap gate is RED-provable: widen the hole and the reported gap must widen with it. And they check that the
+collective log (``skew.<pid>.tsv``, CLOCK_MONOTONIC ns) merges through the anchor and refuses without one.
 """
 
 from __future__ import annotations
@@ -12,22 +14,43 @@ import json
 
 import pytest
 
-from scripts.launch_timeline import HEADER, MAGIC, RECORD, main
+from scripts.launch_timeline import HEADER, HEADER_V2, MAGIC, RECORD, main
+
+ORIGIN_NS = 1_000_000_000
 
 
-def write_log(directory, pid: int, rows: list[tuple[float, int, str]], *, capacity: int = 4096) -> None:
+def write_log(
+    directory,
+    pid: int,
+    rows: list[tuple[float, int, str]],
+    *,
+    capacity: int = 4096,
+    version: int = 2,
+    origin_ns: int = ORIGIN_NS,
+) -> None:
     """``rows`` are ``(ns, recipe, name)``; the ticks are nanoseconds (ns_per_tick = 1) offset by a realistic
     non-zero TSC, because a zero tick count is what ends the log."""
     base = 1 << 40
     names = {}
-    blob = bytearray(HEADER.pack(MAGIC, 1, RECORD.size, 1.0, base, capacity))
+    if version == 2:
+        head = HEADER_V2.pack(MAGIC, 2, RECORD.size, 1.0, base, capacity, origin_ns)
+    else:
+        head = HEADER.pack(MAGIC, 1, RECORD.size, 1.0, base, capacity)
+    blob = bytearray(head)
     for ns, ri, name in rows:
         names[ri] = name
         blob += RECORD.pack(base + int(ns), ri, 0)
-    blob += b"\0" * (HEADER.size + capacity * RECORD.size - len(blob))
+    blob += b"\0" * (len(head) + capacity * RECORD.size - len(blob))
     (directory / f"launches.{pid}.bin").write_bytes(bytes(blob))
     (directory / f"names.{pid}.tsv").write_text(
         "# recipe\tname\n" + "".join(f"{ri}\t{name}\n" for ri, name in sorted(names.items()))
+    )
+
+
+def write_skew(directory, pid: int, rows: list[tuple[int, int, str]]) -> None:
+    """``rows`` are ``(ordinal, monotonic_ns, kind)`` as ``skew_note`` writes them (module 4)."""
+    (directory / f"skew.{pid}.tsv").write_text(
+        "".join(f"{o}\t{ns}\t4\t{kind}\n" for o, ns, kind in rows)
     )
 
 
@@ -173,3 +196,62 @@ def test_the_attention_tile_floor_is_dominated_by_its_gathered_key_slab():
     assert moved / old < 0.8, "and by a material margin"
     # and it is still not a small-tile case: one launch moves hundreds of MB
     assert moved > 4e8
+
+
+def test_a_version_one_log_still_reads(tmp_path, capsys):
+    """A log written before the monotonic anchor existed (version 1, 40-byte header) must still read."""
+    rows = [(0.0, 0, "a"), (1_000_000.0, 1, "b")]
+    write_log(tmp_path, 3, rows, version=1)
+    run(tmp_path)
+    out = capsys.readouterr().out
+    assert "pid 3: 2 launches" in out
+    assert "host gaps >= 200 us: 1" in out
+
+
+def test_the_skew_log_merges_through_the_monotonic_anchor(tmp_path, capsys):
+    """The collective log's absolute CLOCK_MONOTONIC ns become this log's ns through ``origin_ns``: a gap
+    between two launches can then name the collective that sat inside it, and the flush row is not a
+    collective (its ordinal repeats the count so far)."""
+    # launches at log ns 0, 5 ms, 10 ms; the anchor is ORIGIN_NS
+    write_log(tmp_path, 9, [(0.0, 0, "ffn"), (5_000_000.0, 1, "ix"), (10_000_000.0, 0, "ffn")])
+    # a collective 1 ms in, a flush at 4 ms, one more collective at 6 ms (all monotonic ns = ORIGIN_NS + log ns)
+    write_skew(
+        tmp_path,
+        9,
+        [
+            (0, ORIGIN_NS + 1_000_000, "all_gather"),
+            (1, ORIGIN_NS + 4_000_000, "flush"),
+            (1, ORIGIN_NS + 6_000_000, "all_gather"),
+        ],
+    )
+    run(tmp_path, "--skew-dir", str(tmp_path), "--json", str(tmp_path / "o.json"))
+    out = capsys.readouterr().out
+    assert "merged by origin_ns: 3 rows" in out
+    assert "all_gather" in out and "flush" in out
+    report = json.loads((tmp_path / "o.json").read_text())
+    kinds = {row["kind"]: row["count"] for row in report["collectives"]}
+    assert kinds == {"ccl:all_gather": 2, "ccl:flush": 1}
+    # the 0 -> 1 ms gap is bounded by a collective, not by the next launch
+    first = min(report["gaps"], key=lambda g: g["at_ms"])
+    assert first["after"] == "ffn" and first["before"] == "ccl:all_gather"
+    assert first["us"] == pytest.approx(1000.0)
+    # the 1 ms collective -> 4 ms flush hole is 3 ms, and the flush -> launch hole is 1 ms
+    assert any(g["after"] == "ccl:all_gather" and g["before"] == "ccl:flush" for g in report["gaps"])
+    assert any(g["after"] == "ccl:flush" and g["before"] == "ix" for g in report["gaps"])
+
+
+def test_the_skew_merge_refuses_a_log_with_no_anchor(tmp_path):
+    """A version-1 log shares no clock with the CLOCK_MONOTONIC skew file; the merge must refuse by name
+    rather than silently aligning two unrelated epochs."""
+    write_log(tmp_path, 4, [(0.0, 0, "a")], version=1)
+    write_skew(tmp_path, 4, [(0, ORIGIN_NS, "all_gather")])
+    with pytest.raises(SystemExit, match="monotonic anchor"):
+        run(tmp_path, "--skew-dir", str(tmp_path))
+
+
+def test_a_full_log_says_so(tmp_path, capsys):
+    """A log that reached its capacity has dropped records past it; the reader must warn rather than report a
+    complete run."""
+    write_log(tmp_path, 6, [(0.0, 0, "a"), (1_000_000.0, 0, "a")], capacity=2)
+    run(tmp_path)
+    assert "WARNING: the log is FULL" in capsys.readouterr().out

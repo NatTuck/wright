@@ -1376,11 +1376,13 @@ struct LaunchEntry {
 
 struct LaunchHeader {
     char magic[8];  // "RGLAUNCH"
-    uint32_t version;
+    uint32_t version;  // 2: `origin_ns` present (v1 had 40 bytes and no monotonic anchor)
     uint32_t entry;
     double ns_per_tick;
-    uint64_t origin;
+    uint64_t origin;     // launch_ticks() at start: log ns are (ticks - origin) * ns_per_tick
     uint64_t capacity;
+    uint64_t origin_ns;  // CLOCK_MONOTONIC ns at `origin`, read beside it: the anchor that joins a
+                         // CLOCK_MONOTONIC log (the CCLSKEW skew.<pid>.tsv collective log) to this one
 };
 
 static LaunchEntry* g_launch_base = nullptr;
@@ -1463,12 +1465,19 @@ RG_API int rg_launch_log_start() {
     double per = 1.0;
     if (t1 > t0 && ns > 0) per = double(ns) / double(t1 - t0);
     LaunchHeader* h = static_cast<LaunchHeader*>(map);
+    // The monotonic anchor is sampled beside the TSC origin (tens of ns apart), so a CLOCK_MONOTONIC log
+    // (RESIN_CCLSKEW_DIR's skew.<pid>.tsv) converts to this log's ns as `skew_ns - origin_ns`.
+    timespec o;
+    uint64_t origin_ticks = launch_ticks();
+    clock_gettime(CLOCK_MONOTONIC, &o);
+    uint64_t origin_ns = uint64_t(o.tv_sec) * 1000000000ull + uint64_t(o.tv_nsec);
     memcpy(h->magic, "RGLAUNCH", 8);
-    h->version = 1;
+    h->version = 2;
     h->entry = uint32_t(sizeof(LaunchEntry));
     h->ns_per_tick = per;
-    h->origin = launch_ticks();
+    h->origin = origin_ticks;
     h->capacity = want;
+    h->origin_ns = origin_ns;
     g_launch_base = reinterpret_cast<LaunchEntry*>(h + 1);
     g_launch_capacity = want;
     g_launch_state.store(2, std::memory_order_release);
@@ -1815,6 +1824,11 @@ RG_API int rg_ccl_flush() {
     }();
     if (!flush) return 0;
     flush();
+    // THE FLUSH IN THE SKEW LOG. The flush is the doorbell that submits HCL's batched collective work items;
+    // it is not a collective and has no ordinal of its own, so its row carries the collective count so far (the
+    // last collective's ordinal) and the kind "flush", and its timestamp is when the call returned. One row a
+    // program run that issued a collective; unset RESIN_CCLSKEW_DIR costs one cached int test.
+    skew_note(uint64_t(g_ccl_count.load(std::memory_order_relaxed)), uint64_t(rg_now_ns()), "flush");
     return 0;
 }
 

@@ -1,10 +1,11 @@
 """The launch timeline: every recipe launch with its name, from ``RESIN_LAUNCH_LOG``.
 
 ``runtime.cpp`` writes one 16-byte record per launch straight into a memory-mapped file —
-``<dir>/launches.<pid>.bin``: a 48-byte header (magic, version, record size, ns-per-tick, origin, capacity)
-then ``capacity`` records of ``(ticks u64, recipe u32, pad u32)``. Writing into the mapping rather than
-buffering for a dump is deliberate: a bench worker leaves through ``os._exit``, which skips ``atexit``, and a
-crash would lose the run — mapped pages are already the file.
+``<dir>/launches.<pid>.bin``: a 48-byte header (magic, version, record size, ns-per-tick, origin, capacity,
+origin_ns — version 2; version 1 was 40 bytes with no monotonic anchor) then ``capacity`` records of
+``(ticks u64, recipe u32, pad u32)``. Writing into the mapping rather than buffering for a dump is deliberate: a
+bench worker leaves through ``os._exit``, which skips ``atexit``, and a crash would lose the run — mapped pages
+are already the file.
 
 Per launch the cost is a TSC read and one 16-byte store: no sync, no device query, no allocation, no lock, no
 syscall. That is the difference from ``RESIN_STEP_PROF``, which syncs after every launch and so destroys the
@@ -14,10 +15,13 @@ What it answers: per recipe, when it launched and how often; and where the *host
 between consecutive launches is host time the device was not being fed (a fill, a D2H wait, an allocator),
 which the bench's ``step_seconds`` folds into the step and cannot separate.
 
-It does not give device durations — a launch's cost on the device is the profiler's business
-(``scripts/trace_union.py``). Two instruments, two questions.
+``--skew-dir DIR`` also merges the collective log (``RESIN_CCLSKEW_DIR`` → ``skew.<pid>.tsv``, one row a
+collective: ordinal, CLOCK_MONOTONIC ns, module, kind, plus a ``flush`` row per ``rg_ccl_flush``). Its ns
+convert to this log's as ``skew_ns - origin_ns`` — the monotonic anchor the version-2 header carries — so a gap
+can name the collective that sat inside it. Collectives have no device duration here (host issue time, like a
+launch); device time is the profiler's business (``scripts/trace_union.py``). Two instruments, two questions.
 
-usage: launch_timeline.py DIR [--rank PID] [--top N] [--gap-us US] [--json OUT.json]
+usage: launch_timeline.py DIR [--rank PID] [--top N] [--gap-us US] [--skew-dir DIR] [--json OUT.json]
 """
 
 from __future__ import annotations
@@ -48,6 +52,10 @@ class SpanRow:
 
 
 HEADER = struct.Struct("<8sIIdQQ")
+"""Version 1: magic, version, entry, ns_per_tick, origin, capacity (40 bytes)."""
+HEADER_V2 = struct.Struct("<8sIIdQQQ")
+"""Version 2: the same plus ``origin_ns`` — CLOCK_MONOTONIC ns at ``origin``, the anchor a CLOCK_MONOTONIC
+log (the CCLSKEW collective log) converts through: ``skew_ns - origin_ns`` is this log's ns."""
 RECORD = struct.Struct("<QII")
 MAGIC = b"RGLAUNCH"
 
@@ -57,14 +65,23 @@ def read(path: Path) -> tuple[list[tuple[float, int, str]], dict]:
     blob = path.read_bytes()
     if len(blob) < HEADER.size:
         raise SystemExit(f"{path}: not a launch log ({len(blob)} bytes, header is {HEADER.size})")
-    magic, version, entry, ns_per_tick, _origin, capacity = HEADER.unpack_from(blob, 0)
+    magic, version, entry, ns_per_tick, origin, capacity = HEADER.unpack_from(blob, 0)
     if magic != MAGIC:
         raise SystemExit(f"{path}: not a launch log (magic {magic!r})")
-    if version != 1 or entry != RECORD.size:
-        raise SystemExit(f"{path}: version {version} / record {entry} bytes, expected 1 / {RECORD.size}")
+    if version not in (1, 2) or entry != RECORD.size:
+        raise SystemExit(
+            f"{path}: version {version} / record {entry} bytes, expected 1 or 2 / {RECORD.size}"
+        )
+    origin_ns = None
+    head = HEADER.size
+    if version == 2:
+        if len(blob) < HEADER_V2.size:
+            raise SystemExit(f"{path}: version 2 log shorter than its {HEADER_V2.size}-byte header")
+        origin_ns = HEADER_V2.unpack_from(blob, 0)[6]
+        head = HEADER_V2.size
     names = names_for(path)
     out = []
-    at = HEADER.size
+    at = head
     for _ in range(capacity):
         if at + RECORD.size > len(blob):
             break
@@ -72,13 +89,37 @@ def read(path: Path) -> tuple[list[tuple[float, int, str]], dict]:
         at += RECORD.size
         if ticks == 0:
             break  # records are written in order and never cleared, so the first zero ends the log
-        out.append((ticks * ns_per_tick, ri, names.get(ri, f"recipe-{ri}")))
+        # relative to the header's `origin`: the same epoch `origin_ns` anchors on the monotonic clock, so a
+        # skew row's `ns - origin_ns` lands in this list's own units
+        out.append(((ticks - origin) * ns_per_tick, ri, names.get(ri, f"recipe-{ri}")))
     return out, {
         "version": version,
         "ns_per_tick": ns_per_tick,
         "capacity": capacity,
         "written": len(out),
+        "origin": origin,
+        "origin_ns": origin_ns,
     }
+
+
+def read_skew(path: Path, origin_ns: int) -> list[tuple[float, int, str]]:
+    """``(ns, -1, "ccl:<kind>")`` per row of a ``skew.<pid>.tsv``, in this log's ns: ``skew_ns - origin_ns``.
+
+    The skew log is written by ``runtime.cpp``'s ``skew_note``: ``ordinal<TAB>monotonic_ns<TAB>module<TAB>kind``
+    per collective, plus a ``flush`` row per ``rg_ccl_flush`` (its ordinal is the collective count so far, not a
+    collective of its own). Its ns are absolute CLOCK_MONOTONIC, which is why the header's ``origin_ns`` is the
+    anchor: without it the two logs share no clock and cannot be merged.
+    """
+    out: list[tuple[float, int, str]] = []
+    for line in path.read_text().splitlines():
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 4:
+            continue
+        ns = int(parts[1]) - origin_ns
+        out.append((float(ns), -1, f"ccl:{parts[3]}"))
+    return out
 
 
 def names_for(path: Path) -> dict[int, str]:
@@ -189,6 +230,12 @@ def main() -> None:
     parser.add_argument("--top", type=int, default=25, help="recipes to list")
     parser.add_argument("--gap-us", type=float, default=200.0, help="report host gaps at least this long")
     parser.add_argument(
+        "--skew-dir",
+        type=Path,
+        help="also merge the collective log (RESIN_CCLSKEW_DIR -> skew.<pid>.tsv) through the header's "
+        "monotonic anchor: gaps can then name the collective that sat inside them",
+    )
+    parser.add_argument(
         "--spans",
         choices=("family", "recipe"),
         help="also compare spans against their declared floors (scripts/span_floors.py)",
@@ -227,6 +274,25 @@ def main() -> None:
         f"pid {pid}: {len(rows)} launches over {span:.3f} s  ({rate})"
         f"   [{headers[pid]['ns_per_tick']:.4f} ns/tick, capacity {headers[pid]['capacity']}]"
     )
+    if len(rows) == headers[pid]["capacity"]:
+        print(
+            f"  WARNING: the log is FULL ({headers[pid]['capacity']} records): records past the capacity are "
+            "dropped, so the tail of this run is missing — raise RESIN_LAUNCH_LOG_CAPACITY"
+        )
+    ccl_rows: list[tuple[float, int, str]] = []
+    if args.skew_dir is not None:
+        skew = args.skew_dir / f"skew.{pid}.tsv"
+        if not skew.exists():
+            raise SystemExit(f"no skew.{pid}.tsv in {args.skew_dir} (pid {pid})")
+        anchor = headers[pid]["origin_ns"]
+        if anchor is None:
+            raise SystemExit(
+                f"{args.skew_dir}: this launch log is version {headers[pid]['version']} and carries no "
+                "monotonic anchor (origin_ns), so its ns and the CLOCK_MONOTONIC skew log share no clock; "
+                "re-run with the current runtime.cpp (launch-log version 2)"
+            )
+        ccl_rows = read_skew(skew, anchor)
+    timeline = sorted(rows + ccl_rows, key=lambda row: row[0])
     if len(per_file) > 1:
         print(
             "  "
@@ -246,8 +312,24 @@ def main() -> None:
         rest = sum(len(t) for _, t in table[args.top :])
         print(f"{rest:9d} {100 * rest / len(rows):6.1f}%   (remaining {len(table) - args.top} recipes)")
 
+    ccl_table: list[tuple[str, int, float]] = []
+    if ccl_rows:
+        per_kind: dict[str, list[float]] = defaultdict(list)
+        for ns, _, name in ccl_rows:
+            per_kind[name].append((ns - t0) / 1e6)
+        print(
+            f"\ncollectives from {args.skew_dir}/skew.{pid}.tsv, merged by origin_ns: {len(ccl_rows)} rows"
+            "  (host issue time; no device duration here)"
+        )
+        print(f"{'count':>9} {'ms/row':>10}  kind")
+        for name, times in sorted(per_kind.items(), key=lambda item: -len(item[1])):
+            times.sort()
+            period = (times[-1] - times[0]) / max(len(times) - 1, 1)
+            ccl_table.append((name, len(times), period))
+            print(f"{len(times):9d} {period:10.3f}  {name}")
+
     gaps = []
-    for (a_ns, _, a_name), (b_ns, _, b_name) in zip(rows, rows[1:]):
+    for (a_ns, _, a_name), (b_ns, _, b_name) in zip(timeline, timeline[1:]):
         gap = (b_ns - a_ns) / 1000.0
         if gap >= args.gap_us:
             gaps.append((gap, (a_ns - t0) / 1e6, a_name, b_name))
@@ -257,7 +339,7 @@ def main() -> None:
         print(f"  {gap:9.1f} us at {at:9.3f} ms   after {a_name[:44]:44} before {b_name[:44]}")
 
     if args.spans:
-        spans(rows, t0, args)
+        spans(timeline, t0, args)
 
     if args.json:
         args.json.write_text(
@@ -274,6 +356,10 @@ def main() -> None:
                             "last_ms": times[-1],
                         }
                         for name, times in table
+                    ],
+                    "collectives": [
+                        {"kind": name, "count": count, "ms_each": period}
+                        for name, count, period in ccl_table
                     ],
                     "gaps": [
                         {"us": gap, "at_ms": at, "after": a, "before": b}
