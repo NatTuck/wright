@@ -184,6 +184,10 @@ static void block_expire(BlockKind kind, int64_t bytes, const char* file, int li
     __attribute__((noreturn));
 static void block_wait_event(BlockKind kind, synEventHandle ev, int64_t bytes, const char* file, int line);
 static void block_wait_stream(Context* c, BlockKind kind, int64_t bytes, const char* file, int line);
+// The arrival ring rendered for a capture. Defined with the diagnostics below; declared here because the STEP wait's
+// capture needs it too -- and that is the path that actually fires. A boot on 2026-12-14 had rank 0 write the one
+// capture of a wedge and say `arrivals: (no ring recorded by this caller)`, because only the block captures set it.
+static std::string arrivals_text();
 
 #define BLOCK_WAIT_EVENT(kind, ev, bytes) block_wait_event((kind), (ev), (bytes), __FILE__, __LINE__)
 #define BLOCK_WAIT_STREAM(c, kind, bytes) block_wait_stream((c), (kind), (bytes), __FILE__, __LINE__)
@@ -980,8 +984,15 @@ static int capture_then_fail(int slot, synEventHandle ev, int64_t deadline_ns, i
     // that has just wedged, so it is the one part of a capture that can block -- and if it blocks, a probe read
     // here would lose the whole file when the launcher's grace expires. `on_deadline` writes and fsyncs the
     // context first and only then calls this.
+    // THE ARRIVAL RING, HERE TOO, AND HERE ESPECIALLY. This is the path that actually fires: a wedge on 2026-12-14
+    // wrote exactly one capture, from the rank whose device stopped, and it said `arrivals: (no ring recorded by
+    // this caller)` -- because only the block captures set the field. The ring is the per-collective record that
+    // makes "which rank was at which collective" a measurement, and it is already in memory at this point.
+    const std::string arrivals = arrivals_text();
+    diag::Context ctx = diag_context(slot, deadline_ns, status, false);
+    ctx.arrivals = arrivals.c_str();
     diag::on_deadline(
-        diag_context(slot, deadline_ns, status, false), g_step_ring, [] { return device_probe(); },
+        ctx, g_step_ring, [] { return device_probe(); },
         [&](const char* path, const char* error) {
             if (path && *path) {
                 snprintf(t_diag_path, sizeof(t_diag_path), "%s", path);
@@ -1031,6 +1042,10 @@ RG_API int rg_diag_capture(const char* reason) {
     // truncates, so without the tag this writer DESTROYS the deadline's capture -- including `query_status`, the one
     // field that separates "the collective never completed" from "an earlier op wedged the stream".
     ctx.tag = "capture";
+    // THE ARRIVAL RING GOES IN THIS CAPTURE TOO. A follower's ring is the only per-collective record it has -- it
+    // is not in a bounded wait of its own, so this on-demand path is the one that will carry it.
+    const std::string arrivals = arrivals_text();
+    ctx.arrivals = arrivals.c_str();
     bool written = false;
     // THE SAME TWO STAGES, and this is the path the SIGNAL capture runs -- the three ranks that are not in a step
     // wait, whose captures we have never had. The context is written and fsynced before the probe is called, so a
