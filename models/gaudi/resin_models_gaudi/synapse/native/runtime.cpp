@@ -236,7 +236,13 @@ static std::atomic<uint64_t> g_arrival_head{0};
 // (`scripts/launch_timeline.py`). `RESIN_CCLSKEW_DIR` -> `skew.<pid>.tsv`, one line a collective, appended per
 // collective, so the file is complete whatever way the process leaves. Env-gated: unset costs one cached int test.
 static int g_skew_fd = -2;  // -2 unopened, -1 none
-static void skew_note(uint64_t ordinal, uint64_t ns) {
+// THE KIND IS THE FOURTH COLUMN, and its absence was a defect in this instrument. A boot on 2026-12-14 gave four
+// files whose last ordinals were 33,329 / 33,403 / 33,403 / 33,403, and the files could not say whether the three
+// ahead were "the same sequence, one rank behind" or "a DIFFERENT sequence at the same ordinal". Both produce
+// identical files, and the two have different causes and different fixes. The kind is already in
+// `g_last_ccl_kind` at this point -- every collective sets it one line before calling `ccl_arrival` -- so the
+// column costs one pointer read and nothing else.
+static void skew_note(uint64_t ordinal, uint64_t ns, const char* kind) {
     if (g_skew_fd == -2) {
         const char* dir = getenv("RESIN_CCLSKEW_DIR");
         if (!dir || !*dir) {
@@ -247,7 +253,8 @@ static void skew_note(uint64_t ordinal, uint64_t ns) {
         }
     }
     if (g_skew_fd >= 0)
-        dprintf(g_skew_fd, "%llu\t%llu\t%u\n", (unsigned long long)ordinal, (unsigned long long)ns, g_module);
+        dprintf(g_skew_fd, "%llu\t%llu\t%u\t%s\n", (unsigned long long)ordinal, (unsigned long long)ns, g_module,
+                (kind && *kind) ? kind : "?");
 }
 // WHERE THE HOST WAS IN THE STEP, for the step wait's deadline line. THE SITE IS RECORDED PER COLLECTIVE, not as
 // one global: `rg_ccl_site` is called by every program that walks a step (the step program per section, and the
@@ -269,7 +276,7 @@ static void ccl_arrival() {
     // THE SITE AT THE ISSUE, beside the ordinal: a 64-byte copy and one atomic store, ~30-50 ns against a ~168 us
     // collective. This is what `rg_ccl_last_site` reads; the current name alone is not published anywhere.
     g_ccl_site.arrival(at);
-    skew_note(at, uint64_t(now));
+    skew_note(at, uint64_t(now), g_last_ccl_kind.load(std::memory_order_relaxed));
 }
 
 // The step ring's storage, here so the deadline path (below) can read it; the accessors are with
