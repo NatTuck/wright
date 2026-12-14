@@ -75,6 +75,12 @@ def test_the_native_policy_decides_as_python(mode: str, K: int, nranks: int, dra
             python.verified(rows, accepted, own)
             native.verified(rows, accepted.tolist(), own.tolist())
     assert not mismatches, f"decisions differ at steps {mismatches[:10]}"
+    # THE NATIVE POLICY APPLIES A QUEUED RECORD AT ITS NEXT DECISION, so its acceptance is one record behind
+    # until one comes. That is the design -- the drain is the mutation point -- and it means the state is only
+    # comparable AT a decision. One more step on BOTH keeps the two in step and drains the queue.
+    last = live[:1]
+    python.speculate(last)
+    native.speculate(last)
     for s in live:
         assert python.acceptance.expected(s) == pytest.approx(native.expected(s), rel=1e-12)
 

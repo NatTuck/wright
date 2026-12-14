@@ -25,7 +25,7 @@ use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use resin_gaudi::draft_choice::{DraftChoice, Kind, Mode, StepCosts};
+use resin_gaudi::draft_choice::{DraftChoice, Kind, Mode, Pending, StepCosts};
 use resin_gaudi::qwen_draft::{
     self, BlockLayout, DraftRow, InjectLayout, Injected, StateGeometry, StateRow,
 };
@@ -445,6 +445,11 @@ pub(crate) struct GlmExecutor {
     commit: Option<Commit>,
     stats: speculative::Stats,
     choice: DraftChoice,
+    /// Verify steps that have settled but whose counts are not yet in the policy's acceptance. `settle` QUEUES and
+    /// `speculating` DRAINS, so the acceptance advances at the decision and nowhere else. Without this, a draft run
+    /// on a transport that attaches no native rank group decided on a read point the host chose -- the same second
+    /// deadlock DS41 had, and reachable from the bench (`--draft-tokens 3` with the socket transport).
+    pending_acceptance: Pending,
     carried: HashMap<u64, Carried>,
     /// the last enqueued verify step, until a step that does not continue it settles it
     open: Option<Py<GlmVerification>>,
@@ -961,13 +966,15 @@ impl GlmExecutor {
         if let Some(decision) = self.forced {
             return decision; // a follower takes the driver's
         }
-        // The policy takes the acceptance as an argument, so the read point is explicit. THIS PATH RECORDS IN
-        // ITS OWN `settle` (no queue), so its read point is still whatever the host's interleaving left -- the
-        // defect `Ds41Executor::decide` fixes by draining a queue. It is left alone here because GLM runs its
-        // drafts under `attach_ranks`, where the driver decides and ships the decision, so a rank-local read point
-        // cannot make the ranks disagree. If that ever changes, this needs the same queue.
-        let acceptance = self.choice.acceptance().clone();
-        self.choice.speculate(&plan.sequence_ids, &acceptance)
+        // DRAIN, THEN DECIDE -- the same two calls DS41 makes, for the same reason. `settle` queues; `apply`
+        // records and hands back the snapshot the decision may use, so the mutation point and the read point are
+        // one event. This path needed it too: `attach_ranks` is called only when a native rank group is attached,
+        // and on the socket transport every rank decides locally, so a rank-local read point could make the ranks
+        // disagree exactly as it did on DS41. The shipped presets do not draft, but the bench can.
+        let settled = self
+            .choice
+            .apply(&mut self.pending_acceptance, &plan.sequence_ids);
+        self.choice.speculate(&settled)
     }
 
     /// `_time_step`: at this decode step's choice, the time since the last step's choice is the last step's time
@@ -2286,6 +2293,7 @@ impl GlmExecutor {
             commit,
             stats: speculative::Stats::default(),
             choice,
+            pending_acceptance: Vec::new(),
             carried: HashMap::new(),
             open: None,
             timed: None,
@@ -3088,8 +3096,8 @@ impl GlmVerification {
             step_trace::mark("vcommit", 0);
             let sequences: Vec<u64> = v.rows.iter().map(|r| r.sequence).collect();
             executor
-                .choice
-                .verified(&sequences, &accepted, v.own.as_deref());
+                .pending_acceptance
+                .push((sequences.clone(), accepted.clone(), v.own.clone()));
             let k = executor.k;
             let positions: Vec<i64> = (0..b).map(|i| v.rows[i].start + accepted[i] + 1).collect();
             let anchors: Vec<i64> = emitted

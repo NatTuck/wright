@@ -2114,6 +2114,9 @@ impl GlmFill {
 #[pyclass(module = "resin._resin")]
 pub(crate) struct GlmDraftPolicy {
     choice: draft_choice::DraftChoice,
+    /// `verified` queues and `speculate` drains, exactly as the executors do -- the policy's acceptance can only
+    /// advance at a decision, and the Python side keeps the same surface it always had.
+    pending: resin_gaudi::draft_choice::Pending,
 }
 
 #[pymethods]
@@ -2140,13 +2143,13 @@ impl GlmDraftPolicy {
         let mode = draft_choice::Mode::of(mode).map_err(PyValueError::new_err)?;
         Ok(Self {
             choice: draft_choice::DraftChoice::new(k, costs, max_rows, prior, &buckets, mode),
+            pending: Vec::new(),
         })
     }
 
     fn speculate(&mut self, sequences: Vec<u64>) -> bool {
-        // the policy takes the acceptance as an argument; this test wrapper decides on the live one
-        let acceptance = self.choice.acceptance().clone();
-        self.choice.speculate(&sequences, &acceptance)
+        let settled = self.choice.apply(&mut self.pending, &sequences);
+        self.choice.speculate(&settled)
     }
 
     fn table(&self) -> HashMap<(String, usize), f64> {
@@ -2167,7 +2170,7 @@ impl GlmDraftPolicy {
 
     #[pyo3(signature = (sequences, accepted, own=None))]
     fn verified(&mut self, sequences: Vec<u64>, accepted: Vec<i64>, own: Option<Vec<bool>>) {
-        self.choice.verified(&sequences, &accepted, own.as_deref());
+        self.pending.push((sequences, accepted, own));
     }
 
     fn forget(&mut self, sequences: Vec<u64>) {

@@ -7,9 +7,8 @@ disagreed: a four-card boot showed rank 0 holding at run 728 exactly the value t
 five times, reproduced identically in two boots, while the Engram trace proved the accepted-draft data agreed on
 all 1436 verify steps.
 
-The cause is not a data difference, it is a READ-POINT difference. `RowAcceptance` is mutated only by
-`Ds41Executor::choice.verified`, called only from `Ds41Verification::settle`, and `settle` is reached from five
-places at five different positions relative to `decide`:
+The cause is not a data difference, it is a READ-POINT difference. `settle` is reached from five places at five
+different positions relative to `decide`, and it used to RECORD the acceptance at whichever one ran:
 
   * `forward_call` calls `Ds41Verification::result` inline at the end of its own step   (before the next decide)
   * `harvest(0)` inside a step                                                          (after decide)
@@ -19,6 +18,13 @@ places at five different positions relative to `decide`:
 
 plus a driver-only sixth: `_local_command` drains `self._completion` at the top of every control command
 (`release`, `bind_resources`, `configure_metrics`), and `metrics_snapshot` is explicitly exempted from it.
+
+THE FIX IS IN TWO PARTS. `settle` now QUEUES instead of recording, and `DraftChoice::apply` drains the queue and
+returns a `Settled` snapshot -- one call, so the mutation point and the read point are the same event and the six
+call sites above are equivalent. And `Settled` has private fields, no `Clone` and no public constructor, so a
+decision cannot be handed an acceptance that is missing a finished step. Note what that does and does not buy: the
+TYPE makes an unsettled acceptance unrepresentable, but `decide`'s three lines are still what put the drain before
+the read, and the first test below is what pins that order.
 
 WHY A SOURCE GATE AND NOT A TEST THAT RUNS IT. Reaching any of those orderings needs cards and compiled recipes,
 or a four-process spawn; the ordering itself is three lines of Python and five of Rust. What can regress silently is
@@ -59,7 +65,7 @@ def test_the_decision_settles_then_drains_then_reads():
         "interleaving left, which is the defect this fix removed"
     )
     settle = body.index("Ds41Verification::settle")
-    drain = body.index("std::mem::take(&mut self.pending_acceptance)")
+    drain = body.index(".apply(&mut self.pending_acceptance")
     decide = body.index("self.choice.speculate")
     assert settle < drain < decide, (
         "the order must be settle -> drain -> speculate; the drain between them is what makes the read point and "
@@ -71,42 +77,61 @@ def test_the_decision_settles_then_drains_then_reads():
     )
 
 
-def test_the_decision_hands_the_policy_a_snapshot_not_the_field():
-    """`speculate` takes the acceptance as an ARGUMENT, and `DraftChoice::acceptance` is private, so the borrow
-    checker refuses `speculate(&ids, &self.choice.acceptance())`. A caller cannot quietly decide on whatever is in
-    the field -- it has to take a snapshot on purpose, which is where the review of the read point happens."""
+def test_an_unsettled_acceptance_is_not_representable():
+    """`speculate` takes a `Settled`, and a `Settled` can only come out of `DraftChoice::apply`, which drains the
+    queue first.
+
+    THIS IS THE STRONG CLAIM AND IT HAS TO BE EXACT. An earlier version took `&RowAcceptance`: the accessor was
+    public and the type is `Clone`, so a caller could clone it before draining and hand over a stale one -- the
+    signature made the read point visible but did not make staleness impossible, and the commit message claimed
+    more than the code did. `Settled` closes that: private fields, no `Clone`, no public constructor.
+    """
     body = _decide_body()
-    assert "self.choice.acceptance().clone()" in body, (
-        "decide must take an explicit snapshot of the acceptance to hand the policy"
+    assert ".apply(&mut self.pending_acceptance" in body, (
+        "decide must take its snapshot from the drain"
     )
-    rust = RUST.read_text()
-    choice = rust  # the policy lives in resin-gaudi; read its source separately
     policy = (ROOT / "crates" / "resin-gaudi" / "src" / "draft_choice.rs").read_text()
-    assert "    pub acceptance: RowAcceptance," not in policy, (
-        "DraftChoice::acceptance must stay private: a public field lets a caller pass the live one and the "
-        "argument stops being a guarantee"
+    assert "pub fn speculate(&mut self, settled: &Settled)" in policy, (
+        "speculate must take the Settled snapshot"
     )
-    assert "pub fn speculate(&mut self, sequences: &[u64], acceptance: &RowAcceptance)" in policy, (
-        "speculate must take the acceptance as an argument"
+    body_start = policy.index("pub struct Settled {")
+    settled = policy[body_start + len("pub struct Settled {") :]
+    settled = settled[: settled.index("\n}")]
+    assert "#[derive(Debug)]" in policy[policy.index("pub struct Settled {") - 40 :], (
+        "Settled must not derive Clone: a clone would be a snapshot outliving its drain"
     )
-    assert choice  # the ds41 source was already read by _decide_body
+    for field in ("tokens: f64", "accepted: f64", "rows: usize"):
+        assert field in settled, f"Settled must keep {field!r} private"
+    assert "pub " not in settled, "Settled's fields must be private"
+    # and the only constructor is `apply`: every other mention is the declaration or the return type
+    mentions = policy.count("Settled {")
+    declarations = policy.count("pub struct Settled {") + policy.count("-> Settled {")
+    assert mentions - declarations == 1, (
+        f"`Settled` is constructed {mentions - declarations} times; the only constructor must be "
+        "`DraftChoice::apply`"
+    )
 
 
-def test_the_policy_acceptance_has_exactly_one_mutator_and_one_caller():
-    """`verified` advances the EMA. `settle` must QUEUE instead of calling it, so the only caller is the drain in
-    `decide`. A second caller is a second mutation point, which is the whole defect."""
-    rust = RUST.read_text()
-    callers = rust.count("choice.verified(")
-    assert callers == 1, (
-        f"`choice.verified` is called {callers} times in the executor; the only caller must be the drain in "
-        "`decide`, or the acceptance can advance at a point the decision does not control"
+def test_the_policy_has_exactly_one_mutator_and_the_executor_cannot_reach_it():
+    """`verified` advances the EMA and is PRIVATE to the policy crate, so the executors cannot call it at all -- the
+    only way in is `DraftChoice::apply`, which is the drain. That is structural; an earlier version of this gate
+    counted `choice.verified(` in the executor source, which a second caller written `policy.verified(` or wrapped
+    by rustfmt would have evaded, and a comment mentioning the name would have failed it."""
+    policy = (ROOT / "crates" / "resin-gaudi" / "src" / "draft_choice.rs").read_text()
+    assert "    fn verified(&mut self, sequences: &[u64], accepted: &[i64], own: Option<&[bool]>) {" in policy, (
+        "`verified` must be private: a `pub` mutator is a mutation point the drain does not control"
     )
-    assert "pending_acceptance" in rust, "settle must queue the counts"
-    settle = rust[rust.index("if executor.drafting.decided.is_none() {") :]
-    settle = settle[: settle.index("}", settle.index("}")) + 1]
-    assert "pending_acceptance" in settle and "verified" not in settle, (
-        "settle must queue, not record"
+    # the drain is its only caller, and it is in the same module
+    assert policy.count("self.verified(") == 1, (
+        "`verified` must have exactly one caller, `DraftChoice::apply`"
     )
+    # and the executors queue instead
+    for name in ("gaudi_ds41.rs", "gaudi_glm.rs"):
+        source = (ROOT / "crates" / "resin-py" / "src" / name).read_text()
+        assert ".verified(" not in source, (
+            f"{name} must not record acceptance directly: it queues onto `pending_acceptance` and lets `apply` drain"
+        )
+        assert "pending_acceptance" in source, f"{name} has no queue"
 
 
 def test_the_decision_settles_the_verification_and_never_the_completions():

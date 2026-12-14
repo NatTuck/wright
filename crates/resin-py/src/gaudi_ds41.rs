@@ -23,7 +23,7 @@ use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use resin_gaudi::draft_choice::{DraftChoice, Kind, Mode, StepCosts};
+use resin_gaudi::draft_choice::{DraftChoice, Kind, Mode, Pending, StepCosts};
 use resin_gaudi::sampling::{self, PARAMS, TOP_MAX as TOP};
 use resin_gaudi::{ds41, speculative, step};
 
@@ -679,7 +679,7 @@ pub(crate) struct Ds41Executor {
     /// `settle` QUEUES them and `decide` drains them, so the EMA advances at the decision and nowhere else -- the
     /// read point and the mutation point are one event instead of two with an ordering between them. See
     /// `draft_choice.rs`'s module doc for why that ordering was the second deadlock.
-    pending_acceptance: Vec<(Vec<u64>, Vec<i64>)>,
+    pending_acceptance: Pending,
     /// this call's decision: the policy's on the deciding rank, the driver's on a follower
     decided_here: Option<bool>,
     /// when this call's decode step was submitted (`decide`), and its rows: the span a completion or a
@@ -826,7 +826,11 @@ struct Pass {
 ///    trace is the same columns before it, where `result` split instead.
 ///  `probe` -- verify steps left in this rank's probe. A `probe` that differs while `result` agrees is harmless
 ///    for one step and is a divergence one step later, so read it beside `result`.
-///  `records` -- how many verify steps have recorded their acceptance on this rank. THIS IS THE COLUMN THAT TELLS
+///  `records` -- how many acceptance records this rank has APPLIED, i.e. how many verify steps it has drained.
+///    Because the drain happens at a decision, a verification that settles after the run's last decision is never
+///    drained, so this ends one BELOW the run's verify-step count (boot 8: `records` 1208 against 1209 verify
+///    steps). That is a reporting fact about the last step, not a lost record -- do not read the off-by-one as
+///    one. THIS IS THE COLUMN THAT TELLS
 ///    A PHASE FROM A DISAGREEMENT: two ranks one record apart with the same values one step apart are reading the
 ///    same data at different points (an ordering defect), while two ranks with the SAME count and different
 ///    `tokens` have different data (a correctness defect upstream). Boot 4 showed the first kind -- rank 0 applied
@@ -2018,22 +2022,19 @@ impl Ds41Executor {
         if let Some(open) = self.verification.as_ref().map(|v| v.clone_ref(py)) {
             Ds41Verification::settle(open.bind(py), py, self)?;
         }
-        // DRAIN, THEN DECIDE. `settle` queued the counts of every verify step that has finished; applying them
-        // here makes the mutation point and the read point the same event, so the acceptance a rank decides with
-        // is "every finished step", whatever the host did with the settles. `verified` is the policy's only
-        // mutator and this is its only caller.
-        for (sequences, accepted) in std::mem::take(&mut self.pending_acceptance) {
-            self.choice.verified(&sequences, &accepted, None);
-        }
+        // DRAIN, THEN DECIDE. `settle` queued the counts of every verify step that has finished; `apply` records
+        // them and hands back the snapshot the decision is allowed to use -- one call, so the mutation point and
+        // the read point are the same event and there is no ordering left to get wrong. A `Settled` has no public
+        // constructor and no `Clone`, so a rank cannot decide on an acceptance that is missing a finished step.
         let rows = plan.sequence_ids.len();
         let mut decision = None;
         if !plan.needs_prompt_logprobs() {
             decision = self.drafting.deciding(rows);
             if decision.is_none() {
-                // The policy takes the acceptance as an ARGUMENT, so this snapshot is the only thing it can
-                // decide with: `&self.choice.acceptance()` here would be a borrow error, by design.
-                let acceptance = self.choice.acceptance().clone();
-                decision = Some(self.choice.speculate(&plan.sequence_ids, &acceptance));
+                let settled = self
+                    .choice
+                    .apply(&mut self.pending_acceptance, &plan.sequence_ids);
+                decision = Some(self.choice.speculate(&settled));
             }
         }
         self.decided_here = decision;
@@ -3589,9 +3590,11 @@ impl Ds41Verification {
             // settle is reached from six places at six different positions relative to `decide`, so the ranks
             // applied different numbers of records before deciding (`draft_choice.rs`'s module doc).
             if executor.drafting.decided.is_none() {
-                executor
-                    .pending_acceptance
-                    .push((v.sequences.clone(), accepted.clone()));
+                executor.pending_acceptance.push((
+                    v.sequences.clone(),
+                    accepted.clone(),
+                    None,
+                ));
             }
             let started = v.started;
             executor.measured_step(Kind::Verify, b, started);
