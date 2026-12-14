@@ -87,6 +87,10 @@ def test_a_missing_directory_is_an_error_not_an_empty_pass(tmp_path: Path) -> No
     disagreements, warnings = compare(empty)
     assert not disagreements
     assert any("no drafttrace" in line for line in warnings), warnings
+    # AND AN EMPTY DIRECTORY MUST NOT PASS. `compare` has nothing to disagree about there, so a caller that only
+    # reads its verdict prints "the ranks agree" about a trace that was never written -- which this script did,
+    # once, on a boot that had not reached its first decode step. The exit status is the guard.
+    assert main([str(empty)]) == 3, "an empty trace directory must not report agreement"
 
 
 def test_the_risk_report_says_how_close_a_boot_came_to_a_flip(tmp_path: Path) -> None:

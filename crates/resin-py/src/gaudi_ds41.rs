@@ -1972,11 +1972,37 @@ impl Ds41Executor {
     /// The draft decision for this call: the policy's `speculate`, once a decode step, on the rank that
     /// decides. A follower takes the driver's decision with the call (`Replay::set_speculating`), so the
     /// ranks cannot draft different rows, and a step that scores prompt logprobs never drafts.
-    fn decide(&mut self, plan: &BatchPlan) {
+    ///
+    /// THE PREVIOUS STEP IS SETTLED FIRST, AND THAT IS LOAD-BEARING. The policy reads the acceptance, which
+    /// `verified` fills when a verify step settles -- and the settle is reached from three places with three
+    /// different positions relative to this call: the step's own `harvest(0)` (after it), `Ds41Verification::result`
+    /// when the caller reads its tokens between steps (before it), and `enqueue_call`'s explicit settle of a
+    /// `Previous::Verify` (after it). Whichever happens is a property of the HOST's interleaving, not of the plan,
+    /// so two ranks running the same plan could read the acceptance one record apart -- and did: a four-card boot
+    /// showed rank 0 holding at run 728 exactly the value the other three reached at run 731, five times, in two
+    /// independent boots, with the Engram trace proving the accepted-draft data agreed on all 1436 verify steps.
+    /// A one-record phase difference is worth up to 0.26 tokens a row against a 2.026 threshold, and 23 % of steps
+    /// sit inside that spread, so it could flip one rank's decision -- the same deadlock, rarer.
+    ///
+    /// SETTLE THE VERIFICATION, AND ONLY THE VERIFICATION. `harvest(py, 0)` would also finish every inflight
+    /// completion, and that is not a detail: the host-Engram gather keeps a plain completion ALIVE with
+    /// `harvest(1)` so it can read the feeding step's sample, and finishing it here took the run down with "a
+    /// host-Engram continuation needs a feeding step's sample" after 28 steps -- with the per-step `wall` at
+    /// 1802 ms against 13 ms, because the continuation path had degraded rather than settled. The acceptance comes
+    /// from `verified`, which `settle` calls, so settling the open verification is exactly the work the read point
+    /// needs and nothing else.
+    ///
+    /// `settle` is idempotent through `done`, so a verification the caller already read between steps costs
+    /// nothing here, and one it did not is settled now -- which is the point: one defined read point on every rank
+    /// instead of whatever the host's interleaving produced.
+    fn decide(&mut self, py: Python<'_>, plan: &BatchPlan) -> PyResult<()> {
         self.decided_here = None;
         self.step_started = None;
         if plan.phase != BatchPhase::Decode {
-            return;
+            return Ok(());
+        }
+        if let Some(open) = self.verification.as_ref().map(|v| v.clone_ref(py)) {
+            Ds41Verification::settle(open.bind(py), py, self)?;
         }
         let rows = plan.sequence_ids.len();
         let mut decision = None;
@@ -1987,9 +2013,10 @@ impl Ds41Executor {
             }
         }
         self.decided_here = decision;
-        // The step's span does NOT start here: this call runs before the previous step is harvested, and a
-        // span that starts here carries the previous step's device wait as well as its own -- the same wait
-        // counted twice. `start_step` starts it after the harvest, in each path that runs a decode step.
+        // The step's span does NOT start here: `start_step` starts it after this call, in each path that runs a
+        // decode step, so a span is this step's own cost. The harvest above settles the PREVIOUS step, which is
+        // the same wait `start_step` was placed after -- so the two do not double count.
+        Ok(())
     }
 
     /// Start the span `measured_step` records: the step's own cost, from here (the previous step is settled)
@@ -3170,7 +3197,7 @@ impl Ds41Executor {
         plan: Bound<'_, BatchPlan>,
     ) -> PyResult<Py<PyAny>> {
         // the draft decision, once a step, before the driver announces it to the followers
-        slf.borrow_mut().decide(plan.get());
+        slf.borrow_mut().decide(py, plan.get())?;
         slf.borrow_mut().lead(py, OP_FORWARD, plan.get(), None)?;
         let out = Self::forward_step(&slf, py, plan);
         if let Some(ranks) = slf.borrow_mut().ranks.as_mut() {
@@ -3189,7 +3216,7 @@ impl Ds41Executor {
         feedback: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         // the draft decision, once a step, before the driver announces it to the followers
-        slf.borrow_mut().decide(plan.get());
+        slf.borrow_mut().decide(py, plan.get())?;
         slf.borrow_mut()
             .lead(py, OP_ENQUEUE, plan.get(), feedback.as_ref())?;
         let out = Self::enqueue_step(&slf, py, plan, feedback);

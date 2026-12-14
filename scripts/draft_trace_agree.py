@@ -226,6 +226,17 @@ def main(argv: list[str] | None = None) -> int:
     if not args.directory.is_dir():
         print(f"{args.directory}: not a directory", file=sys.stderr)
         return 2
+    # A TRACE WITH NO LINES IS A CLAIM ABOUT THE INSTRUMENT, NOT EVIDENCE OF AGREEMENT. `compare` finds nothing to
+    # disagree about in an empty directory and would report a clean boot; the first time this ran on a directory
+    # whose files had not been written yet it printed "the ranks agree on every step's decision and its inputs",
+    # which is the most dangerous output this script can produce. Refuse instead.
+    if not read(args.directory):
+        print(
+            f"{args.directory}: no drafttrace.*.tsv lines -- was RESIN_DRAFT_TRACE set, and did the boot get as "
+            "far as its first decode step? An absent trace is not agreement.",
+            file=sys.stderr,
+        )
+        return 3
     disagreements, warnings = compare(args.directory)
     for line in disagreements:
         print(line)
