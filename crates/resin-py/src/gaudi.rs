@@ -1739,8 +1739,17 @@ impl GaudiProgram {
         })
     }
 
-    fn copy_multi(&mut self, src: Vec<u64>, bytes: Vec<u64>, dst: Vec<u64>) -> PyResult<()> {
-        self.push(step::Op::CopyMulti { src, bytes, dst })
+    fn copy_multi(
+        &mut self,
+        src: Vec<OperandArg>,
+        bytes: Vec<OperandArg>,
+        dst: Vec<OperandArg>,
+    ) -> PyResult<()> {
+        self.push(step::Op::CopyMulti {
+            src: src.into_iter().map(Into::into).collect(),
+            bytes: bytes.into_iter().map(Into::into).collect(),
+            dst: dst.into_iter().map(Into::into).collect(),
+        })
     }
 
     /// From pinned host memory, which must stay alive until the stream has passed the copy.

@@ -3,14 +3,19 @@ several cards.
 
 A step verifies drafts when its expected tokens per ms beat a plain step's: each row is expected to commit one token
 and its average accepted drafts (``RowAcceptance``), over the verify step's fitted time, against one token a row over
-the plain step's fitted time. A row with no verified step yet counts at the average of all rows. Once a bucket decodes
-plainly, its rows' averages do not change, so after a run of plain steps a few steps verify drafts again (a probe). A
-probe costs the tokens that plain steps would commit in its time, less the tokens it commits: its first step verifies
-zeros (a plain step made no drafts), and the others accept the rows' averages. The run before a probe is long enough that
-probes cost at most PROBE_SHARE of the run's tokens. So a bucket whose rows are near the break-even point probes
-often (a probe costs little there, and the text can change to text that the drafter predicts well), and a bucket far
-below it probes seldom. A bucket probes only where drafts could pay: where a verify step that accepts every draft
-beats a plain step.
+the plain step's fitted time. A row with no verified step yet counts at the average of all rows, and its FIRST record
+is weighted fully (``BETA.max(1.0 / n)``, as ``StepTimes`` weights its first steps), so one verify step sets its
+expectation to what it observed instead of moving a fifth of the way from the prior. Once a bucket decodes plainly,
+its rows' averages do not change, so after a run of plain steps a few steps verify drafts again (a probe). A probe
+costs the tokens that plain steps would commit in its time, less the tokens it commits: its first step verifies
+zeros (a plain step made no drafts), and the others accept the rows' averages. The run before a probe is long enough
+that probes cost at most PROBE_SHARE of the run's tokens; a bucket whose rows have no acceptance record yet probes
+after PROBE_FIRST plain steps instead, so a fresh bucket measures early rather than waiting an interval priced
+against an acceptance nobody has measured. So a bucket whose rows are near the break-even point probes often (a probe
+costs little there, and the text can change to text that the drafter predicts well), and a bucket far below it probes
+seldom. The probes do not back off. A bucket probes only where drafts could pay: where a verify step that accepts
+every draft beats a plain step. ``MARGIN`` is 1.0: a bucket that verifies drafts keeps them exactly at the
+expected-tokens/ms break-even, now that the fitted ratio matches the measured one.
 
 Each rank of a tensor-parallel model decides on its own, and the ranks MUST decide the same: one rank verifying while
 another decodes plainly issues a different number of collectives, and the group deadlocks instead of producing a
@@ -38,7 +43,9 @@ import numpy as np
 
 class RowAcceptance:
     """Each row's drafts accepted a verify step: an average that starts at the average of all rows and weights the
-    latest step by BETA (about the last 5 steps), so that one step does not decide a row. ``prior`` starts the
+    latest step by BETA (about the last 5 steps); a sequence's FIRST record is weighted fully (``BETA.max(1.0 / n)``
+    where n is the number of records for that sequence, as ``StepTimes`` weights its first steps), so one verify
+    step sets the row's expectation to what it observed instead of moving 20% from the prior. ``prior`` starts the
     average of all rows, which weights each row's step by PRIOR_BETA."""
 
     BETA = 0.2
@@ -48,21 +55,33 @@ class RowAcceptance:
     def __init__(self, prior: float) -> None:
         self.prior = float(prior)
         self.rows: dict[int, float] = {}
+        self.counts: dict[int, int] = {}  # records behind each row's average
 
     def expected(self, sequence: int) -> float:
         return self.rows.get(sequence, self.prior)
 
+    def known(self, sequence: int) -> bool:
+        """Whether this sequence has any acceptance record yet."""
+        return sequence in self.rows
+
     def record(self, sequence: int, accepted: int) -> None:
         """A verify step of ``sequence`` that verified drafts of its own (not zeros) accepted ``accepted``."""
         old = self.rows.pop(sequence, self.prior)
-        self.rows[sequence] = old + self.BETA * (accepted - old)
+        n = self.counts.get(sequence, 0) + 1
+        self.counts[sequence] = n
+        beta = max(self.BETA, 1.0 / n)
+        self.rows[sequence] = old + beta * (accepted - old)
         self.prior += self.PRIOR_BETA * (accepted - self.prior)
         if len(self.rows) > self.LIMIT:
-            del self.rows[next(iter(self.rows))]
+            oldest = next(iter(self.rows))
+            del self.rows[oldest]
+            self.counts.pop(oldest, None)
 
     def forget(self, sequences: Sequence[int]) -> None:
         for sequence in sequences:
-            self.rows.pop(int(sequence), None)
+            sequence = int(sequence)
+            self.rows.pop(sequence, None)
+            self.counts.pop(sequence, None)
 
 
 @dataclass(frozen=True)
@@ -111,15 +130,18 @@ class DraftChoice:
     the decision is a function of the configuration and the acceptance alone, so the ranks agree without any of them
     being told what the others decided."""
 
-    # a bucket that verifies drafts keeps them until plain steps are this many times faster, so that a row near the
-    # break-even point switches less on the noise of its average (a switch back costs a step that verifies zeros). A
-    # wider margin keeps rows that are a little slower with drafts on drafts.
-    MARGIN = 1.1
+    # a bucket that verifies drafts keeps them while a verify step's expected tokens per ms at least equal a plain
+    # step's: MARGIN is 1.0, the expected-tokens/ms break-even, because the fitted ratio matches the measured one
+    MARGIN = 1.0
     PROBE_MAX = 512  # the most plain steps in a bucket before a probe
-    PROBE_STEPS = 4  # verify steps of a probe; the first verifies zeros (a plain step made no drafts)
+    PROBE_STEPS = 2  # verify steps of a probe; the first verifies zeros (a plain step made no drafts)
     # the most of a plain run's tokens that its probe costs. The probes do not back off after probes that find
     # drafts slower: text changes
-    PROBE_SHARE = 0.05
+    PROBE_SHARE = 0.02
+    # the plain steps before a probe when the decision's rows have no acceptance record yet: a fresh bucket
+    # measures early instead of waiting ``probe_after``, which prices a probe against an acceptance nobody has
+    # measured
+    PROBE_FIRST = 8
     MODES = ("auto", "always", "never")
 
     def __init__(
@@ -172,7 +194,14 @@ class DraftChoice:
             self._plain_run[b] = 0
             return True
         run = self._plain_run.get(b, 0) + 1
-        if run >= self.probe_after(sequences):
+        # A fresh bucket (no acceptance record on any of its rows) probes after PROBE_FIRST plain steps instead
+        # of waiting ``probe_after``, which prices a probe against an acceptance nobody has measured.
+        # ``probe_after`` stays the guard on whether drafts could pay at all: an infinite interval is no probe,
+        # fresh or not.
+        after = self.probe_after(sequences)
+        if not any(self.acceptance.known(int(s)) for s in sequences) and math.isfinite(after):
+            after = min(float(self.PROBE_FIRST), after)
+        if run >= after:
             self._plain_run[b] = 0
             self._probe = self.PROBE_STEPS - 1
             return True

@@ -133,11 +133,11 @@ pub enum Op {
         src: Operand,
         bytes: Operand,
     },
-    /// several device copies in one call (`rg_d2d_multi`)
+    /// several device copies in one call (`rg_d2d_multi`); operands, so a copy list can shift by a register
     CopyMulti {
-        src: Vec<u64>,
-        bytes: Vec<u64>,
-        dst: Vec<u64>,
+        src: Vec<Operand>,
+        bytes: Vec<Operand>,
+        dst: Vec<Operand>,
     },
     /// from pinned host memory (`rg_h2d_async`)
     Upload {
@@ -1250,7 +1250,12 @@ impl<S: Stream> Walk<'_, S> {
             Op::Copy { dst, src, bytes } => {
                 self.stream.copy(value(dst)?, value(src)?, value(bytes)?)?
             }
-            Op::CopyMulti { src, bytes, dst } => self.stream.copy_multi(src, bytes, dst)?,
+            Op::CopyMulti { src, bytes, dst } => {
+                let src: Result<Vec<u64>, String> = src.iter().map(|o| value(o)).collect();
+                let bytes: Result<Vec<u64>, String> = bytes.iter().map(|o| value(o)).collect();
+                let dst: Result<Vec<u64>, String> = dst.iter().map(|o| value(o)).collect();
+                self.stream.copy_multi(&src?, &bytes?, &dst?)?
+            }
             Op::Upload { dst, host, bytes } => {
                 self.stream
                     .upload(value(dst)?, value(host)?, value(bytes)?)?
@@ -2410,9 +2415,9 @@ mod tests {
             .unwrap();
         builder
             .push(Op::CopyMulti {
-                src: vec![1],
-                bytes: vec![8],
-                dst: vec![2],
+                src: vec![1.into()],
+                bytes: vec![8.into()],
+                dst: vec![2.into()],
             })
             .unwrap();
         builder

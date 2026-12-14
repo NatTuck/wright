@@ -58,7 +58,7 @@ def test_collective_consults_the_flag_in_exactly_one_place():
     """`collective()` is the one place: a per-call-site check would let the two arms' op counts diverge."""
     source = inspect.getsource(native.cp4_program)
     start = source.index("    def collective(")
-    end = source.index("    def payload_pool(")
+    end = source.index("    for section in C4.round_sections(")
     body = source[start:end]
     assert body.count("no_ccl()") == 1, (
         "the flag must be consulted once, inside `collective`, so every collective is skipped the same way: "

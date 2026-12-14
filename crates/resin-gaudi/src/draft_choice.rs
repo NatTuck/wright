@@ -3,14 +3,19 @@
 //!
 //! A step verifies drafts when its expected tokens per ms beat a plain step's: each row is expected to commit one
 //! token and its average accepted drafts, over the verify step's time, against one token a row over the plain
-//! step's time. A row with no verified step yet counts at the average of all rows. Once a bucket decodes plainly,
-//! its rows' averages do not change, so after a run of plain steps a few steps verify drafts again (a probe). A probe
-//! costs the tokens that plain steps would commit in its time, less the tokens it commits: its first step verifies
-//! zeros (a plain step made no drafts), and the others accept the rows' averages. The run before a probe is long
-//! enough that probes cost at most PROBE_SHARE of the run's tokens. So a bucket whose rows are near the break-even
-//! point probes often (a probe costs little there, and the text can change to text that the drafter predicts
-//! well), and a bucket far below it probes seldom. The probes do not back off. A bucket probes only where drafts
-//! could pay: where a verify step that accepts every draft beats a plain step.
+//! step's time. A row with no verified step yet counts at the average of all rows, and its FIRST record is weighted
+//! fully (`BETA.max(1.0 / n)`, as `StepTimes` weights its first steps), so one verify step sets its expectation to
+//! what it observed instead of moving a fifth of the way from the prior. Once a bucket decodes plainly, its rows'
+//! averages do not change, so after a run of plain steps a few steps verify drafts again (a probe). A probe costs
+//! the tokens that plain steps would commit in its time, less the tokens it commits: its first step verifies zeros
+//! (a plain step made no drafts), and the others accept the rows' averages. The run before a probe is long enough
+//! that probes cost at most PROBE_SHARE of the run's tokens; a bucket whose rows have NO acceptance record yet
+//! probes after PROBE_FIRST plain steps instead, so a fresh bucket measures early rather than waiting an interval
+//! priced against an acceptance nobody has measured. So a bucket whose rows are near the break-even point probes
+//! often (a probe costs little there, and the text can change to text that the drafter predicts well), and a bucket
+//! far below it probes seldom. The probes do not back off. A bucket probes only where drafts could pay: where a
+//! verify step that accepts every draft beats a plain step. `MARGIN` is 1.0: a bucket that verifies drafts keeps
+//! them exactly at the expected-tokens/ms break-even, now that the fitted ratio matches the measured one.
 //!
 //! TENSOR-PARALLEL RANKS MUST DECIDE THE SAME, AND THE DECISION MUST NOT READ A MEASUREMENT. The ranks issue a
 //! step's collectives from the same program only if they agree about whether the step drafts; a rank that
@@ -54,11 +59,15 @@ impl Kind {
 }
 
 /// Each row's drafts accepted a verify step (`RowAcceptance`): an average that starts at the average of all rows
-/// and weights the latest step by BETA; the average of all rows weights each row's step by PRIOR_BETA.
+/// and weights the latest step by BETA; a sequence's FIRST record is weighted fully (`BETA.max(1.0 / n)` where n is
+/// the number of records for that sequence, as `StepTimes` weights its first steps), so one verify step sets the
+/// row's expectation to what it observed instead of moving 20 % from the prior. The average of all rows weights
+/// each row's step by PRIOR_BETA.
 #[derive(Clone, Debug)]
 pub struct RowAcceptance {
     pub prior: f64,
-    rows: HashMap<u64, f64>,
+    /// each row's `(records, average)`
+    rows: HashMap<u64, (u64, f64)>,
     /// the rows in insertion order (a record moves its row to the end), for the LIMIT
     order: VecDeque<u64>,
 }
@@ -77,20 +86,30 @@ impl RowAcceptance {
     }
 
     pub fn expected(&self, sequence: u64) -> f64 {
-        self.rows.get(&sequence).copied().unwrap_or(self.prior)
+        self.rows
+            .get(&sequence)
+            .map(|&(_, value)| value)
+            .unwrap_or(self.prior)
+    }
+
+    /// Whether this sequence has any acceptance record yet.
+    pub fn known(&self, sequence: u64) -> bool {
+        self.rows.contains_key(&sequence)
     }
 
     pub fn record(&mut self, sequence: u64, accepted: i64) {
-        let old = match self.rows.remove(&sequence) {
+        let (count, old) = match self.rows.remove(&sequence) {
             Some(old) => {
                 self.order.retain(|&s| s != sequence);
                 old
             }
-            None => self.prior,
+            None => (0, self.prior),
         };
+        let count = count + 1;
         let accepted = accepted as f64;
+        let beta = Self::BETA.max(1.0 / count as f64);
         self.rows
-            .insert(sequence, old + Self::BETA * (accepted - old));
+            .insert(sequence, (count, old + beta * (accepted - old)));
         self.order.push_back(sequence);
         self.prior += Self::PRIOR_BETA * (accepted - self.prior);
         if self.rows.len() > Self::LIMIT
@@ -242,6 +261,8 @@ pub struct Settled {
     accepted: f64,
     /// the decision's rows, i.e. its bucket
     rows: usize,
+    /// how many of the decision's rows have an acceptance record yet
+    known: usize,
 }
 
 /// Whether each decode step verifies drafts (`DraftChoice`). `speculate` must run once a decode step, on every
@@ -276,15 +297,19 @@ pub struct DraftChoice {
 }
 
 impl DraftChoice {
-    pub const MARGIN: f64 = 1.1;
+    pub const MARGIN: f64 = 1.0;
     /// the most plain steps in a bucket before a probe
     pub const PROBE_MAX: u64 = 512;
     /// verify steps of a probe; the first verifies zeros (a plain step made no drafts)
-    pub const PROBE_STEPS: u64 = 4;
+    pub const PROBE_STEPS: u64 = 2;
     /// the most of a plain run's tokens that its probe costs. The probes do not back off: text changes, and a
     /// back-off would keep rows near the break-even point on plain steps after their text changes to text that
     /// the drafter predicts well.
-    pub const PROBE_SHARE: f64 = 0.05;
+    pub const PROBE_SHARE: f64 = 0.02;
+    /// the plain steps before a probe when the decision's rows have no acceptance record yet: a fresh bucket
+    /// measures early rather than waiting `probe_after`, which prices a probe against an acceptance nobody has
+    /// measured
+    pub const PROBE_FIRST: u64 = 8;
 
     pub fn new(
         k: usize,
@@ -341,16 +366,19 @@ impl DraftChoice {
         let k = self.k as f64;
         let mut tokens = 0.0;
         let mut accepted = 0.0;
+        let mut known = 0;
         for &s in sequences {
             let expected = self.acceptance.expected(s).min(k);
             tokens += 1.0 + expected;
             accepted += expected;
+            known += usize::from(self.acceptance.known(s));
         }
         let rows = sequences.len();
         Settled {
             tokens,
             accepted: if rows == 0 { 0.0 } else { accepted / rows as f64 },
             rows,
+            known,
         }
     }
 
@@ -395,7 +423,16 @@ impl DraftChoice {
             return true;
         }
         let run = self.plain_run.get(&b).copied().unwrap_or(0) + 1;
-        if run as f64 >= self.probe_after(settled) {
+        // A fresh bucket (no acceptance record on any of its rows) probes after PROBE_FIRST plain steps instead
+        // of waiting `probe_after`, which prices a probe against an acceptance nobody has measured. `probe_after`
+        // stays the guard on whether drafts could pay at all: an infinite interval is no probe, fresh or not.
+        let after = self.probe_after(settled);
+        let interval = if settled.known == 0 && after.is_finite() {
+            (Self::PROBE_FIRST as f64).min(after)
+        } else {
+            after
+        };
+        if run as f64 >= interval {
             self.plain_run.insert(b, 0);
             self.probe = Self::PROBE_STEPS - 1;
             return true;
@@ -410,7 +447,7 @@ impl DraftChoice {
     ///
     /// `ratio` comes from the fit, like `rates`' -- the interval is a decision input (it decides WHICH STEP
     /// probes), so a rank-local measurement here would put the ranks' probes on different steps, and a probe is
-    /// four verify steps: four draft runs' worth of divergence instead of one.
+    /// `PROBE_STEPS` verify steps: that many draft runs' worth of divergence instead of one.
     pub fn probe_after(&self, settled: &Settled) -> f64 {
         let rows = settled.rows;
         let ratio = self.costs.verify(rows) / self.costs.plain(rows);
@@ -519,16 +556,17 @@ mod tests {
     fn a_row_that_accepts_nothing_turns_drafts_off_and_probes_later() {
         let buckets = [1, 2, 4, 8, 16, 32, 64];
         let mut choice = DraftChoice::new(3, costs(), 4, 1.2, &buckets, Mode::Auto);
-        // prior 1.2: (2.2 / 31.9) * 1.1 >= 1 / 10.33
+        // prior 1.2: 2.2 / 19.1 >= 1 / 10.33 (MARGIN is 1.0)
         assert!(decide_step(&mut choice, &[7]));
         for _ in 0..40 {
             choice.verified(&[7], &[0], None);
         }
         assert!(choice.acceptance().expected(7) < 0.01);
         // a verify step takes 19.1 / 10.33 plain steps' time: a probe costs 0.85 tokens for its first step and
-        // 0.85 for each other step (no drafts accepted), so 3.4 / PROBE_SHARE plain steps come before it
+        // 0.85 for its other step (PROBE_STEPS is 2, no drafts accepted), so 1.7 / PROBE_SHARE plain steps come
+        // before it
         let interval = probe_of(&mut choice, &[7]);
-        assert_eq!(interval, 68.0);
+        assert_eq!(interval, 85.0);
         let decisions: Vec<bool> = (0..300).map(|_| decide_step(&mut choice, &[7])).collect();
         assert!(!decisions[0]);
         // probes of PROBE_STEPS verify steps, each after the same run of plain steps (no back-off). The decision
@@ -558,7 +596,7 @@ mod tests {
         let near = probe_of(&mut choice, &[8]);
         assert!(near < far);
         let accepted = choice.acceptance().expected(8);
-        let cost = ratio - 1.0 + 3.0 * (ratio - 1.0 - accepted).max(0.0);
+        let cost = ratio - 1.0 + (DraftChoice::PROBE_STEPS - 1) as f64 * (ratio - 1.0 - accepted).max(0.0);
         assert_eq!(near, (cost / DraftChoice::PROBE_SHARE).ceil());
         // 16 rows: a verify step of 4 launches loses even with every draft accepted, so no probe
         let rows: Vec<u64> = (10..26).collect();
@@ -669,10 +707,10 @@ mod tests {
         let buckets = [1, 2, 4, 8];
         let mut choice = DraftChoice::new(3, costs(), 8, 1.2, &buckets, Mode::Auto);
         let rows = [7u64];
-        // The bucket drafts on the fit. Every verify step it runs accepts nothing, so the row's average falls
-        // and its verify rate falls below a plain step's: the policy stops drafting there. THE MEASUREMENTS ARE
-        // NOT THE CAUSE and must not be -- they are recorded here and change nothing
-        // (`a_measurement_does_not_reach_the_rates` pins that).
+        // The bucket drafts on the fit. The one verify step it runs accepts nothing, and a row's first record is
+        // weighted fully, so its expectation becomes 0 and its verify rate falls below a plain step's: the policy
+        // stops drafting there. THE MEASUREMENTS ARE NOT THE CAUSE and must not be -- they are recorded here and
+        // change nothing (`a_measurement_does_not_reach_the_rates` pins that).
         let mut steps = 0;
         while decide_step(&mut choice, &rows) {
             choice.verified(&rows, &[0], None);
@@ -681,7 +719,10 @@ mod tests {
             steps += 1;
             assert!(steps < 32, "drafting never stopped: {steps} steps");
         }
-        assert!(steps > 1, "the fit drafts a 1-row bucket: {steps} steps");
+        assert_eq!(
+            steps, 1,
+            "one verify step accepting nothing sets the row's expectation to 0 and turns drafting off: {steps}"
+        );
         // then it stays plain for exactly `probe_after` steps, and the probe is PROBE_STEPS verify steps
         let after = probe_of(&mut choice, &rows);
         assert!(
@@ -704,6 +745,37 @@ mod tests {
                 DraftChoice::PROBE_STEPS
             );
         }
+    }
+
+    #[test]
+    fn a_fresh_bucket_probes_after_probe_first_and_a_hopeless_one_never_probes() {
+        let buckets = [1, 2, 4, 8];
+        let rows = [7u64];
+        // prior 0: a fresh row does not draft on faith (1 token a row against a ratio of 1.85)
+        let mut choice = DraftChoice::new(3, costs(), 8, 0.0, &buckets, Mode::Auto);
+        let mut pending = Vec::new();
+        let settled = choice.apply(&mut pending, &rows);
+        assert_eq!(settled.known, 0);
+        let decisions: Vec<bool> = (0..40).map(|_| decide_step(&mut choice, &rows)).collect();
+        assert!(!decisions[0], "a row with no evidence must not draft");
+        // no acceptance record: the plain run before the probe is PROBE_FIRST, not probe_after's
+        let settled = choice.apply(&mut pending, &rows);
+        assert!(choice.probe_after(&settled) > DraftChoice::PROBE_FIRST as f64);
+        let starts: Vec<usize> = (0..decisions.len())
+            .filter(|&i| decisions[i] && (i == 0 || !decisions[i - 1]))
+            .collect();
+        assert_eq!(starts[0], DraftChoice::PROBE_FIRST as usize - 1);
+        let steps = DraftChoice::PROBE_STEPS as usize;
+        assert!(decisions[starts[0]..starts[0] + steps].iter().all(|&d| d));
+        // the probe's first real verify step is the row's first acceptance record, and `known` counts it
+        choice.verified(&rows, &[1], None);
+        let settled = choice.apply(&mut pending, &rows);
+        assert_eq!(settled.known, 1);
+        assert_eq!(choice.acceptance().expected(7), 1.0);
+        // a bucket where a verify step loses even with every draft accepted never probes, record or not
+        let mut hopeless = DraftChoice::new(3, costs(), 8, 0.0, &buckets, Mode::Auto);
+        let rows: Vec<u64> = (10..26).collect();
+        assert!(!(0..200).any(|_| decide_step(&mut hopeless, &rows)));
     }
 
     #[test]

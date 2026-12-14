@@ -54,11 +54,20 @@ def test_a_row_that_accepts_many_drafts_verifies_and_one_that_accepts_few_decode
 def test_a_new_row_counts_at_the_average_of_all_rows():
     c = choice(prior=2.8)
     assert c.acceptance.expected(9) == 2.8
+    assert not c.acceptance.known(9)
     run(c, [1], {1: 0}, 200)
     assert c.acceptance.expected(9) < 2.8
-    prior = c.acceptance.prior
-    c.acceptance.record(5, 0)  # one step moves a new row from the average of all rows, by BETA
-    assert c.acceptance.expected(5) == pytest.approx(prior * (1 - RowAcceptance.BETA))
+    # a row's FIRST record is weighted fully (like StepTimes' first steps), so one verify step sets the row's
+    # expectation to what it observed instead of moving 20% from the average of all rows
+    c.acceptance.record(5, 0)
+    assert c.acceptance.known(5)
+    assert c.acceptance.expected(5) == 0.0
+    # the next record weights by 1/n = 0.5 (still above BETA), and later records fall back to the BETA floor
+    c.acceptance.record(5, 5)
+    assert c.acceptance.expected(5) == pytest.approx(2.5)
+    for _ in range(30):
+        c.acceptance.record(5, 5)
+    assert c.acceptance.expected(5) == pytest.approx(5.0, abs=0.01)
 
 
 def test_rows_that_verified_zeros_say_nothing_of_their_acceptance():
@@ -78,25 +87,26 @@ def probe_gaps(decisions: list[bool], steps: int) -> list[int]:
 
 def test_probes_come_often_near_the_break_even_point_and_seldom_far_below_it():
     # a verify step takes 2.46 plain steps' time: drafts pay above 1.46 accepted drafts a step. A probe costs
-    # 1.46 tokens for its first step (it verifies zeros) and 1.46 - accepted for each other step.
+    # 1.46 tokens for its first step (it verifies zeros) and 1.46 - accepted for its other step.
     far = probe_gaps(run(choice(), [3], {3: 0}, 1500), DraftChoice.PROBE_STEPS)
     near = probe_gaps(run(choice(), [3], {3: 1}, 1500), DraftChoice.PROBE_STEPS)
     ratio, share = 24.6 / 10.0, DraftChoice.PROBE_SHARE
-    # 117 and 57 plain steps (1 less while the row's average has not reached its acceptance)
-    assert math.ceil((ratio - 1 + 3 * (ratio - 1)) / share) - far[-1] in (0, 1)
-    assert math.ceil((ratio - 1 + 3 * (ratio - 2)) / share) - near[-1] in (0, 1)
+    # 146 and 96 plain steps: the row's first record is weighted fully, so its expectation is exactly its
+    # acceptance from the first verify step on (1 less because the probe starts on the interval-th plain step)
+    assert math.ceil((ratio - 1 + (DraftChoice.PROBE_STEPS - 1) * (ratio - 1)) / share) - far[-1] in (0, 1)
+    assert math.ceil((ratio - 1 + (DraftChoice.PROBE_STEPS - 1) * (ratio - 2)) / share) - near[-1] in (0, 1)
 
 
 def test_a_row_gets_drafts_back_soon_after_a_long_plain_run():
     """The probes do not back off: after a long run of text that the drafter predicts badly, text that it predicts
-    well (code after prose) gets drafts within one probe interval."""
+    well (code after prose) gets drafts within one probe interval and keeps them."""
     for before in (1000, 1500, 2000):
         c = choice()
         acceptance = {21: 0}
         run(c, [21], acceptance, before)
         acceptance[21] = 3
         interval = c.probe_after([21])
-        decisions = run(c, [21], acceptance, 300)
+        decisions = run(c, [21], acceptance, 800)
         assert decisions.index(True) <= interval and sum(decisions) >= 0.6 * len(decisions)
 
 
@@ -111,14 +121,20 @@ def test_a_probe_that_finds_drafts_paying_again_keeps_them():
 
 
 def test_a_bucket_that_verifies_keeps_drafts_within_the_margin():
-    c = choice()
-    # 1.46 drafts is the break-even; 1.3 is within the 10% margin of a bucket that verifies
-    c.acceptance.rows[6] = 1.3
+    # a ratio of exactly 2.5 (plain 10 ms, verify 25 ms), so the break-even acceptance is exactly 1.5 drafts
+    exact = StepCosts(lambda rows: 10.0, lambda rows: 25.0)
+    c = DraftChoice(7, exact, max_rows=64, prior=2.8, buckets=BUCKETS)
+    # MARGIN is 1.0: a bucket that verifies keeps drafts exactly at the break-even (spec == plain) ...
+    c.acceptance.rows[6] = 1.5
     spec, plain = c.rates([6])
-    assert spec < plain <= spec * c.MARGIN
-    assert c.speculate([6])  # drafting by default: keeps drafts
+    assert spec == plain
+    assert c.speculate([6])  # drafting by default: keeps drafts at the break-even
     c._drafting[1] = False
-    assert not c.speculate([6])  # plain: needs spec > plain to start
+    assert not c.speculate([6])  # plain: needs spec > plain to start, so the break-even stays plain
+    # ... and above it, both decide to draft
+    c.acceptance.rows[6] = 1.6
+    c._drafting[1] = False
+    assert c.speculate([6])
 
 
 def test_probes_cost_a_small_share_of_the_tokens_and_come_only_where_drafts_could_pay():
@@ -195,7 +211,7 @@ def test_measured_times_are_reported_and_never_decide():
     # the fit still decides: the same rates, the same probe interval, the same decision as before the measurements
     assert c.rates([1]) == pytest.approx(rates)
     assert c.probe_after([1]) == pytest.approx(probe)
-    assert c.speculate([1]) is True  # 1.55 tokens/ms against 0.1: the clock would have said no
+    assert c.speculate([1]) is True  # 3.8 tokens over 24.6 ms against 1 over 10 ms: the clock would have said no
 
 
 def test_the_probe_interval_is_the_fitted_ratio_s_arithmetic():
@@ -230,10 +246,32 @@ def test_released_rows_are_forgotten_and_old_rows_drop_out():
     c.verified([1, 2], np.array([5, 5]))
     c.forget([1])
     assert 1 not in c.acceptance.rows and 2 in c.acceptance.rows
+    assert 1 not in c.acceptance.counts and 2 in c.acceptance.counts
     acceptance = RowAcceptance(1.0)
     for sequence in range(RowAcceptance.LIMIT + 10):
         acceptance.record(sequence, 1)
     assert len(acceptance.rows) == RowAcceptance.LIMIT and 0 not in acceptance.rows
+    assert len(acceptance.counts) == RowAcceptance.LIMIT and 0 not in acceptance.counts
+
+
+def test_a_fresh_bucket_probes_after_probe_first_and_a_hopeless_one_never_probes():
+    """A bucket whose rows have NO acceptance record probes after PROBE_FIRST plain steps instead of waiting
+    probe_after, which prices a probe against an acceptance nobody has measured. A fresh row with prior 0 does
+    not draft on faith, and a bucket where drafts cannot pay never probes even when it is fresh."""
+    c = choice(prior=0.0)
+    decisions = run(c, [21], {21: 0}, 60)
+    assert not decisions[0], "a row with no evidence must not draft"
+    # no acceptance record: the first probe is after PROBE_FIRST plain steps, not probe_after's interval
+    assert c.probe_after([21]) > DraftChoice.PROBE_FIRST
+    starts = [i for i, d in enumerate(decisions) if d and (i == 0 or not decisions[i - 1])]
+    assert starts[0] == DraftChoice.PROBE_FIRST - 1
+    assert decisions[starts[0] : starts[0] + DraftChoice.PROBE_STEPS] == [True] * DraftChoice.PROBE_STEPS
+    # the probe's verify step is the row's first record, and known() says so
+    assert c.acceptance.known(21)
+    # 16 rows: a verify step of 8 launches loses even with every draft accepted, so a fresh bucket never probes
+    rows = list(range(10, 26))
+    decisions = run(choice(prior=0.0), rows, dict.fromkeys(rows, 0), 200)
+    assert not any(decisions)
 
 
 def test_a_lasting_rise_in_step_time_is_measured_and_one_stall_is_not():

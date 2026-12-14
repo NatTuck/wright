@@ -25,7 +25,6 @@ import numpy as np
 from resin_models_gaudi.deepseek_v41 import cp4 as C4
 from resin_models_gaudi.deepseek_v41.cache import WINDOW_GROUP
 from resin_models_gaudi.deepseek_v41.model import (
-    _REGISTERS,
     _SAMPLE_LAST,
     _SAMPLE_TABLE,
     _SAMPLED,
@@ -303,6 +302,42 @@ def _announce_no_ccl(rank: int) -> None:
     )
 
 
+def _win_copy_sources(m, layer: int, copy) -> list:
+    """The ``src`` addresses of a window copy's rows, as ints or `Scaled` operands (register-relative).
+
+    ``win_arena`` (rank 0's slice 0) is relative to the arena's per-layer window page, whose first row is
+    the round's register ``C4.R_WIN_PRIOR`` (``win_prior_row + layer_rows[layer]``); the other two bases are
+    host constants.
+    """
+    if copy.base == "win_lin":
+        base = m.cp4.buf["win_lin"]
+        return [base + C4.KV_ROW_BYTES * r for r in copy.src]
+    if copy.base == "win_src":
+        base = m.cp4.buf["win_src"] + (getattr(m, "rank", 0) - 1) * C4.SEAM_ROWS * C4.KV_ROW_BYTES
+        return [base + C4.KV_ROW_BYTES * r for r in copy.src]
+    if copy.base == "win_arena":
+        row = m.cp4.win_page_row(layer) if hasattr(m.cp4, "win_page_row") else None
+        if row is None:
+            raise RuntimeError(
+                "CP4 round: rank 0's slice 0 needs the previous round's 128 positions out of this layer's "
+                "ARENA window page, and the round's window-ring publication is not bound yet (the open F5 "
+                "item: `cp4.window_ring_store`/`cp4.publish_rows` are defined but never launched, and the "
+                "page's first row comes from the Engine's block table). Reading the linear staging instead "
+                "would hand the round's first 128 queries another layer's keys with `kmin` 0, so the round "
+                "refuses by name: set `Cp4.win_prior_row` (the page's first arena row) for layer "
+                f"{layer}, or serve this prompt with the ordinary path (a round at start_pos 0 needs no "
+                "prior copy)."
+            )
+        layer_row = m.cp4.layer_rows[layer]
+        return [
+            C4.scaled(
+                m.arena + (layer_row + r) * C4.KV_ROW_BYTES, C4.R_WIN_PRIOR, C4.KV_ROW_BYTES
+            )
+            for r in copy.src
+        ]
+    raise RuntimeError(f"CP4 window copy from an unknown base {copy.base!r}")
+
+
 def _win_copy_source(m, layer: int, copy) -> int:
     """The base address a window copy's ``src`` row numbers index, by ``IndexCopy.base``.
 
@@ -358,7 +393,9 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
     if no_ccl():
         _announce_no_ccl(m.rank)
     prog = m._cp4_program(rnd)
-    native = GaudiProgram(_REGISTERS)
+    # the round's own register file: its per-round values (cp4.R_*) are `Scaled` operands over it, written by
+    # the runner before `cp4_pass`, so this program is built once per geometry/rank
+    native = GaudiProgram(C4.CP4_REGISTERS)
 
     # How many kernels the round is: the device half of the round is ~1.08 s, and if that is ~50 us an op then
     # the round is launch-bound rather than compute-bound and no single kernel's efficiency is the story. Counted
@@ -386,7 +423,12 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
         _launch_by_kind[_section_kind[0]] = _launch_by_kind.get(_section_kind[0], 0) + 1
         if isinstance(op, _IxMergeOp):
             copy_multi("ix_merge", op.copy[0].tolist(), op.copy[1].tolist(), op.copy[2].tolist())
-        native.launch(op.recipe.handle, op.slots.tolist(), op.addresses.tolist())
+        native.launch(
+            op.recipe.handle,
+            op.slots.tolist(),
+            op.addresses.tolist(),
+            [(slot, operand) for slot, operand in getattr(op, "dynamic", ())],
+        )
 
     _trace = os.environ.get("RESIN_DS41_CP4_TRACE", "") not in ("", "0")
     _ordinal = [0]
@@ -430,10 +472,16 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
         elif kind.startswith("allgather:"):
             if kind == "allgather:compressed":
                 # the compressor wrote the arena's page layout into the staging, so one gather moves the
-                # latent pages and their index pages together
+                # latent pages and their index pages together; the destination is the owner's pool at page
+                # `start_pos / ratio / 128` -- affine in the round's `R_START_POS` register
+                recv = C4.scaled(
+                    C4.pool_of(m, payload.layer),
+                    C4.R_START_POS,
+                    C4.PAIR_ROWS * C4.KV_ROW_BYTES // (payload.ratio * C4.WINDOW),
+                )
                 native.allgather(
                     m.cp4.buf["comp_stage"],
-                    payload_pool(m, payload),
+                    recv,
                     payload.rows_per_rank * C4.KV_ROW_BYTES // 4,
                 )
             else:
@@ -449,8 +497,8 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             # START, i.e. EIGHT records from record 0 -- neither the right count nor the right offset. It was
             # harmless only because NOTHING EVER EMITTED IT: a handler that is never called is a handler that
             # was never checked, and a constant that has never been executed has never been verified.
-            root, row = payload
-            at = m.cp4.buf["comp_state"] + 4 * 2 * m.d.head_dim * row
+            root, oi = payload
+            at = C4.scaled(m.cp4.buf["comp_state"], C4.R_PENDING + oi, 4 * 2 * m.d.head_dim)
             native.broadcast(at, at, 2 * m.d.head_dim, root=root)
         elif kind.startswith("broadcast:last_"):
             send, recv, count, root = payload
@@ -461,10 +509,6 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
         elif kind == "reduce_scatter:moe_out":
             send, recv, count = payload
             native.reduce_scatter(send, recv, count, bf16=False)
-
-    def payload_pool(m, seam):
-        # the OWNER's pool: `seam.layer` is the KV source this round is writing
-        return C4.pool_of(m, seam.layer) + seam.dst_row * C4.KV_ROW_BYTES
 
     for section in C4.round_sections(rnd, m.cfg, m.n_layers,
                                      engram_layers=m.engram_layers,
@@ -503,27 +547,41 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             if _probe is not None and section.layer == 0:
                 probe(2, _p4)
             # the compressed-history scatter: this round's entries into the arena's HISTORY blocks, so that a
-            # decode (or an ordinary tail row, or a prefix hit) after the round reads real entries
-            for src, dst_row, rows in prog.get("hist_publish") or []:
-                copy_multi("hist_publish", 
-                    [m.cp4.buf["comp_pool"] + src],
-                    [rows * C4.KV_ROW_BYTES],
-                    [m.arena + dst_row * C4.KV_ROW_BYTES],
-                )
+            # decode (or an ordinary tail row, or a prefix hit) after the round reads real entries. ONCE, at
+            # the layer that owns it -- `prog["hist_publish"]` is filled once before the walk, so iterating it
+            # at every seam section issued the same 80 copies 40 times (3200 copy_multi a round, 160 MB of D2D
+            # instead of 4 MB). Both offsets are register-relative: the source in `R_START_POS`, the
+            # destination's block row in `R_HIST_BASE + k`.
+            if section.layer == prog.get("hist_publish_layer"):
+                for src_base, src_scale, dst_base, reg, rows in prog.get("hist_publish") or []:
+                    copy_multi(
+                        "hist_publish",
+                        [C4.scaled(m.cp4.buf["comp_pool"] + src_base, C4.R_START_POS, src_scale)],
+                        [rows * C4.KV_ROW_BYTES],
+                        [C4.scaled(m.arena + dst_base, reg, C4.KV_ROW_BYTES)],
+                    )
         elif kind == "win_copy":
             copy = prog["win_copy"][(section.layer, section.slice)]
             if copy is not None:
                 # the copy names its own source buffer (`IndexCopy.base`): the linear staging, the window
                 # gather's receive block, or the ARENA page the round's ring publication writes
-                source = _win_copy_source(m, section.layer, copy)
-                copy_multi("win_copy", 
-                    [source + C4.KV_ROW_BYTES * r for r in copy.src],
+                copy_multi(
+                    "win_copy",
+                    _win_copy_sources(m, section.layer, copy),
                     [C4.KV_ROW_BYTES] * len(copy.src),
                     [m.cp4.buf["win_lin"] + C4.KV_ROW_BYTES * r for r in copy.dst],
                 )
         elif kind == "attn":
-            for op in prog["attn"][(section.layer, section.slice)]:
-                launch(op)
+            for item in prog["attn"][(section.layer, section.slice)]:
+                if isinstance(item, tuple):
+                    # a `take` group: the visible index-chain score launches (register C4.R_IX1/R_IX2)
+                    _, reg, ops = item
+                    native.take(reg)
+                    for op in ops:
+                        launch(op)
+                    native.end()
+                else:
+                    launch(item)
         elif kind == "pad":
             for src, dst, nbytes in prog["pad"][(section.layer, section.slice)]:
                 copy_multi("pad", 
@@ -569,16 +627,27 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                     # the staging's last page AFTER this layer's slice stores (the per-slice attention)
                     probe(3, m.cp4.buf["win_lin"] + (C4.WIN_STAGE_ROWS - 129) * C4.KV_ROW_BYTES)
                 for _i, (kind, src, dst, nbytes) in enumerate(_pub):
-                    base = {
-                        "lin": m.cp4.buf["win_lin"],
-                        "pad": m.cp4.buf["win_pad_tail"],
-                        "src": m.cp4.buf["win_src"],
-                    }[kind]
+                    layer_row = m.cp4.layer_rows[section.layer]
+                    if kind == "src":
+                        src_op = C4.scaled(
+                            m.cp4.buf["win_src"] + src, C4.R_OWNER_RANK, C4.SEAM_ROWS * C4.KV_ROW_BYTES
+                        )
+                        probe_src = m.cp4.buf["win_src"] + src
+                    else:
+                        src_op = {"lin": m.cp4.buf["win_lin"], "pad": m.cp4.buf["win_pad_tail"]}[
+                            kind
+                        ] + src
+                        probe_src = src_op
+                    dst_op = C4.scaled(
+                        m.arena + layer_row * C4.KV_ROW_BYTES + dst, C4.R_WIN_PUB, C4.KV_ROW_BYTES
+                    )
                     if _probe is not None and section.layer == 0 and _i == 0:
-                        probe(4, base + src)  # the source, in stream order, immediately before the copy
-                    copy_multi("publish", [base + src], [nbytes], [m.arena + dst])
+                        probe(4, probe_src)  # the source, in stream order, immediately before the copy
+                    copy_multi("publish", [src_op], [nbytes], [dst_op])
                     if _probe is not None and section.layer == 0 and _i == 0:
-                        probe(5, m.arena + dst)  # and the destination, immediately after it
+                        probe(
+                            5, m.arena + layer_row * C4.KV_ROW_BYTES + dst
+                        )  # and the destination, immediately after it
                 # the DEBUG per-layer capture rides the same section (its copies are single-source too, so the
                 # two kinds are told apart by their buffers)
                 for layer, sources, dsts in prog.get("capture") or []:
@@ -623,7 +692,8 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             file=_sys.stderr,
             flush=True,
         )
-    return native
+    # the program plus its dynamic (register) bindings, for the runner's per-round address check
+    return native, prog.get("dyn") or []
 
 
 def _sampler(io, m, sample, s: Shape, R: int) -> None:

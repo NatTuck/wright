@@ -22,6 +22,7 @@ Engram hash ids are computed on the host from each row's last tokens (``Row.befo
 
 from __future__ import annotations
 
+import bisect
 import hashlib as _hashlib
 import os
 import os as _os
@@ -791,6 +792,8 @@ class DeepSeekV41Gaudi:
         # RESIN_DS41_CP4_DEBUG: the CP4 round's per-layer capture (and the graph-side debug outputs). Read here
         # because the CP4 GRAPHS are built before the arena (and its buffers) exist.
         self._cp4_capture = os.environ.get("RESIN_DS41_CP4_DEBUG") not in (None, "", "0")
+        # the dynamic (register) bindings collected while a CP4 round program is built (model._cp4_program)
+        self._cp4_dyn: list | None = None
         self.ledger = None
         self.recipes = recipes or RecipeCache(device)
         self.src = reader(checkpoint)
@@ -1506,6 +1509,9 @@ class DeepSeekV41Gaudi:
         s = Shape(R, True)
         tb, base = self.tables[s], self.table
         b = self.cp4.buf
+        # the round's varying bindings are `Scaled` operands over the CP4 register file (cp4.R_*), collected
+        # here so the runner can check every resolved address per round (`_cp4_programs`)
+        self._cp4_dyn = []
         # WHERE THE BUILD'S TIME GOES, because at 512k it is 640-970 ms a round against 175-203 ms at 4k and
         # it tracks `pages = kmax/128`: something here is linear in CONTEXT. Naming it beats guessing at it --
         # the last four guesses in this area were all wrong. Reported with the round's host phases.
@@ -1705,8 +1711,6 @@ class DeepSeekV41Gaudi:
                                  "cmp_state": self.state} if ratio > 1 else {})},
                         )
                     )  # fmt: skip
-            tail_sl = max(0, rnd.ring_tail_end(self.rank))
-
             # `layer` is BOUND AS A DEFAULT, not read from the enclosing scope: this closure is defined
             # inside `for layer in range(self.n_layers)`, so an unbound reference would silently make
             # every layer the last one the moment a call site moved out of the iteration -- which the
@@ -1724,26 +1728,32 @@ class DeepSeekV41Gaudi:
                 was fresh (zeros); in later rounds it held the previous round's last-layer value, which is why
                 the page looked plausible and the fault hid.
                 """
+                def sl_slice(name: str, lanes: int, width: int = 4):
+                    """``sl`` for a constant slice, or the tail register when ``slice_`` is None."""
+                    if slice_ is None:
+                        return C4.scaled(b[name], C4.R_TAIL_SL, width * lanes * R)
+                    return sl(name, slice_, lanes, width)
+
                 return {
                     # an engram layer's graph is `residual=False`: it starts from the post-engram residual
                     # (x2), so the cross-rank window handoff on layers 1/14 must carry x2 and not pre-engram
                     # keys
-                    "X": sl(cp4_attention_input(layer, self.engram_layers), slice_, 4 * cfg.hidden_size),
+                    "X": sl_slice(cp4_attention_input(layer, self.engram_layers), 4 * cfg.hidden_size),
                     # LAYER 0's coefficients are the IDENTITY constant, exactly as the ordinary path binds
                     # `c_identity[T]` there: the embed graph does not write `c`
-                    "c": sl("pre_mix1", slice_, COEF_LANES) if layer else self.c_identity[R],
+                    "c": sl_slice("pre_mix1", COEF_LANES) if layer else self.c_identity[R],
                     # and layer 0 has no previous ffn partial
-                    "p": sl(f"p_ffn{layer % 2}", slice_, cfg.hidden_size) if layer
-                    else sl("p_zero", slice_, cfg.hidden_size),
-                    "rt": sl("rt", slice_, 64),
-                    "q_all": sl("q_all", slice_, cfg.num_attention_heads * cfg.head_dim, 2),
+                    "p": sl_slice(f"p_ffn{layer % 2}", cfg.hidden_size) if layer
+                    else sl_slice("p_zero", cfg.hidden_size),
+                    "rt": sl_slice("rt", 64),
+                    "q_all": sl_slice("q_all", cfg.num_attention_heads * cfg.head_dim, 2),
                 }
 
             # the tail stores the LAST slice's keys before the window gather. It is the same attention graph,
             # so its side outputs go to scratch: writing them to the real coefficient/partial buffers would
             # clobber what the per-slice attention is about to produce.
             attn_io = {
-                **attn_in(tail_sl),
+                **attn_in(None),
                 "X_out": b["tail_x"],
                 "c_out": b["tail_c"],
                 "p_out": b["tail_p"],
@@ -1781,15 +1791,19 @@ class DeepSeekV41Gaudi:
                  # slice has its own `klen` (WINDOW + its real rows). The store is driven by `rows`, but the
                  # attention half of this launch reads `slots`, and a wrong `klen` made it read past the real
                  # rows -- harmless (its outputs go to scratch) and not a reason to leave it wrong.
-                 "slots": b["win_slots"] + 4 * 64 * tail_sl,
-                 "tok": sl_tok(tail_sl), "cs": sl_cs(tail_sl, ratio),
-                 "cs_inv": sl_cs(tail_sl, ratio, True), "meta": sl_meta(tail_sl),
+                 "slots": C4.scaled(b["win_slots"], C4.R_TAIL_SL, 4 * 64),
+                 "tok": C4.scaled(b["cp4_tok"], C4.R_TAIL_SL, 4 * R),
+                 "cs": C4.scaled(b[f"cp4_cs{1 if ratio else 0}"], C4.R_TAIL_SL, 4 * 128 * R),
+                 "cs_inv": C4.scaled(
+                     b[f"cp4_cs{1 if ratio else 0}_inv"], C4.R_TAIL_SL, 4 * 128 * R
+                 ),
+                 "meta": C4.scaled(b["cp4_meta"], C4.R_TAIL_SL, 256),
                  **({"cp4_dbg_mx": b["cap_mx"], "cp4_dbg_ls": b["cap_ls"],
                     "cp4_dbg_q": b["cap_q_full"], "cp4_dbg_ola0": b["cap_ola0_full"],
                     "cp4_dbg_cat": b["cap_cat_full"], "cp4_dbg_q8": b["cap_q8_full"],
                     "cp4_dbg_qs": b["cap_qs_l"] + 4 * C4.R * layer}
                     if self._cp4_capture else {}),
-                 "rows": rows_base + 4 * 8 * C4.R * tail_sl,
+                 "rows": C4.scaled(rows_base, C4.R_TAIL_SL, 4 * 8 * C4.R),
                  "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
                  "cmp_loff": b["cp4_loff0"] if ratio else 0},
             )  # fmt: skip
@@ -1815,16 +1829,14 @@ class DeepSeekV41Gaudi:
                 # The compressor's launches (`seam["kv"]`) are submitted before `seam["collectives"]` in the
                 # walk, so the owner has written the record by the time this runs.
                 if ratio > 1 and self.cp4.pending_block is not None:
+                    # (root, pending owner index): the state row itself is the round's register
+                    # `cp4.R_PENDING + oi` (cp4.round_registers), so the program does not bake it
                     seam["collectives"].append(
                         (
                             "broadcast:compressor_state",
                             (
                                 rnd.owner.rank,
-                                int(
-                                    self.geo.state_row(
-                                        self.cp4.pending_block, layer, rnd.real_end - 1
-                                    )
-                                ),
+                                self.geo.pending_owners.index(layer),
                             ),
                         )
                     )
@@ -1832,11 +1844,12 @@ class DeepSeekV41Gaudi:
             if layer == max(C4.kv_source_layers(self.cfg, self.n_layers)):
                 # AFTER the last KV source's seam every owner's pool holds this round's pages, so they can be
                 # scattered into the arena's HISTORY blocks -- what an ordinary tail row, a decode after the
-                # round and a prefix-cache hit read
-                _rows = getattr(self.cp4, "hist_block_rows", None)
-                if _rows is not None:
-                    prog["hist_publish"] = C4.comp_history_copies(
-                        rnd, self.geo, _rows, self.cp4.buf["comp_pool_bytes"]
+                # round and a prefix-cache hit read. Register-relative (start_pos, history block rows), so
+                # the program does not bake this round's block table.
+                prog["hist_publish_layer"] = layer
+                if getattr(self.cp4, "hist_block_rows", None) is not None:
+                    prog["hist_publish"] = C4.history_copies(
+                        rnd, self.geo, self.cp4.buf["comp_pool_bytes"]
                     )
             prog["seam"][layer] = seam
             # 2b. per slice: the pre-slice window copy, the attention, the route
@@ -2191,7 +2204,7 @@ class DeepSeekV41Gaudi:
                 if hasattr(self.cp4, "win_page_row")
                 else None
             )
-            prog["publish"][layer] = C4.publish_copies(rnd, _page) if _page is not None else []
+            prog["publish"][layer] = C4.publish_copies(rnd) if _page is not None else []
             if self._cp4_capture and layer < 2:
                 # WHICH rows this round publishes: the round's own tail page, its rows 0 .. n-1 (the page is
                 # LEFT-aligned by position) and the page's scale row
@@ -2251,18 +2264,15 @@ class DeepSeekV41Gaudi:
         # the sampler reads. The owner's column is a host-computed address: every rank knows which rank, which
         # slice and which row holds the round's last real token.
         owner = rnd.owner
-        row = owner.local % C4.R
-        # a token's features ARE contiguous (dim0 is the contiguous dim), so the owner's column is a copy
-        owner_x = sl("x0", owner.slice, 4 * cfg.hidden_size) + 4 * 4 * cfg.hidden_size * row
-        owner_p = (
-            sl(f"p_ffn{self.n_layers % 2}", owner.slice, cfg.hidden_size)
-            + 4 * cfg.hidden_size * row
-        )
+        # a token's features ARE contiguous (dim0 is the contiguous dim), so the owner's column is a copy;
+        # both addresses are affine in R_OWNER_COL = owner.slice * R + owner.local % R
+        owner_x = C4.scaled(b["x0"], C4.R_OWNER_COL, 4 * 4 * cfg.hidden_size)
+        owner_p = C4.scaled(b[f"p_ffn{self.n_layers % 2}"], C4.R_OWNER_COL, 4 * cfg.hidden_size)
         # a coefficient table is lane-major, so the owner's 24 lanes are strided: gather the row
         prog["head_col"] = self._op(
             self.r["cp4/col"], None,
-            {"c": sl("pre_mix1", owner.slice, COEF_LANES), "cols": b["owner_col"],
-             "c_out": b["col_c"]},
+            {"c": C4.scaled(b["pre_mix1"], C4.R_OWNER_SLICE, 4 * COEF_LANES * R),
+             "cols": b["owner_col"], "c_out": b["col_c"]},
         )  # fmt: skip
         prog["head_bcast"] = [
             ("broadcast:last_x", (owner_x, b["head_x"], 4 * cfg.hidden_size, owner.rank)),
@@ -2281,6 +2291,8 @@ class DeepSeekV41Gaudi:
         # the last round, for the per-step dump: a divergence between CP4 and the ordinary path has to be
         # localised to a layer, and the ordinary path's own dump walks `_programs`
         self._cp4_last = (rnd, prog)
+        prog["dyn"] = self._cp4_dyn or []
+        self._cp4_dyn = None
         if _pp[0]:
             import sys as _sys
             import time as _time
@@ -2372,11 +2384,17 @@ class DeepSeekV41Gaudi:
         # `ixchunks` branch). Taking only `ops["ixp"]`/`ops["ixsel"]` took the LAST chunk -- at R=512 and
         # `ix_slab_cols`=128 that is columns 384..511 alone, so columns 0..383 of every compressed layer kept
         # the previous layer's listing and selected the wrong keys.
+        # THE SCORE GROUPS ARE TAKEN, NOT UNROLLED: the chain is built for the whole capacity (32 ratio-1
+        # groups, 16 ratio-2), and the round's last column sees only `visible_groups` of them (the register
+        # `C4.R_IX1`/`R_IX2`, set per round). Emitting them as a `take` group -- the same control the ordinary
+        # step program uses (`native.take(_R_IX[ratio])`) -- keeps the program shape constant across depths
+        # and launches only the visible tiles: 1664 score launches/round became 104 at 20k, 688 at 200k.
+        reg = C4.R_IX1 if ratio == 1 else C4.R_IX2
         out: list = []
         chunks = ops.get("ixchunks")
         if chunks:
             for scores, plain_sel, _pfsel in chunks:
-                out.extend(scores)
+                out.append(("take", reg, list(scores)))
                 if plain_sel is not None:
                     out.append(plain_sel)
             if os.environ.get("RESIN_DS41_CP4_DEBUG"):
@@ -2385,7 +2403,7 @@ class DeepSeekV41Gaudi:
                 _sel = chunks[0][1]
                 print(
                     f"[cp4ix] rank {self.rank} L{layer} slice {slice_} ratio {ratio}: "
-                    f"{len(out)} launches, {len(chunks)} chunks; "
+                    f"{sum(len(x[2]) + 1 for x in out)} launches, {len(chunks)} chunks; "
                     f"sel ix_list {_sel.addresses[_sel.index('ix_list')]:#x} "
                     f"ix_lslots {_sel.addresses[_sel.index('ix_lslots')]:#x} "
                     f"ix_vis {_sel.addresses[_sel.index('ix_vis')]:#x} "
@@ -2399,7 +2417,9 @@ class DeepSeekV41Gaudi:
                     flush=True,
                 )
             return out
-        return list(ops.get("ixp") or []) + ([ops["ixsel"]] if ops.get("ixsel") else [])
+        return [("take", reg, list(ops.get("ixp") or []))] + (
+            [ops["ixsel"]] if ops.get("ixsel") else []
+        )
 
     def _refresh_consts(self) -> None:
         """Allocate the constant inputs any recipe needs that is not there yet.
@@ -2438,36 +2458,65 @@ class DeepSeekV41Gaudi:
         # ones factors, `cp4_loff0`, `moe_meta`) and every ordinary buffer the round also binds -- `logits`,
         # `logits_all`, the `io[...]` tables, `state`, the step image -- so a section overrunning one of those
         # was silently unchecked. A duplicate span is harmless: the first match wins.
-        spans = list(getattr(self, "_cp4_spans", None) or ()) + list(
-            getattr(self, "_spans", None) or ()
-        )
-        if not spans:
+        if not self._span_table():
             return
         for name, address in bound.items():
             tensor = recipe.persistent.get(name)
             if tensor is None:
                 continue
-            for start, stop in spans:
-                if start <= address < stop:
-                    if address + tensor.nbytes > stop:
-                        named = self.cp4.buf if self.cp4 is not None else {}
-                        owner = next(
-                            (n for n, a in named.items() if a == start), f"{start:#x}"
-                        )
-                        raise RuntimeError(
-                            f"{recipe.name}: {name} declares {tensor.nbytes} bytes "
-                            f"({tensor.shape} dtype {tensor.dtype}) but is bound {address - start} bytes into the "
-                            f"buffer '{owner}', which is only {stop - start} -- {tensor.nbytes} "
-                            "do not fit. A section that runs past its buffer overlaps its neighbour, which "
-                            "Synapse reports as two overlapping sections (status 30)."
-                        )
-                    break
+            hit = self._span_of(address)
+            if hit is not None:
+                start, stop = hit
+                if address + tensor.nbytes > stop:
+                    named = self.cp4.buf if self.cp4 is not None else {}
+                    owner = next(
+                        (n for n, a in named.items() if a == start), f"{start:#x}"
+                    )
+                    raise RuntimeError(
+                        f"{recipe.name}: {name} declares {tensor.nbytes} bytes "
+                        f"({tensor.shape} dtype {tensor.dtype}) but is bound {address - start} bytes into the "
+                        f"buffer '{owner}', which is only {stop - start} -- {tensor.nbytes} "
+                        "do not fit. A section that runs past its buffer overlaps its neighbour, which "
+                        "Synapse reports as two overlapping sections (status 30)."
+                    )
 
     def _ledger_field(self, reading: str, field: str) -> int:
         """A ledger reading's field, or 0 when that point has not been recorded yet (the CP4 compile records
         its point before the arena's readings exist)."""
         found = self.ledger.by_name(reading)
         return 0 if found is None else int(getattr(found, field) or 0)
+
+    def _span_table(self):
+        """The allocation spans, sorted by start, cached until the allocation count changes.
+
+        `_cp4_check_binds` used to scan every span for every binding of every op: ~25-35 M Python iterations
+        per CP4 round program (measured `[cp4prog] layers` 920 ms). The spans are disjoint allocations, so a
+        bisect on the starts is exact and O(log n)."""
+        key = (
+            len(getattr(self, "_spans", ()) or ()),
+            len(getattr(self, "_cp4_spans", ()) or ()),
+        )
+        cached = getattr(self, "_span_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        merged = list(getattr(self, "_cp4_spans", None) or ()) + list(
+            getattr(self, "_spans", None) or ()
+        )
+        merged.sort()
+        starts = [s for s, _ in merged]
+        self._span_cache = (key, merged, starts)
+        return merged
+
+    def _span_of(self, address: int):
+        """The allocation span holding ``address`` (bisect over sorted starts), or None."""
+        table = self._span_table()
+        if not table:
+            return None
+        _, merged, starts = self._span_cache
+        i = bisect.bisect_right(starts, address) - 1
+        if i >= 0 and address < merged[i][1]:
+            return merged[i]
+        return None
 
     def _cp4_const(self, array: np.ndarray) -> int:
         a = np.ascontiguousarray(array)
@@ -5005,10 +5054,18 @@ class DeepSeekV41Gaudi:
         self, recipe: Recipe, layer: int | None, names: dict[str, int], copy=None
     ) -> _Op:
         bound: dict[str, int] = {}
+        dynamic: list[tuple[int, tuple[int, int, int]]] = []
         missing: dict[str, list[str]] = {}
         for n in recipe.persistent:
             if n in names:
-                bound[n] = names[n]
+                value = names[n]
+                if isinstance(value, tuple):
+                    # a `Scaled` operand: the step's register file decides the address (CP4 round)
+                    dynamic.append((recipe.slot(n), value))
+                    if self._cp4_dyn is not None:
+                        self._cp4_dyn.append((recipe.name, n, value))
+                    continue
+                bound[n] = value
             elif layer is not None and f"l{layer}.{n}" in self.w:
                 bound[n] = self.w[f"l{layer}.{n}"]
             elif n in self.w:
@@ -5045,7 +5102,9 @@ class DeepSeekV41Gaudi:
                     flush=True,
                 )
                 seen.setdefault(address, name)
-        return _IxMergeOp(recipe, bound, copy) if copy else _Op(recipe, bound)
+        if copy:
+            return _IxMergeOp(recipe, bound, copy)
+        return _Op(recipe, bound, dynamic)
 
     def _ix_tile_copy(self, s: Shape, g: int, layer: int = -1) -> tuple[list, list, list]:
         """(src, size, dst) of the per-column copies that place a group's own scores (a (rows, T) tile at

@@ -977,14 +977,18 @@ class Glm53Gaudi:
         return native
 
 class _Op:
-    """One launch: a recipe and its bindings as prepared slot / address arrays."""
+    """One launch: a recipe and its bindings as prepared slot / address arrays.
 
-    __slots__ = ("recipe", "slots", "addresses", "args")
+    ``dynamic``: ``(slot, (base, register, scale))`` bindings the step decides from its register file
+    (``Operand::Scaled``), set after the fixed ones (``Launch.dynamic``)."""
 
-    def __init__(self, recipe: Recipe, names: dict[str, int]) -> None:
+    __slots__ = ("recipe", "slots", "addresses", "args", "dynamic")
+
+    def __init__(self, recipe: Recipe, names: dict[str, int], dynamic=()) -> None:
         self.recipe = recipe
         self.slots = np.array([recipe.slot(n) for n in names], np.int32)
         self.addresses = np.array(list(names.values()), np.uint64)
+        self.dynamic = tuple(dynamic)
         self.args = (
             recipe.handle,
             self.slots.ctypes.data,

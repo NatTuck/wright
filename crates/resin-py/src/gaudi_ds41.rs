@@ -82,6 +82,10 @@ pub(crate) const R_SCORE_BYTES: usize = 19;
 /// prompt logprobs: the scored run's elements per rank (the compact gather's count)
 pub(crate) const R_SCORE_ELEMS: usize = 20;
 pub(crate) const REGISTERS: usize = 22;
+/// The CP4 round program's own register file: the round's per-round values (arena window rows, owner column,
+/// visible index groups, history block rows, ...) are marked as operands and written here before `cp4_pass`,
+/// so the round's program is built once per geometry/rank rather than once per round.
+pub(crate) const CP4_REGISTERS: usize = 64;
 
 /// The I/O program's sections.
 const IO_SECTIONS: [&str; 9] = [
@@ -699,14 +703,25 @@ pub(crate) struct Ds41Executor {
 }
 
 /// The draft policy's step-cost prior (ms) for DSv4.1 on four cards: a plain step is
-/// `plain_0 + plain_row * rows`, and a verify step costs what a plain step of `rows * (k + 1)` columns costs --
-/// the module's own verify form with `launch_row` scaled by the width, and one launch a step (`group` covers every
-/// row a speculative step takes). For `rows <= group` the two are one curve at two arguments:
-/// `verify(rows) == plain(rows * (k + 1))` exactly, because the intercepts are equal and
-/// `launch_row = plain_row * (k + 1)`.
+/// `plain_0 + plain_row * rows`, and a verify step is `scale * launches * (launch_0 + launch_row * min(rows,
+/// group))` in `launches = ceil(rows / group)` launches of up to `group` rows. `group` is the model's
+/// `max_batch_size` (8 in the production preset, so a step of up to that many rows is one launch).
 ///
-/// The anchors are 16.5 ms at width 1 and 63.8 ms at width 8, decode steps measured at 512k on four cards
-/// (TODO.md), so `plain_row = (63.8 - 16.5) / 7` and `plain_0 = 16.5 - plain_row`.
+/// THE FIT IS ANCHORED IN THE MEASURED PLAIN AND VERIFY STEP PERIODS AT ROWS 1 AND 4, production config
+/// (`draft_tokens = 3`, four cards, launch-log step periods):
+///
+/// | | plain | verify round | ratio |
+/// |---|---|---|---|
+/// | 2k, bs 1 | 14.23 | 28.41 | 1.996 |
+/// | 20k, bs 1 | 15.13 | 31.03 | 2.051 |
+/// | 2k, bs 4 | 26.37 | 76.24 | 2.891 |
+/// | 20k, bs 4 | 30.23 | 86.47 | 2.860 |
+///
+/// `plain_0 = 10.2` and `plain_row = 4.57` fit the plain periods (14.77 at 1 row, 28.48 at 4); `launch_0 = 12.5`
+/// and `launch_row = 17.2` fit the verify rounds (29.70 at 1 row, 81.30 at 4). The fitted ratios are 2.011 at
+/// bs 1 and 2.855 at bs 4, against the measured 1.996-2.051 and 2.860-2.891 -- within 1 % at bs 1 and 1.3 % at
+/// bs 4, where the previous anchors (16.5/63.8) were 12-14 % high (2.229 at bs 1, 3.206 at bs 4). The fit is at
+/// production `k = 3`; `_k` stays in the signature for the caller's shape, not because the fit varies with it.
 ///
 /// WHAT IT IS FOR -- EVERYTHING THE DRAFT DECISION READS. It is the only cost model on the decision path, so
 /// `rates`, `speculate` and `probe_after` all consult it on EVERY step, not only a bucket's first:
@@ -720,70 +735,40 @@ pub(crate) struct Ds41Executor {
 ///    rank's own, so a policy that decided with one decided differently on each rank of a tensor-parallel
 ///    replica, and the ranks issued different numbers of collectives. Read `draft_choice.rs`'s module doc.
 ///
-/// THE UNIT IS NOW A RATIO QUESTION, WHICH IS WHY THE TABLE BELOW IS KEPT AND NOT REFITTED AROUND. The fit was
-/// anchored in bench STEP times while the policy once compared measured SPANS, so the unit gap mattered when a
+/// THE UNIT IS NOW A RATIO QUESTION, WHICH IS WHY THE TABLE ABOVE IS BOTH THE ANCHOR AND THE CHECK. The fit was
+/// once anchored in bench STEP times while the policy compared measured SPANS, so the unit gap mattered when a
 /// measurement replaced the fit. It cannot any more: only the ratio reaches a decision, so a fit in the wrong
-/// unit is wrong exactly to the extent that its RATIO is wrong. The ratio is 2.229 here, 2.140 for the run's own
-/// steps and 2.523 for the spans, and the spans were the double-counted ones. At bucket 1, 16k, on `a1799e4`:
+/// unit is wrong exactly to the extent that its RATIO is wrong. The old anchors' ratios were 2.229 (bs 1) and
+/// 3.206 (bs 4), 12-14 % above the measured 1.99-2.05 and 2.86-2.89; this fit's 2.011 and 2.855 are inside those
+/// measured ranges. The table above is the measurement the fit is judged against, and it is now also where the
+/// fit comes from.
 ///
-/// | | plain | verify | ratio |
-/// |---|---|---|---|
-/// | this fit (step times, 512k) | 16.50 | 36.77 | 2.229 |
-/// | the run's own steps (TIMINGS lines) | 12.90 | 27.60 | 2.140 |
-/// | the policy's spans (`draft_step_times`) | 21.45 | 54.11 | 2.523 |
-///
-/// The fit is 20 % high against a plain step (16.50 against 13.80, the bench median; 28 % against the 12.90
-/// wall) and 33-43 % high against a verify (36.77 against 27.60, a round; 25.66, the verify step alone). Its
-/// RATIO is within 4 % of the measured round/plain. THE SPANS IN THAT TABLE ARE THE BEFORE SIDE: they were
-/// measured while `step_started` was set at the top of a call, before `harvest` settled the previous step, so a
-/// span carried the previous step's device wait as well as its own -- the same wait counted twice. `start_step`
-/// sets it after the harvest now, so a span is a step's own cost and the middle and bottom rows should agree.
-/// The table is kept because it is what this prior was fitted against and what the boot that checks the fix is
-/// compared to.
-///
-/// A NUMBER THAT WAS WRONG HERE, since this note is the place to check it: an earlier report said this prior
+/// A NUMBER THAT WAS WRONG HERE, since this note is the place to check it: an earlier report said the prior
 /// overstates a bs1 plain step by 2x. It does not -- that compared the fit against the INTERCEPT of a 16k fit
-/// (8.8 ms) rather than against a step (13.80), and an intercept is not a step. The prior is in the wrong UNIT,
-/// not the wrong size, and the table above is the correction.
+/// (8.8 ms) rather than against a step (13.80), and an intercept is not a step. The prior was in the wrong UNIT,
+/// not the wrong size, and the measured table above is the correction.
 ///
 /// WHAT THE GAP COST, AND WHY IT NO LONGER CAN. `rates` divides tokens -- `1 + the row's expected accepted
-/// drafts`, 2.2 at the `0.4 * k = 1.2` prior -- by the fit, so a bucket's first step drafts iff
-/// `2.2 * MARGIN >= verify/plain`, i.e. iff the ratio is at most 2.42. The three ratios above are 2.229, 2.140
-/// and 2.523. While a measurement replaced the fit, that difference DECIDED: the fit and the measured steps
-/// drafted, the spans declined, and the spans were the double-counted ones -- so a measurement defect reached a
-/// decision rule. That is the sense in which the unit gap "suppressed drafting at the operating point". The
-/// measurement no longer reaches the decision at all (`draft_choice.rs`'s module doc says why it must not), so
-/// what is left of the gap is a question about this fit's RATIO, and the ratio is within 4 % of the measured
-/// round/plain. Do not read this paragraph as a live mechanism; read it as the record of one.
+/// drafts` -- by the fit, so a row drafts iff `(1 + accepted) * MARGIN >= verify/plain`. With `MARGIN` 1.1 and
+/// the old fit, a bs1 row had to average `2.229 / 1.1 - 1 = 1.03` accepted drafts (bs4: `3.206 / 1.1 - 1 = 1.91`)
+/// against a true break-even of 1.0 / 1.8, so drafting ran on low-acceptance prompts where it measured 1-3 %
+/// slower than drafts off (67 vs 69.3 tok/s at 2k bs1; 148 vs 150.1 at 2k bs4, accept rate 0.24-0.30 =
+/// 0.72-0.9 accepted drafts a row), and a fresh bucket drafted on faith from the `0.4 * k = 1.2` prior for its
+/// first 1.2 accepted drafts. `MARGIN` is now 1.0 and the prior is 0.0, so a bucket drafts at the
+/// expected-tokens/ms break-even (`1 + accepted >= ratio`, i.e. 1.01 accepted drafts at bs1 and 1.85 at bs4 --
+/// the measured 1.00-1.05 and 1.86-1.89), a fresh bucket decodes plainly and probes after `PROBE_FIRST = 8`
+/// plain steps (2 verify steps) to measure its first acceptance, and the probe run is sized so probes cost at
+/// most `PROBE_SHARE = 2 %` of a plain run's tokens. On high-acceptance prompts drafting wins 22-50 %.
+/// Do not read the old gap as a live mechanism; read it as the record of one.
 ///
-/// THE THROUGHPUT CONSEQUENCE IS NEGATIVE AND THAT IS EXPECTED -- AND IT IS NOW UNCONDITIONAL. At the acceptance
-/// the 16k run achieved (0.333 a draft = 1.0 accepted) a round returns 2.0 tokens for ~28 ms: 14.0 ms a token
-/// against a plain step's 13.54, so drafting is 0.97x there. `MARGIN` is 1.1, so the policy drafts while
-/// drafting is up to 10 % worse. At bucket 1 the rule is `1 + accepted >= verify/plain / MARGIN`, i.e. the rows'
-/// average accepted drafts must reach `2.229 / 1.1 - 1 = 1.03` of 3: the prior (1.2) clears it, so a fresh bs1
-/// bucket drafts on its first step, and one whose acceptance falls below 1.03 turns off as before. Before the
-/// fix a rank-local measurement could turn that off on one rank and not another, which is a deadlock rather than
-/// a throughput choice: the policy now pays ~3 % at bs1 while the acceptance holds, in exchange for the ranks
-/// agreeing. Do not read that 3 % as a fault in the fix; read the acceptance, and refit this ratio if it is the
-/// thing to change.
-///
-/// WHY IT IS NOT REFITTED HERE. The ratio is the only number that decides, so a refit is a real option and the
-/// honest order is: read `draft_step_times` at bs 1, 2, 4 and 8 from a boot on the fixed policy, then refit to
-/// those numbers with the draft step folded into the verify side. It is not done in the commit that removed the
-/// measurement from the decision, because that commit must be judged on whether the ranks agree, and a refit
-/// would confound the two. And this fit's ratio (2.229) is closer to the measured round/plain (2.140) than a
-/// refit to the 16k step table would be: that table (13.80 / 18.34 / 25.66 / 40.32 at 1 / 2 / 4 / 8 columns)
-/// fits `plain_0 = 10.0`, `plain_row = 3.79`, whose verify/plain ratio at bucket 1 is 1.82 -- 15 % LOW --
-/// because the 512k slope is steeper relative to its intercept and because a round includes the draft step that
-/// `plain(rows * (k + 1))` does not. `tests/test_ds41_draft_prior.py` pins the numbers in the table above and
-/// the ratio's role, so neither can drift silently.
-fn draft_step_costs(k: usize, group: usize) -> StepCosts {
-    let plain_row = (63.8 - 16.5) / 7.0;
+/// `tests/test_ds41_draft_prior.py` pins the numbers in the table above and the ratio's role, so neither can
+/// drift silently.
+fn draft_step_costs(_k: usize, group: usize) -> StepCosts {
     StepCosts {
-        plain_0: 16.5 - plain_row,
-        plain_row,
-        launch_0: 16.5 - plain_row,
-        launch_row: plain_row * (k + 1) as f64,
+        plain_0: 10.2,
+        plain_row: 4.57,
+        launch_0: 12.5,
+        launch_row: 17.2,
         scale: 1.0,
         group: group.max(1),
     }
@@ -1573,8 +1558,21 @@ impl Ds41Executor {
         steps: &[(Arc<step::Program>, usize)],
         name: &str,
     ) -> PyResult<()> {
-        let glue = self.glue.get();
         let registers = self.registers;
+        self.submit_regs(py, steps, name, &registers)
+    }
+
+    /// `submit` with an explicit register file: the CP4 round's program carries its per-round values in a
+    /// register array of its own (`CP4_REGISTERS`), written by the runner before the call, so the round's
+    /// program is built once per geometry instead of once per round.
+    fn submit_regs(
+        &mut self,
+        py: Python<'_>,
+        steps: &[(Arc<step::Program>, usize)],
+        name: &str,
+        registers: &[u64],
+    ) -> PyResult<()> {
+        let glue = self.glue.get();
         let start = Instant::now();
         // Which program run this is: the count of native program runs so far, the same on every
         // rank that kept up with the driver. NOT the engine's step id (which the frontend logs as
@@ -1601,7 +1599,7 @@ impl Ds41Executor {
                 .collect();
             println!(
                 "[submit {run} {name}] column {} sections [{}]",
-                self.registers[R_COLUMN],
+                registers[R_COLUMN],
                 names.join(" ")
             );
         }
@@ -1619,7 +1617,7 @@ impl Ds41Executor {
                 Some((recipes, addresses, bytes, column, parts)) => section_debug(
                     &glue.glue,
                     &steps,
-                    &registers,
+                    registers,
                     &mut stream,
                     recipes,
                     addresses,
@@ -1627,7 +1625,7 @@ impl Ds41Executor {
                     *column,
                     parts,
                 ),
-                None => step::run_sequence(&steps, &registers, &mut stream),
+                None => step::run_sequence(&steps, registers, &mut stream),
             }
         })
         .map_err(|error| post_accept(py, format!("DeepSeek step {name}: {}", error.message)))?;
@@ -2694,6 +2692,7 @@ impl Ds41Executor {
         upload: Bound<'_, GaudiProgram>,
         sections: Vec<SectionArg>,
         name: &str,
+        registers: Vec<u64>,
     ) -> PyResult<()> {
         let program = program.borrow().built()?;
         let upload = upload.borrow().built()?;
@@ -2701,11 +2700,13 @@ impl Ds41Executor {
         for section in &sections {
             steps.push((Arc::clone(&program), section_of(&program, section)?));
         }
-        self.submit(py, &steps, name)
+        self.submit_regs(py, &steps, name, &registers)
     }
 
     #[classattr]
     const REGISTERS: usize = REGISTERS;
+    #[classattr]
+    const CP4_REGISTERS: usize = CP4_REGISTERS;
     #[classattr]
     const R_IMAGE: usize = R_IMAGE;
     #[classattr]
@@ -2880,7 +2881,7 @@ impl Ds41Executor {
             draft_tokens.max(0) as usize,
             draft_step_costs(draft_tokens.max(0) as usize, max_batch_size),
             dspark_rows,
-            0.4 * draft_tokens.max(0) as f64,
+            0.0,
             &decode_buckets,
             Mode::Auto,
         );

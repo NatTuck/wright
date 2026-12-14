@@ -445,7 +445,7 @@ class DeepSeekV41GaudiRunner:
                 _t[name] = time.perf_counter()
 
         _mark("a")
-        program, upload = self._cp4_programs(rnd)
+        program, upload, registers = self._cp4_programs(rnd)
         _mark("program")
         # the host tables' ring: this round gets a fresh list and the arrays of `_CP4_HOST_STEPS` rounds ago are
         # released (see the constant)
@@ -457,7 +457,9 @@ class DeepSeekV41GaudiRunner:
         _mark("step_tables")
         self._cp4_upload_tables(rnd, upload)
         _mark("tables")
-        self.executor.cp4_pass(program, upload, list(range(len(program.sections))), "cp4 round")
+        self.executor.cp4_pass(
+            program, upload, list(range(len(program.sections))), "cp4 round", registers
+        )
         _mark("submit")
         self._cp4_print_probe()
         if os.environ.get("RESIN_DS41_CP4_DEBUG"):
@@ -1649,50 +1651,77 @@ class DeepSeekV41GaudiRunner:
                     flush=True,
                 )
 
-    def _cp4_hist_key(self, rnd) -> tuple:
-        """The compressed-history destinations the round's program bakes, for the program cache's key.
+    def _cp4_registers(self, rnd, ix_groups) -> list[int]:
+        """The round's CP4 register values (``cp4.R_*``), written before `cp4_pass`.
 
-        ``cp4.comp_history_copies`` resolves every published page through ``Cp4.hist_block_rows``, which comes
-        from the plan's block table -- so two plans with identical round geometry and identical WINDOW pages
-        but different HISTORY tables bake DIFFERENT scatter destinations. A key without this reuses the first
-        request's program and scatters into the first request's blocks: cross-request arena corruption.
+        The round's program is built ONCE per geometry/rank (``_cp4_programs``) and every per-round value is
+        a `Scaled` operand over this register file: the arena window rows, the owner's column, the visible
+        index groups, the history block rows and the pending state row.
         """
         from resin_models_gaudi.deepseek_v41 import cp4 as C4
 
+        return C4.round_registers(self.model, rnd, self.rank, ix_groups)
+
+    def _check_cp4_dyn(self, dyn, registers) -> None:
+        """Check every dynamic (register) binding's resolved address fits its buffer.
+
+        `_cp4_check_binds` guards the static bindings at build time; a dynamic binding's address is only known
+        once the round's registers are, so the same guard runs here, per round, over the dynamic bindings the
+        program carries (bisect over the sorted spans).
+        """
         m = self.model
-        rows = getattr(m.cp4, "hist_block_rows", None)
-        if rows is None:
-            return ()
-        # the pool offset is not part of the destination, and the source offset is fixed by the pool size
-        return tuple(dst for _, dst, _ in C4.comp_history_copies(rnd, m.geo, rows, 0))
+        sizes = self.__dict__.setdefault("_cp4_dyn_sizes", {})
+        for recipe_name, name, (base, reg, scale) in dyn:
+            address = base + int(registers[reg]) * scale
+            hit = m._span_of(address)
+            if hit is None:
+                continue
+            start, stop = hit
+            key = (recipe_name, name)
+            nbytes = sizes.get(key)
+            if nbytes is None:
+                recipe = next((r for r in m.r.values() if r.name == recipe_name), None)
+                tensor = None if recipe is None else recipe.persistent.get(name)
+                nbytes = 0 if tensor is None else tensor.nbytes
+                sizes[key] = nbytes
+            if nbytes and address + nbytes > stop:
+                raise RuntimeError(
+                    f"CP4 round: {recipe_name}: {name} resolves to {address:#x} + {nbytes} bytes past the "
+                    f"buffer at {start:#x}..{stop:#x} (register {reg} = {registers[reg]})"
+                )
 
     def _cp4_programs(self, rnd):
-        """The round's program and its upload program, built once a round geometry."""
+        """The round's program, upload program and register values -- the program built ONCE per geometry.
+
+        THE KEY IS THE GEOMETRY, not the round's identity: `(tp, n_real, min(start_pos, 128), owner.rank)`.
+        Everything that varies per round -- the arena window rows, the history block rows, the seam
+        destination, the owner's column, the visible index groups, the pending state row, the tail slice --
+        is a `Scaled` operand over the CP4 register file (``cp4.R_*``, written per round by
+        ``_cp4_registers``), so a full round of a request reuses one program instead of rebuilding 2144 ops
+        (~1 s) every round. The key keeps what changes the program's SHAPE: `n_real` (a padded round's
+        publication/scatter lengths), `start_pos == 0` (no prior window copy) and the owner rank (the
+        broadcast roots).
+        """
         from resin._resin import GaudiProgram
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
         from resin_models_gaudi.deepseek_v41 import native as N
 
-        # the round's geometry AND the window page the publication bakes into the program: the page's first
-        # arena row comes from the Engine's block table, so two sequences at the same position are two programs.
-        # The HISTORY mapping is in the key for the same reason (see `_cp4_hist_key`).
-        key = (
-            rnd.tp,
-            rnd.start_pos,
-            rnd.n_real,
-            self.model.cp4.win_prior_row,
-            self.model.cp4.win_pub_row,
-            self._cp4_hist_key(rnd),
-        )
+        m = self.model
+        key = (rnd.tp, rnd.n_real, min(rnd.start_pos, 128), rnd.owner.rank)
         if key not in self._cp4_upload_programs:
             if len(self._cp4_upload_programs) >= _CP4_PROGRAMS:
-                # a BOUND, not a leak: a 512k context is 128 rounds a request and a program is ~1000 ops, so
-                # an unbounded cache grows with every request's every round. Rebuilding one is a host walk.
+                # a BOUND, not a leak: a 512k context is 128 rounds a request
                 self._cp4_upload_programs.pop(next(iter(self._cp4_upload_programs)))
-            program = N.cp4_program(self, rnd)
+            program, dyn = N.cp4_program(self, rnd)
             upload = GaudiProgram(1)
             upload.section("cp4 tables")
             upload.finish()
-            self._cp4_upload_programs[key] = (program, upload)
-        return self._cp4_upload_programs[key]
+            self._cp4_upload_programs[key] = (program, upload, dyn)
+        program, upload, dyn = self._cp4_upload_programs[key]
+        ix_groups = C4.visible_groups(m, rnd)
+        registers = self._cp4_registers(rnd, ix_groups)
+        self._check_cp4_dyn(dyn, registers)
+        return program, upload, registers
 
     def _cp4_upload_tables(self, rnd, upload) -> None:
         """Upload the round's host tables, then run the upload program (one section, no launch)."""
@@ -1752,6 +1781,8 @@ class DeepSeekV41GaudiRunner:
 
         m = self.model
         b = m.cp4.buf
+        _sub = os.environ.get("RESIN_DS41_CP4_HOST_PROF") not in (None, "", "0")
+        _t0 = time.perf_counter() if _sub else 0.0
         indptr = [int(v) for v in plan.token_indptr]
         toks = np.asarray(plan.token_ids, np.uint32).astype(np.int32)
         row_tokens = toks[indptr[0] : indptr[1]]
@@ -1832,6 +1863,7 @@ class DeepSeekV41GaudiRunner:
         # round wrote 33 MiB twice. The `cp4_{table}` buffers are (n_slices * R)-wide for `ix_vis`/`ix_visb`
         # and (n_slices * R * pages)-wide for `cmp_blocks`, which is exactly the flat table the plan returns,
         # and each graph binds a slice's band of it (`model.sl_ix`).
+        _t_cs = time.perf_counter() if _sub else 0.0
         index = C4.index_tables(
             rnd,
             self.rank,
@@ -1841,10 +1873,21 @@ class DeepSeekV41GaudiRunner:
             kmax=m.kmax,
             pair_rows=C4.PAIR_ROWS,
         )
+        _t_ix = time.perf_counter() if _sub else 0.0
         for name, values in index.items():
             self._cp4_host.append(values)
             m.device.h2d(b["cp4_" + name], values)
+        _t_ixh = time.perf_counter() if _sub else 0.0
         self._cp4_upload_engram(rnd, plan, row_tokens)
+        if _sub:
+            _t_eg = time.perf_counter()
+            print(
+                f"[cp4step] rank {self.rank} start {rnd.start_pos} cs {1e3 * (_t_cs - _t0):6.1f} ms  "
+                f"index_build {1e3 * (_t_ix - _t_cs):6.1f} ms  index_h2d {1e3 * (_t_ixh - _t_ix):6.1f} ms  "
+                f"engram {1e3 * (_t_eg - _t_ixh):6.1f} ms",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
 
     def _cp4_upload_engram(self, rnd, plan, row_tokens) -> None:
         """The round's host-Engram gather: one ``(256 * J, R)`` f32 table a (slice, layer).

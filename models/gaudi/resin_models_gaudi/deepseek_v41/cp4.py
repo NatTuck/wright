@@ -498,11 +498,11 @@ def publish_rows(rnd: Round, arena_row: int, page: int = 0) -> list[int]:
     return out
 
 
-def publish_copies(rnd: Round, arena_row: int) -> list[tuple[str, int, int, int]]:
-    """The round-ending window publication, in BYTES: ``(source, source byte, page byte, nbytes)``.
-
-    ``source`` is ``"src"``: the seam's gathered block of the round's OWNER rank (``win_src`` +
-    ``owner.rank * SEAM_ROWS`` rows), which is the only place the owner's keys exist on every rank.
+def publish_copies(rnd: Round) -> list[tuple[str, int, int, int]]:
+    """The round-ending window publication, in BYTES: ``(source, source byte, page byte, nbytes)``, both
+    offsets RELATIVE to their register bases: ``src`` is relative to ``win_src + owner_rank * SEAM_ROWS``
+    rows, ``dst`` relative to ``arena + layer_rows[layer]`` rows (the caller adds those as `Scaled` operands
+    with the round's registers, so the program is built once per geometry).
 
     The page holds the 128 positions starting at ``page = (real_end - 1) // WINDOW * WINDOW``, and a position's
     row in it is ``position % 128`` -- the reader's own arithmetic (``ds_gather_win_blk.c``:
@@ -535,7 +535,6 @@ def publish_copies(rnd: Round, arena_row: int) -> list[tuple[str, int, int, int]
             f"columns {block_first} .. {R - 1}: SEAM_PAGES is too small for the publication"
         )
     out: list[tuple[str, int, int, int]] = []
-    base = owner.rank * SEAM_ROWS * KV_ROW_BYTES
     done = 0
     while done < owner_rows:
         page, within = divmod(WINDOW + first + done, WINDOW)
@@ -544,8 +543,8 @@ def publish_copies(rnd: Round, arena_row: int) -> list[tuple[str, int, int, int]
         out.append(
             (
                 "src",
-                base + (block + within) * KV_ROW_BYTES,
-                (arena_row + done) * KV_ROW_BYTES,
+                (block + within) * KV_ROW_BYTES,
+                done * KV_ROW_BYTES,
                 run * KV_ROW_BYTES,
             )
         )
@@ -553,8 +552,8 @@ def publish_copies(rnd: Round, arena_row: int) -> list[tuple[str, int, int, int]
         out.append(
             (
                 "src",
-                base + (block + WINDOW) * KV_ROW_BYTES + 4 * within,
-                (arena_row + WINDOW) * KV_ROW_BYTES + 4 * done,
+                (block + WINDOW) * KV_ROW_BYTES + 4 * within,
+                WINDOW * KV_ROW_BYTES + 4 * done,
                 run * 4,
             )
         )
@@ -795,7 +794,6 @@ def index_tables(
     # a column's visible entries are `(pos + 1) // ratio`, and its `cmp_blocks` row is the pool's page ramp
     # `i * pair_rows` for the pages those entries fill and -1 past them -- a per-column prefix of ONE ramp
     ramp = (np.arange(pages, dtype=np.int64) * pair_rows).astype(np.int32)
-    page_index = np.arange(pages, dtype=np.int64)[None, :]
     columns = np.arange(R, dtype=np.int64)
     for ratio in (1, 2):
         vis_all, blk_all, visb_all, blocks_all = [], [], [], []
@@ -821,12 +819,17 @@ def index_tables(
                     ((vis.astype(np.int64) + 7) // 8 + 63) // 64 * 64, kmax // 8
                 ).astype(np.int32)
             )
-            pages_seen = -(-vis.astype(np.int64) // 128)
-            blocks_all.append(
-                np.where(pages_seen[:, None] > page_index, ramp[None, :], -1)
-                .astype(np.int32)
-                .reshape(-1)
-            )
+            # the same table, built per run of columns that see the same page count (at most 5 runs a slice)
+            # instead of an int64 where() over the whole (R, pages) block: 37 ms -> ~3 ms at 512k, same values
+            seen = -(-vis.astype(np.int64) // 128)
+            block = np.full((R, pages), -1, np.int32)
+            if real > 0:
+                bounds = [0, *(np.flatnonzero(seen[1:real] != seen[: real - 1]) + 1).tolist(), real]
+                for a, b in zip(bounds, bounds[1:]):
+                    n = min(int(seen[a]), pages)
+                    if n > 0:
+                        block[a:b, :n] = ramp[:n]
+            blocks_all.append(block.reshape(-1))
         out[f"ix_vis{ratio}"] = np.concatenate(vis_all)
         out[f"blk{ratio}"] = np.concatenate(blk_all)
         out[f"ix_visb{ratio}"] = np.concatenate(visb_all)
@@ -1591,6 +1594,113 @@ def admission(
         margin=SAFETY_MARGIN,
         pool=pool,
     )
+
+
+# ------------------------------------------------------------------ the round program's register file
+# The CP4 round program is built ONCE per geometry/rank (runner._cp4_programs) and the round's varying values
+# are `Scaled` operands over this register array (gaudi_ds41.rs::CP4_REGISTERS = 64), written per round by
+# runner._cp4_registers before `cp4_pass`. Layout:
+R_START_POS = 0
+"""the round's first position: the compressed-seam destination and the history scatter's source offset"""
+R_WIN_PRIOR = 1
+"""the arena row of the prior window page (rank 0 slice 0's window copy)"""
+R_WIN_PUB = 2
+"""the arena row of the page this round publishes"""
+R_OWNER_RANK = 3
+"""the owner rank (the seam block the window publication reads from)"""
+R_OWNER_SLICE = 4
+"""the owner's slice (the head's coefficient row gather)"""
+R_OWNER_COL = 5
+"""``owner.slice * R + owner.local % R``: the owner's column in the token-major residual buffers"""
+R_TAIL_SL = 6
+"""the seam tail launch's slice (``ring_tail_end`` clamped to >= 0)"""
+R_IX1 = 7
+"""the visible index group count for ratio 1 (the score launches' `take`)"""
+R_IX2 = 8
+"""the visible index group count for ratio 2"""
+R_PENDING = 9
+"""state rows of the round's pending record, one per ratio-2 owner (9 .. 9 + len(pending_owners) - 1)"""
+R_HIST_BASE = 12
+"""history block rows of the round's pages: block ``start_pos // 256 + k`` at ``R_HIST_BASE + k`` (k < 16)"""
+CP4_REGISTERS = 64
+"""the CP4 program's register count (mirrors gaudi_ds41.rs::CP4_REGISTERS)"""
+
+
+def scaled(base: int, register: int, scale: int) -> tuple[int, int, int]:
+    """A `Scaled` operand: ``base + registers[register] * scale`` (gaudi.rs::OperandArg)."""
+    return (int(base), int(register), int(scale))
+
+
+def visible_groups(model, rnd: Round) -> tuple[int, int]:
+    """The index-chain score groups a round of this depth needs, for ratio 1 and ratio 2.
+
+    The rows arm's chain is built for the whole capacity (`ix_chunks = ceil(kmax / ratio / 2048)` tiles, in
+    groups of ``IX_CHAIN_G``), and the ordinary step program takes only the visible groups
+    (`native.take(_R_IX[ratio])`). A round's last column sees ``real_end / ratio`` entries; its tiles are
+    ``ceil(visible / 2048)`` and its groups ``ceil(tiles / G)``, clamped to what the chain built.
+    """
+    real_end = rnd.real_end
+    out = []
+    for ratio in (1, 2):
+        tiles = -(-(real_end // ratio) // 2048)
+        groups = max(1, -(-tiles // 8))
+        out.append(min(groups, len(model.score_groups(ratio))))
+    return out[0], out[1]
+
+
+def history_copies(rnd: Round, geo, pool_bytes: int) -> list[tuple[int, int, int, int, int]]:
+    """The round's compressed-history scatter as register-relative operands.
+
+    Per published page: ``(src_base, src_scale, dst_base, dst_reg, rows)`` where
+      src = src_base + start_pos * src_scale   (``slot * pool_bytes + p * PAIR_ROWS * KV_ROW_BYTES``)
+      dst = arena + dst_base + hist_row * KV_ROW_BYTES   (``hist_row`` in register ``dst_reg``)
+    ``dst_reg`` is ``R_HIST_BASE + k`` for ratio 2 (block = first + k) and ``R_HIST_BASE + k // 2`` for ratio 1
+    (block = first // 2 + k // 2; ``start_pos`` is a multiple of 256 so ``first = start_pos // 128`` is even).
+    """
+    out: list[tuple[int, int, int, int, int]] = []
+    for slot, owner in enumerate(geo.owners):
+        ratio = geo.ratios[geo.owners.index(owner)]
+        pages = -(-(rnd.n_real // ratio) // WINDOW)
+        first = rnd.start_pos // ratio // WINDOW
+        per_block = geo.owner_pages(owner)
+        src_scale = PAIR_ROWS * KV_ROW_BYTES // (ratio * WINDOW)
+        for k in range(pages):
+            p = first + k
+            block = p * ratio * WINDOW // HISTORY_TOKENS
+            reg = R_HIST_BASE + (block - rnd.start_pos // HISTORY_TOKENS)
+            if reg >= R_HIST_BASE + 16:
+                raise Cp4GeometryError(f"history block {block} needs register {reg} past the 16-block window")
+            src_base = slot * pool_bytes + k * PAIR_ROWS * KV_ROW_BYTES
+            dst_base = (geo.owner_offset(owner) + PAIR_ROWS * (p % per_block)) * KV_ROW_BYTES
+            out.append((src_base, src_scale, dst_base, reg, PAIR_ROWS))
+    return out
+
+
+def round_registers(m, rnd: Round, rank: int, ix_groups: tuple[int, int]) -> list[int]:
+    """The CP4 round's register values (``CP4_REGISTERS`` entries), written before `cp4_pass`."""
+    regs = [0] * CP4_REGISTERS
+    cp4 = m.cp4
+    regs[R_START_POS] = rnd.start_pos
+    regs[R_WIN_PRIOR] = int(cp4.win_prior_row or 0)
+    regs[R_WIN_PUB] = int(cp4.win_pub_row or 0)
+    owner = rnd.owner
+    regs[R_OWNER_RANK] = owner.rank
+    regs[R_OWNER_SLICE] = owner.slice
+    regs[R_OWNER_COL] = owner.slice * R + (owner.local % R)
+    regs[R_TAIL_SL] = max(0, rnd.ring_tail_end(rank))
+    regs[R_IX1], regs[R_IX2] = ix_groups
+    if cp4.pending_block is not None:
+        for i, layer in enumerate(m.geo.pending_owners):
+            regs[R_PENDING + i] = int(m.geo.state_row(cp4.pending_block, layer, rnd.real_end - 1))
+    rows = getattr(cp4, "hist_block_rows", None)
+    if rows is not None:
+        base = rnd.start_pos // HISTORY_TOKENS
+        for k in range(16):
+            try:
+                regs[R_HIST_BASE + k] = int(rows(base + k))
+            except (ValueError, IndexError):
+                break
+    return regs
 
 
 # ------------------------------------------------------------------ the attached runtime

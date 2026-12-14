@@ -111,7 +111,7 @@ def test_a_round_s_tail_never_reaches_into_the_slice_before_the_owners():
                 # and the publication, which is what the pad would have fed, is total
                 assert r.publishable, (tp, start, n_real)
                 assert cp4.tail_pad_copies(r, r.owner.slice - 1, r.owner.slice_real) == []
-                assert {c[0] for c in cp4.publish_copies(r, 0)} == {"src"}
+                assert {c[0] for c in cp4.publish_copies(r)} == {"src"}
     assert cases > 10000, cases
 
 
@@ -128,7 +128,7 @@ def test_a_short_owner_slice_still_holds_its_whole_tail():
     assert not r.tail_spans_slices
     assert cp4.tail_pad_copies(r, r.owner.slice - 1, r.owner.slice_real) == []
     # and it publishes: one latent run of 40 rows plus their scales
-    copies = cp4.publish_copies(r, 0)
+    copies = cp4.publish_copies(r)
     assert [c[3] for c in copies] == [40 * cp4.KV_ROW_BYTES, 40 * 4]
     # 176 real rows in the owner's slice is likewise no cross-slice tail
     r = round_of(n_real=3 * 1024 + cp4.WIN_RING)
@@ -952,25 +952,39 @@ def test_the_program_cache_key_carries_the_history_mapping(monkeypatch):
 
     def _build(runner, rnd, **kwargs):
         built.append(rnd)
-        return f"program {len(built)}"
+        return (f"program {len(built)}", [])
 
     monkeypatch.setattr(N, "cp4_program", _build)
     model = SimpleNamespace(
-        cp4=SimpleNamespace(win_prior_row=None, win_pub_row=100, hist_block_rows=lambda b: 5000 + b),
+        cp4=SimpleNamespace(
+            win_prior_row=None,
+            win_pub_row=100,
+            hist_block_rows=lambda b: 5000 + b,
+            pending_block=None,
+        ),
         geo=_history_geo(),
+        score_groups=lambda r: [None] * 32,
+        _span_of=lambda a: None,
     )
-    runner = SimpleNamespace(model=model, _cp4_upload_programs={})
-    # the two methods under test, on the stub runner
-    runner._cp4_hist_key = lambda rnd: R.DeepSeekV41GaudiRunner._cp4_hist_key(runner, rnd)
+    runner = SimpleNamespace(model=model, _cp4_upload_programs={}, rank=0)
+    runner._cp4_registers = lambda rnd, ix: R.DeepSeekV41GaudiRunner._cp4_registers(runner, rnd, ix)
+    runner._check_cp4_dyn = lambda dyn, regs: R.DeepSeekV41GaudiRunner._check_cp4_dyn(
+        runner, dyn, regs
+    )
     rnd = cp4.Round(1024, 4096, 4096, 4)
-    first, _ = R.DeepSeekV41GaudiRunner._cp4_programs(runner, rnd)
-    again, _ = R.DeepSeekV41GaudiRunner._cp4_programs(runner, rnd)
+    first, _, regs = R.DeepSeekV41GaudiRunner._cp4_programs(runner, rnd)
+    again, _, regs2 = R.DeepSeekV41GaudiRunner._cp4_programs(runner, rnd)
     assert again is first and len(built) == 1
-    # the SAME geometry and window page, a different history table
+    assert regs == regs2
+    # the SAME geometry with a DIFFERENT history table: the program is REUSED and the register carries the
+    # mapping, so the second request's pages scatter into its own blocks
     model.cp4.hist_block_rows = lambda b: 9000 + b
-    second, _ = R.DeepSeekV41GaudiRunner._cp4_programs(runner, rnd)
-    assert second is not first, "a different history mapping reused the first request's program"
-    assert len(built) == 2
+    second, _, regs3 = R.DeepSeekV41GaudiRunner._cp4_programs(runner, rnd)
+    assert second is first, "a different history mapping rebuilt the program instead of using the register"
+    assert len(built) == 1
+    base = rnd.start_pos // cp4.HISTORY_TOKENS
+    assert regs3[cp4.R_HIST_BASE] == 9000 + base
+    assert regs[cp4.R_HIST_BASE] == 5000 + base
 
 
 def test_plan_round_hands_a_short_row_to_the_ordinary_path():
@@ -1099,7 +1113,7 @@ def _program_calls(rnd, cfg, layers, tp=1024, *, allow_partial=True):
 
     stub = _Stub(cfg, layers, tp)
     runner = SimpleNamespace(model=stub)
-    prog = N.cp4_program(runner, rnd, allow_partial=allow_partial)
+    prog, _dyn = N.cp4_program(runner, rnd, allow_partial=allow_partial)
     return stub, prog
 
 
@@ -1125,11 +1139,9 @@ def test_the_capture_copies_are_their_count_in_bytes_not_four_times_it():
     the next allocation (layer 39 of `cap_x0` overwrote `cap_x1`'s layers 0..2: the "[cap] misaligned against
     the stride-free read at L0" reading, 11.26 vs 7.09).
     """
-    from resin_models_gaudi.deepseek_v41 import native as N
-
     rnd = round_of()
     stub, prog = _program_calls(rnd, CFG, 40)
-    calls = prog.calls([0] * N._REGISTERS, prog.sections)
+    calls = prog.calls([0] * cp4.CP4_REGISTERS, prog.sections)
     sizes = stub.cap_sizes
 
     def copies():
@@ -1191,8 +1203,13 @@ def test_the_cp4_index_chain_runs_every_column_chunk_not_only_the_last():
         r={},
     )
     out = DeepSeekV41Gaudi._cp4_ix_ops(fake, s, 2, 20, 0, {"meta": 0, "tok": 0})
-    # every chunk's scores then its selection, in chunk order -- the order the ordinary program walks
-    assert out == [m for scores, sel, _ in chunks for m in [*scores, sel]]
+    # every chunk's scores (a `take` group over the visible-group register) then its selection, in chunk
+    # order -- the order the ordinary program walks
+    want = []
+    for scores, sel, _ in chunks:
+        want.append(("take", cp4.R_IX2, scores))
+        want.append(sel)
+    assert out == want
 
 
 def test_the_bind_guard_sees_the_ordinary_buffers_too():
@@ -1213,6 +1230,8 @@ def test_the_bind_guard_sees_the_ordinary_buffers_too():
         _spans=[(0x1000, 0x2000), (0x8000, 0x8400)],
         cp4=SimpleNamespace(buf={"cp4_thing": 0x1000}),
     )
+    fake._span_table = lambda: DeepSeekV41Gaudi._span_table(fake)
+    fake._span_of = lambda address: DeepSeekV41Gaudi._span_of(fake, address)
     tensor = SimpleNamespace(nbytes=2048, shape=(512,), dtype="f32")
     recipe = SimpleNamespace(name="cp4/attn_T512", persistent={"t": tensor})
     # inside its CP4 buffer and fitting: accepted
@@ -1289,11 +1308,9 @@ def test_a_padded_compressor_entry_is_never_stored():
 
 
 def test_the_round_program_makes_exactly_the_plans_collectives_in_its_order():
-    from resin_models_gaudi.deepseek_v41 import native as N
-
     rnd = round_of()
     stub, prog = _program_calls(rnd, CFG, 40)
-    calls = prog.calls([0] * N._REGISTERS, prog.sections)
+    calls = prog.calls([0] * cp4.CP4_REGISTERS, prog.sections)
     got = [kind for kind, _ in calls if kind.startswith(("allgather", "reduce_scatter", "broadcast"))]
     plan = cp4.round_sections(rnd, CFG, 40, engram_layers=CFG.engram_layer_ids)
     # the plan names each collective for what it moves; the stream records the primitive. The ORDER is what
@@ -1311,11 +1328,9 @@ def test_the_round_program_makes_exactly_the_plans_collectives_in_its_order():
 
 
 def test_the_rounds_one_ownership_exchange_is_after_every_tile_and_before_every_combine():
-    from resin_models_gaudi.deepseek_v41 import native as N
-
     rnd = round_of()
     stub, prog = _program_calls(rnd, CFG, 40)
-    calls = prog.calls([0] * N._REGISTERS, prog.sections)
+    calls = prog.calls([0] * cp4.CP4_REGISTERS, prog.sections)
     names = [kind for kind, _ in calls]
     for layer in range(40):
         # the routed MoE launch, then the reduce-scatter, then both combines
@@ -1338,7 +1353,7 @@ def test_a_round_with_a_kv_source_no_longer_refuses_for_the_compressor():
     stub, prog = _program_calls(rnd, CFG, 40, allow_partial=False)
     plan = cp4.round_sections(rnd, CFG, 40, engram_layers=CFG.engram_layer_ids)
     assert prog.sections == [s.name for s in plan]
-    calls = prog.calls([0] * 22, prog.sections)
+    calls = prog.calls([0] * cp4.CP4_REGISTERS, prog.sections)
     # the four KV-source layers, one compressed gather each, at their own ratio's page count
     wants = {
         cp4.comp_seam(rnd, li, CFG.compress_ratios[li]).rows_per_rank * cp4.KV_ROW_BYTES // 4
@@ -1972,25 +1987,25 @@ def test_the_window_publication_is_left_aligned_and_in_bytes():
     """
     full = cp4.Round(1024, 0, 4096, 4)
     assert full.owner.slice_real == 512
-    copies = cp4.publish_copies(full, arena_row=10000)
-    # the destination starts at the page's FIRST row, never at `128 - n`
-    assert copies[0][2] == 10000 * cp4.KV_ROW_BYTES, copies[0]
+    copies = cp4.publish_copies(full)
+    # the destination (relative to the layer's arena page row) starts at the page's FIRST row, never at 128-n
+    assert copies[0][2] == 0, copies[0]
     # and the scales land on the page's own scale row
-    assert copies[1][2] == (10000 + cp4.WINDOW) * cp4.KV_ROW_BYTES, copies[1]
+    assert copies[1][2] == cp4.WINDOW * cp4.KV_ROW_BYTES, copies[1]
     assert copies[1][3] == 4 * 128, copies[1]
     # a short tail: n_real = 4095 gives the owner 511 rows and n = 127, all of them its own
     short = cp4.Round(1024, 0, 4095, 4)
     assert short.owner.slice_real == 511 and not short.tail_spans_slices
-    sc = cp4.publish_copies(short, arena_row=20000)
-    assert sc[0][2] == 20000 * cp4.KV_ROW_BYTES, sc[0]
+    sc = cp4.publish_copies(short)
+    assert sc[0][2] == 0, sc[0]
     assert sc[0][3] == 127 * cp4.KV_ROW_BYTES, sc[0]
-    assert sc[1][2] == (20000 + cp4.WINDOW) * cp4.KV_ROW_BYTES, sc[1]
+    assert sc[1][2] == cp4.WINDOW * cp4.KV_ROW_BYTES, sc[1]
     assert sc[1][3] == 4 * 127, sc[1]
     # a PADDED round publishes too: 3673 real tokens leave the owner 89 rows in slice 0, and the gathered block
     # holds every column of the staging (SEAM_PAGES = 4), so the tail's first column (0) has a source
     x = cp4.Round(1024, 0, 3673, 4)
     assert x.owner.slice_real == 89 and x.publishable
-    xc = cp4.publish_copies(x, arena_row=0)
+    xc = cp4.publish_copies(x)
     assert xc[0][3] == 89 * cp4.KV_ROW_BYTES, xc[0]
 
 
@@ -2099,27 +2114,26 @@ def test_the_window_publication_reads_the_owners_gathered_keys_not_the_local_sta
     `SEAM_ROWS` rows of each rank's staging), so the publication reads the OWNER's block."""
     full = cp4.Round(1024, 0, 4096, 4)
     assert full.owner.rank == 3 and full.owner.slice_real == 512
-    copies = cp4.publish_copies(full, arena_row=10000)
+    copies = cp4.publish_copies(full)
     kinds = [c[0] for c in copies]
     assert kinds == ["src", "src"], kinds
-    # the owner's block of the gather is at `owner.rank * SEAM_ROWS` rows of `win_src`, and the tail's first
-    # column (384) is `stage_row(WINDOW + 384) - WIN_STAGE_OFFSET` rows into it -- the staging's own row
-    # arithmetic, because every staging page inserts a 129th scale row
+    # the source is RELATIVE to `win_src + owner_rank * SEAM_ROWS` rows (the caller adds the register
+    # `R_OWNER_RANK`), and the tail's first column (384) is `stage_row(WINDOW + 384) - WIN_STAGE_OFFSET` rows
+    # into it -- the staging's own row arithmetic, because every staging page inserts a 129th scale row
     latent = copies[0]
     offset = cp4.WIN_STAGE_PAGES - cp4.SEAM_PAGES
-    assert latent[1] == 3 * cp4.SEAM_ROWS * cp4.KV_ROW_BYTES + (
+    assert latent[1] == (
         cp4.stage_row(cp4.WINDOW + 384) - offset * 129
     ) * cp4.KV_ROW_BYTES
-    assert latent[2] == 10000 * cp4.KV_ROW_BYTES
+    assert latent[2] == 0
     assert latent[3] == 128 * cp4.KV_ROW_BYTES
     # the scales come from that block's page's scale row
     scale = copies[1]
     assert scale[1] == (
-        3 * cp4.SEAM_ROWS * cp4.KV_ROW_BYTES
-        + (cp4.stage_scale_row(4) - offset * 129) * cp4.KV_ROW_BYTES
+        (cp4.stage_scale_row(4) - offset * 129) * cp4.KV_ROW_BYTES
         + 4 * (384 % cp4.WINDOW)
     )
-    assert scale[2] == (10000 + cp4.WINDOW) * cp4.KV_ROW_BYTES
+    assert scale[2] == cp4.WINDOW * cp4.KV_ROW_BYTES
 
 
 def _staging_image():
@@ -2164,12 +2178,11 @@ def test_the_publication_reconstructs_the_page_from_the_gathered_block():
         real = rnd.owner.slice_real
         n = (rnd.real_end - 1) % cp4.WINDOW + 1
         first = real - min(n, real)
-        base = rnd.owner.rank * cp4.SEAM_ROWS * cp4.KV_ROW_BYTES
         page_bytes = np.zeros((cp4.WINDOW + 1, cp4.KV_ROW_BYTES), np.uint8)
         page_scales = np.zeros(cp4.WINDOW, np.float32)
-        for kind, src, dst, nbytes in cp4.publish_copies(rnd, arena_row=0):
+        for kind, src, dst, nbytes in cp4.publish_copies(rnd):
             assert kind == "src"
-            chunk = block[src - base : src - base + nbytes]
+            chunk = block[src : src + nbytes]
             assert len(chunk) == nbytes, (kind, src, nbytes)
             if dst >= cp4.WINDOW * cp4.KV_ROW_BYTES:
                 # the page's scale row: 4 bytes a position
@@ -2404,9 +2417,11 @@ def test_an_engram_kv_source_collapses_the_post_engram_stream_in_its_compressor(
     src = inspect.getsource(M.DeepSeekV41Gaudi._cp4_program)
     at = src.index('self.r["cp4/cmp", R, ratio]')
     seg = src[at : at + 1200]
-    assert "sl(cp4_attention_input(layer, self.engram_layers)" in seg, seg[:400]
+    assert "cp4_attention_input(layer, self.engram_layers)" in seg, seg[:400]
     assert '"X": sl("x0"' not in seg, seg[:400]
-    assert src.count("sl(cp4_attention_input(layer, self.engram_layers)") >= 2, "attn_in too"
+    assert (
+        src.count("cp4_attention_input(layer, self.engram_layers)") >= 2
+    ), "attn_in too"
 
 
 def test_the_rounds_index_tables_are_written_whole_for_a_partial_slice():

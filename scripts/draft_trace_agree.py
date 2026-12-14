@@ -69,7 +69,7 @@ OWN = ("p_ms", "v_ms")
 # `DraftChoice::MARGIN` (`crates/resin-gaudi/src/draft_choice.rs`). A step drafts while
 # `tokens * MARGIN >= rows * ratio`, so at one row the threshold is `tokens >= ratio / MARGIN`. A test pins this
 # against the source, because a margin that drifted here would make the risk report quietly wrong.
-MARGIN = 1.1
+MARGIN = 1.0
 
 
 @dataclass(frozen=True)
