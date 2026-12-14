@@ -243,13 +243,18 @@ def test_the_arrival_ring_is_recorded_where_the_collective_is_issued():
     assert "skew_note(at, uint64_t(now), g_last_ccl_kind.load(std::memory_order_relaxed))" in helper[:700]
     # AND AS A FILE PER RANK: stderr lost three of four ranks, because a worker leaves through `os._exit`
     assert "RESIN_CCLSKEW_DIR" in runtime
-    note = runtime[runtime.index("static void skew_note(") :]
-    assert '"/skew." + std::to_string(getpid())' in note[:1600]
-    assert "O_APPEND" in note[:1600], "the skew log is not appended per collective"
+    # the skew writer and the open it uses, from the open helper to the end of skew_note (a fixed character
+    # window was brittle: moving the clock read behind the fd check pushed the format line out of it)
+    note = runtime[runtime.index("static bool skew_open()") :]
+    note = note[: note.index("\n}")]
+    note += runtime[runtime.index("static void skew_note(") :]
+    note = note[: note.index("\n}\n")]
+    assert '"/skew." + std::to_string(getpid())' in note
+    assert "O_APPEND" in note, "the skew log is not appended per collective"
     # THE KIND IS A COLUMN. Four files that end at 33,329 / 33,403 / 33,403 / 33,403 cannot say whether the three
     # ahead are one rank behind on the same sequence or on a different one, and the two have different causes. The
     # ordinal and the timestamp alone are not enough to tell them apart, so the kind is written with them.
-    assert 'dprintf(g_skew_fd, "%llu\\t%llu\\t%u\\t%s\\n"' in note[:1600], (
+    assert 'dprintf(g_skew_fd, "%llu\\t%llu\\t%u\\t%s\\n"' in note, (
         "the skew line must carry the collective's kind as a fourth column"
     )
     dump = runtime[runtime.index("RG_API void rg_ccl_dump_arrivals() {") :]
