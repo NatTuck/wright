@@ -62,6 +62,10 @@ COLUMNS = (
 AGREED = ("result", "rows", "ratio", "tokens")
 # the columns that are a rank's own measurement, expected to differ
 OWN = ("p_ms", "v_ms")
+# `DraftChoice::MARGIN` (`crates/resin-gaudi/src/draft_choice.rs`). A step drafts while
+# `tokens * MARGIN >= rows * ratio`, so at one row the threshold is `tokens >= ratio / MARGIN`. A test pins this
+# against the source, because a margin that drifted here would make the risk report quietly wrong.
+MARGIN = 1.1
 
 
 @dataclass(frozen=True)
@@ -128,11 +132,72 @@ def compare(directory: Path) -> tuple[list[str], list[str]]:
     return disagreements, warnings + summary
 
 
+def risk(directory: Path) -> list[str]:
+    """How close this boot came to a decision flip, and what that implies.
+
+    WHY THIS IS HERE. Removing the measured step times from the decision left ONE rank-local input: the
+    acceptance, which `verified` fills from each rank's own accepted-draft counts. It is not always identical --
+    a boot measured three steps in 2524 where it differed, spread up to 0.26 tokens a row -- and a difference
+    only matters when it straddles the decision's threshold, `tokens >= ratio / MARGIN`. So "the decisions
+    agreed" is not by itself the answer: the question is how far the closest one was from flipping, and this
+    prints it. A boot whose closest margin is far from the threshold is evidence; one whose closest margin is
+    0.08 % is luck, and the number says which.
+    """
+    lines = read(directory)
+    steps = [(key, by_rank) for key, by_rank in lines.items() if key[0] == "speculating" and len(by_rank) >= 2]
+    if not steps:
+        return []
+    margins: list[tuple[float, str, str]] = []
+    spreads: list[float] = []
+    for (_at, run), by_rank in steps:
+        tokens = {}
+        for name, line in by_rank.items():
+            try:
+                tokens[name] = (float(line["tokens"]), float(line["ratio"]) / MARGIN)
+            except (KeyError, ValueError):
+                continue
+        if len(tokens) < 2:
+            continue
+        values = [t for t, _ in tokens.values()]
+        if len(set(values)) > 1:
+            spreads.append(max(values) - min(values))
+        for name, (t, threshold) in tokens.items():
+            margins.append((abs(t - threshold), run, name))
+    if not margins:
+        return ["\nrisk: no line carried `tokens` and `ratio` (a trace from before the fix)"]
+    margins.sort()
+    closest, run, name = margins[0]
+    out = [
+        f"\nrisk: {len(steps)} steps compared; closest margin to a flip {closest:.6f} tokens, at run={run}"
+    ]
+    if spreads:
+        spread = max(spreads)
+        near = sum(1 for margin, _, _ in margins if margin < spread) / len(margins)
+        out.append(
+            f"      the ranks' acceptance differed at {len(spreads)} step(s), spread up to {spread:.6f} tokens/row"
+        )
+        out.append(
+            f"      {near:.2%} of steps are within that spread of the threshold, so each such divergence has "
+            f"about a {near:.0%} chance of flipping one rank's decision"
+        )
+        if closest < spread:
+            out.append(
+                "      THE DECISIONS AGREED BUT THE MARGIN IS INSIDE THE OBSERVED SPREAD: this boot is evidence "
+                "that the residual is still open, not that it is closed"
+            )
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("directory", type=Path, help="the directory RESIN_DRAFT_TRACE named")
     parser.add_argument(
         "--quiet", action="store_true", help="print only disagreements, not the expected-difference warnings"
+    )
+    parser.add_argument(
+        "--no-risk",
+        action="store_true",
+        help="skip the flip-risk summary (the closest margin and the steps within the observed spread)",
     )
     args = parser.parse_args(argv)
     if not args.directory.is_dir():
@@ -147,6 +212,9 @@ def main(argv: list[str] | None = None) -> int:
             print(line)
         if len(warnings) > 20:
             print(f"... {len(warnings) - 20} more")
+    if not args.no_risk:
+        for line in risk(args.directory):
+            print(line)
     if disagreements:
         print(f"\n{len(disagreements)} disagreement(s): the ranks did not agree about this step.")
         return 1

@@ -22,7 +22,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from scripts.draft_trace_agree import COLUMNS, compare, main  # noqa: E402
+from scripts.draft_trace_agree import COLUMNS, compare, main, risk  # noqa: E402
 
 # the pre-fix trace of the boot that wedged: 5 columns, no decision inputs
 PRE_FIX = ROOT / "tests" / "fixtures" / "drafttrace_wedge"
@@ -89,7 +89,37 @@ def test_a_missing_directory_is_an_error_not_an_empty_pass(tmp_path: Path) -> No
     assert any("no drafttrace" in line for line in warnings), warnings
 
 
-def test_the_columns_are_the_ones_the_rust_writes() -> None:
+def test_the_risk_report_says_how_close_a_boot_came_to_a_flip(tmp_path: Path) -> None:
+    """Agreement is not the whole answer. The decision's one remaining rank-local input is the acceptance, and a
+    boot measured it differing at 3 steps in 2524 with a spread up to 0.26 -- while the closest agreeing step was
+    0.0017 from the threshold. So a boot that agrees is evidence only if its margin is outside the spread, and
+    the checker has to say which. This pins both readings."""
+    # two ranks far from the threshold (0.17 away) and agreeing within a 0.01 spread: a boot that is evidence
+    write(tmp_path, "drafttrace.1.tsv", [full(5, True, "2.228571", "2.200000", "15.0", "30.0")])
+    write(tmp_path, "drafttrace.2.tsv", [full(5, True, "2.228571", "2.210000", "15.1", "30.1")])
+    lines = risk(tmp_path)
+    text = "\n".join(lines)
+    assert "closest margin to a flip" in text, text
+    assert "differed at 1 step(s)" in text, text
+    # 0.174 from the threshold against a 0.01 spread: NOT inside it, so no alarm
+    assert "INSIDE THE OBSERVED SPREAD" not in text, text
+    # now a step whose margin is inside the spread: the alarm has to fire
+    other = tmp_path / "close"
+    write(other, "drafttrace.1.tsv", [full(5, True, "2.228571", "2.026000", "15.0", "30.0")])
+    write(other, "drafttrace.2.tsv", [full(5, True, "2.228571", "2.270000", "15.1", "30.1")])
+    text = "\n".join(risk(other))
+    assert "INSIDE THE OBSERVED SPREAD" in text, text
+
+
+def test_the_margin_mirrors_the_policy() -> None:
+    """The risk report is arithmetic on `MARGIN`; a margin that drifted from the policy's would make every boot's
+    risk figure quietly wrong, which is the failure mode of a diagnostic nobody re-derives."""
+    from scripts.draft_trace_agree import MARGIN
+
+    rust = (ROOT / "crates" / "resin-gaudi" / "src" / "draft_choice.rs").read_text()
+    assert f"pub const MARGIN: f64 = {MARGIN};" in rust, MARGIN
+    python = (ROOT / "models" / "gaudi" / "resin_models_gaudi" / "draft_choice.py").read_text()
+    assert f"MARGIN = {MARGIN}" in python, MARGIN
     """The header the checker parses is the one `draft_trace` writes, in order: a new column in the Rust without
     one here would silently shift `result` into `rows`."""
     source = (ROOT / "crates" / "resin-py" / "src" / "gaudi_ds41.rs").read_text()
