@@ -1881,6 +1881,7 @@ def _history_geo():
     geo = SimpleNamespace(
         owners=owners,
         ratios=(2, 2, 2, 1, 2, 2, 2, 2),
+        pending_owners=tuple(o for o, r in zip(owners, (2, 2, 2, 1), strict=True) if r > 1),
         owner_pages=lambda o: 256 // geo.ratios[owners.index(o)] // 128,
         owner_offset=lambda o: sum(
             cp4.PAIR_ROWS * (256 // geo.ratios[owners.index(x)] // 128)
