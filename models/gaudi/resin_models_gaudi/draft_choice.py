@@ -137,7 +137,7 @@ class DraftChoice:
     PROBE_STEPS = 2  # verify steps of a probe; the first verifies zeros (a plain step made no drafts)
     # the most of a plain run's tokens that its probe costs. The probes do not back off after probes that find
     # drafts slower: text changes
-    PROBE_SHARE = 0.02
+    PROBE_SHARE = 0.05
     # the plain steps before a probe when the decision's rows have no acceptance record yet: a fresh bucket
     # measures early instead of waiting ``probe_after``, which prices a probe against an acceptance nobody has
     # measured

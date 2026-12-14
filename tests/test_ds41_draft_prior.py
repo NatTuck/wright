@@ -138,11 +138,11 @@ def test_the_ratio_is_what_decides_a_buckets_first_step():
 
 
 def test_the_probe_interval_the_prior_implies():
-    """102 plain steps at the fit's bs1 ratio (accepted 0.0), and the measured pairs' own intervals beside it:
-    the same arithmetic, in the probe cadence."""
-    assert _policy(_prior()).probe_after([7]) == 102
+    """41 plain steps at the fit's bs1 ratio (accepted 0.0), and the measured pairs' own intervals beside it:
+    the same arithmetic, in the probe cadence (PROBE_SHARE 0.05, PROBE_STEPS 2 -> 2*(ratio-1)/share)."""
+    assert _policy(_prior()).probe_after([7]) == 41
     pairs = (MEASURED[("2k", 1)], MEASURED[("20k", 1)], MEASURED[("2k", 4)], MEASURED[("20k", 4)])
-    for (plain_ms, verify_ms), expected in zip(pairs, (100, 106, 190, 187), strict=True):
+    for (plain_ms, verify_ms), expected in zip(pairs, (40, 43, 76, 75), strict=True):
         assert _policy(_costs(plain_ms, verify_ms)).probe_after([7]) == expected
     # a bucket whose ratio is at or above 1 + k cannot probe at all, whatever its acceptance
     assert _policy(_costs(1.0, 4.0)).probe_after([7]) == math.inf

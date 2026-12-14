@@ -305,7 +305,7 @@ impl DraftChoice {
     /// the most of a plain run's tokens that its probe costs. The probes do not back off: text changes, and a
     /// back-off would keep rows near the break-even point on plain steps after their text changes to text that
     /// the drafter predicts well.
-    pub const PROBE_SHARE: f64 = 0.02;
+    pub const PROBE_SHARE: f64 = 0.05;
     /// the plain steps before a probe when the decision's rows have no acceptance record yet: a fresh bucket
     /// measures early rather than waiting `probe_after`, which prices a probe against an acceptance nobody has
     /// measured
@@ -566,7 +566,7 @@ mod tests {
         // 0.85 for its other step (PROBE_STEPS is 2, no drafts accepted), so 1.7 / PROBE_SHARE plain steps come
         // before it
         let interval = probe_of(&mut choice, &[7]);
-        assert_eq!(interval, 85.0);
+        assert_eq!(interval, 34.0);
         let decisions: Vec<bool> = (0..300).map(|_| decide_step(&mut choice, &[7])).collect();
         assert!(!decisions[0]);
         // probes of PROBE_STEPS verify steps, each after the same run of plain steps (no back-off). The decision

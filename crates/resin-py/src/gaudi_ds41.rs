@@ -2696,6 +2696,13 @@ impl Ds41Executor {
     ) -> PyResult<()> {
         let program = program.borrow().built()?;
         let upload = upload.borrow().built()?;
+        let need = program.registers().max(upload.registers());
+        if registers.len() < need {
+            return Err(PyValueError::new_err(format!(
+                "cp4_pass: {} registers for a program of {need}",
+                registers.len()
+            )));
+        }
         let mut steps = vec![(Arc::clone(&upload), 0usize)];
         for section in &sections {
             steps.push((Arc::clone(&program), section_of(&program, section)?));

@@ -2492,10 +2492,9 @@ class DeepSeekV41Gaudi:
         `_cp4_check_binds` used to scan every span for every binding of every op: ~25-35 M Python iterations
         per CP4 round program (measured `[cp4prog] layers` 920 ms). The spans are disjoint allocations, so a
         bisect on the starts is exact and O(log n)."""
-        key = (
-            len(getattr(self, "_spans", ()) or ()),
-            len(getattr(self, "_cp4_spans", ()) or ()),
-        )
+        spans_obj = getattr(self, "_spans", ()) or ()
+        cp4_obj = getattr(self, "_cp4_spans", ()) or ()
+        key = (id(spans_obj), len(spans_obj), id(cp4_obj), len(cp4_obj))
         cached = getattr(self, "_span_cache", None)
         if cached is not None and cached[0] == key:
             return cached[1]

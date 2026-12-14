@@ -1677,9 +1677,22 @@ def history_copies(rnd: Round, geo, pool_bytes: int) -> list[tuple[int, int, int
 
 
 def round_registers(m, rnd: Round, rank: int, ix_groups: tuple[int, int]) -> list[int]:
-    """The CP4 round's register values (``CP4_REGISTERS`` entries), written before `cp4_pass`."""
+    """The CP4 round's register values (``CP4_REGISTERS`` entries), written before `cp4_pass`.
+
+    Only the history blocks THIS round's pages land in are looked up (`history_copies`' offsets), so a block
+    past the plan's table raises its own `ValueError` here instead of being swallowed -- a silent 0 would
+    scatter that page onto block 0. The 16-block window (`R_HIST_BASE .. R_HIST_BASE + 15`) is exactly
+    enough at TP = 1024 (`n_real <= 4096`: ratio-1 pages <= 32 -> k // 2 <= 15; ratio-2 pages <= 16 ->
+    k <= 15); a larger round is refused by `history_copies`' own bound.
+    """
     regs = [0] * CP4_REGISTERS
     cp4 = m.cp4
+    geo = m.geo
+    if len(geo.pending_owners) > R_HIST_BASE - R_PENDING:
+        raise Cp4GeometryError(
+            f"{len(geo.pending_owners)} ratio-2 owners need registers {R_PENDING}..{R_PENDING + len(geo.pending_owners) - 1}, "
+            f"which collide with R_HIST_BASE ({R_HIST_BASE})"
+        )
     regs[R_START_POS] = rnd.start_pos
     regs[R_WIN_PRIOR] = int(cp4.win_prior_row or 0)
     regs[R_WIN_PUB] = int(cp4.win_pub_row or 0)
@@ -1690,16 +1703,17 @@ def round_registers(m, rnd: Round, rank: int, ix_groups: tuple[int, int]) -> lis
     regs[R_TAIL_SL] = max(0, rnd.ring_tail_end(rank))
     regs[R_IX1], regs[R_IX2] = ix_groups
     if cp4.pending_block is not None:
-        for i, layer in enumerate(m.geo.pending_owners):
-            regs[R_PENDING + i] = int(m.geo.state_row(cp4.pending_block, layer, rnd.real_end - 1))
+        for i, layer in enumerate(geo.pending_owners):
+            regs[R_PENDING + i] = int(geo.state_row(cp4.pending_block, layer, rnd.real_end - 1))
     rows = getattr(cp4, "hist_block_rows", None)
     if rows is not None:
         base = rnd.start_pos // HISTORY_TOKENS
-        for k in range(16):
-            try:
-                regs[R_HIST_BASE + k] = int(rows(base + k))
-            except (ValueError, IndexError):
-                break
+        need = 0
+        for o, ratio in enumerate(geo.ratios):
+            pages = -(-(rnd.n_real // ratio) // WINDOW)
+            need = max(need, pages if ratio == 2 else -(-pages // 2))
+        for k in range(min(need, 16)):
+            regs[R_HIST_BASE + k] = int(rows(base + k))
     return regs
 
 

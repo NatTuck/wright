@@ -1681,8 +1681,17 @@ class DeepSeekV41GaudiRunner:
             nbytes = sizes.get(key)
             if nbytes is None:
                 recipe = next((r for r in m.r.values() if r.name == recipe_name), None)
-                tensor = None if recipe is None else recipe.persistent.get(name)
-                nbytes = 0 if tensor is None else tensor.nbytes
+                if recipe is None:
+                    raise RuntimeError(
+                        f"CP4 round: dynamic binding names recipe {recipe_name!r}, which the model does not "
+                        "hold: the recipe-name key is wrong and the binding would go unchecked"
+                    )
+                tensor = recipe.persistent.get(name)
+                if tensor is None:
+                    raise RuntimeError(
+                        f"CP4 round: dynamic binding {name!r} is not a persistent tensor of {recipe_name}"
+                    )
+                nbytes = tensor.nbytes
                 sizes[key] = nbytes
             if nbytes and address + nbytes > stop:
                 raise RuntimeError(
@@ -1693,7 +1702,8 @@ class DeepSeekV41GaudiRunner:
     def _cp4_programs(self, rnd):
         """The round's program, upload program and register values -- the program built ONCE per geometry.
 
-        THE KEY IS THE GEOMETRY, not the round's identity: `(tp, n_real, min(start_pos, 128), owner.rank)`.
+        THE KEY IS THE GEOMETRY, not the round's identity: `(tp, n_real, min(start_pos, 128), owner.rank)`
+        (with `start_pos % 128 == 0`, which `comp_seam` enforces, so the round's shape depends only on those).
         Everything that varies per round -- the arena window rows, the history block rows, the seam
         destination, the owner's column, the visible index groups, the pending state row, the tail slice --
         is a `Scaled` operand over the CP4 register file (``cp4.R_*``, written per round by
@@ -1712,7 +1722,10 @@ class DeepSeekV41GaudiRunner:
             if len(self._cp4_upload_programs) >= _CP4_PROGRAMS:
                 # a BOUND, not a leak: a 512k context is 128 rounds a request
                 self._cp4_upload_programs.pop(next(iter(self._cp4_upload_programs)))
-            program, dyn = N.cp4_program(self, rnd)
+            try:
+                program, dyn = N.cp4_program(self, rnd)
+            finally:
+                self.model._cp4_dyn = None
             upload = GaudiProgram(1)
             upload.section("cp4 tables")
             upload.finish()

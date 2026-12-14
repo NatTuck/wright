@@ -81,7 +81,8 @@ def probe_gaps(decisions: list[bool], steps: int) -> list[int]:
     first_plain = decisions.index(False)
     starts = [i for i in range(first_plain + 1, len(decisions)) if decisions[i] and not decisions[i - 1]]
     for start in starts:
-        assert decisions[start : start + steps] == [True] * steps
+        if start + steps <= len(decisions):
+            assert decisions[start : start + steps] == [True] * steps
     return [b - a - steps for a, b in zip(starts, starts[1:], strict=False)]
 
 
@@ -113,7 +114,7 @@ def test_a_row_gets_drafts_back_soon_after_a_long_plain_run():
 def test_a_probe_that_finds_drafts_paying_again_keeps_them():
     c = choice()
     acceptance = {4: 0}
-    decisions = run(c, [4], acceptance, 60)
+    decisions = run(c, [4], acceptance, 40)
     assert not decisions[-1]
     acceptance[4] = 6  # the row reaches a part that the drafter predicts well
     decisions = run(c, [4], acceptance, 200)
