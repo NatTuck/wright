@@ -310,3 +310,98 @@ def test_decision_headers_need_no_synapse():
             if include.startswith("#include"):
                 assert include.startswith("#include <"), (name, include)  # standard library only
                 assert "syn" not in include.lower(), (name, include)
+
+
+def _runtime_code() -> str:
+    """runtime.cpp with its comments removed: prose mentions the calls this gate is about."""
+    return re.sub(r"//[^\n]*", "", (NATIVE / "runtime.cpp").read_text())
+
+
+def test_no_blocking_wait_on_the_serving_path_is_left_unbounded():
+    """Every wait is bounded except the DFA window, whose entire job is to be unbounded.
+
+    The eight waits that had no bound -- the H2D and D2H copies, the ring upload's slot event, rg_sync, rg_sync_all,
+    grow_workspace's drain before it frees, and destroy_context's before it destroys -- had no deadline and no
+    diagnostic. A rank stuck in one wrote no capture, published no message, opened no DFA window, and was killed by
+    Synapse's 600 s no-progress TDR with nothing on disk. That is the mechanical reason every capture this project
+    owned came from a bystander rather than from the rank that was actually stuck.
+
+    THIS GATE IS THE POINT, because the failure mode is not a slow wait -- it is a wait that EXISTS and cannot say
+    anything. A `synStreamSynchronize` added by a later change restores that silently, and no test of behaviour would
+    notice: the code works, right up until the device stops.
+    """
+    code = _runtime_code()
+    start = code.index("static void dfa_window(")
+    end = code.index("\n}\n", start)
+    window = code[start:end]
+    outside = code[:start] + code[end:]
+    # The window's blocking wait, and only the window's.
+    assert "synEventSynchronize" in window, "the DFA window no longer blocks: has it been replaced?"
+    assert "synEventSynchronize" not in outside, (
+        "synEventSynchronize is called outside dfa_window. Every wait on the serving path goes through the block "
+        "deadline (BLOCK_WAIT_EVENT / BLOCK_WAIT_STREAM, RESIN_BLOCK_WAIT_S); an unbounded one here is the defect "
+        "that cost this project every stuck-rank capture it never had."
+    )
+    # And the full stream drain is gone ENTIRELY, not merely bounded: a drain records an event and polls it, which is
+    # the wait the step path already uses and the quiet poller (`synStreamQuery` returning busy is the call the
+    # reference engine suppresses logging for, because it floods).
+    assert "synStreamSynchronize" not in code, (
+        "a full stream synchronise is back. Every drain is 'record this point on the stream, then poll its event' "
+        "(BLOCK_WAIT_STREAM), so that it has a bound, a kind, and a caller line."
+    )
+
+
+def test_every_copy_and_drain_goes_through_the_block_deadline():
+    """Each of the eight sites names its own kind, so the expiry line says WHICH wait fired.
+
+    A generic "a wait timed out" would leave the reader exactly where the unbounded waits left them. The kind is what
+    turns the message into "a device-to-host download (chunk) at runtime.cpp:1187 ... took 5.0 s".
+    """
+    code = _runtime_code()
+
+    def body(entry: str) -> str:
+        start = code.index(entry)
+        return code[start : code.index("\n}\n", start)]
+
+    for entry, kind in (
+        ("RG_API int rg_h2d(", "BK_H2D_SLOT"),
+        ("RG_API int rg_h2d_nb(", "BK_RING_SLOT"),
+        ("RG_API int rg_d2h(", "BK_D2H_CHUNK"),
+        ("RG_API int rg_sync()", "BK_SYNC"),
+        ("static int grow_workspace(", "BK_GROW_WS"),
+        ("static void destroy_context(", "BK_DESTROY"),
+    ):
+        assert kind in body(entry), f"{entry} does not bound its wait with {kind}"
+    sync_all = code[code.index("RG_API int rg_sync_all()") :]
+    assert "BK_SYNC_ALL" in sync_all[: sync_all.index("\n}\n")]
+
+    # THE DEADLINE IS THE BLOCK POLICY'S, not the step wait's, and it cannot be turned off.
+    wait_h = (NATIVE / "wait.h").read_text()
+    assert "BLOCK_DEFAULT_NS = int64_t(5) * 1'000'000'000" in wait_h
+    assert "block_deadline_ns_from_env" in wait_h
+    assert "RESIN_BLOCK_WAIT_S" in wait_h
+    assert "RESIN_BLOCK_WAIT_S" in code
+
+    # NO STATE, AND NO PER-WAIT MEASUREMENT: the diagnostics must not cost anything on the path they observe.
+    assert "g_block_max_ns" not in code and "g_block_count" not in code, (
+        "the block policy is accumulating timing state again; the nominal figure comes from the call site's byte "
+        "count and one measured rate, on the expiry path only"
+    )
+
+    # CAPTURE, THEN EXIT -- with its own tag, so it cannot truncate the step wait's capture (that collision has
+    # already cost this project a boot's evidence once).
+    assert 'ctx.tag = "block"' in code
+    # The DEFINITION, not the forward declaration at the top of the file.
+    expire = code[code.index("[[noreturn]] static void block_expire(") :]
+    expire = expire[: expire.index("\n}\n")]
+    assert "diag::on_deadline" in expire
+    assert "_exit(70)" in expire
+    assert "write_fail_marker" in expire
+    # No DFA window: the point of the policy is that a stuck rank reports in 5 s instead of dying silently in 600.
+    assert "dfa_window" not in expire
+
+    # THE ARRIVAL RING GOES IN THE CAPTURE. Its only writer used to be `rg_ccl_dump_arrivals`, which prints to
+    # stderr -- and a worker process's stderr does not reach the driver's log, so three of four ranks' rings were
+    # never seen.
+    assert "ctx.arrivals" in code
+    assert "ctx.arrivals" in (NATIVE / "diag.h").read_text()

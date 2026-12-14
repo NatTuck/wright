@@ -62,6 +62,14 @@ struct Context {
     int ring_i = 0;
     hcclComm_t comm = nullptr;            // this context's communicator (rg_ccl_init), else the process default
     uint64_t tail_buf = 0;                // 4 bytes, for the tail collective (rg_ccl_tail): a real op after the tail
+    // THE TWO EVENTS THE BLOCK DEADLINE NEEDS. `block_ev` is a stream drain done as an event (record the stream's
+    // position here, poll there) -- the same wait the step path uses, and `synEventQuery` is the quiet poller
+    // whereas `synStreamQuery` returning busy is the call the reference engine suppresses logging for, because it
+    // floods. `d2h_ev` is one download chunk's own completion, so `rg_d2h` no longer has to drain the whole
+    // stream once per 64 MiB. Per context for the same reason `stage` is: a context owns one staging buffer and
+    // one stream, so a caller that shares it already serialises on the buffer.
+    synEventHandle block_ev = nullptr;
+    synEventHandle d2h_ev = nullptr;
 };
 
 static synDeviceId g_dev;
@@ -126,6 +134,59 @@ RG_API int rg_ccl_flush();
 RG_API int rg_ccl_tail();
 // The arrival ring: `CCLSKEW` lines on stderr, for comparing the four ranks' collective arrivals (see the ring).
 RG_API void rg_ccl_dump_arrivals();
+
+// ---------------------------------------------------------------- the block deadline (declared here, defined below)
+// EVERY wait in this file that is not the step wait and not the DFA window is bounded by this, and on expiry it
+// captures, publishes, tells the group and EXITS. It never returns: a stuck stream has no recovery, and a caller
+// that could carry on would carry on into the same block.
+//
+// WHY ONE POLICY AND NOT EIGHT. The eight waits were each written as the simplest locally-correct thing -- a
+// synchronous copy is "supposed" to block -- and nobody owned the composition. The union of eight local decisions
+// was a host that could hang forever with no bound and no diagnosis, which is the mechanical reason every capture
+// this project owns came from a bystander rather than from the rank that was actually stuck.
+//
+// WHAT THIS IS NOT. It is not a fix and it is not a diagnosis. It converts a silent 600 s death into a named 5 s
+// failure with a file beside it, which is what makes the next stall attributable at all.
+enum BlockKind {
+    BK_H2D_SLOT,
+    BK_H2D_DRAIN,
+    BK_D2H_CHUNK,
+    BK_RING_SLOT,
+    BK_SYNC,
+    BK_SYNC_ALL,
+    BK_GROW_WS,
+    BK_DESTROY,
+    BK_COUNT,
+};
+// The WHAT of the line: the operation, in the words a reader who has never opened this file would use.
+static const char* const kBlockWhat[BK_COUNT] = {
+    "a host-to-device staging copy (slot reuse)",
+    "a host-to-device upload (completion)",
+    "a device-to-host download (chunk)",
+    "a small upload (ring slot reuse)",
+    "a stream synchronise",
+    "a stream synchronise (every context)",
+    "a workspace grow (draining before the old workspace is freed)",
+    "a context teardown (draining before the stream is destroyed)",
+};
+// NO BASELINE STATE, AND NO PER-WAIT MEASUREMENT. An earlier draft kept a running maximum and a count per kind so
+// the expiry line could say "should take <= 71 us" from this run's own samples. That is two atomics and an extra
+// clock read on every wait in the hot path -- and the engine's problem is that it is too slow, not that its
+// diagnostics are too vague. The nominal figure comes from the size at the call site and one measured rate constant
+// (see `wait::TRANSPORT_BYTES_PER_SECOND`), which costs a division on the expiry path only and no state at all.
+
+static int64_t block_deadline_ns() {
+    static int64_t ns = wait::block_deadline_ns_from_env(getenv("RESIN_BLOCK_WAIT_S"));
+    return ns;
+}
+
+static void block_expire(BlockKind kind, int64_t bytes, const char* file, int line, int status)
+    __attribute__((noreturn));
+static void block_wait_event(BlockKind kind, synEventHandle ev, int64_t bytes, const char* file, int line);
+static void block_wait_stream(Context* c, BlockKind kind, int64_t bytes, const char* file, int line);
+
+#define BLOCK_WAIT_EVENT(kind, ev, bytes) block_wait_event((kind), (ev), (bytes), __FILE__, __LINE__)
+#define BLOCK_WAIT_STREAM(c, kind, bytes) block_wait_stream((c), (kind), (bytes), __FILE__, __LINE__)
 
 // Bounded event waits. A host blocked in synEventSynchronize has no bound: a wedged device costs the
 // whole blind window before the container's restart policy notices (ten minutes, measured). The
@@ -253,12 +314,17 @@ static Context* new_context(uint64_t affinity) {
 }
 
 static void destroy_context(Context* c) {
-    synStreamSynchronize(c->stream);
+    // Bounded. This is a teardown, so a rank that reaches here is already leaving -- but it may be leaving because
+    // something wedged, and an unbounded drain here is the last chance to lose the evidence. Its capture carries its
+    // own tag ("block"), so it cannot truncate the deadline capture that says why the process is going.
+    BLOCK_WAIT_STREAM(c, BK_DESTROY, 0);
     if (c->ws) synDeviceFree(g_dev, c->ws, 0);
     if (c->stage) synHostFree(g_dev, c->stage, 0);
     if (c->ring) synHostFree(g_dev, c->ring, 0);
     for (auto& e : c->h2d_ev) if (e) synEventDestroy(e);
     for (auto& e : c->ring_ev) if (e) synEventDestroy(e);
+    if (c->block_ev) synEventDestroy(c->block_ev);
+    if (c->d2h_ev) synEventDestroy(c->d2h_ev);
     synStreamDestroy(c->stream);
     delete c;
 }
@@ -396,11 +462,13 @@ RG_API uint64_t rg_context_affinity(int id) {
 }
 
 // Wait for the current context's work.
-RG_API int rg_sync() { CTX(c); CHK(synStreamSynchronize(c->stream)); return 0; }
+// Drain the current context's stream. Bounded: a drain behind a wedged op used to hang here with no deadline and no
+// diagnostic, and `device.sync()` is called from failure paths where that is exactly the wrong time to go silent.
+RG_API int rg_sync() { CTX(c); BLOCK_WAIT_STREAM(c, BK_SYNC, 0); return 0; }
 
 // Wait for the work of every context.
 RG_API int rg_sync_all() {
-    for (auto& slot : g_contexts) if (Context* c = slot.load()) CHK(synStreamSynchronize(c->stream));
+    for (auto& slot : g_contexts) if (Context* c = slot.load()) BLOCK_WAIT_STREAM(c, BK_SYNC_ALL, 0);
     return 0;
 }
 
@@ -474,17 +542,27 @@ RG_API int rg_h2d(uint64_t dst, const void* src, uint64_t bytes) {
     const size_t half = kStage / 2;
     if (!c->h2d_ev[0]) for (auto& e : c->h2d_ev) CHK(synEventCreate(&e, g_dev, 0));
     bool pending[2] = {false, false};
+    int last = -1;
+    size_t last_n = 0;
     for (int b = 0; bytes; b ^= 1) {
         size_t n = bytes < half ? bytes : half;
         char* buf = (char*)c->stage + b * half;
-        if (pending[b]) CHK(synEventSynchronize(c->h2d_ev[b]));
+        if (pending[b]) BLOCK_WAIT_EVENT(BK_H2D_SLOT, c->h2d_ev[b], int64_t(n));
         memcpy(buf, s, n);
         CHK(synMemCopyAsync(c->stream, (uint64_t)buf, n, dst, HOST_TO_DRAM));
         CHK(synEventRecord(c->h2d_ev[b], c->stream));
         pending[b] = true;
+        last = b;
+        last_n = n;
         s += n; dst += n; bytes -= n;
     }
-    CHK(synStreamSynchronize(c->stream));
+    // THE FULL STREAM DRAIN IS GONE, and it was never what this call needed. `synStreamSynchronize` waited for every
+    // op ahead of this copy -- kernels, collectives, unrelated copies -- once per call. The LAST CHUNK'S OWN EVENT is
+    // exactly this copy's completion, and every earlier chunk is earlier in the same stream, so waiting for it is
+    // precisely equivalent and strictly tighter. It is also what makes a 5 s bound safe here: a 32 MiB chunk is
+    // ~71 ms at the measured rate, where a drain behind a whole CP4 arena replication (5.7 GiB) would have needed
+    // ~13 s and made the bound a false positive.
+    if (last >= 0) BLOCK_WAIT_EVENT(BK_H2D_DRAIN, c->h2d_ev[last], int64_t(last_n));
     return 0;
 }
 // Small non-blocking uploads (per-launch tokens / metadata): a ring of pinned slots.
@@ -497,7 +575,11 @@ RG_API int rg_h2d_nb(uint64_t dst, const void* src, uint64_t bytes) {
     }
     const int i = c->ring_i;
     c->ring_i = (c->ring_i + 1) % kRing;
-    if (c->ring_used[i]) CHK(synEventSynchronize(c->ring_ev[i]));
+    // BOUNDED. `ring_used[i]` is set below and cleared NOWHERE, so from the 33rd call in a process every call waits
+    // here -- on the copy that used this slot 32 calls ago, which is downstream of every collective issued since.
+    // That made this the single most likely place for a stuck rank to die silently: it is entered once or twice per
+    // decode step, from the sampler's own section, immediately after the step program's head all-gather.
+    if (c->ring_used[i]) BLOCK_WAIT_EVENT(BK_RING_SLOT, c->ring_ev[i], int64_t(bytes));
     memcpy(c->ring + i * kSlot, src, bytes);
     CHK(synMemCopyAsync(c->stream, (uint64_t)(c->ring + i * kSlot), bytes, dst, HOST_TO_DRAM));
     CHK(synEventRecord(c->ring_ev[i], c->stream));
@@ -508,11 +590,18 @@ RG_API int rg_h2d_nb(uint64_t dst, const void* src, uint64_t bytes) {
 RG_API int rg_d2h(void* dst, uint64_t src, uint64_t bytes) {
     CTX(c);
     if (stage(c)) return -1;
+    // ONE EVENT FOR THE CHUNK, NOT A DRAIN OF THE STREAM. The drain that used to be inside this loop was the worst
+    // of the eight: a full `synStreamSynchronize` per 64 MiB, each waiting for every kernel and collective ahead of
+    // it. The CP4 startup verification alone makes 1,040 of these calls, so this is plausibly a large part of a
+    // boot's load time as well as an unbounded wait. The chunk's own event is its completion, which is both tighter
+    // and correct -- and it is what makes a 5 s bound safe, since a 64 MiB chunk is ~142 ms at the measured rate.
+    if (!c->d2h_ev) CHK(synEventCreate(&c->d2h_ev, g_dev, 0));
     char* d = (char*)dst;
     while (bytes) {
         size_t n = bytes < kStage ? bytes : kStage;
         CHK(synMemCopyAsync(c->stream, src, n, (uint64_t)c->stage, DRAM_TO_HOST));
-        CHK(synStreamSynchronize(c->stream));
+        CHK(synEventRecord(c->d2h_ev, c->stream));
+        BLOCK_WAIT_EVENT(BK_D2H_CHUNK, c->d2h_ev, int64_t(n));
         memcpy(d, c->stage, n);
         d += n; src += n; bytes -= n;
     }
@@ -943,6 +1032,133 @@ RG_API int rg_diag_capture(const char* reason) {
     return written ? 0 : -1;
 }
 
+// ---------------------------------------------------------------- the block deadline (definitions)
+// The kinds, the policy and the deadline are declared at the top of this file; this is the body.
+
+// The arrival ring rendered for the capture. It is in memory already; its only writer until now was
+// `rg_ccl_dump_arrivals`, which prints to stderr -- which a worker process never reaches, so three of four ranks'
+// rings were never seen. This is the per-collective record that turns "which rank was at which collective" from an
+// inference into a measurement.
+static std::string arrivals_text() {
+    const uint64_t head = g_arrival_head.load(std::memory_order_relaxed);
+    const int n = head < uint64_t(kArrivals) ? int(head) : kArrivals;
+    std::string out;
+    out.reserve(size_t(n) * 48 + 160);
+    char line[160];
+    snprintf(line, sizeof(line),
+             "arrivals: %llu collectives issued in all; the last %d are below (ordinal, monotonic ns)\n",
+             (unsigned long long)head, n);
+    out += line;
+    for (int k = n; k > 0; --k) {
+        const uint64_t at = head - uint64_t(k);
+        snprintf(line, sizeof(line), "  #%llu at %llu\n",
+                 (unsigned long long)g_arrival_ord[at % kArrivals].load(std::memory_order_relaxed),
+                 (unsigned long long)g_arrival_ns[at % kArrivals].load(std::memory_order_relaxed));
+        out += line;
+    }
+    return out;
+}
+
+// Capture, publish, tell the group, exit. Never returns. `bytes` is the size of the operation when the call site
+// knows it (a copy always does), and 0 when it does not (a stream drain waits for whatever happens to be queued).
+[[noreturn]] static void block_expire(BlockKind kind, int64_t bytes, const char* file, int line, int status) {
+    const int64_t deadline_ns = block_deadline_ns();
+    // Both strings live for the whole call, and the call never returns, so the pointers cannot dangle.
+    static thread_local char t_reason[256];
+    static thread_local char t_note[640];
+    snprintf(t_reason, sizeof(t_reason), "resin diag: block wait deadline (%s)", kBlockWhat[kind]);
+    snprintf(t_note, sizeof(t_note),
+             "\nnote: NO DFA window was taken for this wait. This rank captured, published and exited "
+             "immediately, so Synapse's no-progress TDR never runs and no DFA dump exists for this stall. The wait "
+             "that fired was %s at %s:%d, bounded by RESIN_BLOCK_WAIT_S (default 5 s).\n",
+             kBlockWhat[kind], file, line);
+    const std::string arrivals = arrivals_text();
+    diag::Context ctx = diag_context(-1, deadline_ns, status, false);
+    ctx.reason = t_reason;
+    ctx.note = t_note;
+    // ITS OWN TAG. The capture name is (stamp, rank, pid, program run) and `write_file` truncates, so without a
+    // distinct tag a block capture can DESTROY the step wait's capture -- the one that carries `query_status`, the
+    // field that separates "never completed" from "an earlier op wedged the stream". That collision has already
+    // cost this project a boot's evidence once.
+    ctx.tag = "block";
+    ctx.arrivals = arrivals.c_str();
+    diag::on_deadline(
+        ctx, g_step_ring, [] { return device_probe(); },
+        [&](const char* path, const char* error) {
+            if (path && *path) snprintf(t_diag_path, sizeof(t_diag_path), "%s", path);
+            else t_diag_path[0] = 0;
+            wait::BlockReport r;
+            r.what = kBlockWhat[kind];
+            r.file = file;
+            r.line = line;
+            r.deadline_ns = deadline_ns;
+            r.bytes = bytes;
+            r.recipe = t_wait_recipe;
+            r.run = t_wait_step;
+            r.collectives = int64_t(g_ccl_count.load(std::memory_order_relaxed));
+            r.site = rg_ccl_last_site();
+            r.kind = rg_ccl_last_kind();
+            char message[1024];
+            wait::block_message(message, sizeof(message), r);
+            publish_now(message);
+            if (error && *error) {
+                char failed[512];
+                snprintf(failed, sizeof(failed), "block wait: the capture was NOT written (%s)", error);
+                publish_now(failed);
+            }
+            write_fail_marker(kBlockWhat[kind]);
+        },
+        // The window slot is used for the EXIT: `on_deadline` runs this after the context is durable and the
+        // device probe has been appended, so the file is complete before the process goes. No DFA window -- the
+        // point of this policy is that a stuck rank reports in 5 s instead of dying silently in 600.
+        [&] { _exit(70); });
+    _exit(70);  // unreachable: the window above always runs
+}
+
+// Poll `ev` to the block deadline. Returns when the event completed; never returns when it expires.
+//
+// THE SUCCESS PATH COSTS ONE CLOCK READ AND ONE QUERY: no accumulation, no state, no second clock read. The deadline
+// needs a start time and that is all this takes.
+static void block_wait_event(BlockKind kind, synEventHandle ev, int64_t bytes, const char* file, int line) {
+    if (!ev) return;
+    const int64_t deadline = rg_now_ns() + block_deadline_ns();
+    for (;;) {
+        const synStatus s = synEventQuery(ev);
+        switch (wait::poll(int(s), int(synBusy), rg_now_ns(), deadline)) {
+            case wait::Verdict::Done:
+                return;
+            case wait::Verdict::Failed:
+                // A query that fails outright is neither a completion nor a deadline: it is the device saying no.
+                block_expire(kind, bytes, file, line, int(s));
+            case wait::Verdict::Expired:
+                block_expire(kind, bytes, file, line, int(synBusy));
+            case wait::Verdict::Pending:
+                break;
+        }
+        struct timespec ts = {0, wait::SLEEP_NS};
+        nanosleep(&ts, nullptr);
+    }
+}
+
+// A stream drain, done as "record this point on the stream and wait for it" rather than `synStreamSynchronize`:
+// the event IS the drain, it is the same wait the step path already uses, and it is the quiet poller.
+static void block_wait_stream(Context* c, BlockKind kind, int64_t bytes, const char* file, int line) {
+    if (!c || !c->stream) return;
+    if (!c->block_ev) {
+        const synStatus created = synEventCreate(&c->block_ev, g_dev, 0);
+        if (created != synSuccess) {
+            fail(created, "synEventCreate (block wait)");
+            block_expire(kind, bytes, file, line, int(created));
+        }
+    }
+    const synStatus recorded = synEventRecord(c->block_ev, c->stream);
+    if (recorded != synSuccess) {
+        fail(recorded, "synEventRecord (block wait)");
+        block_expire(kind, bytes, file, line, int(recorded));
+    }
+    block_wait_event(kind, c->block_ev, bytes, file, line);
+}
+
 // Poll the slot to the hard deadline. 0 done, -1 on an error (a failed query, or the deadline).
 // On the deadline the error names the recipe and the step, and the consecutive-timeout counter
 // advances; a completed wait resets it. Never an unbounded block.
@@ -1065,7 +1281,10 @@ RG_API int rg_event_stream_wait(int slot) {
 // Grow the workspace of context `c` to `size` bytes; the caller holds g_mu.
 static int grow_workspace(Context* c, uint64_t size) {
     if (size <= c->ws_size) return 0;
-    CHK(synStreamSynchronize(c->stream));
+    // Bounded, and it must stay bounded: this drain exists because a workspace cannot be freed while the device is
+    // still reading it, so the wait is required for correctness -- but an unbounded one hangs the rank inside an
+    // allocation, with no deadline and no diagnostic, which is the worst place to lose the evidence.
+    BLOCK_WAIT_STREAM(c, BK_GROW_WS, 0);
     if (c->ws) { CHK(synDeviceFree(g_dev, c->ws, 0)); c->ws = c->ws_size = 0; }
     CHK(synDeviceMalloc(g_dev, size, 0, 0, &c->ws));
     c->ws_size = size;

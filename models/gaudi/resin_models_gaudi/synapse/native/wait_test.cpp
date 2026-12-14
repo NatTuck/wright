@@ -186,6 +186,79 @@ static void the_dfa_window_cap_outlasts_a_large_dump() {
     CHECK(wait::dfa_cap_ns_from_env("1e300") >= 720'000'000'000ll);
 }
 
+// THE BLOCK DEADLINE. 5 s by default, overridable, and `0` is REFUSED -- an unbounded block wait is the defect this
+// exists to remove, so there is no value that turns it off (unlike the DFA window's cap, where 0 is a documented
+// skip). The fallback is a PARAMETER, so the step wait's 60 s and the block policy's 5 s cannot be confused by
+// whoever writes the next caller.
+static void the_block_deadline_is_five_seconds_and_cannot_be_turned_off() {
+    CHECK(wait::BLOCK_DEFAULT_NS == int64_t(5) * 1'000'000'000);
+    CHECK(wait::block_deadline_ns_from_env(nullptr) == wait::BLOCK_DEFAULT_NS);
+    CHECK(wait::block_deadline_ns_from_env("") == wait::BLOCK_DEFAULT_NS);
+    CHECK(wait::block_deadline_ns_from_env("12") == int64_t(12'000'000'000ll));
+    CHECK(wait::block_deadline_ns_from_env(" 7 ") == int64_t(7'000'000'000ll));
+    CHECK(wait::block_deadline_ns_from_env("0.5") == int64_t(500'000'000ll));
+    // ZERO IS NOT "OFF": it is invalid, and an invalid value gets the bound rather than removing it.
+    CHECK(wait::block_deadline_ns_from_env("0") == wait::BLOCK_DEFAULT_NS);
+    CHECK(wait::block_deadline_ns_from_env("-5") == wait::BLOCK_DEFAULT_NS);
+    CHECK(wait::block_deadline_ns_from_env("forever") == wait::BLOCK_DEFAULT_NS);
+    CHECK(wait::block_deadline_ns_from_env("5s") == wait::BLOCK_DEFAULT_NS);
+    // And the step wait's default is untouched: two deadlines, neither able to borrow the other's.
+    CHECK(wait::deadline_ns_from_env(nullptr) == wait::DEFAULT_NS);
+    CHECK(wait::deadline_ns_from_env(nullptr) != wait::BLOCK_DEFAULT_NS);
+}
+
+// THE LINE. One sentence has to answer: what was attempted, what it should have cost, what it actually cost, where
+// in our code, which step, and what was in flight.
+static void the_block_message_says_what_should_have_happened_and_where() {
+    wait::BlockReport r;
+    r.what = "a device-to-host download (chunk)";
+    r.file = "runtime.cpp";
+    r.line = 1187;
+    r.deadline_ns = 5'000'000'000ll;
+    r.bytes = 33'554'432;  // 32 MiB: ~74.6 ms at the measured 450 MB/s
+    r.recipe = "draft";
+    r.run = 872;
+    r.collectives = 33280;
+    r.site = "draft_out";
+    r.kind = "all_gather";
+    char out[1024];
+    wait::block_message(out, sizeof(out), r);
+    std::string line(out);
+    // WHAT, and where in our code.
+    CHECK(line.find("a device-to-host download (chunk)") != std::string::npos);
+    CHECK(line.find("runtime.cpp:1187") != std::string::npos);
+    // WHAT IT SHOULD HAVE COST: the size, and the nominal from the one measured rate.
+    CHECK(line.find("33554432 bytes") != std::string::npos);
+    CHECK(line.find("should take ~74.6 ms") != std::string::npos);
+    CHECK(line.find("450 MB/s") != std::string::npos);
+    // WHAT IT COST.
+    CHECK(line.find("took 5.0 s") != std::string::npos);
+    CHECK(line.find("gave up") != std::string::npos);
+    // WHICH STEP, and what was in flight.
+    CHECK(line.find("program run 872") != std::string::npos);
+    CHECK(line.find("recipe draft") != std::string::npos);
+    CHECK(line.find("33280 collectives") != std::string::npos);
+    CHECK(line.find("draft_out: all_gather") != std::string::npos);
+    // A SMALL COPY gets microseconds, not a rounded-to-zero millisecond figure.
+    r.bytes = 20'480;  // 20 KB: ~45.5 us
+    wait::block_message(out, sizeof(out), r);
+    line = out;
+    CHECK(line.find("should take ~45.5 us") != std::string::npos);
+    // NO KNOWN SIZE: the line says so instead of inventing a bound.
+    r.bytes = 0;
+    wait::block_message(out, sizeof(out), r);
+    line = out;
+    CHECK(line.find("no known size") != std::string::npos);
+    CHECK(line.find("should take") == std::string::npos);
+    // A MISSING CONTEXT is printed as `?`, never as a plausible zero.
+    wait::BlockReport bare;
+    bare.deadline_ns = 5'000'000'000ll;
+    wait::block_message(out, sizeof(out), bare);
+    line = out;
+    CHECK(line.find("program run -1") != std::string::npos);
+    CHECK(line.find("last was ?") != std::string::npos);
+}
+
 int main() {
     the_real_busy_status_is_pending_not_a_failure();
     a_pending_event_within_the_deadline_completes();
@@ -195,6 +268,8 @@ int main() {
     the_counter_counts_consecutive_deadlines_and_resets_on_success();
     the_deadline_is_overridable_but_never_unbounded();
     the_dfa_window_cap_outlasts_a_large_dump();
+    the_block_deadline_is_five_seconds_and_cannot_be_turned_off();
+    the_block_message_says_what_should_have_happened_and_where();
     if (failures) { fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
     printf("wait_test: ok\n");
     return 0;

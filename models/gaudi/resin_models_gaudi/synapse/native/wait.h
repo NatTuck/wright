@@ -21,6 +21,36 @@ constexpr int64_t SLEEP_NS = 50'000;
 // old blind window.
 constexpr int64_t DEFAULT_NS = int64_t(60) * 1'000'000'000;
 
+// THE BLOCK DEADLINE, and the policy it belongs to.
+//
+// There were eight waits in runtime.cpp with NO bound at all: the H2D and D2H copies, the ring upload's slot
+// event, rg_sync, rg_sync_all, grow_workspace's drain before it frees, and destroy_context's drain before it
+// destroys. A rank that hung in any of them wrote no capture, published no message, opened no DFA window, and was
+// killed by Synapse's 600 s no-progress TDR with nothing on disk. That is the mechanical reason this project has
+// never had a dump from the rank that was actually stuck -- every capture it owns came from a bystander.
+//
+// So every one of them is now bounded by this, and on expiry it CAPTURES, PUBLISHES, TELLS THE GROUP and EXITS.
+// It does not return: a stuck stream has no recovery, and a caller that could carry on would carry on into the
+// same block.
+//
+// WHY 5 s AND NOT 60. These waits are not steps. The longest legitimate one is a stream drain behind one prefill
+// chunk (~1.6-2.9 s measured) or a 32 MiB staging copy (~71 ms at the measured ~450 MB/s); 5 s is above every
+// measured healthy value and below the point where a human would call it a hang. The two waits that must stay
+// longer are deliberately NOT on this deadline: the step wait (60 s, because a legitimate step measured 5,842 ms
+// and because it is the one path that opens the DFA window) and `dfa_window` itself (720 s, because holding the
+// rank open is its entire job).
+//
+// WHAT IT IS NOT. It is not a fix and it is not a diagnosis. It converts a silent 600 s death into a named
+// 5 s failure with a file beside it, which is what makes the next stall attributable at all.
+constexpr int64_t BLOCK_DEFAULT_NS = int64_t(5) * 1'000'000'000;
+
+// THE ONE RATE the nominal figure uses: ~450 MB/s, which is what this engine's HCCL collectives measured at bs1
+// (168 us for a 20 KB all-reduce, 514 us at bs8 -- commit 13a1423, "the small-message transport signature"). It is
+// a transport figure, so it is used only to say what a COPY of a known size should have cost. A wait whose size is
+// not known -- a stream drain, which waits for whatever happens to be queued -- gets no nominal figure at all
+// rather than a made-up one, and says so.
+constexpr double TRANSPORT_BYTES_PER_SECOND = 450.0e6;
+
 enum class Verdict { Pending, Done, Failed, Expired };
 
 // `synSuccess`: the query says the event's work is done.
@@ -41,20 +71,31 @@ inline Verdict poll(int status, int busy, int64_t now, int64_t deadline) {
     return Verdict::Pending;
 }
 
-// Parse RESIN_EVENT_WAIT_S: seconds, positive; anything else (unset, empty, zero, negative, text)
-// is the default. Never unbounded: there is no value that means "wait forever".
-inline int64_t deadline_ns_from_env(const char* env) {
-    if (!env || !*env) return DEFAULT_NS;
+// Parse a seconds-valued deadline: seconds, positive; anything else (unset, empty, zero, negative, text) is
+// `fallback`. Never unbounded: there is no value that means "wait forever".
+//
+// `fallback` is a parameter because the file now has two deadlines with different defaults -- the step wait's 60 s
+// (DEFAULT_NS) and the block policy's 5 s (BLOCK_DEFAULT_NS). It defaults to DEFAULT_NS so that every existing
+// caller keeps the bound it was written against, and the block policy passes its own explicitly.
+inline int64_t deadline_ns_from_env(const char* env, int64_t fallback = DEFAULT_NS) {
+    if (!env || !*env) return fallback;
     char* end = nullptr;
     double seconds = strtod(env, &end);
     // The whole string must be the number, after optional trailing spaces: "1m" is not one
-    // second (which would fail every real step) but the default. "60s" is refused for the same
+    // second (which would fail every real step) but the fallback. "60s" is refused for the same
     // reason. A finite, positive number, and not so large that the nanosecond count overflows
-    // int64 (~292 years): "inf", "1e300", "0", "-5" and text are all the default.
+    // int64 (~292 years): "inf", "1e300", "0", "-5" and text are all the fallback.
     while (end && *end == ' ') end++;
-    if (!end || *end != '\0') return DEFAULT_NS;
-    if (end == env || !(seconds > 0.0) || !std::isfinite(seconds) || seconds > 1e9) return DEFAULT_NS;
+    if (!end || *end != '\0') return fallback;
+    if (end == env || !(seconds > 0.0) || !std::isfinite(seconds) || seconds > 1e9) return fallback;
     return int64_t(seconds * 1e9);
+}
+
+// `RESIN_BLOCK_WAIT_S`: the block deadline, default 5 s. `0` is NOT "off" here -- it is refused as invalid and
+// gives the 5 s default, because an unbounded block wait is the defect this exists to remove. A run that wants a
+// longer bound states it.
+inline int64_t block_deadline_ns_from_env(const char* env) {
+    return deadline_ns_from_env(env, BLOCK_DEFAULT_NS);
 }
 
 // The consecutive-deadline counter the host prints on the error line. There is NO give-up policy
@@ -99,6 +140,68 @@ inline void expire_message(char* out, size_t size, int slot, int64_t deadline_ns
              "event wait: slot %d pending after %.0f s (recipe %s, program run %lld, collectives %lld (last collective %s; last issued, the stall is at or before it)); device wedged or ranks diverged",
              slot, double(deadline_ns) / 1e9, (recipe && *recipe) ? recipe : "?", (long long)run,
              (long long)collectives, where);
+}
+
+// The head of the error a BLOCK deadline produces (`RESIN_BLOCK_WAIT_S`). Composed in the same shape as
+// `expire_message` above, deliberately: the two lines describe the same kind of event and are compared across
+// ranks by eye and by script, so a formatting difference between them is a difference someone will spend an hour
+// explaining.
+//
+// THE BLOCK WAIT'S LINE. The shape is the one this project needed and never had: WHAT was attempted, what it
+// SHOULD have cost, what it actually cost, WHERE in our code it was issued, which step it was in, and where the
+// capture is.
+//
+//   block wait: a device-to-host download (chunk) at runtime.cpp:1187, 33554432 bytes, should take ~74.6 ms at the
+//     measured 450 MB/s, but took 5.0 s, so this rank gave up; program run 872 (recipe draft, 33280 collectives
+//     issued, last was draft_out: all_gather); capture /.../diag-...txt
+//
+// THE NOMINAL FIGURE IS FREE. It is the call site's byte count over one measured rate constant, computed on the
+// expiry path only. An earlier draft kept a running maximum and a count per kind so the figure could be this run's
+// own measurement -- two atomics and an extra clock read on EVERY wait, in an engine whose problem is that it is
+// too slow. The diagnostics are not allowed to cost anything on the path they observe.
+//
+// `bytes == 0` means the call site does not know the size (a stream drain waits for whatever is queued), and the
+// line says that rather than inventing a bound. `file`/`line` are the call site's, passed with __FILE__/__LINE__ so
+// they cannot drift from the code.
+struct BlockReport {
+    const char* what = "?";
+    const char* file = "?";
+    int line = 0;
+    int64_t deadline_ns = 0;
+    int64_t bytes = 0;
+    const char* recipe = nullptr;
+    int64_t run = -1;
+    int64_t collectives = 0;
+    const char* site = nullptr;
+    const char* kind = nullptr;
+};
+
+inline void block_message(char* out, size_t size, const BlockReport& r) {
+    // "layer 36: all_gather", composed as `expire_message` composes it, so the two artifacts of one stall cannot
+    // disagree about where the host was.
+    char where[160];
+    const bool has_site = r.site && *r.site;
+    const bool has_kind = r.kind && *r.kind;
+    if (has_site && has_kind) snprintf(where, sizeof(where), "%s: %s", r.site, r.kind);
+    else if (has_site) snprintf(where, sizeof(where), "%s", r.site);
+    else if (has_kind) snprintf(where, sizeof(where), "%s", r.kind);
+    else snprintf(where, sizeof(where), "?");
+    char expected[160];
+    if (r.bytes > 0) {
+        const double nominal_ns = double(r.bytes) / TRANSPORT_BYTES_PER_SECOND * 1e9;
+        snprintf(expected, sizeof(expected),
+                 "%lld bytes, should take ~%.1f %s at the measured %.0f MB/s", (long long)r.bytes,
+                 nominal_ns < 1e6 ? nominal_ns / 1e3 : nominal_ns / 1e6, nominal_ns < 1e6 ? "us" : "ms",
+                 TRANSPORT_BYTES_PER_SECOND / 1e6);
+    } else {
+        snprintf(expected, sizeof(expected), "no known size (it waits for whatever is queued)");
+    }
+    snprintf(out, size,
+             "block wait: %s at %s:%d, %s, but took %.1f s, so this rank gave up; program run %lld "
+             "(recipe %s, %lld collectives issued, last was %s); device wedged or ranks diverged",
+             (r.what && *r.what) ? r.what : "?", (r.file && *r.file) ? r.file : "?", r.line, expected,
+             double(r.deadline_ns) / 1e9, (long long)r.run,
+             (r.recipe && *r.recipe) ? r.recipe : "?", (long long)r.collectives, where);
 }
 
 // ---- the collective gate, and why it is gone

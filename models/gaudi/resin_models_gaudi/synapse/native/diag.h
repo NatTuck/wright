@@ -81,6 +81,20 @@ struct Context {
     // the launcher's form (`slot: -1`, `query status: -1`, `deadline: 0`) and the gate's `slot: 62 / synBusy`
     // capture -- the one field that separates "never completed" from "an earlier op wedged the stream" -- was gone.
     const char* tag = nullptr;
+    // THE PER-COLLECTIVE ARRIVAL RING, PRE-RENDERED by the caller (runtime.cpp owns the ring; this header is
+    // device-free and must not reach into it). nullptr means the caller had none to offer, which is printed as
+    // such rather than left out -- a missing block and an empty one are different claims.
+    //
+    // Why it belongs in the capture: the ring records the ordinal and monotonic time of EVERY collective this rank
+    // ISSUED, in memory, and until now its only writer was `rg_ccl_dump_arrivals`, which prints to stderr -- and a
+    // worker process's stderr does not reach the driver's log, so three of four ranks' rings were never seen. The
+    // ring is what turns "which rank was at which collective" from an inference into a measurement.
+    const char* arrivals = nullptr;
+    // WHAT THIS CAPTURE'S OWN DEADLINE POLICY WAS, when it is not one of the two the tail note already knows about.
+    // The tail note tells a reader whether a DFA dump should exist for this stall; a block-wait capture takes no
+    // window and exits immediately, so saying nothing would leave a reader waiting for a dump that was never going
+    // to be written. nullptr keeps the two existing notes, unchanged.
+    const char* note = nullptr;
 };
 
 // Append `format...` to `out`, sized exactly: no fixed intermediate, so nothing is truncated.
@@ -192,6 +206,19 @@ inline std::string body_context(const Context& ctx, const step_ring::Ring& ring)
         addf(out, "  (entries written: %d of %d asked for)\n", written, step_ring::SIZE);
     }
     addf(out, "\n");
+    // THE ARRIVAL RING, before the device is touched, because it is already in memory: the ordinal and monotonic
+    // time of the last `ccl_site::SIZE` collectives this rank issued. It is the per-collective record the capture
+    // has always been missing -- the step ring above is per PROGRAM RUN, and the "last collective" line is one
+    // collective, so neither can say where this rank was relative to its peers except at the very end.
+    if (ctx.arrivals && *ctx.arrivals) {
+        out += ctx.arrivals;
+        addf(out, "\n");
+    } else {
+        // NOT "(not collected)": that exact phrase is the device probe's marker for a probe that was never taken, and
+        // a capture that a reader greps for it must not match this line instead. A missing ring and a hung device
+        // read are different facts and the file has to keep them apart.
+        addf(out, "arrivals: (no ring recorded by this caller)\n\n");
+    }
     // THE SPLIT IS HERE, AND IT IS THE POINT. Everything above is already in memory when the deadline fires;
     // nothing above touches the device. Below this line the capture asks the device, which is the one part that
     // can BLOCK: `device_probe` dlopens `libhlml.so` and issues `hlthunk` ioctls (status, busy-engine mask,
