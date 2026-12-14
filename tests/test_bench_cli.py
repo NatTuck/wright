@@ -7,6 +7,9 @@ import pytest
 
 from scripts import bench
 
+# the sweep measures real text: --prompt-file is required (scripts/fetch_bench_corpus.py)
+TEXT = ["--prompt-file", "english=/unused/english.jsonl"]
+
 
 @pytest.mark.parametrize(
     "name",
@@ -15,7 +18,7 @@ from scripts import bench
     [name for name, spec in bench.MODEL_SPECS.items() if spec.family != "deepseek_v41"],
 )
 def test_model_defaults_build_valid_natural_sweeps(name):
-    args = bench.argument_parser().parse_args(["--model", name])
+    args = bench.argument_parser().parse_args(["--model", name, *TEXT])
     spec, cases, topology, options = bench._configuration(args)
     assert {case["phase"] for case in cases} == {"prefill", "decode"}
     assert topology.world_size == spec.world_size
@@ -51,6 +54,7 @@ def test_the_context_capacity_is_stated_on_its_own_without_prefilling_it(monkeyp
                 "--decode-batch-sizes", "1",
                 "--context-capacity", "512000",
                 "--prefix-cache",
+                *TEXT,
             ]
         )
     )  # fmt: skip
@@ -82,6 +86,7 @@ def test_a_stated_capacity_below_512k_is_refused_without_the_env(monkeypatch):
                     "--decode-batch-sizes", "1",
                     "--context-capacity", "100000",
                     "--prefix-cache",
+                    *TEXT,
                 ]
             )
         )  # fmt: skip
@@ -97,6 +102,7 @@ def test_a_stated_capacity_below_512k_is_refused_without_the_env(monkeypatch):
                     "--decode-batch-sizes", "1",
                     "--context-capacity", "100000",
                     "--prefix-cache",
+                    *TEXT,
                 ]
             )
         )  # fmt: skip
@@ -142,6 +148,7 @@ def test_a_stated_capacity_reaches_the_gate_and_the_spawn_with_short_prompts(mon
         prefix_cache=True,
         warmup_steps=2,
         measure_steps=5,
+        text={"prompt_files": {"english": "/unused"}, "text_output_tokens": 512},
     )
     # the capacity below the shipping one is refused BEFORE a rank exists
     with pytest.raises(ValueError, match="context_capacity=100000 < 512000"):
@@ -160,16 +167,17 @@ def test_a_stated_capacity_reaches_the_gate_and_the_spawn_with_short_prompts(mon
 def test_the_natural_sweep_is_a_DEBUG_configuration_for_dsv41(monkeypatch):
     """The ladder above stops at 65,536 tokens: for a 512k model that is a debug sweep, and the bench must refuse
     it without the env var rather than measure it and label the artifact from memory. With the env var it builds,
-    and the refusal's own metadata says `debug_only_config`."""
+    and the refusal's own metadata says `debug_only_config`. The capacity is the 65,536-token prompt plus the
+    real-text reserve (512 generated tokens and 3 drafts: 66,051)."""
     monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
-    with pytest.raises(ValueError, match="context_capacity=65652 < 512000"):
+    with pytest.raises(ValueError, match="context_capacity=66051 < 512000"):
         bench._configuration(
-            bench.argument_parser().parse_args(["--model", "deepseek_v41-gaudi2-tp4"])
+            bench.argument_parser().parse_args(["--model", "deepseek_v41-gaudi2-tp4", *TEXT])
         )
     monkeypatch.setenv("ENABLE_DEBUG_ONLY_CONFIGS", "1")
     with pytest.warns(UserWarning, match="DEBUG-ONLY"):
         _, cases, topology, _ = bench._configuration(
-            bench.argument_parser().parse_args(["--model", "deepseek_v41-gaudi2-tp4"])
+            bench.argument_parser().parse_args(["--model", "deepseek_v41-gaudi2-tp4", *TEXT])
         )
     assert topology.world_size == 4 and {case["phase"] for case in cases} == {
         "prefill",
@@ -194,6 +202,7 @@ def test_phase_specific_sweeps_override_shared_values():
             "8192",
             "--decode-batch-sizes",
             "1,4",
+            *TEXT,
         ]
     )
     _, cases, _, options = bench._configuration(args)
@@ -219,6 +228,7 @@ def test_shared_sweep_options_remain_compatible():
             "1,2",
             "--prefill-chunk-size",
             "1024",
+            *TEXT,
         ]
     )
     _, cases, _, options = bench._configuration(args)
@@ -318,6 +328,7 @@ def test_prefill_trace_uses_fresh_run_directory_and_appends_results(
             str(traces),
             "--output",
             str(output),
+            *TEXT,
         ]
     )
     assert Path(seen["trace_dir"]).parent == traces

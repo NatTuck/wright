@@ -1590,19 +1590,25 @@ The results in [Performance](#performance) come from `scripts/bench.py`.
 [`docs/performance.md`](docs/performance.md) has its commands. To measure a server over HTTP, use `scripts/sweep.py`,
 as [`docs/performance-0.2.0.md`](docs/performance-0.2.0.md) shows.
 
-To measure the engine without the HTTP server, run the benchmark on a free card:
+To measure the engine without the HTTP server, fetch the real text with
+`scripts/fetch_bench_corpus.py --output bench/corpus` and run the benchmark on a free card:
 
 ```bash
 uv run --no-default-groups --group gaudi scripts/bench.py \
   --model qwen3_5-gaudi2 \
   --checkpoint ~/models/Qwen3.8-27B-FP8 \
+  --prompt-file english=bench/corpus/english.jsonl \
+  --prompt-file code=bench/corpus/coding.jsonl \
   --prefill-context-lengths 4096,8192,16384 \
   --decode-context-lengths 8192 \
   --decode-batch-sizes 1,8,32 \
   --draft-tokens 2
 ```
 
-To measure the grid of the 0.3.0 results in one load, give `--grid cross` and real text. The grid decodes
+The benchmark measures real text only: every point decodes (or prefills) passages of the `--prompt-file`
+files, with their own sampling, and `--prompt-file` is required.
+
+To measure the grid of the 0.3.0 results in one load, give `--grid cross`. The grid decodes
 contexts 2K to 64K at 1 and 8 streams, and 1 to 64 streams at 4K and 64K context. It grows its prompts from
 context to context and decodes some of them in each cell, so it needs much less prefill.
 [The cross grid](docs/performance.md#the-cross-grid) tells how it works and lists its flags:
@@ -1625,6 +1631,8 @@ uv run --no-default-groups --group gaudi scripts/bench.py \
   --model mistral_large4-gaudi2 \
   --checkpoint ~/models/Mistral-Large-4-1T-A52B-GGUF \
   --tokenizer-checkpoint ~/models/Mistral-Large-4-tokenizer \
+  --prompt-file english=bench/corpus/english.jsonl \
+  --prompt-file code=bench/corpus/coding.jsonl \
   --prefill-context-lengths 4096,8192,16384 \
   --decode-context-lengths 2048,8192,32768 \
   --decode-batch-sizes 1,4,8 \

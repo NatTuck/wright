@@ -24,7 +24,6 @@ from typing import Any, Literal
 # Direct script execution must also make the repository packages importable.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import torch
 import torch.distributed as dist
 
 import resin
@@ -980,18 +979,20 @@ def _run_rank(
                 budget=prefill_budget,
             )
         else:
-            # A seeded synthetic prompt avoids tokenization overhead and special
-            # token stops. Every replica has distinct, reproducible input tokens.
-            generator = torch.Generator().manual_seed(41 + rank)
-            prompt = torch.randint(
-                1000, min(30_000, raw.vocab_size), (capacity,), generator=generator
-            ).tolist()
+            # REAL TEXT ONLY: the sweep measures the workload's passages, with the workload's
+            # sampling. There is no synthetic prompt -- a seeded random token sequence is not a
+            # text, and a drafter's acceptance on it says nothing about prose or code.
+            workloads = _text_workloads(raw, spec, checkpoint, options)
+            if not workloads:
+                raise ValueError(
+                    "the benchmark measures real text: give --prompt-file NAME=PATH "
+                    "(scripts/fetch_bench_corpus.py --output bench/corpus)"
+                )
             run_sweep(
                 engine,
                 cases,
                 runner=observed,
-                prompt_tokens=prompt,
-                workloads=_text_workloads(raw, spec, checkpoint, options),
+                workloads=workloads,
                 warmup_steps=options["warmup_steps"],
                 measure_steps=options["measure_steps"],
                 gpu_count=topology.world_size,
@@ -1100,6 +1101,24 @@ def _run_grid(
     )
 
 
+# the env-switched gates: they bring their own prompts and do not run the sweep
+DIAGNOSTIC_MODES = (
+    "RESIN_TF_N",
+    "RESIN_TF_OUT",
+    "RESIN_ORACLE_REFERENCE",
+    "RESIN_ORACLE_DUMP_NEEDLE",
+    "RESIN_TAIL_BOUNDARY_ARM",
+    "RESIN_PREFILL_SEQ",
+    "RESIN_PREFILL_GATE",
+    "RESIN_NEEDLE_DEPTHS",
+)
+
+
+def _diagnostic_mode() -> bool:
+    """Whether this run is one of the env-switched gates rather than a sweep."""
+    return any(os.environ.get(name) for name in DIAGNOSTIC_MODES)
+
+
 def _validate_configuration(model, cases, topology, options):
     from resin.bench import BenchCase
 
@@ -1161,6 +1180,11 @@ def _validate_configuration(model, cases, topology, options):
     # THE CAPACITY THE ENGINE WILL ACTUALLY HAVE, which is not always the cases' own: `--context-capacity`
     # states it on its own, and the gate must judge the value the Engine is built for, not the prompts'.
     resolved = {**(options.get("text") or {}), **options}
+    if not resolved.get("prompt_files") and not _diagnostic_mode():
+        raise ValueError(
+            "the benchmark measures real text: give --prompt-file NAME=PATH "
+            "(scripts/fetch_bench_corpus.py --output bench/corpus)"
+        )
     check_production(
         spec,
         draft_tokens=draft_tokens,
@@ -1500,7 +1524,7 @@ def argument_parser() -> argparse.ArgumentParser:
             help=f"type of the {kind.upper()} cache pages (default: the model's)",
         )
     text = parser.add_argument_group(
-        "real text", "decode real passages in place of the synthetic prompt"
+        "real text", "the passages the sweep and the grid measure (--prompt-file is required)"
     )
     text.add_argument(
         "--prompt-file",

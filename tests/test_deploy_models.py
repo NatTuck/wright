@@ -535,6 +535,7 @@ def test_the_bench_refuses_a_wrong_configuration_BEFORE_a_rank_or_a_runner_exist
         parallelism=Parallelism(world_size=4, attn_tp=4),
         prefill_chunk_size=4096,
         draft_tokens=3,
+        text={"prompt_files": {"english": "/unused"}, "text_output_tokens": 512},
     )
     with pytest.raises(ValueError, match="prefix_cache=False"):
         bench.run_benchmark(
