@@ -107,18 +107,37 @@ def read_skew(path: Path, origin_ns: int) -> list[tuple[float, int, str]]:
 
     The skew log is written by ``runtime.cpp``'s ``skew_note``: ``ordinal<TAB>monotonic_ns<TAB>module<TAB>kind``
     per collective, plus a ``flush`` row per ``rg_ccl_flush`` (its ordinal is the collective count so far, not a
-    collective of its own). Its ns are absolute CLOCK_MONOTONIC, which is why the header's ``origin_ns`` is the
-    anchor: without it the two logs share no clock and cannot be merged.
+    collective of its own, so an ordinal is not unique in the file). Its ns are absolute CLOCK_MONOTONIC, which is
+    why the header's ``origin_ns`` is the anchor: without it the two logs share no clock and cannot be merged.
+
+    Rows before the launch log's origin (a collective issued before the log started, or a skew file from another
+    process) are dropped and counted: a negative ns would otherwise read as one enormous host gap and poison the
+    per-kind cadence. A file with lines but none parsed as four columns is refused by name rather than merged as
+    zero rows ("merged: 0 rows" reads as "no collectives").
     """
     out: list[tuple[float, int, str]] = []
-    for line in path.read_text().splitlines():
-        if not line:
-            continue
+    before = 0
+    malformed = 0
+    lines = [line for line in path.read_text().splitlines() if line]
+    for line in lines:
         parts = line.split("\t")
         if len(parts) < 4:
+            malformed += 1
             continue
         ns = int(parts[1]) - origin_ns
+        if ns < 0:
+            before += 1
+            continue
         out.append((float(ns), -1, f"ccl:{parts[3]}"))
+    if lines and not out and not before:
+        raise SystemExit(
+            f"{path}: {len(lines)} lines, none in the 4-column `ordinal<TAB>ns<TAB>module<TAB>kind` form"
+            " (a pre-fc352f0 skew file has three columns and no kind)"
+        )
+    if before:
+        print(f"  skew: {before} rows before the launch log's origin, not on this timeline")
+    if malformed:
+        print(f"  skew: {malformed} malformed lines skipped")
     return out
 
 
@@ -157,7 +176,12 @@ def spans(rows: list[tuple[float, int, str]], t0: float, args) -> None:
     a device byte floor: the ratio would flatter the span by however far the host ran ahead. The floors are
     printed as a reference, and the ratio is printed only for the *gap* spans (host work with a host floor),
     never for a device span.
+
+    **Launches only.** With ``--skew-dir`` the merged timeline also carries ``ccl:`` rows; those are collectives
+    (no floor, not a launch) and are excluded here and from ``--between`` windows, so the span table and the
+    window's launch counts stay what they claim to be. The gap list is the one place the merged rows are used.
     """
+    rows = [row for row in rows if not row[2].startswith("ccl:")]
     per: dict[str, list[float]] = defaultdict(list)
     for ns, _, name in rows:
         per[family(name) if args.spans == "family" else name].append(ns / 1e6)

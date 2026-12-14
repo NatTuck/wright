@@ -234,15 +234,11 @@ static std::atomic<uint64_t> g_arrival_head{0};
 // THE SKEW LOG, A FILE PER RANK, WRITTEN AS IT GOES. stderr lost three of four ranks: a bench worker leaves through
 // `os._exit`, which skips `atexit` and any buffered dump, which is the same reason the launch log is a mapped file
 // (`scripts/launch_timeline.py`). `RESIN_CCLSKEW_DIR` -> `skew.<pid>.tsv`, one line a collective, appended per
-// collective, so the file is complete whatever way the process leaves. Env-gated: unset costs one cached int test.
+// collective, so the file is complete whatever way the process leaves. PLUS a `flush` row per `rg_ccl_flush` whose
+// ordinal is the collective count so far -- not a collective's own ordinal, so an ordinal is NOT unique in the
+// file; a reader that keys by ordinal must filter on the kind. Env-gated: unset costs one cached int test.
 static int g_skew_fd = -2;  // -2 unopened, -1 none
-// THE KIND IS THE FOURTH COLUMN, and its absence was a defect in this instrument. A boot on 2026-12-14 gave four
-// files whose last ordinals were 33,329 / 33,403 / 33,403 / 33,403, and the files could not say whether the three
-// ahead were "the same sequence, one rank behind" or "a DIFFERENT sequence at the same ordinal". Both produce
-// identical files, and the two have different causes and different fixes. The kind is already in
-// `g_last_ccl_kind` at this point -- every collective sets it one line before calling `ccl_arrival` -- so the
-// column costs one pointer read and nothing else.
-static void skew_note(uint64_t ordinal, uint64_t ns, const char* kind) {
+static bool skew_open() {
     if (g_skew_fd == -2) {
         const char* dir = getenv("RESIN_CCLSKEW_DIR");
         if (!dir || !*dir) {
@@ -252,9 +248,18 @@ static void skew_note(uint64_t ordinal, uint64_t ns, const char* kind) {
             g_skew_fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
         }
     }
-    if (g_skew_fd >= 0)
-        dprintf(g_skew_fd, "%llu\t%llu\t%u\t%s\n", (unsigned long long)ordinal, (unsigned long long)ns, g_module,
-                (kind && *kind) ? kind : "?");
+    return g_skew_fd >= 0;
+}
+// THE KIND IS THE FOURTH COLUMN, and its absence was a defect in this instrument. A boot on 2026-12-14 gave four
+// files whose last ordinals were 33,329 / 33,403 / 33,403 / 33,403, and the files could not say whether the three
+// ahead were "the same sequence, one rank behind" or "a DIFFERENT sequence at the same ordinal". Both produce
+// identical files, and the two have different causes and different fixes. The kind is already in
+// `g_last_ccl_kind` at this point -- every collective sets it one line before calling `ccl_arrival` -- so the
+// column costs one pointer read and nothing else.
+static void skew_note(uint64_t ordinal, uint64_t ns, const char* kind) {
+    if (!skew_open()) return;
+    dprintf(g_skew_fd, "%llu\t%llu\t%u\t%s\n", (unsigned long long)ordinal, (unsigned long long)ns, g_module,
+            (kind && *kind) ? kind : "?");
 }
 // WHERE THE HOST WAS IN THE STEP, for the step wait's deadline line. THE SITE IS RECORDED PER COLLECTIVE, not as
 // one global: `rg_ccl_site` is called by every program that walks a step (the step program per section, and the
@@ -1826,9 +1831,12 @@ RG_API int rg_ccl_flush() {
     flush();
     // THE FLUSH IN THE SKEW LOG. The flush is the doorbell that submits HCL's batched collective work items;
     // it is not a collective and has no ordinal of its own, so its row carries the collective count so far (the
-    // last collective's ordinal) and the kind "flush", and its timestamp is when the call returned. One row a
-    // program run that issued a collective; unset RESIN_CCLSKEW_DIR costs one cached int test.
-    skew_note(uint64_t(g_ccl_count.load(std::memory_order_relaxed)), uint64_t(rg_now_ns()), "flush");
+    // last collective's ordinal -- NOT unique in the file) and the kind "flush", and its timestamp is when the
+    // call returned. One row a program run that issued a collective. The clock is read only when the skew log is
+    // open, so unset RESIN_CCLSKEW_DIR costs one cached int test and no clock read.
+    if (skew_open()) {
+        skew_note(uint64_t(g_ccl_count.load(std::memory_order_relaxed)), uint64_t(rg_now_ns()), "flush");
+    }
     return 0;
 }
 
