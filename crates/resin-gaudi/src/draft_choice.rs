@@ -12,9 +12,20 @@
 //! well), and a bucket far below it probes seldom. The probes do not back off. A bucket probes only where drafts
 //! could pay: where a verify step that accepts every draft beats a plain step.
 //!
-//! Tensor-parallel ranks must decide the same. With a native rank group the driver decides and sends the
-//! decision with the step; otherwise each rank decides with the first rank's times, which `share` gives every rank
-//! at the same steps (SYNC_FIRST, then every SYNC_STEPS decode steps).
+//! TENSOR-PARALLEL RANKS MUST DECIDE THE SAME, AND THE DECISION MUST NOT READ A MEASUREMENT. The ranks issue a
+//! step's collectives from the same program only if they agree about whether the step drafts; a rank that
+//! verifies while another decodes plainly issues a different number of collectives and the group deadlocks. Every
+//! rank therefore decides from inputs that are identical on every rank: the fitted `StepCosts`, the step's rows,
+//! the mode, and each row's acceptance. Nothing else. `StepTimes` still measures steps and `measured` still fills
+//! it -- it is reported (`draft_step_times`) and it is how a run's drafting is explained -- but NO MEASUREMENT
+//! REACHES `rates` OR `probe_after`, and there is no `ms` for one to reach them through.
+//!
+//! This was a real defect, not a precaution. Each rank used to decide with its own measured step times, and a
+//! four-card boot wedged with the ranks' last collective ordinals at 33,329 / 33,403 / 33,403 / 33,403 -- a gap of
+//! 74, exactly one plain decode step's collectives minus one draft run's. A trace then caught the decision itself
+//! splitting: at step 2294 one rank returned true and the other three false. The ranks' acceptance, rows and fit
+//! were never in doubt; the times were, because each rank measured its own. A rank-local input to a rank-global
+//! decision is the whole bug.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -149,10 +160,17 @@ impl StepTimes {
 /// The fitted step times (ms) by rows a policy starts from (`step_costs`): plain steps `plain_0 + plain_row x
 /// rows`, verify steps `scale x launches x (launch_0 + launch_row x min(rows, group))` in launches of `group` rows.
 ///
-/// IN THE UNIT `ms` RETURNS, which is the MEASURED SPAN (`measured_step`: a step's submission to the read of its
-/// samples) -- not a bench step time, which is a different and smaller number. A fit taken from step times is
-/// therefore in the wrong unit even when its numbers are right; see `draft_step_costs` in the DSv4.1 executor for
-/// the two units side by side and what the gap costs.
+/// THIS FIT IS NOW THE ONLY COST THE DECISION READS, and what that changes is worth stating because a reader
+/// arriving from the old code will look for the measurements. `rates` divides tokens by `verify(rows)` and rows by
+/// `plain(rows)` and `speculate` compares the two, so the decision depends on this fit's RATIO and not on its
+/// scale: `tokens * MARGIN / rows >= verify(rows) / plain(rows)`. `probe_after` takes the same ratio. The absolute
+/// milliseconds therefore cancel out of every decision, and a fit in the wrong UNIT is only a wrong-ratio problem
+/// -- which is the honest size of the unit worry that `draft_step_costs` in the DSv4.1 executor spends a page on.
+/// Keep that page's numbers in mind when judging the ratio; do not go looking for a scale that decides anything,
+/// because nothing does.
+///
+/// The unit the fit was fitted in is still recorded here so the ratio can be checked against a measurement:
+/// bench STEP times, not the measured SPAN that `measured` records.
 #[derive(Clone, Copy, Debug)]
 pub struct StepCosts {
     pub plain_0: f64,
@@ -173,13 +191,6 @@ impl StepCosts {
         self.scale
             * launches as f64
             * (self.launch_0 + self.launch_row * rows.min(self.group) as f64)
-    }
-
-    fn of(&self, kind: Kind, rows: usize) -> f64 {
-        match kind {
-            Kind::Plain => self.plain(rows),
-            Kind::Verify => self.verify(rows),
-        }
     }
 }
 
@@ -210,7 +221,7 @@ impl Mode {
 }
 
 /// Whether each decode step verifies drafts (`DraftChoice`). `speculate` must run once a decode step, on every
-/// deciding rank in the same order, after the last step's `verified`.
+/// deciding rank in the same order, after the last step's `verified`. It reads no measurement, so the ranks agree.
 #[derive(Clone, Debug)]
 pub struct DraftChoice {
     pub k: usize,
@@ -219,9 +230,9 @@ pub struct DraftChoice {
     pub mode: Mode,
     buckets: Vec<usize>,
     pub acceptance: RowAcceptance,
+    /// the steps this rank measured (`draft_step_times`), for REPORTING ONLY: `rates` and `probe_after` do not
+    /// read it, and a change here cannot move a decision (see the module doc for why that is not an oversight)
     pub times: StepTimes,
-    /// with a share: the times every rank decides with (None: decide with this rank's own measurements)
-    pub shared: Option<BTreeMap<(Kind, usize), f64>>,
     steps: u64,
     drafting: HashMap<usize, bool>,
     /// plain decisions in a row, by bucket
@@ -240,19 +251,13 @@ impl DraftChoice {
     /// back-off would keep rows near the break-even point on plain steps after their text changes to text that
     /// the drafter predicts well.
     pub const PROBE_SHARE: f64 = 0.05;
-    pub const SYNC_FIRST: [u64; 3] = [32, 64, 128];
-    pub const SYNC_STEPS: u64 = 256;
 
-    /// `shared`: the ranks share the first rank's times (`share` in the Python policy); the caller gives them at
-    /// the steps `sync_due` names.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         k: usize,
         costs: StepCosts,
         max_rows: usize,
         prior: f64,
         buckets: &[usize],
-        shared: bool,
         mode: Mode,
     ) -> Self {
         let mut buckets = buckets.to_vec();
@@ -265,7 +270,6 @@ impl DraftChoice {
             buckets,
             acceptance: RowAcceptance::new(prior),
             times: StepTimes::default(),
-            shared: shared.then(BTreeMap::new),
             steps: 0,
             drafting: HashMap::new(),
             plain_run: HashMap::new(),
@@ -281,65 +285,19 @@ impl DraftChoice {
             .unwrap_or(*self.buckets.last().expect("buckets"))
     }
 
-    /// A step's time: the shared (or own) measurement of its bucket, else the fit scaled by the nearest measured
-    /// bucket of the kind (the fit when the kind has none).
-    pub fn ms(&self, kind: Kind, rows: usize) -> f64 {
-        let own;
-        let table = match &self.shared {
-            Some(shared) => shared,
-            None => {
-                own = self.times.table();
-                &own
-            }
-        };
-        let b = self.bucket(rows);
-        if let Some(&measured) = table.get(&(kind, b)) {
-            return measured;
-        }
-        let fit = self.costs.of(kind, rows);
-        let bits = |x: usize| (usize::BITS - x.leading_zeros()) as i64;
-        let near = table
-            .keys()
-            .filter(|key| key.0 == kind)
-            .map(|key| key.1)
-            .min_by_key(|&n| ((bits(n) - bits(b)).abs(), n));
-        match near {
-            None => fit,
-            Some(n) => fit * table[&(kind, n)] / self.costs.of(kind, n),
-        }
-    }
-
     /// The expected tokens per ms of a verify step and of a plain step of these rows.
+    ///
+    /// THE COSTS ARE THE FIT, AND ONLY THE FIT. There is no measured-time branch here and must not be one: a
+    /// measurement is this rank's own, and a rank that decided from it would decide differently from its peers.
+    /// `tokens * MARGIN / rows >= verify(rows) / plain(rows)` is what `speculate` ends up testing, so only the
+    /// fit's ratio reaches the decision.
     pub fn rates(&self, sequences: &[u64]) -> (f64, f64) {
         let rows = sequences.len();
         let tokens: f64 = sequences
             .iter()
             .map(|&s| 1.0 + self.acceptance.expected(s).min(self.k as f64))
             .sum();
-        (
-            tokens / self.ms(Kind::Verify, rows),
-            rows as f64 / self.ms(Kind::Plain, rows),
-        )
-    }
-
-    /// Whether this decode step shares the first rank's times first (call before `speculate`, auto mode only).
-    pub fn sync_due(&self) -> bool {
-        let next = self.steps + 1;
-        self.mode == Mode::Auto
-            && self.k > 0
-            && self.shared.is_some()
-            && (Self::SYNC_FIRST.contains(&next) || next.is_multiple_of(Self::SYNC_STEPS))
-    }
-
-    /// Install the first rank's times (at a step `sync_due` named).
-    pub fn set_shared(&mut self, table: BTreeMap<(Kind, usize), f64>) {
-        self.shared = Some(table);
-    }
-
-    /// Decide with this rank's own measured times from now on, and name no sync steps: a native rank group's
-    /// driver decides for every rank, and the other ranks take its decision with the step.
-    pub fn decide_alone(&mut self) {
-        self.shared = None;
+        (tokens / self.costs.verify(rows), rows as f64 / self.costs.plain(rows))
     }
 
     pub fn speculate(&mut self, sequences: &[u64]) -> bool {
@@ -381,9 +339,13 @@ impl DraftChoice {
     /// The plain steps of these rows before a probe (infinity: drafts cannot pay, even when the rows accept every
     /// draft). A verify step takes `ratio` plain steps' time: a probe's first step costs ratio - 1 tokens a row (it
     /// verifies zeros), and each other step ratio - 1 - the rows' average accepted drafts, at least 0.
+    ///
+    /// `ratio` comes from the fit, like `rates`' -- the interval is a decision input (it decides WHICH STEP
+    /// probes), so a rank-local measurement here would put the ranks' probes on different steps, and a probe is
+    /// four verify steps: four draft runs' worth of divergence instead of one.
     pub fn probe_after(&self, sequences: &[u64]) -> f64 {
         let rows = sequences.len();
-        let ratio = self.ms(Kind::Verify, rows) / self.ms(Kind::Plain, rows);
+        let ratio = self.costs.verify(rows) / self.costs.plain(rows);
         if (1 + self.k) as f64 <= ratio {
             return f64::INFINITY;
         }
@@ -402,6 +364,14 @@ impl DraftChoice {
     pub fn measured(&mut self, kind: Kind, rows: usize, ms: f64) {
         let b = self.bucket(rows);
         self.times.record(kind, b, ms);
+    }
+
+    /// The verify steps left in a probe. A probe is `PROBE_STEPS` verify steps and the counter is the policy's
+    /// only state that is not a function of (fit, rows, acceptance), so a diagnostic that reports decisions
+    /// beside their inputs reports this too: a `probe` that differs between two ranks shows up as a run of
+    /// verify steps on one of them one step later.
+    pub fn probe_left(&self) -> u64 {
+        self.probe
     }
 
     /// A finished verify step: each row's accepted drafts; `own`: the rows that verified drafts of their own (None:
@@ -438,17 +408,17 @@ mod tests {
     #[test]
     fn modes_decide_without_measurements() {
         let buckets = [1, 2, 4, 8, 16, 32, 64];
-        let mut always = DraftChoice::new(3, costs(), 4, 1.2, &buckets, false, Mode::Always);
+        let mut always = DraftChoice::new(3, costs(), 4, 1.2, &buckets, Mode::Always);
         assert!(always.speculate(&[1, 2]));
         assert!(!always.speculate(&[1, 2, 3, 4, 5]));
-        let mut never = DraftChoice::new(3, costs(), 4, 1.2, &buckets, false, Mode::Never);
+        let mut never = DraftChoice::new(3, costs(), 4, 1.2, &buckets, Mode::Never);
         assert!(!never.speculate(&[1]));
     }
 
     #[test]
     fn a_row_that_accepts_nothing_turns_drafts_off_and_probes_later() {
         let buckets = [1, 2, 4, 8, 16, 32, 64];
-        let mut choice = DraftChoice::new(3, costs(), 4, 1.2, &buckets, false, Mode::Auto);
+        let mut choice = DraftChoice::new(3, costs(), 4, 1.2, &buckets, Mode::Auto);
         // prior 1.2: (2.2 / 31.9) * 1.1 >= 1 / 10.33
         assert!(choice.speculate(&[7]));
         for _ in 0..40 {
@@ -478,7 +448,7 @@ mod tests {
     #[test]
     fn probes_come_often_near_the_break_even_point() {
         let buckets = [1, 2, 4, 8, 16, 32, 64];
-        let mut choice = DraftChoice::new(3, costs(), 4, 1.2, &buckets, false, Mode::Auto);
+        let mut choice = DraftChoice::new(3, costs(), 4, 1.2, &buckets, Mode::Auto);
         let ratio = costs().verify(1) / costs().plain(1);
         for _ in 0..40 {
             choice.verified(&[7], &[0], None);
@@ -536,61 +506,87 @@ mod tests {
     }
 
     #[test]
-    fn a_measured_span_replaces_the_fit_in_rates() {
-        // THE UNIT `rates` COMPARES IN IS THE MEASURED SPAN. `ms` returns a bucket's measurement when it has one,
-        // in the same units a fit is in, and `rates` divides tokens by exactly that -- so a fit is a substitute
-        // for a span and must be in span units. This pins the substitution (not any particular fit): the numbers
-        // here are the ones a 16k bs1 DSv4.1 run measured, a plain span of 21.45 ms and a verify span of 54.11 ms.
+    fn a_measurement_does_not_reach_the_rates() {
+        // THE RANKS DECIDE FROM THE FIT, AND A MEASUREMENT IS THIS RANK'S OWN. This test used to assert the
+        // opposite -- that a measured span replaced the fit 1:1 in `rates` -- and that substitution is what let a
+        // four-card boot wedge: each rank decided with its own times, one rank drafted where three did not, and
+        // the ranks issued different numbers of collectives. So the property is the negative one now: recording a
+        // step time changes no rate, no interval and no decision. The times recorded here are the spans a 16k bs1
+        // DSv4.1 run measured (plain 21.45 ms, verify 54.11 ms), i.e. the ones that used to decide.
         let buckets = [1, 2, 4, 8];
-        let mut choice = DraftChoice::new(3, costs(), 8, 1.2, &buckets, false, Mode::Auto);
-        // no measurement yet: both rates come from the fit
-        let (spec, plain) = choice.rates(&[7]);
-        assert_eq!(plain, 1.0 / costs().plain(1));
-        assert!((spec - (1.0 + 1.2) / costs().verify(1)).abs() < 1e-12);
-        // a measurement replaces the fit 1:1 -- not blended, not scaled, and not in another unit
+        let mut choice = DraftChoice::new(3, costs(), 8, 1.2, &buckets, Mode::Auto);
+        let rates = choice.rates(&[7]);
+        let interval = choice.probe_after(&[7]);
+        assert_eq!(rates.1, 1.0 / costs().plain(1));
+        assert!((rates.0 - (1.0 + 1.2) / costs().verify(1)).abs() < 1e-12);
         choice.measured(Kind::Plain, 1, 21.45);
         choice.measured(Kind::Verify, 1, 54.111);
-        assert_eq!(choice.ms(Kind::Plain, 1), 21.45);
-        assert_eq!(choice.ms(Kind::Verify, 1), 54.111);
-        let (spec, plain) = choice.rates(&[7]);
-        assert_eq!(plain, 1.0 / 21.45);
-        assert!((spec - (1.0 + 1.2) / 54.111).abs() < 1e-12);
+        // recorded, and reported: the measurement is not lost, it is only not a decision input
+        assert_eq!(choice.times.table()[&(Kind::Plain, 1)], 21.45);
+        assert_eq!(choice.times.table()[&(Kind::Verify, 1)], 54.111);
+        assert_eq!(choice.rates(&[7]), rates, "a measurement moved a rate");
+        assert_eq!(choice.probe_after(&[7]), interval, "a measurement moved the probe interval");
+        assert!(choice.speculate(&[7]), "a measurement moved a decision");
     }
 
     #[test]
-    fn the_nearest_measured_bucket_scales_the_fit() {
+    fn two_ranks_that_measure_differently_decide_alike() {
+        // THE PROPERTY THE RANKS NEED, and the one whose absence wedged a boot. Four ranks see the same rows and
+        // the same accepted drafts; they do not see the same step times. Given the same acceptance, the decision
+        // sequence must be identical whatever each rank measured, or their collective counts differ.
+        //
+        // THIS IS A REAL GATE, not decoration: on the pre-fix code `a` measures a verify step 6x a plain one and
+        // decides plain, while `b` measures the reverse and decides to draft, so the first assertion fails.
         let buckets = [1, 2, 4, 8, 16, 32, 64];
-        let mut choice = DraftChoice::new(3, costs(), 4, 1.2, &buckets, false, Mode::Auto);
-        choice.measured(Kind::Plain, 1, 2.0 * costs().plain(1));
-        assert!((choice.ms(Kind::Plain, 8) - 2.0 * costs().plain(8)).abs() < 1e-9);
-        assert_eq!(choice.ms(Kind::Verify, 2), costs().verify(2));
+        let mut a = DraftChoice::new(3, costs(), 8, 1.2, &buckets, Mode::Auto);
+        let mut b = DraftChoice::new(3, costs(), 8, 1.2, &buckets, Mode::Auto);
+        let rows = [7u64, 8];
+        let mut drafted = 0;
+        for step in 0..400 {
+            // the same acceptance on both ranks ...
+            if step % 3 == 0 {
+                a.verified(&rows, &[1, 0], None);
+                b.verified(&rows, &[1, 0], None);
+            }
+            // ... and step times that disagree by 6x, in opposite directions
+            a.measured(Kind::Verify, 2, 60.0);
+            a.measured(Kind::Plain, 2, 10.0);
+            b.measured(Kind::Verify, 2, 10.0);
+            b.measured(Kind::Plain, 2, 60.0);
+            assert_eq!(a.probe_after(&rows), b.probe_after(&rows), "step {step}");
+            let (da, db) = (a.speculate(&rows), b.speculate(&rows));
+            assert_eq!(da, db, "the ranks disagreed at step {step}");
+            drafted += u32::from(da);
+        }
+        // and the sequence is not a constant false: a test that only pins "both say no" would pass on a policy
+        // that never drafts, which is not the property
+        assert!(drafted > 0, "neither rank ever drafted");
     }
 
     #[test]
     fn a_bucket_that_accepts_nothing_stops_drafting_and_probes_after_probe_after() {
-        // a 2-row bucket of a 4-card model, 3 drafts a row (the DSv4.1 production shape)
+        // a 1-row bucket of a 4-card model, 3 drafts a row (the DSv4.1 production shape)
         let buckets = [1, 2, 4, 8];
-        let mut choice = DraftChoice::new(3, costs(), 8, 1.2, &buckets, false, Mode::Auto);
-        let rows = [7u64, 8];
-        // Every verify step accepts nothing and costs three plain steps: the bucket's verify rate falls
-        // below a plain step's, so the policy stops drafting there.
+        let mut choice = DraftChoice::new(3, costs(), 8, 1.2, &buckets, Mode::Auto);
+        let rows = [7u64];
+        // The bucket drafts on the fit. Every verify step it runs accepts nothing, so the row's average falls
+        // and its verify rate falls below a plain step's: the policy stops drafting there. THE MEASUREMENTS ARE
+        // NOT THE CAUSE and must not be -- they are recorded here and change nothing
+        // (`a_measurement_does_not_reach_the_rates` pins that).
         let mut steps = 0;
         while choice.speculate(&rows) {
-            choice.verified(&rows, &[0, 0], None);
-            choice.measured(Kind::Verify, 2, 30.0);
-            choice.measured(Kind::Plain, 2, 10.0);
+            choice.verified(&rows, &[0], None);
+            choice.measured(Kind::Verify, 1, 30.0);
+            choice.measured(Kind::Plain, 1, 10.0);
             steps += 1;
             assert!(steps < 32, "drafting never stopped: {steps} steps");
         }
-        assert_eq!(
-            steps, 1,
-            "one verify step on the fit, then the measurement turns the bucket plain"
-        );
+        assert!(steps > 1, "the fit drafts a 1-row bucket: {steps} steps");
         // then it stays plain for exactly `probe_after` steps, and the probe is PROBE_STEPS verify steps
         let after = choice.probe_after(&rows);
         assert!(
             after.is_finite() && after > 0.0,
-            "a 3x verify step still probes: {after}"
+            "a finite ratio still probes: {after}"
         );
         // the step that turned the bucket plain is the run's first plain step, so the probe lands on the
         // `probe_after`-th plain step
@@ -611,24 +607,21 @@ mod tests {
     }
 
     #[test]
-    fn a_policy_that_decides_alone_uses_its_own_times() {
-        // a native rank group's driver: built to share the first rank's times, then deciding for every rank
+    fn no_step_ever_waits_to_share_a_table() {
+        // The ranks used to align by sharing the first rank's times at SYNC_FIRST and then every SYNC_STEPS
+        // steps, and this test used to pin `sync_due`, `set_shared` and `decide_alone` doing it. There is no table
+        // to share now: the decision reads the fit, so the ranks are aligned by construction. What is left to pin
+        // is that nothing reintroduces a per-step measurement on the decision path -- the policy has no method
+        // that returns a step time at all, and 300 steps of wildly implausible measurements move no decision.
         let buckets = [1, 2, 4, 8, 16, 32, 64];
-        let mut choice = DraftChoice::new(3, costs(), 4, 1.2, &buckets, true, Mode::Auto);
+        let mut quiet = DraftChoice::new(3, costs(), 4, 1.2, &buckets, Mode::Auto);
+        let mut loud = DraftChoice::new(3, costs(), 4, 1.2, &buckets, Mode::Auto);
         for _ in 0..200 {
-            choice.measured(Kind::Verify, 1, 60.0); // three times the fit
-            choice.measured(Kind::Plain, 1, 10.0);
+            loud.measured(Kind::Verify, 1, 60.0); // three times the fit
+            loud.measured(Kind::Plain, 1, 10.0);
         }
-        // sharing, before the first shared table: the fits
-        assert_eq!(choice.ms(Kind::Verify, 1), costs().verify(1));
-        choice.decide_alone();
-        assert_eq!(choice.ms(Kind::Verify, 1), 60.0);
-        assert_eq!(choice.ms(Kind::Plain, 1), 10.0);
-        // prior 1.2: 2.2 tokens in 60 ms lose to 1 in 10 ms, and a verify step of six plain steps' time cannot pay
-        // even when every draft is accepted, so no probe; no step shares times
         for _ in 0..300 {
-            assert!(!choice.sync_due());
-            assert!(!choice.speculate(&[7]));
+            assert_eq!(loud.speculate(&[7]), quiet.speculate(&[7]));
         }
     }
 }

@@ -2119,7 +2119,7 @@ pub(crate) struct GlmDraftPolicy {
 #[pymethods]
 impl GlmDraftPolicy {
     #[new]
-    #[pyo3(signature = (k, costs, *, max_rows, prior, buckets, shared, mode))]
+    #[pyo3(signature = (k, costs, *, max_rows, prior, buckets, mode))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         k: usize,
@@ -2127,7 +2127,6 @@ impl GlmDraftPolicy {
         max_rows: usize,
         prior: f64,
         buckets: Vec<usize>,
-        shared: bool,
         mode: &str,
     ) -> PyResult<Self> {
         let costs = draft_choice::StepCosts {
@@ -2140,18 +2139,12 @@ impl GlmDraftPolicy {
         };
         let mode = draft_choice::Mode::of(mode).map_err(PyValueError::new_err)?;
         Ok(Self {
-            choice: draft_choice::DraftChoice::new(
-                k, costs, max_rows, prior, &buckets, shared, mode,
-            ),
+            choice: draft_choice::DraftChoice::new(k, costs, max_rows, prior, &buckets, mode),
         })
     }
 
     fn speculate(&mut self, sequences: Vec<u64>) -> bool {
         self.choice.speculate(&sequences)
-    }
-
-    fn sync_due(&self) -> bool {
-        self.choice.sync_due()
     }
 
     fn table(&self) -> HashMap<(String, usize), f64> {
@@ -2161,17 +2154,6 @@ impl GlmDraftPolicy {
             .into_iter()
             .map(|((kind, bucket), ms)| ((kind.name().to_owned(), bucket), ms))
             .collect()
-    }
-
-    fn set_shared(&mut self, table: HashMap<(String, usize), f64>) {
-        self.choice.set_shared(
-            table
-                .into_iter()
-                .filter_map(|((kind, bucket), ms)| {
-                    draft_choice::Kind::of(&kind).map(|k| ((k, bucket), ms))
-                })
-                .collect(),
-        );
     }
 
     fn measured(&mut self, kind: &str, rows: usize, ms: f64) -> PyResult<()> {
@@ -2188,12 +2170,6 @@ impl GlmDraftPolicy {
 
     fn forget(&mut self, sequences: Vec<u64>) {
         self.choice.forget(&sequences);
-    }
-
-    fn ms(&self, kind: &str, rows: usize) -> PyResult<f64> {
-        let kind = draft_choice::Kind::of(kind)
-            .ok_or_else(|| PyValueError::new_err(format!("no step kind {kind}")))?;
-        Ok(self.choice.ms(kind, rows))
     }
 
     fn expected(&self, sequence: u64) -> f64 {

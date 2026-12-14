@@ -579,10 +579,11 @@ class Ds41Executor:
     @property
     def draft_step_times(self, /) -> dict[tuple[str, int], tuple[float, int]]:
         """
-        The draft policy's own view of the steps it decides with: `(kind, bucket) -> (ms, samples)`, this
-        rank's measurements (`DraftChoice::times`), which `measured_step` fills. It is NOT a benchmark: it is
-        the number `DraftChoice::rates` compares when it decides whether a decode step drafts, so it is the
-        one to read when a run's drafting has to be explained rather than predicted.
+        The draft policy's own view of the steps it measured: `(kind, bucket) -> (ms, samples)`, this
+        rank's measurements (`DraftChoice::times`), which `measured_step` fills. It is NOT a benchmark, and it
+        is NOT a decision input either: `DraftChoice::rates` and `probe_after` read the fitted `StepCosts` and
+        never these, because a measurement is this rank's own and a rank-local input to the rank-global
+        decision deadlocked a four-card boot. Read it to explain a run's drafting, and read it against the fit.
 
         A step's span is its submission to the read of its samples -- what waits for the device -- and `ms`
         is the average the policy keeps (the first steps of a bucket equally, then the latest by `BETA`),
@@ -1100,14 +1101,11 @@ class GlmDraftPolicy:
     `resin_gaudi::draft_choice::DraftChoice` for tests: the native draft policy, call for call with
     `draft_choice.DraftChoice`.
     """
-    def __new__(cls, /, k: int, costs: dict, *, max_rows: int, prior: float, buckets: Sequence[int], shared: bool, mode: str) -> GlmDraftPolicy: ...
+    def __new__(cls, /, k: int, costs: dict, *, max_rows: int, prior: float, buckets: Sequence[int], mode: str) -> GlmDraftPolicy: ...
     def expected(self, /, sequence: int) -> float: ...
     def forget(self, /, sequences: Sequence[int]) -> None: ...
     def measured(self, /, kind: str, rows: int, ms: float) -> None: ...
-    def ms(self, /, kind: str, rows: int) -> float: ...
-    def set_shared(self, /, table: dict[tuple[str, int], float]) -> None: ...
     def speculate(self, /, sequences: Sequence[int]) -> bool: ...
-    def sync_due(self, /) -> bool: ...
     def table(self, /) -> dict[tuple[str, int], float]: ...
     def verified(self, /, sequences: Sequence[int], accepted: Sequence[int], own: Sequence[bool] |None = None) -> None: ...
 
@@ -1128,7 +1126,7 @@ class GlmExecutor:
     R_MSTAGE: Final[int]
     R_SLOT_BYTES: Final[int]
     R_STAGE: Final[int]
-    def __new__(cls, /, *, glue: GaudiGlue, fill: GlmFill, layout: CacheLayout, steps: dict[tuple[int, bool, bool, int], GaudiProgram], io: dict[int, GaudiProgram], image: tuple[int, Incomplete, int, int], staging: tuple[Incomplete, int, int, tuple[int, int, int, int, int]], sample: tuple[Incomplete, int], geometry: tuple[int, int, int, int], model: dict, scoring: dict |None = None, mtp: dict |None = None, dflash: dict |None = None, commit: dict |None = None, share: Any |None = None) -> GlmExecutor:
+    def __new__(cls, /, *, glue: GaudiGlue, fill: GlmFill, layout: CacheLayout, steps: dict[tuple[int, bool, bool, int], GaudiProgram], io: dict[int, GaudiProgram], image: tuple[int, Incomplete, int, int], staging: tuple[Incomplete, int, int, tuple[int, int, int, int, int]], sample: tuple[Incomplete, int], geometry: tuple[int, int, int, int], model: dict, scoring: dict |None = None, mtp: dict |None = None, dflash: dict |None = None, commit: dict |None = None) -> GlmExecutor:
         """
         `steps`: per (bucket, indexer, sparse, verify) its step program; `io`: per bucket its I/O program.
         `image`: (device table, pinned host copies, stride, first event slot); `staging`: (pinned sets, stride,

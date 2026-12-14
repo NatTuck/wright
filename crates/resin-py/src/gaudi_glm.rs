@@ -445,8 +445,6 @@ pub(crate) struct GlmExecutor {
     commit: Option<Commit>,
     stats: speculative::Stats,
     choice: DraftChoice,
-    /// without a native rank group: the first rank's step times to every rank (`ranks.from_first_rank`)
-    share: Option<Py<PyAny>>,
     carried: HashMap<u64, Carried>,
     /// the last enqueued verify step, until a step that does not continue it settles it
     open: Option<Py<GlmVerification>>,
@@ -956,25 +954,13 @@ impl GlmExecutor {
     }
 
     // ------------------------------------------------------------------ the draft policy
-    /// `_speculating`: whether this decode step verifies drafts, once a step (the policy's `speculate`); without a
-    /// native rank group the ranks first share the first rank's times at the policy's sync steps.
+    /// `_speculating`: whether this decode step verifies drafts, once a step (the policy's `speculate`). The
+    /// policy reads no measurement, so every rank computes the same decision and there is nothing to share; a
+    /// follower takes the driver's (`forced`).
     fn speculating(&mut self, py: Python<'_>, plan: &BatchPlan) -> PyResult<bool> {
+        let _ = py;
         if let Some(decision) = self.forced {
             return Ok(decision); // a follower takes the driver's
-        }
-        if self.choice.sync_due()
-            && let Some(share) = self.share.as_ref().map(|s| s.clone_ref(py))
-        {
-            let table = PyDict::new(py);
-            for ((kind, bucket), ms) in self.choice.times.table() {
-                table.set_item((kind.name(), bucket), ms)?;
-            }
-            let shared: HashMap<(String, usize), f64> = share.call1(py, (table,))?.extract(py)?;
-            let shared = shared
-                .into_iter()
-                .filter_map(|((kind, bucket), ms)| Kind::of(&kind).map(|k| ((k, bucket), ms)))
-                .collect();
-            self.choice.set_shared(shared);
         }
         Ok(self.choice.speculate(&plan.sequence_ids))
     }
@@ -2049,10 +2035,9 @@ impl GlmExecutor {
     /// first event slot, (tok, lp, top_idx, top_lp, bytes) offsets); `sample`: (pinned sampler table, offset of
     /// its `last`); `geometry`: (slab rows, KV block rows, STATE block rows, STATE tokens); `model`: a dict of the
     /// model's numbers; `scoring`: the prompt logprobs' pinned buffers and event; `mtp`: the MTP layer's side
-    /// (`native._mtp_side`); `share`: the ranks' step times from the first rank (None: one card or a native rank
-    /// group).
+    /// (`native._mtp_side`).
     #[new]
-    #[pyo3(signature = (*, glue, fill, layout, steps, io, image, staging, sample, geometry, model, scoring=None, mtp=None, dflash=None, commit=None, share=None))]
+    #[pyo3(signature = (*, glue, fill, layout, steps, io, image, staging, sample, geometry, model, scoring=None, mtp=None, dflash=None, commit=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         glue: Py<GaudiGlue>,
@@ -2069,7 +2054,6 @@ impl GlmExecutor {
         mtp: Option<Bound<'_, PyDict>>,
         dflash: Option<Bound<'_, PyDict>>,
         commit: Option<Bound<'_, PyDict>>,
-        share: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
         let pinned = |d: &Bound<'_, PyDict>, name: &str| -> PyResult<Pinned> {
             let array = d
@@ -2197,7 +2181,6 @@ impl GlmExecutor {
             spec_rows,
             item(&model, "prior")?,
             &decode_buckets,
-            share.is_some(),
             mode,
         );
         let dflash = match dflash {
@@ -2298,7 +2281,6 @@ impl GlmExecutor {
             commit,
             stats: speculative::Stats::default(),
             choice,
-            share,
             carried: HashMap::new(),
             open: None,
             timed: None,
@@ -2419,9 +2401,8 @@ impl GlmExecutor {
     fn attach_ranks(&mut self, py: Python<'_>, ranks: Py<GaudiRanks>) {
         self.ranks = Ranked::of(py, ranks);
         if let Some(ranks) = self.ranks.as_mut() {
-            // the driver decides for every rank, with the step times it measures
-            self.share = None;
-            self.choice.decide_alone();
+            // the driver decides for every rank, and every rank's policy reads the same inputs, so there is
+            // nothing to align here beyond sending the decision with the step
             ranks.fixed = self.stats.fixed;
         }
     }

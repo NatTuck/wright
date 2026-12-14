@@ -1,8 +1,10 @@
 """The draft policy's measured step times, exposed to Python: one boot answers "what does a verify step cost".
 
 Why this file exists. `DraftChoice` measures every decode step it decides (``measured_step``) into
-``StepTimes``, keyed ``(kind, bucket)``, and ``DraftChoice::rates`` compares exactly those numbers when it
-decides whether a step drafts. Before this accessor the only reader was the policy itself, so a run could
+``StepTimes``, keyed ``(kind, bucket)``. Those numbers are REPORTING, not a decision input: the policy decides
+from the fitted `StepCosts` alone, because a measurement is this rank's own and a rank-local input to the
+rank-global decision deadlocked a four-card boot (`draft_choice.rs`'s module doc). They are still the way to
+answer the cost question, though, and before this accessor the only reader was the policy itself, so a run could
 say "drafting is on and it costs 2x" without saying what the verify step cost or what the plain step of
 the same columns cost -- and the two are the whole question: a verify step of ``rows`` rows runs
 ``rows * (draft_tokens + 1)`` COLUMNS, so a ``verify`` bucket is not comparable to the ``plain`` bucket of

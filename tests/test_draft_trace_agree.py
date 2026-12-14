@@ -1,0 +1,103 @@
+"""``scripts/draft_trace_agree.py``: the ranks' draft decisions compared from a boot's trace files.
+
+WHY THIS FILE EXISTS. The checker is the gate that says the four ranks of a tensor-parallel replica agreed about
+every decode step, and a gate nobody has seen fail is decoration. The first test here is the REAL pre-fix
+artifact -- the trace of the boot that wedged, four files, one rank answering ``true`` where three answered
+``false`` -- so the checker is validated against the defect it exists for rather than against a case invented to
+suit it.
+
+The second test is the positive result: step times that differ across ranks (which they must, they are each
+rank's own measurement) with the decision and its inputs agreeing. That is what a boot on the fixed policy should
+print, and it is worth pinning that the checker does NOT call it a failure -- otherwise the obvious reading of a
+red gate would be to make the measurements agree, which is the bug.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from scripts.draft_trace_agree import COLUMNS, compare, main  # noqa: E402
+
+# the pre-fix trace of the boot that wedged: 5 columns, no decision inputs
+PRE_FIX = ROOT / "tests" / "fixtures" / "drafttrace_wedge"
+
+
+def write(directory: Path, name: str, rows: list[list[str]]) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / name).write_text("".join("\t".join(row) + "\n" for row in rows))
+
+
+def full(run: int, result: bool, ratio: str, tokens: str, p_ms: str = "-", v_ms: str = "-", probe: str = "0"):
+    """A decision line with every column `draft_trace` writes."""
+    return ["speculating", str(run), "None", "None", str(result).lower(), "1", ratio, tokens, p_ms, v_ms, probe]
+
+
+def test_the_wedged_boots_own_trace_is_caught(tmp_path: Path) -> None:
+    """RED against the real artifact: run 2294, one rank ``true`` and three ``false``."""
+    if not PRE_FIX.is_dir():
+        pytest.skip("the pre-fix trace fixture is not present")
+    disagreements, _ = compare(PRE_FIX)
+    assert disagreements, "the checker missed the divergence the wedge was caused by"
+    assert any("run=2294" in line and "result" in line for line in disagreements), disagreements
+    assert main([str(PRE_FIX)]) == 1
+
+
+def test_step_times_may_differ_when_the_decision_and_its_inputs_agree(tmp_path: Path) -> None:
+    """The positive result. Each rank measured its own step times; the decision reads none of them, so this is a
+    pass -- and the checker has to say so, or the natural response to a red gate would be to make the measurements
+    agree, which is the defect."""
+    for rank, (p_ms, v_ms) in enumerate([("9.1", "21.4"), ("12.0", "25.5"), ("8.0", "18.2"), ("30.0", "70.0")]):
+        write(tmp_path, f"drafttrace.{100 + rank}.tsv", [full(11, True, "2.229000", "2.200000", p_ms, v_ms)])
+    disagreements, warnings = compare(tmp_path)
+    assert not disagreements, disagreements
+    assert any("own measurement differs" in line for line in warnings), warnings
+    assert main([str(tmp_path)]) == 0
+
+
+def test_a_rank_local_input_is_caught_even_when_the_answer_agrees(tmp_path: Path) -> None:
+    """The answer agreeing today is not a property of the code if an input is rank-local: it is luck about where
+    the two ratios fall relative to the break-even. So `ratio` and `tokens` are compared too, not only `result`."""
+    write(tmp_path, "drafttrace.1.tsv", [full(7, False, "2.229000", "2.200000")])
+    write(tmp_path, "drafttrace.2.tsv", [full(7, False, "2.523000", "2.200000")])
+    disagreements, _ = compare(tmp_path)
+    assert len(disagreements) == 1, disagreements
+    assert "ratio" in disagreements[0], disagreements
+
+
+def test_a_differing_acceptance_is_caught(tmp_path: Path) -> None:
+    """`tokens` is the acceptance, and a difference there means the ranks' samples diverged -- a correctness
+    problem upstream of the policy, which the checker should name rather than pass over."""
+    write(tmp_path, "drafttrace.1.tsv", [full(9, True, "2.229000", "2.200000")])
+    write(tmp_path, "drafttrace.2.tsv", [full(9, True, "2.229000", "1.800000")])
+    disagreements, _ = compare(tmp_path)
+    assert len(disagreements) == 1 and "tokens" in disagreements[0], disagreements
+
+
+def test_a_missing_directory_is_an_error_not_an_empty_pass(tmp_path: Path) -> None:
+    """A zero count is a claim about the instrument first: an absent trace must not read as "the ranks agreed"."""
+    assert main([str(tmp_path / "absent")]) == 2
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    disagreements, warnings = compare(empty)
+    assert not disagreements
+    assert any("no drafttrace" in line for line in warnings), warnings
+
+
+def test_the_columns_are_the_ones_the_rust_writes() -> None:
+    """The header the checker parses is the one `draft_trace` writes, in order: a new column in the Rust without
+    one here would silently shift `result` into `rows`."""
+    source = (ROOT / "crates" / "resin-py" / "src" / "gaudi_ds41.rs").read_text()
+    start = source.index("fn draft_facts(")
+    body = source[start : source.index("\n    }\n", start)]
+    # the format string's own columns, in order
+    assert '"\\t{rows}\\t{ratio:.6}\\t{tokens:.6}\\t{}\\t{}\\t{}"' in body, body
+    assert '"{at}\\t{run}\\t{decided_here:?}\\t{frame:?}\\t{result}{extra}"' in source
+    assert COLUMNS == (
+        "at", "run", "decided_here", "frame", "result", "rows", "ratio", "tokens", "p_ms", "v_ms", "probe",
+    ), COLUMNS

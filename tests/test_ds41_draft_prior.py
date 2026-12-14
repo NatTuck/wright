@@ -1,12 +1,11 @@
-"""The DSv4.1 draft policy's step-cost prior: its numbers, the ratio they imply, and the unit they are in.
+"""The DSv4.1 draft policy's step-cost prior: its numbers, the ratio they imply, and the role they play.
 
-WHY THIS FILE EXISTS. `draft_step_costs` is the only number in the draft policy that no measurement replaces until
-a bucket has a measurement of *each* kind, and it is the number a reader of `draft_step_times` compares against.
-It decides three things (`DraftChoice::ms`, `rates`/`speculate`, `probe_after`): a bucket's first step, the mixed
-step where one kind is measured and the other is not, and the probe interval. It is also in the wrong UNIT -- it
-is fitted to bench STEP times while `ms` returns the measured SPAN -- and that is the kind of fact that gets
-"fixed" by refitting it to whatever number is nearest, which would bake a measurement defect into a decision rule.
-So the numbers, the ratio, the interval and the unit are pinned here, and a deliberate change has to come through
+WHY THIS FILE EXISTS. `draft_step_costs` is now the ONLY cost model on the draft decision path -- `rates`,
+`speculate` and `probe_after` all read it, and no measurement replaces it (`draft_choice.rs`'s module doc says
+why: a rank-local step time in a rank-global decision deadlocked a four-card boot). So this fit's verify/plain
+RATIO is the number that decides when DSv4.1 drafts, and it is also the number a reader of `draft_step_times`
+compares against. A ratio is exactly the kind of fact that gets "fixed" by refitting to whatever number is
+nearest, so the numbers, the ratio and the interval are pinned here, and a deliberate change has to come through
 this file.
 
 WHY A SOURCE GATE AND NOT A CALL. `draft_step_costs` lives in `crates/resin-py/src/gaudi_ds41.rs` (the pyo3
@@ -17,11 +16,13 @@ the numbers as shipped, not about a copy of them. The derivation is cross-checke
 (`resin_models_gaudi.draft_choice`, which `draft_choice.rs` is a port of) for the two things the twin owns: the
 first-step decision and the probe interval.
 
-THE UNITS, since everything below depends on which one a number is in. At bucket 1, 16k, on `a1799e4`:
+THE THREE RATIOS, since everything below depends on which one is quoted. At bucket 1, 16k, on `a1799e4`:
 
 * this prior (step times, 512k):        plain 16.50, verify 36.77, ratio 2.229
 * the run's own steps (TIMINGS lines):  plain 12.90, verify 27.60, ratio 2.140
-* the policy's spans (`draft_step_times`): plain 21.45, verify 54.11, ratio 2.523
+* the run's measured spans, before the span fix: plain 21.45, verify 54.11, ratio 2.523
+
+Only the first is a decision input now. The other two are the measurements the first is judged against.
 """
 
 from __future__ import annotations
@@ -133,16 +134,21 @@ def test_the_probe_interval_the_prior_implies():
     assert _policy(_costs(1.0, 4.0)).probe_after([7]) == math.inf
 
 
-def test_the_doc_comment_records_the_unit_and_both_measured_pairs():
-    """The numbers mean nothing without the unit, so the comment that carries them is pinned with them.
+def test_the_doc_comment_records_the_ratios_and_the_role_of_the_fit():
+    """The numbers mean nothing without the ratios they belong to, and the ratios mean nothing without the claim
+    that the fit is what decides, so the comment that carries them is pinned with them.
 
-    The pairs are the reason not to refit: the prior is in step times, `ms` is in spans, and the doc says which
-    is which and why the span is the outlier. If a refit lands, these assertions are what force the comment (and
-    this file) to be updated with it.
+    The three ratios are the reason not to refit blindly: the fit is anchored in bench step times, the run's own
+    steps measured 2.140, and the spans measured 2.523 while they were double-counted. If a refit lands, these
+    assertions are what force the comment (and this file) to be updated with it.
     """
     _, _, comment = _shipped()
     for phrase in (
-        "THE UNIT IS THE MEASURED SPAN",
+        # the role: the fit is the whole decision, and no measurement reaches it
+        "EVERYTHING THE DRAFT DECISION READS",
+        "REPLACED BY THEM",
+        "THE UNIT IS NOW A RATIO QUESTION",
+        # the numbers, all three ratios
         "16.50",
         "36.77",
         "2.229",
@@ -155,6 +161,8 @@ def test_the_doc_comment_records_the_unit_and_both_measured_pairs():
         # the retraction, so the 2x claim cannot come back without a reader meeting the correction
         "overstates a bs1 plain step by 2x",
         "It does not",
+        # and the warning that the old mechanism paragraph is history, not a live path
+        "Do not read this paragraph as a live mechanism",
     ):
         assert phrase in comment, (
             f"{phrase!r} is missing from `draft_step_costs`' comment"

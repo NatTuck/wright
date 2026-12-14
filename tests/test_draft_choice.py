@@ -1,5 +1,5 @@
 """DraftChoice: whether a decode step of a multi-card runner verifies drafts, from each row's recent acceptance and
-measured step times, the same on every rank."""
+the fitted step costs -- the same on every rank, because nothing a rank measures for itself may decide."""
 
 from __future__ import annotations
 
@@ -26,10 +26,8 @@ def glm_like(group: int = 2) -> StepCosts:
     )
 
 
-def choice(mode: str = "auto", max_rows: int = 64, prior: float = 2.8, share=None) -> DraftChoice:
-    return DraftChoice(
-        7, glm_like(), max_rows=max_rows, prior=prior, buckets=BUCKETS, share=share, mode=mode
-    )
+def choice(mode: str = "auto", max_rows: int = 64, prior: float = 2.8) -> DraftChoice:
+    return DraftChoice(7, glm_like(), max_rows=max_rows, prior=prior, buckets=BUCKETS, mode=mode)
 
 
 def run(c: DraftChoice, rows: list[int], accepted: dict[int, int], steps: int) -> list[bool]:
@@ -126,7 +124,8 @@ def test_a_bucket_that_verifies_keeps_drafts_within_the_margin():
 def test_probes_cost_a_small_share_of_the_tokens_and_come_only_where_drafts_could_pay():
     c = choice()
     decisions = run(c, [3], {3: 0}, 2000)
-    verify_ms, plain_ms = c.ms("verify", 1), c.ms("plain", 1)
+    # the fitted costs the policy decides in: a bucket-1 verify step against a bucket-1 plain step
+    verify_ms, plain_ms = glm_like().verify(1), glm_like().plain(1)
     spent = sum(verify_ms if d else plain_ms for d in decisions[40:])
     # the tokens that plain steps commit in the probes' time, less the probes' tokens (one a step: none accepted)
     lost = sum(verify_ms / plain_ms - 1 for d in decisions[40:] if d)
@@ -144,73 +143,77 @@ def test_large_batches_decode_plainly_when_verify_launches_run_one_after_another
     assert not any(decisions[:20])
 
 
-class Ranks:
-    """Two ranks of one model: share() gives every rank the first rank's table, as ranks.from_first_rank does."""
+def test_ranks_that_measure_opposite_clocks_decide_the_same():
+    """THE FIX, pinned. The ranks of a tensor-parallel model must decide the same, or one rank verifies while
+    another decodes plainly, they issue different numbers of collectives, and the group deadlocks. So the decision
+    reads nothing a rank measures for itself: two policies with the same configuration and the same acceptance,
+    fed opposite clocks, must decide step for step alike -- on the probe interval too, which is a decision.
 
-    def __init__(self) -> None:
-        self.tables: list[dict] = []
-        self.ranks = [choice(share=self.share), choice(share=self.share)]
+    RED on the policy that divided by the measured times. It read them through ``ms``, so a rank whose clock made a
+    verify step cheap drafted while a rank whose clock made it expensive decoded plainly, and the group hung with
+    the ranks' last collective ordinals one plain step apart.
+    """
 
-    def share(self, table: dict) -> dict:
-        self.tables.append(table)
-        return self.tables[len(self.tables) - 1 - (len(self.tables) - 1) % 2]
-
-
-def test_ranks_that_measure_different_times_decide_the_same():
-    rng = np.random.default_rng(7)
-    group = Ranks()
-    first, second = group.ranks
-    decisions_seen = set()
-    for step in range(1500):
-        rows = sorted(int(row) for row in rng.choice(40, size=int(rng.integers(1, 5)), replace=False))
-        decisions = [c.speculate(rows) for c in group.ranks]
-        assert decisions[0] == decisions[1], step
-        decisions_seen.add(decisions[0])
-        kind = "verify" if decisions[0] else "plain"
-        # the second rank's clock says verify steps take much longer: only the first rank's times count
-        first.measured(kind, len(rows), 20.0 if decisions[0] else 10.0)
-        second.measured(kind, len(rows), 90.0 if decisions[0] else 10.0)
-        if decisions[0]:
-            accepted = rng.integers(0, 8, size=len(rows))
-            own = rng.random(len(rows)) < 0.8
-            for c in group.ranks:
-                c.verified(rows, accepted, own)
-        if rng.random() < 0.05:
-            for c in group.ranks:
-                c.forget(rows[:1])
-    assert decisions_seen == {True, False}
-    assert first.shared == second.shared and first.shared[("verify", 1)] == pytest.approx(20.0)
+    rows = [3]
+    fast, slow = choice(), choice()
+    decisions: list[bool] = []
+    for step in range(1200):
+        # the acceptance the ranks share: drafts that carry for a while, then drafts that do not
+        accepted = 6 if step < 600 else 0
+        one, other = fast.speculate(rows), slow.speculate(rows)
+        assert one == other, f"the ranks disagree at step {step}: {one} against {other}"
+        assert fast.probe_after(rows) == slow.probe_after(rows), f"probe intervals differ at {step}"
+        decisions.append(one)
+        # opposite clocks: what one rank measures as a cheap step, the other measures as an expensive one
+        kind = "verify" if one else "plain"
+        fast.measured(kind, len(rows), 1.0 if one else 500.0)
+        slow.measured(kind, len(rows), 500.0 if one else 1.0)
+        if one:
+            for c in (fast, slow):
+                c.verified(rows, np.array([accepted]))
+    assert set(decisions) == {True, False}, "both decisions must be reached for this to be evidence"
+    # and the clocks really did diverge, so this is not two policies that measured the same thing
+    assert fast.times.table() != slow.times.table()
 
 
-def test_measured_times_replace_the_fits():
+def test_measured_times_are_reported_and_never_decide():
+    """``measured`` fills ``times``, which is reported and compared against -- and is never read by a decision. A
+    rank whose clock says verify steps are slow must not decode plainly where a rank whose clock says they are fast
+    drafts.
+
+    RED on the policy that divided by the measured times: 500 ms verify steps against 1 ms plain ones turned
+    drafting off, which is exactly the divergence that wedged a four-card boot.
+    """
+
     c = choice()
-    assert c.ms("verify", 1) == pytest.approx(24.6)
-    c.measured("verify", 1, 12.0)  # verify steps turn out faster than the fit
-    assert c.ms("verify", 1) == 12.0
-    # a row of 1 accepted draft: 2 tokens in 12 ms beat 1 token in 10 ms
-    c.acceptance.rows[8] = 1.0
-    spec, plain = c.rates([8])
-    assert spec > plain and c.speculate([8])
+    rates, probe = c.rates([1]), c.probe_after([1])
+    for _ in range(50):
+        c.measured("verify", 1, 500.0)  # a clock that says a verify step is very slow
+        c.measured("plain", 1, 1.0)  # and a plain step very fast
+    assert c.times.table()[("verify", 1)] == pytest.approx(500.0)
+    assert c.times.table()[("plain", 1)] == pytest.approx(1.0)
+    # the fit still decides: the same rates, the same probe interval, the same decision as before the measurements
+    assert c.rates([1]) == pytest.approx(rates)
+    assert c.probe_after([1]) == pytest.approx(probe)
+    assert c.speculate([1]) is True  # 1.55 tokens/ms against 0.1: the clock would have said no
 
 
-def test_a_bucket_not_measured_yet_scales_the_fit_by_the_nearest_measured_bucket():
+def test_the_probe_interval_is_the_fitted_ratio_s_arithmetic():
+    """``probe_after`` divides the fitted verify cost by the fitted plain cost at these rows -- not a measured time,
+    and not scaled by one -- so it is one number for every rank of the model."""
     c = choice()
-    c.measured("plain", 8, 2 * glm_like().plain(8))  # plain steps take twice the fit
-    assert c.ms("plain", 8) == pytest.approx(2 * glm_like().plain(8))
-    assert c.ms("plain", 16) == pytest.approx(2 * glm_like().plain(16))
-    assert c.ms("verify", 16) == pytest.approx(glm_like().verify(16))  # no verify step measured
-
-
-def test_the_ranks_decide_with_the_fits_until_they_first_share_their_times():
-    group = Ranks()
-    first, second = group.ranks
-    first.measured("verify", 1, 12.0)
-    second.measured("verify", 1, 12.0)
-    assert first.ms("verify", 1) == pytest.approx(24.6)  # not shared yet
-    for _ in range(DraftChoice.SYNC_FIRST[0]):
-        for c in group.ranks:
-            c.speculate([1])
-    assert first.ms("verify", 1) == second.ms("verify", 1) == 12.0
+    rows = [3]
+    ratio = glm_like().verify(len(rows)) / glm_like().plain(len(rows))
+    accepted = c.acceptance.prior
+    cost = ratio - 1 + (DraftChoice.PROBE_STEPS - 1) * max(0.0, ratio - 1 - accepted)
+    interval = min(math.ceil(cost / DraftChoice.PROBE_SHARE), DraftChoice.PROBE_MAX)
+    assert c.probe_after(rows) == interval
+    # a measurement of any size leaves it alone
+    c.measured("verify", len(rows), 1000.0)
+    c.measured("plain", len(rows), 0.1)
+    assert c.probe_after(rows) == interval
+    # above `1 + K` plain steps a verify step cannot pay even with every draft accepted, so there is no probe
+    assert choice().probe_after(list(range(1, 41))) == math.inf
 
 
 def test_modes_and_row_limits():

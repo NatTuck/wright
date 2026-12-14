@@ -703,19 +703,23 @@ pub(crate) struct Ds41Executor {
 /// The anchors are 16.5 ms at width 1 and 63.8 ms at width 8, decode steps measured at 512k on four cards
 /// (TODO.md), so `plain_row = (63.8 - 16.5) / 7` and `plain_0 = 16.5 - plain_row`.
 ///
-/// WHAT IT IS FOR -- three things, all of them only before a bucket has its own measurements:
-///  * `DraftChoice::ms` returns the fit for a (kind, bucket) with no measurement, and for a bucket measured in
-///    the OTHER kind it scales the fit by the nearest measured bucket of this kind, so the fit's SHAPE (its
-///    slope) survives where its scale does not;
-///  * `DraftChoice::rates` divides tokens by it and `speculate` compares the two rates, so a bucket's FIRST step
-///    is decided by this fit's verify/plain RATIO, not by its scale;
+/// WHAT IT IS FOR -- EVERYTHING THE DRAFT DECISION READS. It is the only cost model on the decision path, so
+/// `rates`, `speculate` and `probe_after` all consult it on EVERY step, not only a bucket's first:
+///  * `DraftChoice::rates` divides tokens by `verify(rows)` and rows by `plain(rows)`, and `speculate` compares
+///    the two rates, so the decision is `tokens * MARGIN / rows >= verify(rows) / plain(rows)`: this fit's
+///    verify/plain RATIO, and nothing about its scale;
 ///  * `probe_after` takes the same ratio, which sets both the interval and the `1 + k <= ratio` guard that says
-///    a bucket cannot probe at all.
-/// Once a bucket has a measurement of each kind, nothing here is read again.
+///    a bucket cannot probe at all;
+///  * `StepTimes`/`measured` are still recorded and still reported (`draft_step_times`), and NOTHING HERE IS
+///    REPLACED BY THEM. That is deliberate and it is the fix for a deadlock: a measured step time is this
+///    rank's own, so a policy that decided with one decided differently on each rank of a tensor-parallel
+///    replica, and the ranks issued different numbers of collectives. Read `draft_choice.rs`'s module doc.
 ///
-/// THE UNIT IS THE MEASURED SPAN; THIS FIT IS IN STEP TIMES. `measured_step` records the span from a step's
-/// submission to the read of its samples and `ms` returns it, so `rates` compares SPANS. These anchors are bench
-/// STEP times. At bucket 1, 16k, on `a1799e4`:
+/// THE UNIT IS NOW A RATIO QUESTION, WHICH IS WHY THE TABLE BELOW IS KEPT AND NOT REFITTED AROUND. The fit was
+/// anchored in bench STEP times while the policy once compared measured SPANS, so the unit gap mattered when a
+/// measurement replaced the fit. It cannot any more: only the ratio reaches a decision, so a fit in the wrong
+/// unit is wrong exactly to the extent that its RATIO is wrong. The ratio is 2.229 here, 2.140 for the run's own
+/// steps and 2.523 for the spans, and the spans were the double-counted ones. At bucket 1, 16k, on `a1799e4`:
 ///
 /// | | plain | verify | ratio |
 /// |---|---|---|---|
@@ -737,29 +741,35 @@ pub(crate) struct Ds41Executor {
 /// (8.8 ms) rather than against a step (13.80), and an intercept is not a step. The prior is in the wrong UNIT,
 /// not the wrong size, and the table above is the correction.
 ///
-/// WHAT THE GAP COST, with the arithmetic -- and what closing it does. `rates` divides tokens -- `1 + the row's
-/// expected accepted drafts`, 2.2 at the `0.4 * k = 1.2` prior -- by `ms`, so a bucket's first step drafts iff
+/// WHAT THE GAP COST, AND WHY IT NO LONGER CAN. `rates` divides tokens -- `1 + the row's expected accepted
+/// drafts`, 2.2 at the `0.4 * k = 1.2` prior -- by the fit, so a bucket's first step drafts iff
 /// `2.2 * MARGIN >= verify/plain`, i.e. iff the ratio is at most 2.42. The three ratios above are 2.229, 2.140
-/// and 2.523: the fit and the measured STEPS draft, the SPANS declined. At the acceptance the 16k run achieved,
-/// 0.333 a draft = 1.0 accepted, the truth is `2.0 * 1.1 / 2.140 = 1.03` (draft) and the span was
-/// `2.0 * 1.1 / 2.523 = 0.87` (plain): the double count suppressed drafting AT THE OPERATING POINT, which is why
-/// the span was fixed rather than accommodated.
+/// and 2.523. While a measurement replaced the fit, that difference DECIDED: the fit and the measured steps
+/// drafted, the spans declined, and the spans were the double-counted ones -- so a measurement defect reached a
+/// decision rule. That is the sense in which the unit gap "suppressed drafting at the operating point". The
+/// measurement no longer reaches the decision at all (`draft_choice.rs`'s module doc says why it must not), so
+/// what is left of the gap is a question about this fit's RATIO, and the ratio is within 4 % of the measured
+/// round/plain. Do not read this paragraph as a live mechanism; read it as the record of one.
 ///
-/// THE THROUGHPUT CONSEQUENCE IS NEGATIVE AND THAT IS EXPECTED. At that acceptance a round returns 2.0 tokens
-/// for ~28 ms -- 14.0 ms a token against a plain step's 13.54 -- so drafting is 0.97x there, and a measurement
-/// that stops suppressing it makes the policy draft more often at a small loss. `MARGIN` is 1.1, so the policy
-/// drafts while drafting is up to 10 % worse: at 0.97x it is behaving as designed. Do not read a small
-/// regression after the fix as a fault in the fix; read the acceptance.
+/// THE THROUGHPUT CONSEQUENCE IS NEGATIVE AND THAT IS EXPECTED -- AND IT IS NOW UNCONDITIONAL. At the acceptance
+/// the 16k run achieved (0.333 a draft = 1.0 accepted) a round returns 2.0 tokens for ~28 ms: 14.0 ms a token
+/// against a plain step's 13.54, so drafting is 0.97x there. `MARGIN` is 1.1, so the policy drafts while
+/// drafting is up to 10 % worse, and at bucket 1 the fit's ratio (2.229) is under the 2.42 break-even, so a
+/// bs1 bucket drafts for as long as its rows accept anything at all. Before the fix a rank-local measurement
+/// could turn that off on one rank and not another, which is a deadlock rather than a throughput choice: the
+/// policy now pays ~3 % at bs1 in exchange for the ranks agreeing. Do not read that 3 % as a fault in the fix;
+/// read the acceptance, and refit this ratio if it is the thing to change.
 ///
-/// WHY IT IS NOT REFITTED HERE. In step units it would leave the unit gap; in span units it would encode the
-/// double-counted wait and need redoing the moment the span is fixed. And this fit's ratio (2.229) is closer to
-/// the measured round/plain (2.140) than a refit to the 16k step table would be: that table (13.80 / 18.34 /
-/// 25.66 / 40.32 at 1 / 2 / 4 / 8 columns) fits `plain_0 = 10.0`, `plain_row = 3.79`, whose verify/plain ratio
-/// at bucket 1 is 1.82 -- 15 % LOW -- because the 512k slope is steeper relative to its intercept and because a
-/// round includes the draft step that `plain(rows * (k + 1))` does not. The order is: fix the span (done, in the
-/// commit that added `start_step`), read `draft_step_times` at bs 1, 2, 4 and 8 with it in, then refit to those
-/// numbers in that unit with the draft step folded into the verify side. `tests/test_ds41_draft_prior.py` pins the numbers in the table above and
-/// `a_measured_span_replaces_the_fit_in_rates` pins the unit, so neither can drift silently.
+/// WHY IT IS NOT REFITTED HERE. The ratio is the only number that decides, so a refit is a real option and the
+/// honest order is: read `draft_step_times` at bs 1, 2, 4 and 8 from a boot on the fixed policy, then refit to
+/// those numbers with the draft step folded into the verify side. It is not done in the commit that removed the
+/// measurement from the decision, because that commit must be judged on whether the ranks agree, and a refit
+/// would confound the two. And this fit's ratio (2.229) is closer to the measured round/plain (2.140) than a
+/// refit to the 16k step table would be: that table (13.80 / 18.34 / 25.66 / 40.32 at 1 / 2 / 4 / 8 columns)
+/// fits `plain_0 = 10.0`, `plain_row = 3.79`, whose verify/plain ratio at bucket 1 is 1.82 -- 15 % LOW --
+/// because the 512k slope is steeper relative to its intercept and because a round includes the draft step that
+/// `plain(rows * (k + 1))` does not. `tests/test_ds41_draft_prior.py` pins the numbers in the table above and
+/// the ratio's role, so neither can drift silently.
 fn draft_step_costs(k: usize, group: usize) -> StepCosts {
     let plain_row = (63.8 - 16.5) / 7.0;
     StepCosts {
@@ -777,6 +787,69 @@ struct Pass {
     shape: (usize, bool),
     /// the step program's sections (`DeepSeekV41Gaudi._sections`)
     sections: Vec<usize>,
+}
+
+/// `RESIN_DRAFT_TRACE=<dir>`: one line per draft decision, per rank, into `<dir>/drafttrace.<pid>.tsv`.
+///
+/// WHY A FILE AND NOT stderr. The question this answers is "do the four ranks agree about THIS call", and the
+/// four ranks' stderr is not reliably one stream -- a worker leaves through `os._exit`, which skips `atexit` and
+/// any buffered dump, which is why the skew log and the launch log are files written as they go. Four files
+/// written per call compare directly; four interleaved lines in one log do not.
+///
+/// WHY IT EXISTS. A boot on 2026-12-14 wedged with the ranks' last collective ordinals at 33,329 / 33,403 /
+/// 33,403 / 33,403 -- a gap of 74, which is exactly one plain decode step (82 collectives) minus one draft run
+/// (8). That is the arithmetic of "the driver drafted and the followers ran plain", and `speculating()` is the
+/// one boolean that decides it. This prints the inputs and the answer, so a divergence names itself instead of
+/// being inferred from counts.
+///
+/// THE COLUMNS, and what each one settles. Tab separated, one header-free line per call:
+///  `at` `run` `decided_here` `frame` `result` -- the two inputs to `speculating()` and its answer. `frame` is
+///    None on every rank of a configuration that attaches no native rank group, which is what the 2026-12-14
+///    trace showed and what first pointed at the decision being computed four times.
+///  `rows` -- the step's rows, i.e. which bucket.
+///  `ratio` -- THE FIT'S verify/plain for those rows. This is one of the decision's two inputs, and it must be
+///    the same number on every rank at a given `run`. A difference here means something rank-local is back on
+///    the decision path.
+///  `tokens` -- the sum of `1 + the row's expected accepted drafts`: the decision's other input. It must also
+///    agree across ranks; a difference means the ranks' ACCEPTANCE has diverged, which is a correctness problem
+///    upstream of the policy (their samples would differ, so their KV caches would too).
+///  `p_ms` `v_ms` -- this rank's own measured plain and verify step time for the bucket, or `-` for none. These
+///    are EXPECTED to differ across ranks, and they must change no decision. A boot whose `p_ms`/`v_ms` differ
+///    while `ratio`, `tokens` and `result` agree on every run is the proof that the fix works; the 2026-12-14
+///    trace is the same columns before it, where `result` split instead.
+///  `probe` -- verify steps left in this rank's probe. A `probe` that differs while `result` agrees is harmless
+///    for one step and is a divergence one step later, so read it beside `result`.
+///
+/// `scripts/draft_trace_agree.py` reads a directory of these and reports every `run` at which the ranks
+/// disagree about `ratio`, `tokens` or `result` -- that is the check to run on a boot, and it is a check on the
+/// artifacts rather than on the run because a rank that disagrees cannot compare itself with the others without
+/// a collective, and an extra collective is the very thing this bug was about.
+fn draft_trace(at: &str, run: u64, decided_here: Option<bool>, frame: Option<bool>, result: bool, extra: &str) {
+    use std::io::Write;
+    let Some(dir) = draft_trace_dir() else { return };
+    let path = dir.join(format!("drafttrace.{}.tsv", std::process::id()));
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{at}\t{run}\t{decided_here:?}\t{frame:?}\t{result}{extra}");
+    }
+}
+
+/// The trace's directory (`RESIN_DRAFT_TRACE`), made once. `None` when it is unset, which is the cheap check a
+/// caller makes before it builds a line's extra columns.
+fn draft_trace_dir() -> Option<&'static std::path::PathBuf> {
+    use std::sync::OnceLock;
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::path::PathBuf::from(std::env::var_os("RESIN_DRAFT_TRACE")?);
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    })
+    .as_ref()
+}
+
+/// Whether a draft trace is being written. A caller checks this BEFORE it computes `draft_trace`'s extra
+/// columns: an unset boot must not pay for a diagnostic it will not print.
+fn draft_trace_on() -> bool {
+    draft_trace_dir().is_some()
 }
 
 impl Ds41Executor {
@@ -1839,9 +1912,52 @@ impl Ds41Executor {
     /// a follower runs the step from the frame and never calls `decide`, so its decision arrives
     /// through `Drafting::decided`.
     fn speculating(&self, plan: &BatchPlan) -> bool {
-        plan.phase == BatchPhase::Decode
+        let decided = plan.phase == BatchPhase::Decode
             && !plan.needs_prompt_logprobs()
-            && self.decided_here.or(self.drafting.decided).unwrap_or(false)
+            && self.decided_here.or(self.drafting.decided).unwrap_or(false);
+        if draft_trace_on() {
+            let extra = self.draft_facts(&plan.sequence_ids);
+            draft_trace(
+                "speculating",
+                self.native_steps,
+                self.decided_here,
+                self.drafting.decided,
+                decided,
+                &extra,
+            );
+        }
+        decided
+    }
+
+    /// The decision line's columns beyond the two inputs and the answer -- `rows`, the fit's `ratio`, the
+    /// acceptance's `tokens`, this rank's measured `p_ms`/`v_ms`, and the `probe` counter. `draft_trace` says
+    /// what each one settles; this only formats them, and only a caller that already knows the trace is on
+    /// calls it.
+    fn draft_facts(&self, sequences: &[u64]) -> String {
+        let rows = sequences.len();
+        if rows == 0 {
+            return "\t0\t-\t-\t-\t-\t-".to_owned();
+        }
+        let costs = &self.choice.costs;
+        let ratio = costs.verify(rows) / costs.plain(rows);
+        let k = self.choice.k as f64;
+        let tokens: f64 = sequences
+            .iter()
+            .map(|&s| 1.0 + self.choice.acceptance.expected(s).min(k))
+            .sum();
+        let table = self.choice.times.table();
+        let bucket = self.choice.bucket(rows);
+        let ms = |kind: Kind| {
+            table
+                .get(&(kind, bucket))
+                .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.3}"))
+        };
+        format!(
+            "\t{rows}\t{ratio:.6}\t{tokens:.6}\t{}\t{}\t{}",
+            ms(Kind::Plain),
+            ms(Kind::Verify),
+            self.choice.probe_left()
+        )
     }
 
     /// The draft decision for this call: the policy's `speculate`, once a decode step, on the rank that
@@ -2690,16 +2806,19 @@ impl Ds41Executor {
         } else {
             decode_buckets
         };
-        // The draft policy: the module the qwen and glm paths use, unchanged. Its decision is made
-        // once a decode step on the deciding rank and shipped to the followers with the call
-        // (`Drafting::decided`), so the ranks cannot diverge and no step times are shared.
+        // The draft policy: the module the qwen and glm paths use, unchanged. IT READS NO MEASUREMENT (see
+        // `draft_choice.rs`'s module doc), so every rank of a tensor-parallel replica computes the same decision
+        // from the same rows, acceptance and fit -- which is what keeps the ranks' collective counts equal. That
+        // is now the ONLY thing that aligns them: `Drafting::decided` carries a decision to a follower only when
+        // a native rank group is attached (`attach_ranks`), and this configuration does not attach one, so a
+        // policy that read a rank-local time would diverge here with nothing to catch it. It did, on
+        // 2026-12-14, and wedged the group.
         let choice = DraftChoice::new(
             draft_tokens.max(0) as usize,
             draft_step_costs(draft_tokens.max(0) as usize, max_batch_size),
             dspark_rows,
             0.4 * draft_tokens.max(0) as f64,
             &decode_buckets,
-            false,
             Mode::Auto,
         );
         let engram_host_mode = item::<bool>(&model, "engram_host").unwrap_or(false);
@@ -2926,10 +3045,13 @@ impl Ds41Executor {
         crate::metrics::RunnerMetrics::speculation(drafts, accepted, blocks)
     }
 
-    /// The draft policy's own view of the steps it decides with: `(kind, bucket) -> (ms, samples)`, this
-    /// rank's measurements (`DraftChoice::times`), which `measured_step` fills. It is NOT a benchmark: it is
-    /// the number `DraftChoice::rates` compares when it decides whether a decode step drafts, so it is the
-    /// one to read when a run's drafting has to be explained rather than predicted.
+    /// The draft policy's own view of the steps it measured: `(kind, bucket) -> (ms, samples)`, this rank's
+    /// measurements (`DraftChoice::times`), which `measured_step` fills. It is NOT a benchmark, and it is NOT a
+    /// decision input either: `DraftChoice::rates` and `probe_after` read the fitted `StepCosts` and never these,
+    /// because a measurement is this rank's own and a rank-local input to the rank-global decision deadlocked a
+    /// four-card boot (`draft_choice.rs`'s module doc). Read it to explain a run's drafting, and read it against
+    /// the fit: a bucket whose measurement disagrees with the fit by more than the fit's ratio error is where a
+    /// refit would come from.
     ///
     /// A step's span is its submission to the read of its samples -- what waits for the device -- and `ms`
     /// is the average the policy keeps (the first steps of a bucket equally, then the latest by `BETA`),
@@ -3893,6 +4015,19 @@ impl Replay for Ds41Executor {
     const HARVESTS: bool = true;
 
     fn set_frame(&mut self, decision: Option<bool>, lease: Option<i64>) {
+        // WHAT ARRIVED ON THE WIRE. Paired with the `speculating` line above, this says whether the driver sent
+        // what it decided, and whether the follower used what it received. The decision columns are the
+        // `speculating` line's job -- a follower has no policy state of its own to report here.
+        if draft_trace_on() {
+            draft_trace(
+                "frame",
+                self.native_steps,
+                None,
+                decision,
+                decision.unwrap_or(false),
+                "",
+            );
+        }
         self.drafting.decided = decision;
         self.frame_lease = lease;
     }

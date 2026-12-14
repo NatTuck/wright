@@ -136,7 +136,6 @@ def build_executor(runner):
         mtp=_mtp_side(E, GaudiProgram, runner) if runner.mtp else None,
         dflash=None if dflash is None else {k: v for k, v in dflash.items() if k != "inject"},
         commit=commit,
-        share=_share(runner),
     )
 
 
@@ -157,19 +156,6 @@ def _commit_side(m) -> dict:
             "kda_layers": L,
         },
     }
-
-
-def _share(runner):
-    """Without a native rank group, the ranks' draft policies decide with the first rank's step times: this sends
-    them (``ranks.from_first_rank``) at the same steps on every rank. None on one card, and with a native rank
-    group: its driver decides for every rank with the step times it measures, and sends the decision with the
-    step."""
-    from resin_models_gaudi import ranks
-
-    if runner.nranks == 1 or not runner.K or runner.native_ranks is not None:
-        return None
-    groups = runner.groups
-    return lambda table: ranks.from_first_rank(table, groups)
 
 
 def _mtp_side(E, GaudiProgram, runner) -> dict:
