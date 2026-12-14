@@ -1995,6 +1995,15 @@ impl Ds41Executor {
     /// `settle` is idempotent through `done`, so a verification the caller already read between steps costs
     /// nothing here, and one it did not is settled now -- which is the point: one defined read point on every rank
     /// instead of whatever the host's interleaving produced.
+    ///
+    /// TWO SIDE EFFECTS OF MOVING IT HERE, stated because neither is measured by a test. The settle now runs
+    /// OUTSIDE the card gate (`on_card`), where it used to run inside a step's `gated` section. It launches
+    /// nothing -- it waits on a stage event and reads a staging buffer -- so there is no correctness exposure, and
+    /// it frees the gate for the duration of the wait, which should be neutral or better for the multi-model
+    /// throughput mode; that mode has no test and no boot, so this is reasoning and not a measurement. And the
+    /// VERIFY span that `measured_step` records is shorter by the `lead`+`gated` gap between this call and the old
+    /// settle point -- tens to hundreds of microseconds against a ~30 ms verify step, and report-only now that no
+    /// measurement decides anything. The plain span is unchanged: its `harvest(0)` was already after this point.
     fn decide(&mut self, py: Python<'_>, plan: &BatchPlan) -> PyResult<()> {
         self.decided_here = None;
         self.step_started = None;

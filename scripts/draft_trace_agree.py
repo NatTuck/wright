@@ -109,7 +109,20 @@ def compare(directory: Path) -> tuple[list[str], list[str]]:
     disagreements: list[str] = []
     warnings: list[str] = []
     ranks = sorted({name for by_rank in lines.values() for name in by_rank})
+    followers = 0
+    deciding_keys = 0
     for (at, run), by_rank in sorted(lines.items(), key=lambda kv: (kv[0][0], int(kv[0][1]))):
+        if at == "speculating":
+            # ONLY THE RANKS THAT DECIDE. `verified` runs only when `drafting.decided.is_none()`, so on a
+            # native-rank boot every FOLLOWER's policy state is frozen at the prior while the driver's grows --
+            # and a follower still writes `speculating` lines. Comparing them with the driver would report a
+            # `tokens` disagreement on a healthy boot, and the record counts would label it PHASE. A deciding
+            # rank's `frame` is None; a follower's is Some(the driver's decision).
+            keep = {name: line for name, line in by_rank.items() if line["frame"] == "None"}
+            followers += len(by_rank) - len(keep)
+            if keep:
+                deciding_keys += 1
+            by_rank = keep
         if len(by_rank) < 2:
             continue  # one rank's line says nothing about agreement
         for column in AGREED:
@@ -134,7 +147,15 @@ def compare(directory: Path) -> tuple[list[str], list[str]]:
                         for line in by_rank.values()
                         if PHASE in line.fields and line[PHASE] != ""
                     }
-                    if len(counts) > 1:
+                    missing = [name for name, line in by_rank.items() if PHASE not in line.fields]
+                    if missing and counts:
+                        # an older extension's file has no `records` column, so the counts are only some ranks'
+                        # and a difference among them is not evidence of a phase. Say so rather than guess.
+                        phase = (
+                            "  [unclassified: no `records` column on "
+                            f"{', '.join(sorted(missing))} -- an older extension?]"
+                        )
+                    elif len(counts) > 1:
                         phase = (
                             "  [PHASE: the ranks have applied different numbers of acceptance records "
                             f"({', '.join(sorted(counts))}); the same data read at different points]"
@@ -152,6 +173,22 @@ def compare(directory: Path) -> tuple[list[str], list[str]]:
                 warnings.append(f"own measurement differs at={at} run={run} {column} (expected): {len(values)} values")
                 break
     summary = [f"{len(ranks)} rank file(s), {len(lines)} (at, run) keys"]
+    if followers:
+        # A follower's `frame` is set, so it was excluded above: on a native-rank boot only the driver runs the
+        # policy and every follower's acceptance is frozen at the prior. Its lines are still worth reading, but
+        # comparing them with the driver's would report the replay as a decision.
+        if deciding_keys >= 2:
+            summary.append(
+                f"NATIVE-RANK boot: {followers} follower line(s) excluded (their `frame` is set). Only the "
+                f"{deciding_keys} keys with two or more DECIDING ranks are compared -- a follower replays the "
+                "driver's decision and never runs the policy."
+            )
+        else:
+            summary.append(
+                f"NATIVE-RANK boot: {followers} follower line(s) excluded and no step had two or more deciding "
+                "ranks, so there is NOTHING to compare across ranks. That is not agreement: only the driver runs "
+                "the policy here, and the decision is shipped with the step."
+            )
     return disagreements, warnings + summary
 
 

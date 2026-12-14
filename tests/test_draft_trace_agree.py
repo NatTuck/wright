@@ -167,3 +167,34 @@ def test_a_tokens_split_is_classified_as_phase_or_data(tmp_path: Path) -> None:
     disagreements, _ = compare(tmp_path / "phase")
     assert len(disagreements) == 1 and "PHASE" in disagreements[0], disagreements
     assert "7, 6" in disagreements[0] or "6, 7" in disagreements[0], disagreements
+
+
+def test_a_native_rank_boot_is_not_reported_as_a_disagreement(tmp_path: Path) -> None:
+    """On a native-rank boot only the DRIVER runs the policy: `verified` is guarded by
+    `drafting.decided.is_none()`, so a follower's acceptance is frozen at the prior while the driver's grows, and a
+    follower still writes `speculating` lines. Comparing them would report a `tokens` disagreement on a HEALTHY
+    boot, and the record counts would label it PHASE -- a false positive of exactly the kind this checker exists to
+    prevent. A deciding rank's `frame` is None; a follower's carries the driver's decision.
+    """
+    # the driver decides and records; the followers replay (frame set) and have recorded nothing
+    write(tmp_path, "drafttrace.1.tsv", [full(9, True, "2.228571", "2.900000", "15.0", "30.0", "0", "7")])
+    for rank in (2, 3):
+        line = full(9, True, "2.228571", "1.200000", "15.1", "30.1", "0", "0")
+        line[3] = "Some(true)"  # frame: the driver's decision, shipped
+        write(tmp_path, f"drafttrace.{rank}.tsv", [line])
+    disagreements, warnings = compare(tmp_path)
+    assert not disagreements, f"a healthy native-rank boot was reported as a disagreement: {disagreements}"
+    assert any("NATIVE-RANK" in line for line in warnings), warnings
+
+
+def test_a_rank_without_the_records_column_is_unclassified_not_misclassified(tmp_path: Path) -> None:
+    """A trace from an older extension has no `records` column on some ranks. The counts are then only some ranks'
+    values, so a difference among them is not evidence of a phase -- say unclassified rather than guess DATA."""
+    old = full(9, True, "2.228571", "2.500000", "15.0", "30.0")
+    del old[-1]  # an 11-column line: no `records`
+    write(tmp_path, "drafttrace.1.tsv", [old])
+    write(tmp_path, "drafttrace.2.tsv", [full(9, True, "2.228571", "2.700000", "15.1", "30.1", "0", "7")])
+    disagreements, _ = compare(tmp_path)
+    assert len(disagreements) == 1, disagreements
+    assert "unclassified" in disagreements[0], disagreements
+    assert "DATA" not in disagreements[0].replace("unclassified", ""), disagreements
