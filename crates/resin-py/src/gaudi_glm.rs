@@ -961,7 +961,13 @@ impl GlmExecutor {
         if let Some(decision) = self.forced {
             return decision; // a follower takes the driver's
         }
-        self.choice.speculate(&plan.sequence_ids)
+        // The policy takes the acceptance as an argument, so the read point is explicit. THIS PATH RECORDS IN
+        // ITS OWN `settle` (no queue), so its read point is still whatever the host's interleaving left -- the
+        // defect `Ds41Executor::decide` fixes by draining a queue. It is left alone here because GLM runs its
+        // drafts under `attach_ranks`, where the driver decides and ships the decision, so a rank-local read point
+        // cannot make the ranks disagree. If that ever changes, this needs the same queue.
+        let acceptance = self.choice.acceptance().clone();
+        self.choice.speculate(&plan.sequence_ids, &acceptance)
     }
 
     /// `_time_step`: at this decode step's choice, the time since the last step's choice is the last step's time

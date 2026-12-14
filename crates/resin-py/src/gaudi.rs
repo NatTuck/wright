@@ -2144,7 +2144,9 @@ impl GlmDraftPolicy {
     }
 
     fn speculate(&mut self, sequences: Vec<u64>) -> bool {
-        self.choice.speculate(&sequences)
+        // the policy takes the acceptance as an argument; this test wrapper decides on the live one
+        let acceptance = self.choice.acceptance().clone();
+        self.choice.speculate(&sequences, &acceptance)
     }
 
     fn table(&self) -> HashMap<(String, usize), f64> {
@@ -2173,6 +2175,6 @@ impl GlmDraftPolicy {
     }
 
     fn expected(&self, sequence: u64) -> f64 {
-        self.choice.acceptance.expected(sequence)
+        self.choice.acceptance().expected(sequence)
     }
 }

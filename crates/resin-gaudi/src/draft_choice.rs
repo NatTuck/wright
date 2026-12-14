@@ -229,7 +229,12 @@ pub struct DraftChoice {
     pub max_rows: usize,
     pub mode: Mode,
     buckets: Vec<usize>,
-    pub acceptance: RowAcceptance,
+    /// PRIVATE ON PURPOSE. The decision reads this, and it changes when a verify step settles -- at a point in the
+    /// call that the host chooses, not the plan. So `speculate` takes it as an ARGUMENT and cannot reach the field:
+    /// the borrow checker refuses `self.choice.speculate(&ids, &self.choice.acceptance())`, which forces the caller
+    /// to produce a settled snapshot on purpose instead of reading whatever is in the field. `acceptance()` is the
+    /// read accessor; `verified` is the only mutator.
+    acceptance: RowAcceptance,
     /// the steps this rank measured (`draft_step_times`), for REPORTING ONLY: `rates` and `probe_after` do not
     /// read it, and a change here cannot move a decision (see the module doc for why that is not an oversight)
     pub times: StepTimes,
@@ -297,16 +302,16 @@ impl DraftChoice {
     /// measurement is this rank's own, and a rank that decided from it would decide differently from its peers.
     /// `tokens * MARGIN / rows >= verify(rows) / plain(rows)` is what `speculate` ends up testing, so only the
     /// fit's ratio reaches the decision.
-    pub fn rates(&self, sequences: &[u64]) -> (f64, f64) {
+    pub fn rates(&self, sequences: &[u64], acceptance: &RowAcceptance) -> (f64, f64) {
         let rows = sequences.len();
         let tokens: f64 = sequences
             .iter()
-            .map(|&s| 1.0 + self.acceptance.expected(s).min(self.k as f64))
+            .map(|&s| 1.0 + acceptance.expected(s).min(self.k as f64))
             .sum();
         (tokens / self.costs.verify(rows), rows as f64 / self.costs.plain(rows))
     }
 
-    pub fn speculate(&mut self, sequences: &[u64]) -> bool {
+    pub fn speculate(&mut self, sequences: &[u64], acceptance: &RowAcceptance) -> bool {
         let rows = sequences.len();
         if self.k == 0 || self.mode != Mode::Auto {
             return self.k > 0 && self.mode == Mode::Always && 0 < rows && rows <= self.max_rows;
@@ -320,7 +325,7 @@ impl DraftChoice {
             return true;
         }
         let b = self.bucket(rows);
-        let (spec, plain) = self.rates(sequences);
+        let (spec, plain) = self.rates(sequences, acceptance);
         let drafting = self.drafting.get(&b).copied().unwrap_or(true);
         let decide = if drafting {
             spec * Self::MARGIN >= plain
@@ -333,7 +338,7 @@ impl DraftChoice {
             return true;
         }
         let run = self.plain_run.get(&b).copied().unwrap_or(0) + 1;
-        if run as f64 >= self.probe_after(sequences) {
+        if run as f64 >= self.probe_after(sequences, acceptance) {
             self.plain_run.insert(b, 0);
             self.probe = Self::PROBE_STEPS - 1;
             return true;
@@ -349,7 +354,7 @@ impl DraftChoice {
     /// `ratio` comes from the fit, like `rates`' -- the interval is a decision input (it decides WHICH STEP
     /// probes), so a rank-local measurement here would put the ranks' probes on different steps, and a probe is
     /// four verify steps: four draft runs' worth of divergence instead of one.
-    pub fn probe_after(&self, sequences: &[u64]) -> f64 {
+    pub fn probe_after(&self, sequences: &[u64], acceptance: &RowAcceptance) -> f64 {
         let rows = sequences.len();
         let ratio = self.costs.verify(rows) / self.costs.plain(rows);
         if (1 + self.k) as f64 <= ratio {
@@ -357,7 +362,7 @@ impl DraftChoice {
         }
         let accepted = sequences
             .iter()
-            .map(|&s| self.acceptance.expected(s).min(self.k as f64))
+            .map(|&s| acceptance.expected(s).min(self.k as f64))
             .sum::<f64>()
             / rows as f64;
         let cost = ratio - 1.0 + (Self::PROBE_STEPS - 1) as f64 * (ratio - 1.0 - accepted).max(0.0);
@@ -370,6 +375,13 @@ impl DraftChoice {
     pub fn measured(&mut self, kind: Kind, rows: usize, ms: f64) {
         let b = self.bucket(rows);
         self.times.record(kind, b, ms);
+    }
+
+    /// The acceptance to decide with, as a READ. `speculate` takes a snapshot of this rather than reading the
+    /// field, so a caller that has not settled the finished steps cannot quietly decide on stale state -- see the
+    /// field's comment.
+    pub fn acceptance(&self) -> &RowAcceptance {
+        &self.acceptance
     }
 
     /// How many verify steps have recorded their acceptance on this rank (`verified`). The draft trace prints it
@@ -419,14 +431,30 @@ mod tests {
         }
     }
 
+    /// One decision, on the acceptance as it stands. `speculate` takes a SNAPSHOT rather than reading the field --
+    /// the borrow checker refuses `c.speculate(&rows, &c.acceptance())` -- so every test call needs one, and this is
+    /// that in a line. It is also what the executor does, which is the point of the signature.
+    fn decide_step(c: &mut DraftChoice, rows: &[u64]) -> bool {
+        let acceptance = c.acceptance().clone();
+        c.speculate(rows, &acceptance)
+    }
+
+    fn probe_of(c: &DraftChoice, rows: &[u64]) -> f64 {
+        c.probe_after(rows, &c.acceptance().clone())
+    }
+
+    fn rates_of(c: &DraftChoice, rows: &[u64]) -> (f64, f64) {
+        c.rates(rows, &c.acceptance().clone())
+    }
+
     #[test]
     fn modes_decide_without_measurements() {
         let buckets = [1, 2, 4, 8, 16, 32, 64];
         let mut always = DraftChoice::new(3, costs(), 4, 1.2, &buckets, Mode::Always);
-        assert!(always.speculate(&[1, 2]));
-        assert!(!always.speculate(&[1, 2, 3, 4, 5]));
+        assert!(decide_step(&mut always, &[1, 2]));
+        assert!(!decide_step(&mut always, &[1, 2, 3, 4, 5]));
         let mut never = DraftChoice::new(3, costs(), 4, 1.2, &buckets, Mode::Never);
-        assert!(!never.speculate(&[1]));
+        assert!(!decide_step(&mut never, &[1]));
     }
 
     #[test]
@@ -434,16 +462,16 @@ mod tests {
         let buckets = [1, 2, 4, 8, 16, 32, 64];
         let mut choice = DraftChoice::new(3, costs(), 4, 1.2, &buckets, Mode::Auto);
         // prior 1.2: (2.2 / 31.9) * 1.1 >= 1 / 10.33
-        assert!(choice.speculate(&[7]));
+        assert!(decide_step(&mut choice, &[7]));
         for _ in 0..40 {
             choice.verified(&[7], &[0], None);
         }
-        assert!(choice.acceptance.expected(7) < 0.01);
+        assert!(choice.acceptance().expected(7) < 0.01);
         // a verify step takes 19.1 / 10.33 plain steps' time: a probe costs 0.85 tokens for its first step and
         // 0.85 for each other step (no drafts accepted), so 3.4 / PROBE_SHARE plain steps come before it
-        let interval = choice.probe_after(&[7]);
+        let interval = probe_of(&choice, &[7]);
         assert_eq!(interval, 68.0);
-        let decisions: Vec<bool> = (0..300).map(|_| choice.speculate(&[7])).collect();
+        let decisions: Vec<bool> = (0..300).map(|_| decide_step(&mut choice, &[7])).collect();
         assert!(!decisions[0]);
         // probes of PROBE_STEPS verify steps, each after the same run of plain steps (no back-off). The decision
         // that reaches the interval is the probe's first step, so interval - 1 plain steps come before it
@@ -468,15 +496,15 @@ mod tests {
             choice.verified(&[7], &[0], None);
             choice.verified(&[8], &[1], None);
         }
-        let far = choice.probe_after(&[7]);
-        let near = choice.probe_after(&[8]);
+        let far = probe_of(&choice, &[7]);
+        let near = probe_of(&choice, &[8]);
         assert!(near < far);
-        let accepted = choice.acceptance.expected(8);
+        let accepted = choice.acceptance().expected(8);
         let cost = ratio - 1.0 + 3.0 * (ratio - 1.0 - accepted).max(0.0);
         assert_eq!(near, (cost / DraftChoice::PROBE_SHARE).ceil());
         // 16 rows: a verify step of 4 launches loses even with every draft accepted, so no probe
         let rows: Vec<u64> = (10..26).collect();
-        assert_eq!(choice.probe_after(&rows), f64::INFINITY);
+        assert_eq!(probe_of(&choice, &rows), f64::INFINITY);
     }
 
     #[test]
@@ -529,8 +557,8 @@ mod tests {
         // DSv4.1 run measured (plain 21.45 ms, verify 54.11 ms), i.e. the ones that used to decide.
         let buckets = [1, 2, 4, 8];
         let mut choice = DraftChoice::new(3, costs(), 8, 1.2, &buckets, Mode::Auto);
-        let rates = choice.rates(&[7]);
-        let interval = choice.probe_after(&[7]);
+        let rates = rates_of(&choice, &[7]);
+        let interval = probe_of(&choice, &[7]);
         assert_eq!(rates.1, 1.0 / costs().plain(1));
         assert!((rates.0 - (1.0 + 1.2) / costs().verify(1)).abs() < 1e-12);
         choice.measured(Kind::Plain, 1, 21.45);
@@ -538,9 +566,9 @@ mod tests {
         // recorded, and reported: the measurement is not lost, it is only not a decision input
         assert_eq!(choice.times.table()[&(Kind::Plain, 1)], 21.45);
         assert_eq!(choice.times.table()[&(Kind::Verify, 1)], 54.111);
-        assert_eq!(choice.rates(&[7]), rates, "a measurement moved a rate");
-        assert_eq!(choice.probe_after(&[7]), interval, "a measurement moved the probe interval");
-        assert!(choice.speculate(&[7]), "a measurement moved a decision");
+        assert_eq!(rates_of(&choice, &[7]), rates, "a measurement moved a rate");
+        assert_eq!(probe_of(&choice, &[7]), interval, "a measurement moved the probe interval");
+        assert!(decide_step(&mut choice, &[7]), "a measurement moved a decision");
     }
 
     #[test]
@@ -567,8 +595,8 @@ mod tests {
             a.measured(Kind::Plain, 2, 10.0);
             b.measured(Kind::Verify, 2, 10.0);
             b.measured(Kind::Plain, 2, 60.0);
-            assert_eq!(a.probe_after(&rows), b.probe_after(&rows), "step {step}");
-            let (da, db) = (a.speculate(&rows), b.speculate(&rows));
+            assert_eq!(probe_of(&a, &rows), probe_of(&b, &rows), "step {step}");
+            let (da, db) = (decide_step(&mut a, &rows), decide_step(&mut b, &rows));
             assert_eq!(da, db, "the ranks disagreed at step {step}");
             drafted += u32::from(da);
         }
@@ -588,7 +616,7 @@ mod tests {
         // NOT THE CAUSE and must not be -- they are recorded here and change nothing
         // (`a_measurement_does_not_reach_the_rates` pins that).
         let mut steps = 0;
-        while choice.speculate(&rows) {
+        while decide_step(&mut choice, &rows) {
             choice.verified(&rows, &[0], None);
             choice.measured(Kind::Verify, 1, 30.0);
             choice.measured(Kind::Plain, 1, 10.0);
@@ -597,14 +625,14 @@ mod tests {
         }
         assert!(steps > 1, "the fit drafts a 1-row bucket: {steps} steps");
         // then it stays plain for exactly `probe_after` steps, and the probe is PROBE_STEPS verify steps
-        let after = choice.probe_after(&rows);
+        let after = probe_of(&choice, &rows);
         assert!(
             after.is_finite() && after > 0.0,
             "a finite ratio still probes: {after}"
         );
         // the step that turned the bucket plain is the run's first plain step, so the probe lands on the
         // `probe_after`-th plain step
-        let plain: u64 = (1u64..).find(|_| choice.speculate(&rows)).expect("a probe");
+        let plain: u64 = (1u64..).find(|_| decide_step(&mut choice, &rows)).expect("a probe");
         assert_eq!(
             plain as f64 + 1.0,
             after,
@@ -613,7 +641,7 @@ mod tests {
         );
         for _ in 1..DraftChoice::PROBE_STEPS {
             assert!(
-                choice.speculate(&rows),
+                decide_step(&mut choice, &rows),
                 "a probe is {} verify steps",
                 DraftChoice::PROBE_STEPS
             );
@@ -635,7 +663,7 @@ mod tests {
             loud.measured(Kind::Plain, 1, 10.0);
         }
         for _ in 0..300 {
-            assert_eq!(loud.speculate(&[7]), quiet.speculate(&[7]));
+            assert_eq!(decide_step(&mut loud, &[7]), decide_step(&mut quiet, &[7]));
         }
     }
 }

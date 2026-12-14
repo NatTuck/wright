@@ -46,19 +46,66 @@ def _decide_body() -> str:
     return source[start : source.index("\n    }\n", start)]
 
 
-def test_the_decision_settles_the_previous_verification_before_it_reads_the_acceptance():
-    """The read point must be defined by this code, not by whichever host path ran."""
+def test_the_decision_settles_then_drains_then_reads():
+    """Three steps, in this order, and each one is load-bearing.
+
+    `settle` queues the finished verify steps' accepted counts; the drain applies them to the policy's acceptance;
+    `speculate` reads that acceptance. Because the drain sits HERE, the mutation point and the read point are one
+    event, so the acceptance a rank decides with is "every finished step" whatever the host did with the settles.
+    """
     body = _decide_body()
     assert "Ds41Verification::settle" in body, (
         "decide no longer settles the open verification: the acceptance it reads is then whatever the host's "
         "interleaving left, which is the defect this fix removed"
     )
-    assert body.index("Ds41Verification::settle") < body.index("self.choice.speculate"), (
-        "the settle must come BEFORE speculate, or the decision reads a state the settle is about to change"
+    settle = body.index("Ds41Verification::settle")
+    drain = body.index("std::mem::take(&mut self.pending_acceptance)")
+    decide = body.index("self.choice.speculate")
+    assert settle < drain < decide, (
+        "the order must be settle -> drain -> speculate; the drain between them is what makes the read point and "
+        "the mutation point the same event"
     )
     # and only a decode step, because a prefill must not pay for a wait it does not need
-    assert body.index("BatchPhase::Decode") < body.index("Ds41Verification::settle"), (
+    assert body.index("BatchPhase::Decode") < settle, (
         "the settle must sit after the phase check, so prefill does not pay for it"
+    )
+
+
+def test_the_decision_hands_the_policy_a_snapshot_not_the_field():
+    """`speculate` takes the acceptance as an ARGUMENT, and `DraftChoice::acceptance` is private, so the borrow
+    checker refuses `speculate(&ids, &self.choice.acceptance())`. A caller cannot quietly decide on whatever is in
+    the field -- it has to take a snapshot on purpose, which is where the review of the read point happens."""
+    body = _decide_body()
+    assert "self.choice.acceptance().clone()" in body, (
+        "decide must take an explicit snapshot of the acceptance to hand the policy"
+    )
+    rust = RUST.read_text()
+    choice = rust  # the policy lives in resin-gaudi; read its source separately
+    policy = (ROOT / "crates" / "resin-gaudi" / "src" / "draft_choice.rs").read_text()
+    assert "    pub acceptance: RowAcceptance," not in policy, (
+        "DraftChoice::acceptance must stay private: a public field lets a caller pass the live one and the "
+        "argument stops being a guarantee"
+    )
+    assert "pub fn speculate(&mut self, sequences: &[u64], acceptance: &RowAcceptance)" in policy, (
+        "speculate must take the acceptance as an argument"
+    )
+    assert choice  # the ds41 source was already read by _decide_body
+
+
+def test_the_policy_acceptance_has_exactly_one_mutator_and_one_caller():
+    """`verified` advances the EMA. `settle` must QUEUE instead of calling it, so the only caller is the drain in
+    `decide`. A second caller is a second mutation point, which is the whole defect."""
+    rust = RUST.read_text()
+    callers = rust.count("choice.verified(")
+    assert callers == 1, (
+        f"`choice.verified` is called {callers} times in the executor; the only caller must be the drain in "
+        "`decide`, or the acceptance can advance at a point the decision does not control"
+    )
+    assert "pending_acceptance" in rust, "settle must queue the counts"
+    settle = rust[rust.index("if executor.drafting.decided.is_none() {") :]
+    settle = settle[: settle.index("}", settle.index("}")) + 1]
+    assert "pending_acceptance" in settle and "verified" not in settle, (
+        "settle must queue, not record"
     )
 
 

@@ -675,6 +675,11 @@ pub(crate) struct Ds41Executor {
     /// row's recent acceptance and this rank's measured step times. Decided once a step on the
     /// deciding rank and shipped to the followers (`Drafting::decided`), never by a follower.
     choice: DraftChoice,
+    /// Verify steps that have settled but whose accepted-draft counts are not yet in the policy's acceptance.
+    /// `settle` QUEUES them and `decide` drains them, so the EMA advances at the decision and nowhere else -- the
+    /// read point and the mutation point are one event instead of two with an ordering between them. See
+    /// `draft_choice.rs`'s module doc for why that ordering was the second deadlock.
+    pending_acceptance: Vec<(Vec<u64>, Vec<i64>)>,
     /// this call's decision: the policy's on the deciding rank, the driver's on a follower
     decided_here: Option<bool>,
     /// when this call's decode step was submitted (`decide`), and its rows: the span a completion or a
@@ -1951,7 +1956,7 @@ impl Ds41Executor {
         let k = self.choice.k as f64;
         let tokens: f64 = sequences
             .iter()
-            .map(|&s| 1.0 + self.choice.acceptance.expected(s).min(k))
+            .map(|&s| 1.0 + self.choice.acceptance().expected(s).min(k))
             .sum();
         let table = self.choice.times.table();
         let bucket = self.choice.bucket(rows);
@@ -2013,12 +2018,22 @@ impl Ds41Executor {
         if let Some(open) = self.verification.as_ref().map(|v| v.clone_ref(py)) {
             Ds41Verification::settle(open.bind(py), py, self)?;
         }
+        // DRAIN, THEN DECIDE. `settle` queued the counts of every verify step that has finished; applying them
+        // here makes the mutation point and the read point the same event, so the acceptance a rank decides with
+        // is "every finished step", whatever the host did with the settles. `verified` is the policy's only
+        // mutator and this is its only caller.
+        for (sequences, accepted) in std::mem::take(&mut self.pending_acceptance) {
+            self.choice.verified(&sequences, &accepted, None);
+        }
         let rows = plan.sequence_ids.len();
         let mut decision = None;
         if !plan.needs_prompt_logprobs() {
             decision = self.drafting.deciding(rows);
             if decision.is_none() {
-                decision = Some(self.choice.speculate(&plan.sequence_ids));
+                // The policy takes the acceptance as an ARGUMENT, so this snapshot is the only thing it can
+                // decide with: `&self.choice.acceptance()` here would be a borrow error, by design.
+                let acceptance = self.choice.acceptance().clone();
+                decision = Some(self.choice.speculate(&plan.sequence_ids, &acceptance));
             }
         }
         self.decided_here = decision;
@@ -2945,6 +2960,7 @@ impl Ds41Executor {
             zero_accept: std::collections::BTreeMap::new(),
             last_timings: Timings::default(),
             choice,
+            pending_acceptance: Vec::new(),
             decided_here: None,
             step_started: None,
             frame_lease: None,
@@ -3567,10 +3583,15 @@ impl Ds41Verification {
                     list(&committed),
                 ));
             }
-            // The policy's acceptance: each row's accepted drafts, on the rank that decides (a follower
-            // takes the driver's decision, so its own policy state is never read).
+            // The policy's acceptance: each row's accepted drafts, QUEUED -- not recorded. `decide` drains the
+            // queue immediately before it decides, so the acceptance can only advance at the decision, on every
+            // rank, whatever the host's interleaving did with this settle. Recording here was the defect: the
+            // settle is reached from six places at six different positions relative to `decide`, so the ranks
+            // applied different numbers of records before deciding (`draft_choice.rs`'s module doc).
             if executor.drafting.decided.is_none() {
-                executor.choice.verified(&v.sequences, &accepted, None);
+                executor
+                    .pending_acceptance
+                    .push((v.sequences.clone(), accepted.clone()));
             }
             let started = v.started;
             executor.measured_step(Kind::Verify, b, started);
