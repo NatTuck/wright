@@ -14,6 +14,8 @@ and the card claim):
     RESIN_CP4_POOL_PROBE_DIRTY=<json>                    (optional: a THIRD prompt's tokens; default is a
                                                           rotation of the first prompt's ids, whose first 16,384
                                                           tokens differ from both gate prompts)
+    RESIN_CP4_POOL_PROBE_HITS=<n>                        (optional: how many repeats of the cache-hit arm
+                                                          sample the decode flip; default 6)
 
 THE NEGATIVE CONTROL MUST REACH ALL FOUR RANKS. The ranks are separate processes spawned by the launcher
 (`resin.process.spawn` re-execs and inherits the parent's env AT SPAWN TIME), which is BEFORE this driver runs:
@@ -201,7 +203,11 @@ def run_cp4_pool_probe(engine, raw, spec, checkpoint, options) -> int:
 
     # ---- Phase 2: the intermittent decode flip (the cache-hit arms first: the clears below empty it) ---
     one("up_hit", A, clear=False, seed=True)  # the control prompt (never flipped)
-    for i in range(6):
+    # how many repeats of the cache-hit arm sample the flip: 6 by default, more costs ~1.7 s an arm and the
+    # flip was never seen in the first boot that ran this probe (0 of 10 cache-hit arms), so a rate needs
+    # samples
+    n_hits = int(os.environ.get("RESIN_CP4_POOL_PROBE_HITS", "6"))
+    for i in range(n_hits):
         one(f"down_hit{i + 1}", B, clear=False, seed=True)
     cohort(
         "batch_hit", [A, B], clear=False, seed=True
@@ -248,12 +254,13 @@ def run_cp4_pool_probe(engine, raw, spec, checkpoint, options) -> int:
     else:
         verdicts.append(f"B1 INCONCLUSIVE: on {on_txt}; on2 {on2_txt}; off {off_txt}")
     cold = [ref_ok("down_cold"), ref_ok("down_cold2")]
-    hits = [ref_ok(f"down_hit{i + 1}") for i in range(6)]
+    hits = [ref_ok(f"down_hit{i + 1}") for i in range(n_hits)]
     flips = [f"down_hit{i + 1}:{t}" for i, (ok, t) in enumerate(hits) if ok is False]
     flips += [f"down_cold:{t}" for ok, t in cold if ok is False]
     verdicts.append(
         f"FLIP: down_cold {'/'.join(t for _, t in cold)}; down_hit "
-        f"{sum(1 for ok, _ in hits if ok is False)} of 6 diverge ({'; '.join(flips) if flips else 'none'}); "
+        f"{sum(1 for ok, _ in hits if ok is False)} of {n_hits} diverge "
+        f"({'; '.join(flips) if flips else 'none'}); "
         f"up_hit {ref_ok('up_hit')[1]}; batch_hit {ref_ok('batch_hit:' + A)[1]} / {ref_ok('batch_hit:' + B)[1]}"
     )
     for line in verdicts:
