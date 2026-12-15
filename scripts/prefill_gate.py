@@ -88,11 +88,14 @@ def _params(n_predict: int, eos: int | None = EOS, top5: int = 0):
 
 
 def _budget(prompt_tokens: int, n_predict: int, requests: int = 1) -> int:
-    """Steps a run needs: one a prefill ROW, then one a generated token.
+    """Steps a run needs: one a prefill ROW, then one a generated token -- BOTH multiplied by the cohort.
 
     `answer_tokens + 8` was the budget that once ran out before the last prefill round, leaving `out` empty and
     reading as "the engine said nothing". Sized from the chunk here, and multiplied by the request count
-    because a scheduler may serve a cohort's rows one request at a time.
+    because a cohort is served one request at a time in BOTH phases: the rows, and the generated tokens too.
+    MEASURED on the 20k CP4 pool probe: the 2-request cohort's 42 steps (`rounds*2 + n_predict + 8`, i.e. only
+    the prefill rows doubled) yielded 24 + 18 tokens -- one a step, not two -- so the second request was cut
+    six tokens short and the arm read INVALID. Doubling the token phase too is `(rounds + n_predict) * n`.
     """
     chunk = 4096
     try:
@@ -102,7 +105,7 @@ def _budget(prompt_tokens: int, n_predict: int, requests: int = 1) -> int:
     except Exception:  # noqa: BLE001 - the budget must not be what fails the run
         pass
     rounds = -(-prompt_tokens // max(1, chunk))
-    return rounds * max(1, requests) + n_predict + 8
+    return (rounds + n_predict) * max(1, requests) + 8
 
 
 def _exhausted(name: str, out: list, steps: int, prompt_tokens: int, n_predict: int) -> None:

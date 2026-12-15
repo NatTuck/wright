@@ -231,8 +231,11 @@ def test_the_budget_covers_the_prefill_rows_and_not_only_the_answer():
     """`answer_tokens + 8` was the budget that ran out before the last prefill round of a 102400 prompt."""
     assert _budget(20480, 24) > _budget(2048, 24)
     assert _budget(20480, 24) >= 5 + 24  # five rows at a 4096-token chunk, then the answer
-    # a cohort's rows may be served one request at a time, so two requests get more than one request's steps
+    # a cohort is served one request at a time in BOTH phases, so two requests need two of each
     assert _budget(20480, 24, requests=2) > _budget(20480, 24, requests=1)
+    assert _budget(20480, 24, requests=2) >= 2 * (5 + 24)
+    # the 42-step budget of the 20k probe's 2-request cohort cut its second request off at 18 of 24 tokens
+    assert _budget(20480, 24, requests=2) > 42
 
 
 def test_top_k_logprobs_are_off_by_default_because_this_runner_cannot_produce_them():

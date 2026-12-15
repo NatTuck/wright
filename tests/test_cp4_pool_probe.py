@@ -116,6 +116,9 @@ def _setup(tmp_path, monkeypatch):
     monkeypatch.setenv("RESIN_PREFILL_GATE_REFERENCE", str(reference))
     monkeypatch.setenv("RESIN_CP4_POOL_PROBE_OUT", str(tmp_path / "report.json"))
     monkeypatch.setenv("RESIN_CP4_POOL_PROBE_SEED_FILE", str(seed_file))
+    # THE ROUND'S OWN FLAG VAR, IN THE "BOOT" ENVIRONMENT: the probe refuses without it, because an env set in
+    # the driver reaches rank 0 alone (the followers were spawned before it ran).
+    monkeypatch.setenv("RESIN_DS41_CP4_POOL_SEED_FILE", str(seed_file))
     monkeypatch.setenv("RESIN_PREFILL_GATE_N", "24")
     monkeypatch.delenv("RESIN_CP4_POOL_PROBE_DIRTY", raising=False)
     return a, b, refs, seed_file
@@ -137,11 +140,7 @@ def test_the_probe_runs_the_planned_arms_and_confirms_the_seed(tmp_path, monkeyp
 
     engine.submit = submit
 
-    try:
-        rc = probe.run_cp4_pool_probe(engine, None, None, None, None)
-    finally:
-        # the probe sets the seed FILE's env var for the runner (a script's job); a test must not leak it
-        os.environ.pop("RESIN_DS41_CP4_POOL_SEED_FILE", None)
+    rc = probe.run_cp4_pool_probe(engine, None, None, None, None)
     assert rc == 0
     report = json.loads(Path(os.environ["RESIN_CP4_POOL_PROBE_OUT"]).read_text())
     order = [name for name, _cached, _seed in engine.log]
@@ -203,11 +202,31 @@ def test_a_match_with_the_seed_off_is_reported_as_not_exercised(tmp_path, monkey
             return lease
 
     engine = _NoBug(names, refs, str(seed_file))
-    try:
-        rc = probe.run_cp4_pool_probe(engine, None, None, None, None)
-    finally:
-        # the probe sets the seed FILE's env var for the runner (a script's job); a test must not leak it
-        os.environ.pop("RESIN_DS41_CP4_POOL_SEED_FILE", None)
+    rc = probe.run_cp4_pool_probe(engine, None, None, None, None)
     assert rc == 0
     report = json.loads(Path(os.environ["RESIN_CP4_POOL_PROBE_OUT"]).read_text())
     assert "B1 NOT EXERCISED" in report["verdicts"][0], report["verdicts"]
+
+
+def test_the_probe_refuses_a_seed_flag_env_it_set_itself(tmp_path, monkeypatch):
+    """The negative control has to reach ALL FOUR RANKS, and the followers inherit the env at SPAWN.
+
+    The first probe run set `RESIN_DS41_CP4_POOL_SEED_FILE` here, in the driver, and the followers -- already
+    spawned by the launcher -- never saw it: the "seed off" arm was rank 0 unseeded and ranks 1-3 seeded, and
+    it matched the reference, which was read as "B1 NOT EXERCISED" when it only meant the control was one
+    rank's. The probe must refuse unless the boot environment already carries the same path.
+    """
+    import pytest
+
+    a, b, refs, seed_file = _setup(tmp_path, monkeypatch)
+    dirty = probe._dirty_prompt(a, None)
+    names = {tuple(a): "up", tuple(b): "down", tuple(dirty): "dirty"}
+    engine = _FakeEngine(names, refs, str(seed_file))
+    for value in (None, str(tmp_path / "other.flag")):
+        if value is None:
+            monkeypatch.delenv("RESIN_DS41_CP4_POOL_SEED_FILE", raising=False)
+        else:
+            monkeypatch.setenv("RESIN_DS41_CP4_POOL_SEED_FILE", value)
+        with pytest.raises(RuntimeError, match="BOOT ENVIRONMENT"):
+            probe.run_cp4_pool_probe(engine, None, None, None, None)
+    assert engine.log == [], "a refused control must not run any arm"

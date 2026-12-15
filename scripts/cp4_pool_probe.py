@@ -7,11 +7,20 @@ and the card claim):
     RESIN_CP4_POOL_PROBE_PROMPTS=<prompts-20k.json>      (default: RESIN_PREFILL_GATE)
     RESIN_PREFILL_GATE_REFERENCE=<reference-20k.json>    (the same 24 greedy tokens + margins the gate uses)
     RESIN_CP4_POOL_PROBE_OUT=<report.json>
-    RESIN_CP4_POOL_PROBE_SEED_FILE=<path>                (the flag the round's pool seed reads; this driver
-                                                          writes 0/1 into it -- the seed runs on all four ranks)
+    RESIN_CP4_POOL_PROBE_SEED_FILE=<path>                (the flag the driver toggles: 0 = the round's pool
+                                                          seed is skipped, 1 = it runs)
+    RESIN_DS41_CP4_POOL_SEED_FILE=<the SAME path>        (REQUIRED IN THE BOOT ENVIRONMENT: the flag the ROUND
+                                                          reads on all four ranks -- see below)
     RESIN_CP4_POOL_PROBE_DIRTY=<json>                    (optional: a THIRD prompt's tokens; default is a
                                                           rotation of the first prompt's ids, whose first 16,384
                                                           tokens differ from both gate prompts)
+
+THE NEGATIVE CONTROL MUST REACH ALL FOUR RANKS. The ranks are separate processes spawned by the launcher
+(`resin.process.spawn` re-execs and inherits the parent's env AT SPAWN TIME), which is BEFORE this driver runs:
+an `os.environ` set in this function reaches rank 0 alone. The first probe run did exactly that and its
+"seed off" arm was rank 0 unseeded and ranks 1-3 seeded -- it matched the reference, and the verdict read "B1
+NOT EXERCISED" when in fact the control had only disabled one rank's columns. So the run script exports
+`RESIN_DS41_CP4_POOL_SEED_FILE` (the same path) for the whole boot and this probe REFUSES to run without it.
 
 TWO QUESTIONS, ONE SEQUENCE OF ARMS:
 
@@ -108,7 +117,16 @@ def run_cp4_pool_probe(engine, raw, spec, checkpoint, options) -> int:
         raise RuntimeError(
             "RESIN_CP4_POOL_PROBE_SEED_FILE is required (the seed flag the driver toggles)"
         )
-    os.environ["RESIN_DS41_CP4_POOL_SEED_FILE"] = seed_file
+    # THE FLAG'S ENV VAR MUST ALREADY BE IN THE BOOT ENVIRONMENT, because the round runs on all four ranks and
+    # the followers were spawned (and inherited the env) BEFORE this driver runs: setting it here reaches rank
+    # 0 alone, which makes the "seed off" arm a rank-0-only control (the first probe run's mistake).
+    if os.environ.get("RESIN_DS41_CP4_POOL_SEED_FILE") != seed_file:
+        raise RuntimeError(
+            "RESIN_DS41_CP4_POOL_SEED_FILE must equal RESIN_CP4_POOL_PROBE_SEED_FILE IN THE BOOT ENVIRONMENT "
+            "(the run script exports it before the ranks are spawned): the followers inherit the env only at "
+            f"spawn, so an env set here reaches rank 0 alone (have "
+            f"{os.environ.get('RESIN_DS41_CP4_POOL_SEED_FILE')!r}, want {seed_file!r})"
+        )
     _write_flag(seed_file, True)
 
     reference = None
@@ -219,12 +237,13 @@ def run_cp4_pool_probe(engine, raw, spec, checkpoint, options) -> int:
     if on_ok and on2_ok and off_ok is False:
         verdicts.append(
             "B1 CONFIRMED: down_hit_on / down_hit_on2 MATCH the reference on a dirty pool, down_hit_off "
-            "(seed off) DIVERGES -> the fix works and the arm exercises the bug"
+            "(seed off on all four ranks) DIVERGES -> the fix works and the arm exercises the bug"
         )
     elif on_ok and on2_ok and off_ok is True:
         verdicts.append(
-            "B1 NOT EXERCISED: down_hit_off (seed off) ALSO matches -> the arm does not read the pool for the "
-            "restored prefix; the positive result proves nothing yet"
+            "B1 NOT EXERCISED: down_hit_off (seed off on all four ranks -- the boot env guarantees the flag "
+            "reached every rank) ALSO matches the reference -> the arm does not read the pool for the restored "
+            "prefix; the positive result proves nothing yet"
         )
     else:
         verdicts.append(f"B1 INCONCLUSIVE: on {on_txt}; on2 {on2_txt}; off {off_txt}")
