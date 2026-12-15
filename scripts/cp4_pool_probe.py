@@ -1,0 +1,284 @@
+"""The CP4 restored-prefix / decode-flip probe: ONE boot, ONE process, both questions.
+
+Run it through ``scripts/bench.py`` (the harness the prefill gate uses, which owns the ranks, the model load
+and the card claim):
+
+    RESIN_CP4_POOL_PROBE=1
+    RESIN_CP4_POOL_PROBE_PROMPTS=<prompts-20k.json>      (default: RESIN_PREFILL_GATE)
+    RESIN_PREFILL_GATE_REFERENCE=<reference-20k.json>    (the same 24 greedy tokens + margins the gate uses)
+    RESIN_CP4_POOL_PROBE_OUT=<report.json>
+    RESIN_CP4_POOL_PROBE_SEED_FILE=<path>                (the flag the round's pool seed reads; this driver
+                                                          writes 0/1 into it -- the seed runs on all four ranks)
+    RESIN_CP4_POOL_PROBE_DIRTY=<json>                    (optional: a THIRD prompt's tokens; default is a
+                                                          rotation of the first prompt's ids, whose first 16,384
+                                                          tokens differ from both gate prompts)
+
+TWO QUESTIONS, ONE SEQUENCE OF ARMS:
+
+B1 (the restored-prefix pool seed, commit 404de13).  A CP4 round's compressed attention and its top-512 index
+selection read `comp_pool` at ABSOLUTE page rows, and the pool is only filled by the rounds that ran before it
+in the SAME request.  A prefix-cache HIT therefore reads zeros or the previous request's compressed KV unless
+the round seeds the pool from the arena first.  The gate cannot see it (its two prompts share 20,434 tokens),
+so the probe DIRTIES the pool with a different document first, then runs a cache-hit prefill of p20k_down:
+  down_hit_on   pool dirty, seed ON  -> must match the reference (the fix);
+  down_hit_off  pool dirty, seed OFF -> must DIVERGE (the negative control: the arm really exercises the bug;
+                                        without it a match would not prove the arm tests anything).
+
+THE INTERMITTENT DECODE FLIP (p20k_down only; the prefill's own token matches, a decode token flips at index
+22 in solo and 18 in the batch-2 arm, non-deterministically, only in cache-hit arms so far):
+  down_cold x2     is the flip there from scratch?
+  down_hit  x6     its rate in the cache-hit arm (the arm it was seen in);
+  up_hit   x1      the control prompt (never flipped);
+  batch_hit        up+down in one cohort (the arm that flipped at 18 twice).
+The isolation is from the PASSIVE probes set in the environment, not from this script: the boundary probe
+(`RESIN_DS41_BOUNDARY_PROBE`) for the residue set and for whether two turns with identical pre-hashes still
+diverge, the Engram log (`RESIN_DS41_ENGRAM_LOG`) for the tokens each verify step committed, and the draft
+trace (`RESIN_DRAFT_TRACE`) for the accepted-draft count at the flipping step.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+from scripts.prefill_gate import (
+    DEFAULT_MARGIN,
+    _classify,
+    _clear,
+    _invalid,
+    _reference_ids,
+    _run_batch,
+    _run_one,
+)
+
+
+def _load_prompts(path: Path) -> dict[str, list[int]]:
+    payload = json.loads(path.read_text())
+    if isinstance(payload, dict):
+        payload = payload.get("prompts") or payload.get("results") or []
+    prompts: dict[str, list[int]] = {}
+    for entry in payload:
+        name = str(entry.get("id") or entry.get("name") or f"p{len(prompts)}")
+        ids = entry.get("tokens") or entry.get("prompt_tokens")
+        if ids:
+            prompts[name] = [int(v) for v in ids]
+    return prompts
+
+
+def _dirty_prompt(first: list[int], spec: str | None) -> list[int]:
+    """A different 20,480-token document: its own tokens if given, else the first prompt's ids ROTATED by
+    4,096. Any valid ids work -- all it has to do is make the pool hold pages that are not the gate prompts'."""
+    if spec:
+        path = Path(spec)
+        if path.exists():
+            payload = json.loads(path.read_text())
+            if isinstance(payload, dict):
+                payload = payload.get("tokens") or payload.get("prompt_tokens") or []
+            if payload:
+                return [int(v) for v in payload]
+    k = min(4096, len(first) // 2)
+    return list(first[k:]) + list(first[:k])
+
+
+def _write_flag(path: str, on: bool) -> None:
+    Path(path).write_text("1\n" if on else "0\n")
+
+
+def run_cp4_pool_probe(engine, raw, spec, checkpoint, options) -> int:
+    prompts_path = Path(
+        os.environ.get("RESIN_CP4_POOL_PROBE_PROMPTS")
+        or os.environ["RESIN_PREFILL_GATE"]
+    )
+    prompts = _load_prompts(prompts_path)
+    names = list(prompts)
+    if len(names) < 2:
+        raise RuntimeError(
+            f"{prompts_path} gave {len(names)} prompt(s); the probe needs two"
+        )
+    A, B = names[0], names[1]
+    prompts["p20k_dirty"] = _dirty_prompt(
+        prompts[A], os.environ.get("RESIN_CP4_POOL_PROBE_DIRTY")
+    )
+    n_predict = int(os.environ.get("RESIN_PREFILL_GATE_N", "24"))
+    threshold = float(os.environ.get("RESIN_PREFILL_GATE_MARGIN", str(DEFAULT_MARGIN)))
+    seed_file = os.environ.get("RESIN_CP4_POOL_PROBE_SEED_FILE")
+    if not seed_file:
+        raise RuntimeError(
+            "RESIN_CP4_POOL_PROBE_SEED_FILE is required (the seed flag the driver toggles)"
+        )
+    os.environ["RESIN_DS41_CP4_POOL_SEED_FILE"] = seed_file
+    _write_flag(seed_file, True)
+
+    reference = None
+    reference_path = os.environ.get("RESIN_PREFILL_GATE_REFERENCE")
+    if reference_path and Path(reference_path).exists():
+        try:
+            loaded = json.loads(Path(reference_path).read_text())
+        except Exception as error:  # noqa: BLE001 - a diagnostic must not kill the boot
+            print(
+                f"[c4probe] reference {reference_path} does not parse ({error}): comparison SKIPPED",
+                flush=True,
+            )
+            loaded = None
+        if loaded and loaded.get("results"):
+            reference = loaded
+    print(
+        f"[c4probe] prompts {A} {len(prompts[A])}, {B} {len(prompts[B])}, dirty {len(prompts['p20k_dirty'])}; "
+        f"reference {'yes' if reference is not None else 'NO'}; n_predict {n_predict}; seed file {seed_file}",
+        flush=True,
+    )
+
+    arms: dict[str, dict] = {}
+
+    def one(arm: str, prompt: str, *, clear: bool, seed: bool) -> dict:
+        if clear:
+            _clear(engine)
+        _write_flag(seed_file, seed)
+        t0 = time.perf_counter()
+        rec = _run_one(engine, arm, prompts[prompt], n_predict)
+        rec["seconds"] = time.perf_counter() - t0
+        rec["seed"] = seed
+        rec["cleared"] = clear
+        rec["prompt"] = prompt
+        arms[arm] = rec
+        _say(arm, rec, reference, threshold)
+        return rec
+
+    def cohort(arm: str, members: list[str], *, clear: bool, seed: bool) -> None:
+        if clear:
+            _clear(engine)
+        _write_flag(seed_file, seed)
+        t0 = time.perf_counter()
+        got = _run_batch(engine, members, prompts, n_predict)
+        for prompt in members:
+            rec = got[prompt]
+            rec["seconds"] = time.perf_counter() - t0
+            rec["seed"] = seed
+            rec["cleared"] = clear
+            rec["prompt"] = prompt
+            arms[f"{arm}:{prompt}"] = rec
+            _say(f"{arm}:{prompt}", rec, reference, threshold)
+
+    # ---- Phase 1: B1, the restored-prefix pool seed ------------------------------------------------
+    # NOTE `_clear` EMPTIES THE WHOLE PREFIX CACHE, so the arms that need a cache hit never clear: the dirty
+    # prompt's FIRST run is cold on its own (nothing has cached its prefix), and it leaves A's cached prefix
+    # in place for the hit arms that follow.
+    one("up_cold", A, clear=True, seed=True)  # sanity + caches A's prefix
+    one(
+        "dirty_cold", "p20k_dirty", clear=False, seed=True
+    )  # cold by construction; fills the POOL with D's pages
+    one(
+        "down_hit_on", B, clear=False, seed=True
+    )  # B1 POSITIVE: cache hit, dirty pool, seed on
+    one(
+        "dirty_hit", "p20k_dirty", clear=False, seed=True
+    )  # re-dirty the pool (a hit re-seeds D's own pages)
+    one(
+        "down_hit_off", B, clear=False, seed=False
+    )  # B1 NEGATIVE CONTROL: same arm, seed off
+    one("dirty_hit2", "p20k_dirty", clear=False, seed=True)
+    one("down_hit_on2", B, clear=False, seed=True)  # A/B/A
+
+    # ---- Phase 2: the intermittent decode flip (the cache-hit arms first: the clears below empty it) ---
+    one("up_hit", A, clear=False, seed=True)  # the control prompt (never flipped)
+    for i in range(6):
+        one(f"down_hit{i + 1}", B, clear=False, seed=True)
+    cohort(
+        "batch_hit", [A, B], clear=False, seed=True
+    )  # the batch arm that flipped at 18
+    one("down_cold", B, clear=True, seed=True)  # is the flip there from scratch?
+    one("down_cold2", B, clear=True, seed=True)
+
+    # ---- verdicts ----------------------------------------------------------------------------------
+    def ref_ok(arm: str) -> tuple[bool | None, str]:
+        rec = arms.get(arm)
+        if rec is None:
+            return None, "missing"
+        why = _invalid(rec)
+        if why is not None:
+            return None, f"INVALID: {why}"
+        if reference is None:
+            return None, "no reference"
+        want = _reference_ids(reference, rec["prompt"])
+        if want is None:
+            return None, "no reference ids"
+        res = _classify(rec["generated"], want, rec["prompt"], reference, threshold)
+        if res["ok"]:
+            return True, "MATCH"
+        return (
+            False,
+            f"diverge at {res['first_divergence']} -- {res.get('verdict', '')}",
+        )
+
+    verdicts: list[str] = []
+    on_ok, on_txt = ref_ok("down_hit_on")
+    on2_ok, on2_txt = ref_ok("down_hit_on2")
+    off_ok, off_txt = ref_ok("down_hit_off")
+    if on_ok and on2_ok and off_ok is False:
+        verdicts.append(
+            "B1 CONFIRMED: down_hit_on / down_hit_on2 MATCH the reference on a dirty pool, down_hit_off "
+            "(seed off) DIVERGES -> the fix works and the arm exercises the bug"
+        )
+    elif on_ok and on2_ok and off_ok is True:
+        verdicts.append(
+            "B1 NOT EXERCISED: down_hit_off (seed off) ALSO matches -> the arm does not read the pool for the "
+            "restored prefix; the positive result proves nothing yet"
+        )
+    else:
+        verdicts.append(f"B1 INCONCLUSIVE: on {on_txt}; on2 {on2_txt}; off {off_txt}")
+    cold = [ref_ok("down_cold"), ref_ok("down_cold2")]
+    hits = [ref_ok(f"down_hit{i + 1}") for i in range(6)]
+    flips = [f"down_hit{i + 1}:{t}" for i, (ok, t) in enumerate(hits) if ok is False]
+    flips += [f"down_cold:{t}" for ok, t in cold if ok is False]
+    verdicts.append(
+        f"FLIP: down_cold {'/'.join(t for _, t in cold)}; down_hit "
+        f"{sum(1 for ok, _ in hits if ok is False)} of 6 diverge ({'; '.join(flips) if flips else 'none'}); "
+        f"up_hit {ref_ok('up_hit')[1]}; batch_hit {ref_ok('batch_hit:' + A)[1]} / {ref_ok('batch_hit:' + B)[1]}"
+    )
+    for line in verdicts:
+        print(f"[c4probe] VERDICT {line}", flush=True)
+
+    out_path = os.environ.get("RESIN_CP4_POOL_PROBE_OUT")
+    report = {
+        "probe": "cp4-pool-probe",
+        "prompts_file": str(prompts_path),
+        "reference_file": reference_path,
+        "reference_present": reference is not None,
+        "n_predict": n_predict,
+        "margin_threshold_nats": threshold,
+        "arms": arms,
+        "verdicts": verdicts,
+    }
+    if out_path:
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_path).write_text(json.dumps(report, indent=1))
+        print(f"[c4probe] report {out_path}", flush=True)
+    return 0
+
+
+def _say(arm: str, rec: dict, reference: dict | None, threshold: float) -> None:
+    """One line per arm: what it produced, how many steps, whether it was a cache hit, and the reference."""
+    detail = ""
+    if reference is not None:
+        want = _reference_ids(reference, rec["prompt"])
+        if want is not None:
+            why = _invalid(rec)
+            if why is not None:
+                detail = f" | INVALID {why}"
+            else:
+                res = _classify(
+                    rec["generated"], want, rec["prompt"], reference, threshold
+                )
+                detail = (
+                    " | vs ref MATCH"
+                    if res["ok"]
+                    else f" | vs ref diverge at {res['first_divergence']} ({res.get('verdict', '')})"
+                )
+    print(
+        f"[c4probe] {arm:<16} {rec['prompt']:<12} cached {rec['cached_tokens']:>6} steps {rec['steps']:>3} "
+        f"{rec['seconds']:5.2f} s seed {int(rec['seed'])} clear {int(rec['cleared'])} "
+        f"ids {rec['generated'][:10]}{detail}",
+        flush=True,
+    )

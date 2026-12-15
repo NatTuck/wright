@@ -946,6 +946,22 @@ def _run_rank(
             finally:
                 _empty_report(report_path)
             raise SystemExit(0)
+        # THE CP4 POOL PROBE: one boot that both confirms the restored-prefix pool seed (a cache-hit prefill on
+        # a dirtied pool, with a seed-off negative control) and samples the intermittent decode flip
+        # (cold vs cache-hit arms, six repeats, the control prompt and the batch cohort). See
+        # scripts/cp4_pool_probe.py.
+        if os.environ.get("RESIN_CP4_POOL_PROBE"):
+            from scripts.cp4_pool_probe import run_cp4_pool_probe
+
+            if worker is not None and not groups.is_driver:
+                _empty_report(report_path)
+                raise SystemExit(0)
+            try:
+                if rank == 0:
+                    run_cp4_pool_probe(engine, raw, spec, checkpoint, options)
+            finally:
+                _empty_report(report_path)
+            raise SystemExit(0)
         # the needle gate is switched by an ENVIRONMENT variable, not an option: `run_benchmark` forwards the
         # options through three signatures and a dict, and one of them drops a key it does not know
         if os.environ.get("RESIN_NEEDLE_DEPTHS"):
@@ -1110,6 +1126,7 @@ DIAGNOSTIC_MODES = (
     "RESIN_TAIL_BOUNDARY_ARM",
     "RESIN_PREFILL_SEQ",
     "RESIN_PREFILL_GATE",
+    "RESIN_CP4_POOL_PROBE",
     "RESIN_NEEDLE_DEPTHS",
 )
 

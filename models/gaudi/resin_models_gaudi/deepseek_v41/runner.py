@@ -1730,6 +1730,20 @@ class DeepSeekV41GaudiRunner:
         if getattr(self, "_cp4_pool_seq", None) == seq:
             # this request's own earlier rounds wrote the prefix's pages (the pool accumulates within a request)
             return
+        # DIAGNOSTIC ONLY (the negative control for the B1 fix): `RESIN_DS41_CP4_POOL_SEED=0`, or a flag FILE
+        # (`RESIN_DS41_CP4_POOL_SEED_FILE`, whose content is read per round) skips the seed, so one process can
+        # run the seeded and un-seeded arms of the same request back to back. The FILE exists because the
+        # round runs on all four ranks and the driver only controls its own process's environment.
+        _flag = os.environ.get("RESIN_DS41_CP4_POOL_SEED")
+        _file = os.environ.get("RESIN_DS41_CP4_POOL_SEED_FILE")
+        if _file:
+            try:
+                _flag = Path(_file).read_text().strip()
+            except OSError:
+                _flag = None
+        if _flag == "0":
+            self._cp4_pool_seq = seq
+            return
         block_rows = getattr(m.cp4, "hist_block_rows", None)
         if block_rows is None:
             raise RuntimeError(

@@ -3650,3 +3650,50 @@ def test_the_runner_seeds_the_compressed_pool_once_per_request_before_the_round(
 
     src = inspect.getsource(DeepSeekV41GaudiRunner._forward_cp4)
     assert src.index("_cp4_seed_pool(") < src.index('"cp4 round"'), "the seed must be submitted before the round"
+
+
+def test_the_pool_seed_can_be_switched_off_for_the_negative_control(tmp_path, monkeypatch):
+    """The seed's diagnostic switch: `RESIN_DS41_CP4_POOL_SEED=0`, or a flag FILE whose content is read per
+    round. The file exists because the round runs on all four ranks and the driver only controls its own
+    process's environment -- one process can then run the seeded and un-seeded arms of the same request back
+    to back (the negative control that shows the arm really exercises the restored-prefix bug)."""
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41 import cp4 as C4
+    from resin_models_gaudi.deepseek_v41.runner import DeepSeekV41GaudiRunner
+
+    geo = _history_geo()
+    calls = []
+
+    class Exec:
+        def cp4_pass(self, program, upload, sections, name, registers):
+            calls.append(name)
+
+    stub = SimpleNamespace(
+        model=SimpleNamespace(
+            arena=0x2000000,
+            cp4=SimpleNamespace(
+                buf={"comp_pool": 0x3000000, "comp_pool_bytes": 0x1000000},
+                hist_block_rows=lambda block: 1000 * block,
+            ),
+        ),
+        geometry=geo,
+        executor=Exec(),
+    )
+    seed = DeepSeekV41GaudiRunner._cp4_seed_pool
+    upload, registers = object(), [0] * 8
+
+    monkeypatch.setenv("RESIN_DS41_CP4_POOL_SEED", "0")
+    seed(stub, C4.Round(1024, 8192, 404, 4), SimpleNamespace(sequence_ids=[1]), upload, registers)
+    assert calls == [], "the env switch did not skip the seed"
+
+    # the flag file wins over the env and is read per round: the driver toggles it between arms
+    flag = tmp_path / "seed.flag"
+    flag.write_text("0\n")
+    monkeypatch.setenv("RESIN_DS41_CP4_POOL_SEED", "1")
+    monkeypatch.setenv("RESIN_DS41_CP4_POOL_SEED_FILE", str(flag))
+    seed(stub, C4.Round(1024, 8192, 404, 4), SimpleNamespace(sequence_ids=[2]), upload, registers)
+    assert calls == [], "the flag file's 0 did not skip the seed"
+    flag.write_text("1\n")
+    seed(stub, C4.Round(1024, 8192, 404, 4), SimpleNamespace(sequence_ids=[3]), upload, registers)
+    assert calls == ["cp4 pool seed"], "the flag file's 1 did not seed"
