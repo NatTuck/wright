@@ -140,16 +140,19 @@ def dense_band(device, recipes, d, Q, reps):
                 device.free(a)
             g.destroy()
 
+    # EVERY TENSOR IS A BOUND INPUT (the "in-place persistent output" pattern the tile graphs use): a graph
+    # tensor with no producer is not allocated and the compile fails with status 26, and an unconsumed GEMM
+    # output could be dropped. Here `sc` (the QK output) and `pv` (the PV output) are the gemms' persistent
+    # outputs, and `P` (the softmax's bf16 probabilities, which the bench does not compute) is a bound input.
     # the batched window pair (today): one node pair, batch = Q, N = 128
     lg = L.LayerGraph(device, f"bench_band_batched_Q{Q}", d, Q)
     qt = lg.view(lg.input("q", (D, nh * Q), L.BF16), (D, nh, Q))
     ks = lg.input("ks", (D, 128, Q), L.BF16)
-    sc = lg.tensor((128, nh, Q), L.F32)
+    sc = lg.input("sc", (128, nh, Q), L.F32)
     lg.node("batch_gemm", [qt, ks], [sc], L.GEMM_NT)
-    P = lg.tensor((128, nh, Q), L.BF16)
-    pv = lg.tensor((D, nh, Q), L.F32)
+    P = lg.input("P", (128, nh, Q), L.BF16)
+    pv = lg.input("pv", (D, nh, Q), L.F32)
     lg.node("batch_gemm", [P, ks], [pv], L.GEMM_NN)
-    lg.node("reshape", [lg.view(pv, (D * nh * Q,))], [lg.input("sink", (D * nh * Q,), L.F32)])
     batched_flops = 2 * (nh * Q) * 128 * D * 2  # QK + PV
     batched = run("batched_N128", lg.g, batched_flops)
 
@@ -158,12 +161,11 @@ def dense_band(device, recipes, d, Q, reps):
     lg = L.LayerGraph(device, f"bench_band_dense_Q{Q}", d, Q)
     qa = lg.view(lg.input("q", (D, nh * Q), L.BF16), (D, nh * Q, 1))
     kb = lg.view(lg.input("ks", (D, N), L.BF16), (D, N, 1))
-    sc = lg.tensor((N, nh * Q, 1), L.F32)
+    sc = lg.input("sc", (N, nh * Q, 1), L.F32)
     lg.node("batch_gemm", [qa, kb], [sc], L.GEMM_NT)
-    P = lg.tensor((N, nh * Q, 1), L.BF16)
-    pv = lg.tensor((D, nh * Q, 1), L.F32)
+    P = lg.input("P", (N, nh * Q, 1), L.BF16)
+    pv = lg.input("pv", (D, nh * Q, 1), L.F32)
     lg.node("batch_gemm", [P, kb], [pv], L.GEMM_NN)
-    lg.node("reshape", [lg.view(pv, (D * nh * Q,))], [lg.input("sink", (D * nh * Q,), L.F32)])
     dense_flops = 2 * (nh * Q) * N * D * 2
     dense = run(f"dense_N{N}", lg.g, dense_flops)
 
