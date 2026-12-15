@@ -103,3 +103,24 @@ def test_hash_ids_match_the_reference():
     for p in range(250, 260):
         step = state(torch.tensor([[int(tokens[p])]]), p)[0, 0].numpy()
         np.testing.assert_array_equal(mine.ids(history, np.array([p]))[0], step)
+
+
+def test_the_rounds_engram_chunks_write_the_same_bytes_as_the_serial_gather():
+    """A CP4 round's Engram gather is split into row chunks written straight into the pinned buffer view
+    (`runner._cp4_engram_chunk`), so the 50 MB intermediate array and its copy are gone. A chunk only splits
+    the ROW RANGE -- same rows, same LUT, same order -- so every byte, NaN payloads included, must match the
+    serial `_engram_expand(weight[rows], scale[rows])` it replaced."""
+    from resin_models_gaudi.deepseek_v41.runner import _cp4_engram_chunk
+    from resin_models_gaudi.deepseek_v41.weights import _engram_expand
+
+    rng = np.random.default_rng(11)
+    table_rows, n = 5000, 12288
+    weight = rng.integers(0, 256, (table_rows, 256), dtype=np.uint8)
+    scale = rng.integers(0, 256, (table_rows, 8), dtype=np.uint8)
+    rows = rng.integers(0, table_rows, n, dtype=np.int64)
+    want = _engram_expand(weight[rows], scale[rows])
+    buf = np.zeros((n, 256), np.float32)
+    for a, b in ((0, 2048), (2048, 4096), (4096, 12288)):
+        _cp4_engram_chunk(buf, weight, scale, rows, a, b)
+    np.testing.assert_array_equal(buf, want)
+    assert buf.view(np.uint32).tolist() == want.view(np.uint32).tolist()

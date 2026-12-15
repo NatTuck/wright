@@ -93,6 +93,17 @@ def _cp4_plan(plan):
     return rows, starts, lengths
 
 
+def _cp4_engram_chunk(view, weight, scale, rows, a: int, b: int) -> None:
+    """One row chunk of a CP4 round's host-Engram gather, expanded straight into the pinned buffer view.
+
+    The same ``_engram_expand`` the serial path ran, on the same rows: a chunk only splits the row range, so
+    the bytes written are identical.
+    """
+    from resin_models_gaudi.deepseek_v41.weights import _engram_expand
+
+    view[a:b] = _engram_expand(weight[rows[a:b]], scale[rows[a:b]])
+
+
 def _cp4_refuse(plan, reason: str, rank):
     """The one refusal of a prefill a CP4 process cannot serve as a round. Always raises.
 
@@ -1795,6 +1806,25 @@ class DeepSeekV41GaudiRunner:
         self.model.device.record(self._cp4_pin_events + k)
         self._cp4_pin_pending[k] = True
 
+    def _cp4_pin_buffer(self, k: int, name: str, nbytes: int):
+        """Set ``k``'s pinned host buffer ``name``, sized on first use (so a fixed geometry allocates once).
+
+        Returned so a producer can fill it IN PLACE (`_cp4_engram_begin` gathers the Engram rows straight into
+        it): the copy `_cp4_send` makes into the same buffer is then skipped, along with the intermediate array.
+        """
+        pins = self._cp4_pin_sets[k]
+        buf = pins.get(name)
+        if buf is None or buf.nbytes < nbytes:
+            buf = self.model.device.host_buffer(nbytes, np.uint8)
+            pins[name] = buf
+        return buf
+
+    def _cp4_send_buffer(self, k: int, name: str, address: int, nbytes: int) -> None:
+        """Queue the copy of a buffer whose contents were already written in place."""
+        if not nbytes:
+            return
+        self.model.device.h2d_async(address, self._cp4_pin_sets[k][name][:nbytes])
+
     def _cp4_send(self, k: int, name: str, address: int, array) -> None:
         """Stage ``array`` in set ``k``'s pinned buffer ``name`` and queue its copy on the stream.
 
@@ -1807,13 +1837,9 @@ class DeepSeekV41GaudiRunner:
         nbytes = data.nbytes
         if not nbytes:
             return
-        pins = self._cp4_pin_sets[k]
-        buf = pins.get(name)
-        if buf is None or buf.nbytes < nbytes:
-            buf = self.model.device.host_buffer(nbytes, np.uint8)
-            pins[name] = buf
+        buf = self._cp4_pin_buffer(k, name, nbytes)
         buf[:nbytes].view(data.dtype)[:] = data.reshape(-1)
-        self.model.device.h2d_async(address, buf[:nbytes])
+        self._cp4_send_buffer(k, name, address, nbytes)
 
     def _cp4_upload_tables(self, rnd, upload, pin: int) -> None:
         """Upload the round's host tables, then run the upload program (one section, no launch)."""
@@ -1953,6 +1979,10 @@ class DeepSeekV41GaudiRunner:
         # and (n_slices * R * pages)-wide for `cmp_blocks`, which is exactly the flat table the plan returns,
         # and each graph binds a slice's band of it (`model.sl_ix`).
         _t_cs = time.perf_counter() if _sub else 0.0
+        # THE ENGRAM GATHER STARTS FIRST and finishes after the index tables: it is the round's largest host
+        # term (~82 ms at 20k) and it is random-row latency over the mmap tables, so its pool runs while this
+        # thread builds and sends the index tables (~22 ms of it).
+        _eg = self._cp4_engram_begin(rnd, plan, row_tokens, pin)
         index = C4.index_tables(
             rnd,
             self.rank,
@@ -1966,7 +1996,7 @@ class DeepSeekV41GaudiRunner:
         for name, values in index.items():
             self._cp4_send(pin, "ix_" + name, b["cp4_" + name], values)
         _t_ixh = time.perf_counter() if _sub else 0.0
-        self._cp4_upload_engram(rnd, plan, row_tokens, pin)
+        self._cp4_engram_finish(_eg)
         if _sub:
             _t_eg = time.perf_counter()
             print(
@@ -1977,29 +2007,36 @@ class DeepSeekV41GaudiRunner:
                 flush=True,
             )
 
-    def _cp4_upload_engram(self, rnd, plan, row_tokens, pin: int) -> None:
-        """The round's host-Engram gather: one ``(256 * J, R)`` f32 table a (slice, layer).
+    def _cp4_engram_begin(self, rnd, plan, row_tokens, pin: int):
+        """Start the round's host-Engram gather in the pool; ``_cp4_engram_finish`` joins it and copies it.
 
-        ``Ds41Fill`` gathers these for a plan row -- ``engram_ids`` then ``engram_gather_into``, one
-        ``eg.{layer}`` table a step -- and a round runs no fill, so the round does the same two steps here in
-        numpy, from the SAME ``EngramHash`` the fill's parameters are built from and the SAME mmap tables
-        (``eg_host``). Every rank maps the whole shard file a layer, so every rank gathers the full rows and
+        The round's Engram tables are one ``(256 * J, R)`` f32 table a (slice, layer). ``Ds41Fill`` gathers
+        them for a plan row (``engram_ids`` then ``engram_gather_into``) and a round runs no fill, so the round
+        does the same two steps here in numpy, from the SAME ``EngramHash`` and the SAME mmap tables
+        (``eg_host``); every rank maps the whole shard file a layer, so every rank gathers the full rows and
         nothing is summed. The layout is the fill's: column ``c``'s ``width`` rows of 256 f32 contiguous at
         ``c * width * 256``, i.e. ``eg_emb[256 * j + i, c]``.
 
-        The hash's window is the ``n - 1`` tokens before each column, which for a round that starts a chunk
-        are NOT in ``token_ids``: they are the prompt's, which the plan carries (``prefill_prompt``) for
-        exactly this reason.
+        THE GATHER IS THE ROUND'S LARGEST HOST TERM (~82 ms at 20k) AND IT IS LATENCY-BOUND -- four
+        (slice, layer) jobs of 12,288 rows, each a random-row read over a 100 GB mmap; the same shape in RAM
+        measures ~24 ms. So it is (1) split into row chunks over a wider pool
+        (``RESIN_DS41_CP4_EG_THREADS``, default 8, ``RESIN_DS41_CP4_EG_CHUNK`` 2048 rows a task: the rows are
+        independent and numpy releases the GIL in the fancy index and ``np.take`` -- 8 threads and 16 measure
+        the same, and four ranks share the box), (2) expanded STRAIGHT INTO the round's pinned host buffer, so
+        the 50 MB intermediate array and the copy `_cp4_send` made into that buffer are both gone, and (3)
+        started before the index tables are built, so it overlaps their build and upload.
+
+        The hash's window is the ``n - 1`` tokens before each column, which for a round that starts a chunk are
+        NOT in ``token_ids``: they are the prompt's, which the plan carries (``prefill_prompt``) for exactly
+        this reason. Returns None when the model has no host-Engram layer.
         """
         from resin_models_gaudi.deepseek_v41 import cp4 as C4
 
         m = self.model
         layers = m._cp4_eg_layers
         if not layers:
-            return
-        from resin_models_gaudi.deepseek_v41.weights import _engram_expand
+            return None
 
-        b = m.cp4.buf
         h = m._engram_hash()
         n = h.multipliers.shape[1]
         keep = n - 1
@@ -2016,7 +2053,8 @@ class DeepSeekV41GaudiRunner:
             inside = (t >= 0) & (t < vocab)
             return np.where(inside, h.token_map[np.clip(t, 0, vocab - 1)], pad)
 
-        jobs: list[tuple[int, int, int, np.ndarray]] = []
+        targets: list[tuple[int, int, int, np.ndarray, np.ndarray]] = []
+        nbytes = 4 * 256 * width * C4.R
         for sl in range(rnd.n_slices):
             first = self.rank * rnd.tp + sl * C4.R
             real = min(max(0, rnd.n_real - first), C4.R)
@@ -2041,31 +2079,50 @@ class DeepSeekV41GaudiRunner:
                         f"CP4 round Engram gather: rows {int(rows.min())}..{int(rows.max())} are outside "
                         f"layer {layer}'s host table of {len(weight)} rows"
                     )
-                jobs.append((sl, e, layer, rows))
-
-        def gather(job: tuple[int, int, int, np.ndarray]) -> tuple[int, int, int, np.ndarray, np.ndarray]:
-            """One (slice, layer): the rows out of the host mmap tables and the dequant. Pure numpy on
-            read-only mmap views, so the four run in threads (numpy releases the GIL in the fancy index and
-            the LUT gather): ~2x wall on the host half of the engram table build."""
-            sl, e, layer, rows = job
+                buf = self._cp4_pin_buffer(pin, f"cp4_eg_emb.{sl}.{e}", nbytes)
+                targets.append((sl, e, layer, rows, buf))
+        pool = self._cp4_eg_pool()
+        chunk = max(256, int(os.environ.get("RESIN_DS41_CP4_EG_CHUNK", "2048")))
+        futures = []
+        for sl, e, layer, rows, buf in targets:
+            view = buf[:nbytes].view(np.float32).reshape(C4.R * width, 256)
             weight, scale = m.eg_host[layer]
-            return sl, e, layer, rows, _engram_expand(weight[rows], scale[rows])
+            for a in range(0, len(rows), chunk):
+                futures.append(
+                    pool.submit(_cp4_engram_chunk, view, weight, scale, rows, a, min(a + chunk, len(rows)))
+                )
+        return rnd, pin, targets, futures, width
 
-        if len(jobs) > 1:
-            with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-                gathered = list(pool.map(gather, jobs))
-        else:
-            gathered = [gather(job) for job in jobs]
-        # the sends stay SEQUENTIAL and in the same order, in the caller's thread: a context's stream is not
-        # thread-safe (`runtime.cpp`: concurrent use of a context is unsupported), so the copies are queued from
-        # one thread even though the gather above is parallel
-        for sl, e, layer, rows, data in gathered:
+    def _cp4_eg_pool(self):
+        """The round's Engram gather pool, created once (its threads outlive the round)."""
+        pool = getattr(self, "_cp4_eg_threads", None)
+        if pool is None:
+            n = int(os.environ.get("RESIN_DS41_CP4_EG_THREADS", "8"))
+            pool = self._cp4_eg_threads = ThreadPoolExecutor(max_workers=max(1, n))
+        return pool
+
+    def _cp4_engram_finish(self, handle) -> None:
+        """Join the gather and queue each (slice, layer) table's copy from its pinned buffer."""
+        if handle is None:
+            return
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+        rnd, pin, targets, futures, width = handle
+        for future in futures:
+            future.result()
+        m = self.model
+        layers = m._cp4_eg_layers
+        nbytes = 4 * 256 * width * C4.R
+        # the sends stay SEQUENTIAL and in the caller's thread: a context's stream is not thread-safe
+        # (`runtime.cpp`: concurrent use of a context is unsupported), so the copies are queued from one thread
+        # even though the gather above is parallel
+        for sl, e, layer, rows, buf in targets:
             if os.environ.get("RESIN_DS41_CP4_DEBUG"):
                 # THE ENGRAM TABLE'S OWN NUMBERS at the owner's column, so the two arms' gathered
                 # embeddings compare directly (the ordinary arm prints the same column of its `eg.{layer}`
                 # step table): an ids or layout error shows here, before any attention reads it
                 _r = rnd.owner.local % C4.R
-                _flat = np.asarray(data, np.float32).reshape(-1)
+                _flat = buf[:nbytes].view(np.float32)
                 _col = _flat[_r * 256 * width : (_r + 1) * 256 * width]
                 print(
                     f"[cp4eg] rank {self.rank} L{layer} slice {sl} row {_r}: |eg column| "
@@ -2074,12 +2131,13 @@ class DeepSeekV41GaudiRunner:
                     file=__import__("sys").stderr,
                     flush=True,
                 )
-            self._cp4_send(
+            self._cp4_send_buffer(
                 pin,
                 f"cp4_eg_emb.{sl}.{e}",
-                b["cp4_eg_emb"] + 4 * 256 * width * C4.R * (sl * len(layers) + e),
-                data,
+                m.cp4.buf["cp4_eg_emb"] + 4 * 256 * width * C4.R * (sl * len(layers) + e),
+                nbytes,
             )
+
 
     def _cp4_table_address(self, name: str, rnd) -> int | None:
         """Where a round table lives: a CP4 buffer for the per-round slot tables and the owner column, a step

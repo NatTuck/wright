@@ -2850,14 +2850,35 @@ def test_the_rounds_tables_are_staged_in_pinned_memory_not_blocking_uploads():
     for name in (
         "_cp4_upload_step_tables",
         "_cp4_upload_tables",
-        "_cp4_upload_engram",
+        "_cp4_engram_begin",
+        "_cp4_engram_finish",
     ):
         src = inspect.getsource(getattr(R.DeepSeekV41GaudiRunner, name))
         assert ".h2d(" not in src, f"{name} still makes a blocking upload"
-        assert "_cp4_send(" in src, f"{name} does not stage through `_cp4_send`"
+    # the step tables and the slot tables stage through `_cp4_send`; the Engram tables are written IN PLACE
+    # into their pinned buffer by the gather (`_cp4_engram_begin` -> `_cp4_pin_buffer`) and copied by
+    # `_cp4_send_buffer`, so the 50 MB intermediate array and its copy are gone
+    step = inspect.getsource(R.DeepSeekV41GaudiRunner._cp4_upload_step_tables)
+    assert "_cp4_send(" in step, "the step tables do not stage through `_cp4_send`"
+    assert "_cp4_engram_begin(" in step and "_cp4_engram_finish(" in step
+    assert step.index("_cp4_engram_begin(") < step.index("C4.index_tables("), (
+        "the Engram gather must START before the index tables are built, so it overlaps their build"
+    )
+    assert step.index("_cp4_engram_finish(") > step.index("C4.index_tables(")
+    eg = inspect.getsource(R.DeepSeekV41GaudiRunner._cp4_engram_begin)
+    assert "_cp4_pin_buffer(" in eg and "pool.submit(" in eg, (
+        "the Engram gather does not write into the pinned buffer over the pool"
+    )
+    assert "_cp4_send_buffer(" in inspect.getsource(R.DeepSeekV41GaudiRunner._cp4_engram_finish)
     send = inspect.getsource(R.DeepSeekV41GaudiRunner._cp4_send)
-    assert "h2d_async(" in send and "host_buffer(" in send, (
-        "`_cp4_send` does not copy from a pinned host buffer"
+    assert "_cp4_pin_buffer(" in send and "_cp4_send_buffer(" in send, (
+        "`_cp4_send` does not stage in a pinned host buffer"
+    )
+    assert "h2d_async(" in inspect.getsource(R.DeepSeekV41GaudiRunner._cp4_send_buffer), (
+        "the copy is not the asynchronous one from pinned memory"
+    )
+    assert "host_buffer(" in inspect.getsource(R.DeepSeekV41GaudiRunner._cp4_pin_buffer), (
+        "the pinned buffer is not a device host_buffer"
     )
     # double buffering with an event a set: the set is waited on before it is refilled and its event recorded
     # after its last copy
