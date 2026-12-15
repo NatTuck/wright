@@ -762,6 +762,29 @@ def win_slots(rnd: Round, rank: int, heads: int = 64) -> list[int]:
     return out
 
 
+def moe_ag_plan(tp: int, hidden: int, ranks: int) -> tuple[int, list[int], list[int]]:
+    """The packed global-MoE all-gather's layout: ``(payload bytes a rank, the four table sizes, their
+    offsets inside the payload)``.
+
+    The four tables one layer gathers are the token quantization ``cp4_xq`` (fp8, ``tp * hidden`` bytes), its
+    scales ``cp4_xs`` (f32, ``4 * tp``) and the two route tables ``cp4_ids`` / ``cp4_wts`` (i32, ``64 * tp``
+    each: 64 lanes a column, not ``top`` -- the router writes its K routes into the first lanes). Packed in
+    that order into one payload, gathered once (rank-major: rank r's payload at ``r * payload``) and unpacked
+    into the four buffers at ``r * size`` -- which is exactly where ``hcclAllGather`` put rank r's block of
+    each table when they were four gathers, so the routed launch reads byte-identical inputs.
+
+    Every offset and size is a multiple of 256 bytes (tp is a multiple of 128 and hidden a multiple of 256),
+    which the batched D2D copy requires."""
+    sizes = [tp * hidden, 4 * tp, 4 * 64 * tp, 4 * 64 * tp]
+    offsets = [0, sizes[0], sizes[0] + sizes[1], sizes[0] + sizes[1] + sizes[2]]
+    return sum(sizes), sizes, offsets
+
+
+def MOE_AG_PACK_BYTES(tp: int, hidden: int, ranks: int = RANKS) -> int:
+    """One rank's packed MoE all-gather payload, in bytes (see ``moe_ag_plan``)."""
+    return moe_ag_plan(tp, hidden, ranks)[0]
+
+
 def stream_tables(rnd: Round, rank: int, pages: int) -> dict[str, list[int]]:
     """The bounded attention stream's per-slice window tables (``attention_out_tile_graph``): one GLOBAL
     positional page table ``win_pages`` (``pages`` i32 a slice) and one per-column ``wslots`` (8, R) i32.
@@ -1601,6 +1624,9 @@ def activations_bytes(cfg, tp: int, ranks: int = RANKS) -> int:
     n += m_all * H * 4  # the f32 accumulation
     n += m_all * H * 2  # the bf16 reduce-scatter send buffer
     n += m_all * H * 2  # the reduce-scatter receive buffer
+    # the packed all-gather: one payload a rank and its rank-major receive buffer
+    per_rank = m_loc * H + 4 * m_loc + 4 * 64 * m_loc * 2
+    n += per_rank + ranks * per_rank
     # the window and compressed masks of every local row
     n += m_loc * WIN_BUF_CAP * 2
     n += m_loc * COMP_TILE_W * 2 * 2
@@ -1914,6 +1940,8 @@ ACTIVATIONS = (
     "moe_wts",      # (4 * tp, top) f32
     "moe_acc",      # (4 * tp, hidden) f32
     "moe_send",     # (4 * tp, hidden) bf16
+    "moe_pack",     # one rank's packed MoE all-gather payload (tokens + scales + ids + weights)
+    "moe_gather",   # its rank-major receive buffer (4 x moe_pack)
     "moe_recv",     # (tp, hidden) bf16
     "sh",           # (tp, hidden) bf16 per slice, the shared expert's product
     "sh_s",         # (tp,) f32
@@ -1952,7 +1980,8 @@ def round_sections(rnd: Round, cfg, layers: int, *, engram_layers=(), kv_sources
        gathers, the ratio-2 state broadcast and the 176-row window gather (the compressed rows must exist
        before any local query reads them). Then per slice: the pre-slice ``win copy``, ``attn`` with no
        collective, and ``route`` (the shared expert and the router) with no collective;
-    3. per layer, once: ``moe_ag`` (the four global all-gathers), ``moe`` (the global tiles), ``moe_rs``
+    3. per layer, once: ``moe_ag`` (ONE global all-gather of the packed route tables), ``moe`` (the global
+       tiles), ``moe_rs``
        (one reduce-scatter), ``combine`` (shared expert + routed + the post-FFN residual) per slice;
     4. after the last layer: ``head`` for the owner's last real column.
 
@@ -1975,18 +2004,16 @@ def round_sections(rnd: Round, cfg, layers: int, *, engram_layers=(), kv_sources
             out.append(Section(f"layer {li} win copy {sl}", "win_copy", li, sl))
             out.append(Section(f"layer {li} attn {sl}", "attn", li, sl))
             out.append(Section(f"layer {li} route {sl}", "route", li, sl))
+        # ONE gather, not four: the tokens (fp8), their scales (f32) and the two route tables (i32) are
+        # packed into one 5,771,264-byte payload a rank, gathered once, and unpacked into the same four
+        # buffers the routed MoE reads -- byte-identical destinations, 160 -> 40 all-gathers a round.
         out.append(
             Section(
                 f"layer {li} moe_ag",
                 "moe_ag",
                 li,
                 -1,
-                (
-                    "allgather:moe_tokens",
-                    "allgather:moe_scales",
-                    "allgather:moe_ids",
-                    "allgather:moe_weights",
-                ),
+                ("allgather:moe_all",),
             )
         )
         out.append(Section(f"layer {li} moe", "moe", li, -1))

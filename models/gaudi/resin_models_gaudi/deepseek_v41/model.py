@@ -1021,6 +1021,7 @@ class DeepSeekV41Gaudi:
         )
         for line in self.ledger.lines():
             _evidence(f"ds41 CP4 rank {self.rank}: ledger {line}")
+        self._cp4_warm_template()
 
     def _cp4_replicate(self) -> None:
         """Issue the replication gathers and, unless it is switched off, verify every shard byte-for-byte.
@@ -1304,6 +1305,12 @@ class DeepSeekV41Gaudi:
         b["moe_wts"] = buf(4 * 64 * G)
         b["moe_acc"] = buf(4 * G * H)
         b["moe_send"] = buf(2 * G * H)
+        # THE PACKED GLOBAL-MoE ALL-GATHER: one payload a rank (the token quantization, its scales and the two
+        # route tables) and its rank-major receive buffer (4 x the payload). One collective a layer instead of
+        # four: 160 -> 40 all-gathers a round, and the unpack writes the SAME four buffers at the same
+        # rank-major offsets the four separate gathers wrote (`moe_ag_plan`).
+        b["moe_pack"] = buf(C4.MOE_AG_PACK_BYTES(tp, H))
+        b["moe_gather"] = buf(self.nranks * C4.MOE_AG_PACK_BYTES(tp, H))
         # the routed graph's assignment, made readable: which page row each (token, route) got, and the row
         # of no token. Sizes are the graph's own `paged_shape(G, top, experts, min_ps=64)`.
         from resin_models_gaudi.glm5_3_flash.layers import paged_shape as _ps
@@ -1489,6 +1496,31 @@ class DeepSeekV41Gaudi:
         e = self._cp4_eg_layers.index(layer)
         return self.cp4.buf["cp4_eg_emb"] + 4 * 256 * J * C4.R * (slice_ * len(self._cp4_eg_layers) + e)
 
+    def _cp4_warm_template(self) -> None:
+        """Build the round's op-list TEMPLATE at load, not on the first round's critical path.
+
+        `_cp4_program_template` is geometry-independent (one a `tp`) and costs 535-547 ms once a process; it
+        used to be built inside the FIRST round's `_cp4_program`, i.e. after the prompt arrived and on the
+        prefill's wall. Every address it reads -- the step tables, the CP4 buffers, the arena and its state --
+        exists by the end of `_cp4_attach`, so it is built here and parked in the SAME cache `_cp4_program`
+        reads, under the SAME key, so the first round re-lists it and nothing is built twice.
+        """
+        if self._cp4_capture:
+            # the capture key is the round's OWNER, a property of the prompt rather than the model: a prebuild
+            # under `None` would be paid for and never hit. Capture is a debug mode; it builds on its first
+            # round as it always did.
+            return
+        templates = self.__dict__.setdefault("_cp4_templates", {})
+        key = (self.cp4_tp, None)
+        if key in templates:
+            return
+        _t0 = time.perf_counter()
+        templates[key] = self._cp4_program_template(self.cp4_tp, None)
+        _evidence(
+            f"ds41 CP4 rank {self.rank}: program template built at load "
+            f"({1e3 * (time.perf_counter() - _t0):.0f} ms, tp {self.cp4_tp})"
+        )
+
     def _cp4_program(self, rnd: C4.Round) -> dict:
         """The CP4 round's launches, by section: what ``native.cp4_program`` walks.
 
@@ -1502,6 +1534,9 @@ class DeepSeekV41Gaudi:
         `_cp4_geometry` fills -- the window copies, the tail pad, the publication and history copies, the seam
         collectives' payloads and the head's broadcast roots. Building it was ~500 ms of host time per distinct
         (tp, n_real, start_pos, owner), and a 20k request visits three of those; a rebuild now costs the re-list.
+        It is warmed AT LOAD (`_cp4_warm_template`, the end of `_cp4_attach`) under this same key, so the first
+        round re-lists it too: `built` is False on every round of a serving process, and the 535-547 ms is paid
+        before the first prompt rather than inside it.
         """
         key = (rnd.tp, rnd.owner if self._cp4_capture else None)
         templates = self.__dict__.setdefault("_cp4_templates", {})
@@ -2238,14 +2273,28 @@ class DeepSeekV41Gaudi:
             # `prog["publish"]` is filled by `_cp4_geometry` -- the copies are the round's (its tail's page and
             # row count), and whether they exist at all is the round's block table (nothing is published when
             # no window page is bound, and then a continuation round refuses at its prior copy).
-            # 2c. the global routed MoE: four gathers, the tiles, one reduce-scatter
-            # the gather's count is in f32 ELEMENTS (the runtime's allgather is f32), so a byte buffer's count
-            # is its bytes / 4: the token table is fp8, the route tables are i32
+            # 2c. the global routed MoE: ONE packed gather (pack -> allgather -> unpack), the tiles, one
+            # reduce-scatter. The four tables were four all-gathers (160 a round, 79 % of the round's
+            # collectives); packed they are one (40 a round, ~78 ms saved). The unpack writes the SAME four
+            # buffers at the SAME rank-major offsets the four gathers wrote, so the routed launch reads
+            # byte-identical inputs. The gather's count is in f32 ELEMENTS (the runtime's allgather is f32):
+            # the packed payload's bytes / 4. `moe_ag_plan` is the one implementation of the offsets.
+            _pack, _psizes, _offs = C4.moe_ag_plan(tp, cfg.hidden_size, self.nranks)
+            _srcs, _sizes, _dsts = [], [], []
+            for _k, _src in enumerate((b["cp4_xq"], b["cp4_xs"], b["cp4_ids"], b["cp4_wts"])):
+                _srcs.append(_src)
+                _sizes.append(_psizes[_k])
+                _dsts.append(b["moe_pack"] + _offs[_k])
+            _usrc, _usize, _udst = [], [], []
+            for _r in range(self.nranks):
+                for _k, _dst in enumerate((b["moe_x"], b["moe_xs"], b["moe_ids"], b["moe_wts"])):
+                    _usrc.append(b["moe_gather"] + _r * _pack + _offs[_k])
+                    _usize.append(_psizes[_k])
+                    _udst.append(_dst + _r * _psizes[_k])
             prog["moe_ag"][layer] = [
-                ("allgather:moe_tokens", (b["cp4_xq"], b["moe_x"], tp * cfg.hidden_size // 4)),
-                ("allgather:moe_scales", (b["cp4_xs"], b["moe_xs"], tp)),
-                ("allgather:moe_ids", (b["cp4_ids"], b["moe_ids"], 64 * tp)),
-                ("allgather:moe_weights", (b["cp4_wts"], b["moe_wts"], 64 * tp)),
+                ("copy_multi", "moe_ag_pack", (_srcs, _sizes, _dsts)),
+                ("allgather:moe_all", (b["moe_pack"], b["moe_gather"], _pack // 4)),
+                ("copy_multi", "moe_ag_unpack", (_usrc, _usize, _udst)),
             ]
             prog["moe"][layer] = self._op(
                 self.r["cp4/routed", G], layer,

@@ -77,7 +77,9 @@ def assert_no_call_between_a_collective_and_the_next_launch(calls) -> None:
         if kind not in COLLECTIVES:
             continue
         following = calls[i + 1][0] if i + 1 < len(calls) else None
-        assert following is None or following in COLLECTIVES or following == "launch", (
+        # a device-to-device copy after a collective is not a WAIT: the CP4 round's packed global-MoE gather
+        # unpacks its payload (`copy_multi`) between the all-gather and the routed launch, on the same stream
+        assert following is None or following in COLLECTIVES or following in ("launch", "copy_multi", "copy"), (
             f"a call was recorded between the collective at {i} ({kind}) and the next launch: "
             f"{calls[i + 1 : i + 2]}"
         )

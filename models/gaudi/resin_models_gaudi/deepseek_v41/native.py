@@ -614,8 +614,16 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
         elif kind == "route":
             launch(prog["route"][(section.layer, section.slice)])
         elif kind == "moe_ag":
-            for name, payload in prog["moe_ag"][section.layer]:
-                collective(name, payload)
+            # the packed global MoE gather: a `copy_multi` pack, ONE `allgather:moe_all`, a `copy_multi`
+            # unpack (16 descriptors, rank r's block of each table back to where the four separate gathers put
+            # it). Both copies are device-to-device on the same stream, so the stream order is the barrier.
+            for item in prog["moe_ag"][section.layer]:
+                if item[0] == "copy_multi":
+                    _, _site, (_srcs, _sizes, _dsts) = item
+                    copy_multi(_site, list(_srcs), list(_sizes), list(_dsts))
+                else:
+                    name, payload = item
+                    collective(name, payload)
         elif kind == "moe":
             launch(prog["moe"][section.layer])
         elif kind == "moe_rs":

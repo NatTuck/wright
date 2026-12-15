@@ -975,9 +975,21 @@ def ffn_graph(
 
 def paged_shape(tokens: int, top: int, experts: int, min_ps: int = 8) -> tuple[int, int, int]:
     """(row shift, pages, rows): pages for every pair, ceil(T K / PS) + E. ``min_ps`` floors the page size PS:
-    the SRAM slicer only places the dequant tile when PS is large enough (PS>=64 on Gaudi 2 for the DSv4.1
-    expert geometry); a smaller PS leaves the master operand "too small" to slice and materializes the decoded
-    expert weights (H*w*P F8) in DRAM workspace (GiB-scale). Default 8 preserves the legacy behavior."""
+    the SRAM slicer only places the dequant tile when PS is large enough; a smaller PS leaves the master
+    operand "too small" to slice and materializes the decoded expert weights (H*w*P F8) in DRAM workspace
+    (GiB-scale). Default 8 preserves the legacy behavior.
+
+    THE FLOOR IS MEASURED AT 128 FOR THE DSv4.1 EXPERT GEOMETRY (H 5120, w 576, E 384, top 6, G 4096), not
+    64: `bench_ds41_cp4_round.py --only cp4/routed` on one card, same cache, back to back, `--reps 20`:
+
+        PS 128 (spread 2, P 576): 4.302 ms/launch, workspace   721.6 MiB   (x40 = 172.1 ms/round)
+        PS  64 (spread 1, P 768): 5.173 ms/launch, workspace 4 672.4 MiB   (x40 = 206.9 ms/round)
+
+    The 6.5x workspace is the decoded weights landing in DRAM at PS=64 -- the slicer's refusal the docstring
+    above describes -- and it costs more than the 33 % row reduction (768 x 64 = 49,152 rows against
+    576 x 128 = 73,728) saves. So PS=64 is a DEAD END for the CP4 routed MoE; the earlier "PS>=64 on Gaudi 2
+    for the DSv4.1 expert geometry" was an assumption, not a measurement. Do not re-try it without a
+    different expert geometry."""
     psh = 3
     while (1 << psh) < min_ps:
         psh += 1
