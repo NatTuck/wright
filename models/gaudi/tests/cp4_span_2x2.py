@@ -87,7 +87,7 @@ def case(seed, T):
         "cp4_dbg_gidx": np.zeros(_S, np.int32), "cp4_dbg_bm": np.zeros((64, T), np.int32),
         "cp4_dbg_cntm": np.zeros((E, 24), np.int32), "cp4_dbg_po": np.zeros(E, np.int32),
         "cp4_dbg_pe": np.zeros(_P, np.int32),
-        "cp4_dbg_hq": np.zeros((W, 1, _S), np.uint8), "cp4_dbg_hsl": np.zeros((1, _S), np.float32),
+        # no cp4_dbg_hq/cp4_dbg_hsl: `capture=False`, so the routed graph does not declare them
     }
     cols = sorted({0, 1, 2, min(511, T - 1), T // 2, max(0, T - 2), T - 1})
     truth, stage = {}, {}
@@ -139,6 +139,8 @@ def main():
     run = Run(dev0, recipes, L.cp4_routed_graph(dev0, d, T, min_page=64))
     got = ((run(dev, ["cp4_moe_acc"])["cp4_moe_acc"].astype(np.uint32) << 16).view(np.float32)
            .astype(np.float64).T)
+    # sigma order -> natural (see `ds_xcomb`'s BF16_OUT)
+    got = np.ascontiguousarray(got[np.argsort(even_odd_rows(H))])
     report("cp4_routed", got)
 
     log("=== CONTROL A: _paged_experts (the ordinary paged path, same weights and inputs)")

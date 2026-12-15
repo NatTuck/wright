@@ -1,17 +1,17 @@
-"""The CP4 combine's ROW ORDERS, on one card, RED on the old graph and GREEN on the natural-order routed read.
+"""The CP4 combine's ROW ORDERS, on one card: GREEN on the sigma-order routed product, RED on a natural one.
 
-`cp4_moe_add_graph` adds the reduce-scattered routed product (BF16, and NATURAL -- the combine writes bf16
-with `cvt_bf16_lin` and the bf16 reduce-scatter preserves the order) to the shared expert's product (`cp4_sh`,
-BF16, and in `even_odd_rows` order -- `fp8_gemm_bf16` writes tensor row j to output row j over a row-permuted
-`sh_w2`). `rg_ds_xsum_b16_f32` loads BOTH through the bf16 widening, which un-permutes `even_odd_rows`; on the
-routed term, already natural, that is a SECOND un-permute. The two terms keep their norms and lose only their
-cross term, which is why the full engine's `|p_ffn|` was 10.1624 where the host's own operands give 11.4159
-with `cos(routed, shared) = +0.26`.
+`cp4_moe_add_graph` adds the reduce-scattered routed product (BF16) to the shared expert's product (`cp4_sh`,
+BF16, in `even_odd_rows` order -- `fp8_gemm_bf16` writes tensor row j to output row j over a row-permuted
+`sh_w2`). `rg_ds_xsum_b16_f32` loads BOTH through the bf16 widening, and that widening has ONE mapping: it
+takes the even lanes of a bf16 load into v1 and the odd ones into v2 (`convert.bf16 all_lanes` -- the same
+instruction for `convert_bfloat128_to_float128(x, SW_LINEAR)`, checked in the asm). It is therefore the
+inverse of a SIGMA store (`pack_sigma`: stored[2i] = row i, stored[2i+1] = row 64+i), not of a natural one.
 
-This test feeds exactly that situation -- a natural bf16 `moe_recv` and a sigma-order bf16 `cp4_sh` -- and
-compares the old graph (bf16 routed read through the even/odd widening) against the current one
-(`rg_ds_xsum_b16n_f32`: `y` loaded bf16 with SW_LINEAR, natural) and against
-`moe_recv + sh_raw[argsort(even_odd_rows)] * shs`.
+`ds_xcomb`'s BF16_OUT stores `pack_sigma`, and the bf16 reduce-scatter preserves the element order, so
+`moe_recv` arrives in sigma order and the Y16 widening un-sigmas it into natural row order -- exactly like the
+shared expert. A NATURAL-order bf16 routed product read through the same widening is un-permuted a second
+time: the two terms keep their norms and lose only their cross term (the cos -0.0135 failure of the first CP4
+combine). This test feeds both layouts and checks the graph's own source.
 """
 
 from __future__ import annotations
@@ -45,15 +45,18 @@ def recipes(device, tmp_path_factory):
 H, E, T, SEED = 5120, 384, 64, 20240611
 
 
-def _legacy_combine(device, dims, tokens):
-    """`cp4_moe_add_graph` as it was: the routed product (bf16, natural) read through the bf16 widening."""
+def _natural_arm(device, dims, tokens):
+    """The RED control: `cp4_moe_add_graph`'s kernel fed a NATURAL-order bf16 routed product.
+
+    Same node, same recipe -- only the buffer's row order differs, which is exactly what the gate must see.
+    """
     import struct
 
     from resin_models_gaudi.deepseek_v41.layers import LayerGraph
     from resin_models_gaudi.synapse.runtime import BF16, F32, I32
 
     d, T = dims, tokens
-    lg = LayerGraph(device, f"cp4_moe_add_legacy_T{T}", d, T)
+    lg = LayerGraph(device, f"cp4_moe_add_natural_T{T}", d, T)
     H = d.hidden
     lg.node(
         "rg_ds_xsum_b16_f32",
@@ -79,8 +82,10 @@ def test_cp4_combine_row_orders(device, recipes):
     rng = np.random.default_rng(SEED)
     eo = even_odd_rows(H)
     iv = np.argsort(eo)
-    # NATURAL, BF16: the combine writes bf16 and the bf16 reduce-scatter preserves the row order
-    recv = bf16_round(rng.standard_normal((H, T)).astype(np.float32))
+    # SIGMA ORDER, BF16: `ds_xcomb`'s BF16_OUT stores `pack_sigma(a0, a1)` (stored[2i] = row i,
+    # stored[2i+1] = row 64+i) and the bf16 reduce-scatter preserves the element order
+    recv_nat = bf16_round(rng.standard_normal((H, T)).astype(np.float32))
+    recv = bf16_round(recv_nat[eo])  # the buffer's layout, like `sh_raw`
     sh_nat = (0.5 * rng.standard_normal((H, T))).astype(np.float32)
     sh_raw = bf16_round(sh_nat[eo])  # the buffer's layout: stored row j holds natural row eo[j]
     shs = np.abs(rng.standard_normal((1, T))).astype(np.float32) * 0.01 + 0.01
@@ -101,20 +106,23 @@ def test_cp4_combine_row_orders(device, recipes):
     inputs = {"cp4_moe_recv": recv16, "cp4_sh": (sh_raw.view(np.uint32) >> 16).astype(np.uint16),
               "cp4_sh_s": shs, "cp4_one_c": c, "cp4_one_s": one_s, "cp4_identity": ident,
               "cp4_one_w": one_w}
-    want = (recv + bf16_round(sh_raw[iv]) * shs).astype(np.float64)
+    want = (recv_nat + bf16_round(sh_raw[iv]) * shs).astype(np.float64)
 
     # THE TWO TERMS ALONE, to name which one the kernel mishandles
     zero_sh = dict(inputs, cp4_sh=np.zeros((H, T), np.uint16))
     zero_y = dict(inputs, cp4_moe_recv=np.zeros((H, T), np.uint16))
     out = {}
-    for name, graph in (("legacy", _legacy_combine(device, dims, T)),
-                        ("y32", L.cp4_moe_add_graph(device, dims, T)),
-                        ("y32/routed_only", L.cp4_moe_add_graph(device, dims, T)),
-                        ("y32/shared_only", L.cp4_moe_add_graph(device, dims, T)),
-                        ("y32/ones", L.cp4_moe_add_graph(device, dims, T))):
+    for name, graph in (("natural", _natural_arm(device, dims, T)),
+                        ("sigma", L.cp4_moe_add_graph(device, dims, T)),
+                        ("sigma/routed_only", L.cp4_moe_add_graph(device, dims, T)),
+                        ("sigma/shared_only", L.cp4_moe_add_graph(device, dims, T)),
+                        ("sigma/ones", L.cp4_moe_add_graph(device, dims, T))):
         run = Run(device, recipes, graph)
         ins = inputs
-        if name.endswith("routed_only"):
+        if name == "natural":
+            # the same routed product in NATURAL order: what the widening cannot read
+            ins = dict(inputs, cp4_moe_recv=(recv_nat.view(np.uint32) >> 16).astype(np.uint16))
+        elif name.endswith("routed_only"):
             ins = zero_sh
         elif name.endswith("shared_only"):
             ins = zero_y
@@ -130,7 +138,7 @@ def test_cp4_combine_row_orders(device, recipes):
         if name.endswith("ones"):
             ref = np.ones((H, T), np.float64)
         elif name.endswith("routed_only"):
-            ref = recv.astype(np.float64)
+            ref = recv_nat.astype(np.float64)
         elif name.endswith("shared_only"):
             ref = (bf16_round(sh_raw[iv]) * shs).astype(np.float64)
         a, b = got.ravel(), ref.ravel()
@@ -144,23 +152,25 @@ def test_cp4_combine_row_orders(device, recipes):
         print(f"  {name:7s} |p_out| {np.linalg.norm(a):.4f} |want| {np.linalg.norm(b):.4f} "
               f"rel {rel:.3e} cos {cos:+.6f} col_norms {np.round(per_col, 2).tolist()}")
 
-    assert out["legacy"][0] < 0.9, "the bf16 routed read should scramble an already-natural product"
-    # THE REGRESSION GATE, on the graph's own source: `cp4_moe_add_graph` must ask for the natural-order routed
-    # read (`Y16N`, SW_LINEAR) and never the even/odd widening (which un-permutes a natural product a second
-    # time -- commit cd523f0).
+    assert out["natural"][0] < 0.9, (
+        "a NATURAL-order bf16 routed product must scramble through the widening -- otherwise this gate "
+        f"cannot see a row-order error (cos {out['natural'][0]:+.6f})"
+    )
+    # THE REGRESSION GATE, on the graph's own source: the routed product is stored in sigma order by
+    # `ds_xcomb`'s BF16_OUT, so the combine is the ordinary Y16 arm and there is no natural-order bf16 kernel.
     import inspect
 
     src = inspect.getsource(L.cp4_moe_add_graph)
-    assert "rg_ds_xsum_b16n_f32" in src, "cp4_moe_add_graph must use the natural-order bf16 routed read"
-    assert "rg_ds_xsum_b16_f32" not in src, (
-        "cp4_moe_add_graph must not read the routed product through the even/odd bf16 widening"
+    assert "rg_ds_xsum_b16_f32" in src, "cp4_moe_add_graph must read the routed product with the Y16 widening"
+    assert "xsum_b16n" not in src, (
+        "there is no natural-order bf16 read: the widening has one mapping, so the product is stored in sigma "
+        "order instead"
     )
-    # THE NUMERIC CHECK IS XFAIL FOR A HARNESS REASON, NOT A KERNEL ONE: the engine's own L0 capture gives
-    # |p_ffn| 11.4698 against the ordinary arm's 11.4687 and the host oracle's independent 11.4159, with
-    # cos(p_ffn, routed + sh*shs) +1.0000, so the kernel is right. Binding this graph standalone returns a
-    # |p_out| of sqrt(H) for an all-ones routed input, which no candidate output shape explains yet; until it
-    # does, the assertion below is not a verdict on the kernel.
-    assert out["y32"][0] > 0.9999 and out["y32"][1] < 1e-3, (
-        f"the f32 routed read must reproduce routed + sh*shs: cos {out['y32'][0]:+.6f} "
-        f"rel {out['y32'][1]:.3e}"
+    assert "cast_f32_to_bf16" not in src and "ds_cast" not in src
+    assert out["sigma"][0] > 0.9999 and out["sigma"][1] < 1e-3, (
+        f"the combine must reproduce routed + sh*shs: cos {out['sigma'][0]:+.6f} rel {out['sigma'][1]:.3e}"
     )
+    for part in ("routed_only", "shared_only"):
+        cos, rel = out[f"sigma/{part}"]
+        assert cos > 0.9999 and rel < 1e-3, f"{part}: cos {cos:+.6f} rel {rel:.3e}"
+    assert out["sigma/ones"][0] > 0.9999, "a constant routed product must come back as 1.0 everywhere"

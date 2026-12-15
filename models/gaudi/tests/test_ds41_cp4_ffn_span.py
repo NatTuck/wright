@@ -114,7 +114,9 @@ def _case(seed: int, T: int):
         "cp4_dbg_gidx": np.zeros(1, np.int32), "cp4_dbg_bm": np.zeros((64, T), np.int32),
         "cp4_dbg_cntm": np.zeros((E, 24), np.int32), "cp4_dbg_po": np.zeros(E, np.int32),
         "cp4_dbg_pe": np.zeros(1, np.int32),
-        "cp4_dbg_hq": np.zeros(1, np.uint8), "cp4_dbg_hsl": np.zeros(1, np.float32),
+        # NO `cp4_dbg_hq` / `cp4_dbg_hsl`: those two are `capture=True` keeps, and `cp4_routed_graph` is built
+        # with `capture=False`, so its recipe does not declare them (`Run` rejects an input the recipe has no
+        # slot for).
     }
 
     truth = np.zeros((H, T), np.float64)
@@ -183,6 +185,10 @@ def test_cp4_routed_matches_numpy(device, recipes, seed):
     # `Run` reads a persistent tensor with its shape REVERSED (dim 0 is the contiguous one), so the (H, T)
     # accumulator comes back as (T, H)
     got = _bf16(Run(device, recipes, g)(dev, ["cp4_moe_acc"])["cp4_moe_acc"]).T
+    # THE ACCUMULATOR IS IN SIGMA ORDER. `ds_xcomb`'s BF16_OUT stores `pack_sigma(a0, a1)` (stored[2i] = row i,
+    # stored[2i+1] = row 64+i) -- the layout the bf16 -> f32 widening un-permutes, which is the only mapping it
+    # has -- so the natural rows come back as `got[argsort(even_odd_rows)]`.
+    got = np.ascontiguousarray(got[np.argsort(even_odd_rows(H))])
     rel = float(np.linalg.norm(got - truth) / (np.linalg.norm(truth) + 1e-30))
     print(f"cp4_routed T={T}: |truth| {np.linalg.norm(truth):.4f} |got| {np.linalg.norm(got):.4f} "
           f"rel {rel:.3e}")
@@ -218,8 +224,6 @@ def test_cp4_routed_page_size_does_not_change_the_result(device, recipes, seed):
     _psh, _P, _S = paged_shape(4096, K, E, min_ps=64)
     big_dev["cp4_dbg_gidx"] = np.zeros(_S, np.int32)
     big_dev["cp4_dbg_pe"] = np.zeros(_P, np.int32)
-    big_dev["cp4_dbg_hq"] = np.zeros((W, 1, _S), np.uint8)
-    big_dev["cp4_dbg_hsl"] = np.zeros((1, _S), np.float32)
     big_dev["cp4_dbg_cntm"] = np.zeros((E, 24), np.int32)
     big_dev["cp4_dbg_po"] = np.zeros(E, np.int32)
     big = _bf16(Run(device, recipes, L.cp4_routed_graph(device, _dims(), 4096, min_page=64))(
