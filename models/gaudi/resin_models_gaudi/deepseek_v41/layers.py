@@ -552,6 +552,37 @@ def _xact_lin(dt: int) -> str:
     return "rg_ds_xact_lin_b16_f32" if dt == BF16 else "rg_ds_xact_lin_f32"
 
 
+def _xact_paged(
+    lg: LayerGraph, y: Tensor, sx: Tensor, pe: Tensor, hq: Tensor, hs: Tensor, w: int, dt: int,
+    limit: float, psh: int,
+) -> None:
+    """The SwiGLU-and-quantize launch of a PREFILL PAGE run (``R = 0``, one member per page):
+
+    * ``w == 288`` (8 ranks, an f32 product): ``rg_ds_xact_pg_f32``, one member per page;
+    * ``w == 576`` with a BF16 product (4 ranks, the CP4 round and the ordinary paged prefill):
+      ``rg_ds_xact_pg_b16_f32``, the compile-time-specialized page kernel -- its row loop is unrolled over the
+      4 x 128-row blocks, the page expert's scales are hoisted once, and h stays in registers. The generic
+      ``ds_xact_lin_b16`` runs the same math with ``w0``/``t`` as runtime arguments (no unrolling), 18 scale
+      loads inside every member's dependency chain and a local-memory round trip for h: the device trace put
+      it at 64.4 ms of a round's 693 ms union (9.3 %) against a 0.22 ms bundle floor a launch;
+    * every other width keeps the generic ``_xact_lin``.
+    """
+    E = lg.d.experts
+    w0 = w // 128 * 128
+    c = lg.input("x13.c", (2 * w, E), F32)
+    if w == 288:  # one member per page
+        lg.node("rg_ds_xact_pg_f32", [y, c, sx, pe], [hq, hs], struct.pack("fi", limit, psh))
+    elif w == 576 and dt == BF16:  # one member per page, the 4-rank width
+        lg.node("rg_ds_xact_pg_b16_f32", [y, c, sx, pe], [hq, hs], struct.pack("fi", limit, psh))
+    else:
+        lg.node(
+            _xact_lin(dt),
+            [y, y, c, sx, pe],
+            [hq, hs],
+            struct.pack("ifii", 0, limit, w - w0, psh),
+        )
+
+
 def _w13(lg: LayerGraph, x: Tensor, ids: Tensor, R: int, dt: int | None = None) -> Tensor:
     """x (H, M, N) FP8 against N decoded w13 slots (``ids``, ``R`` as in mx4_decs) -> (2w, M, N) of ``dt``, each
     slot's 2w rows decoded and multiplied in one part: one ``rg_mx4_decs_f32`` and one ``batch_gemm``, no concat.
@@ -679,7 +710,6 @@ def _paged_experts(
 
     d, T = lg.d, lg.T
     H, K, E, w = d.hidden, d.top, d.experts, d.expert
-    w0 = w // 128 * 128
     psh, P, S = paged_shape(T, K, E, min_ps=64)
     PS = 1 << psh
     meta = lg.meta()
@@ -703,20 +733,7 @@ def _paged_experts(
     y13 = _w13(lg, lg.view(xq, (H, PS, P)), pe, 0, dt)
     yf = lg.view(y13, (2 * w, 1, S))
     hq, hs = lg.tensor((w, 1, S), F8), lg.tensor((1, S), F32)
-    if w == 288:  # one member per page
-        lg.node(
-            "rg_ds_xact_pg_f32",
-            [yf, lg.input("x13.c", (2 * w, E), F32), sxr, pe],
-            [hq, hs],
-            struct.pack("fi", d.limit, psh),
-        )
-    else:
-        lg.node(
-            _xact_lin(dt),
-            [yf, yf, lg.input("x13.c", (2 * w, E), F32), sxr, pe],
-            [hq, hs],
-            struct.pack("ifii", 0, d.limit, w - w0, psh),
-        )
+    _xact_paged(lg, yf, sxr, pe, hq, hs, w, dt, d.limit, psh)
     d2 = lg.tensor((H * w, P), F8)
     lg.node(
         "rg_mx4_decs_f32",
@@ -2787,7 +2804,6 @@ def cp4_routed_graph(
     d, T = dims, tokens
     lg = LayerGraph(device, f"cp4_routed_T{T}", d, T)
     H, K, E, w = d.hidden, d.top, d.experts, d.expert
-    w0 = w // 128 * 128
     q1 = lg.input("cp4_xq", (H, T), F8)
     s1 = lg.input("cp4_xs", (1, T), F32)
     ids = lg.input("cp4_ids", (64, T), I32)
@@ -2818,20 +2834,7 @@ def cp4_routed_graph(
     y13 = _w13(lg, lg.view(xq, (H, PS, P)), pe, 0, dt)
     yf = lg.view(y13, (2 * w, 1, S))
     hq, hsl = lg.tensor((w, 1, S), F8), lg.tensor((1, S), F32)
-    if w == 288:  # one member per page
-        lg.node(
-            "rg_ds_xact_pg_f32",
-            [yf, lg.input("x13.c", (2 * w, E), F32), sxr, pe],
-            [hq, hsl],
-            struct.pack("fi", d.limit, psh),
-        )
-    else:
-        lg.node(
-            _xact_lin(dt),
-            [yf, yf, lg.input("x13.c", (2 * w, E), F32), sxr, pe],
-            [hq, hsl],
-            struct.pack("ifii", 0, d.limit, w - w0, psh),
-        )
+    _xact_paged(lg, yf, sxr, pe, hq, hsl, w, dt, d.limit, psh)
     d2 = lg.tensor((H * w, P), F8)
     lg.node(
         "rg_mx4_decs_f32",

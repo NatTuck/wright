@@ -571,3 +571,46 @@ def test_the_fixture_matches_the_checkpoint():
         "the shared geometry fixture differs from the checkpoint's in these fields (fixture, checkpoint): "
         f"{differing} -- the guards would be sweeping a geometry that is not the model's"
     )
+
+
+def test_the_routed_moe_s_swiglu_takes_the_page_kernel_at_the_four_rank_width(cp4_read_write):
+    """`cp4/routed` at w = 576 runs `rg_ds_xact_pg_b16_f32` -- the compile-time-specialized page kernel --
+    and NOT the generic `rg_ds_xact_lin_b16_f32`.
+
+    The generic kernel runs the same math with `w0`/`t` as runtime arguments, so its row loop cannot unroll,
+    the 18 per-row scale loads sit inside every member's dependency chain and h round-trips through a
+    `__local__` array: the device trace put it at 64.4 ms of a round's 693 ms union (9.3 %, the second
+    largest TPC node) against a 0.22 ms bundle floor a launch. The specialized kernel is 1140 -> 639 bundles
+    a member (a `tpc-clang -S` count) with the scales hoisted once a page.
+    """
+    routed = next(g for k, g in cp4_read_write.items() if k[0] == "cp4/routed")
+    guids = [guid for guid, _ins, _outs in getattr(routed, "_rw", [])]
+    assert "rg_ds_xact_pg_b16_f32" in guids, "the routed MoE's SwiGLU+quant is not on the page kernel"
+    assert "rg_ds_xact_lin_b16_f32" not in guids, "the generic latency-bound kernel is still in the graph"
+
+
+def test_the_paged_xact_kernel_selection_by_width():
+    """`_xact_paged` picks the kernel by width: `rg_ds_xact_pg_f32` at 288 (8 ranks, an f32 product),
+    `rg_ds_xact_pg_b16_f32` at 576 with a BF16 product (4 ranks), the generic `_xact_lin` at any other
+    width. A width that drifted into the page kernel would read rows it has no shape for, so pin all three."""
+    from dataclasses import replace
+
+    from resin_models_gaudi.deepseek_v41 import layers as L
+    from resin_models_gaudi.synapse.runtime import BF16, F8, F32, I32
+
+    cfg = _config()
+    d = L.Dims.of(cfg, 4, cfg.vocab_size // 4)
+    for w, want in (
+        (288, "rg_ds_xact_pg_f32"),
+        (576, "rg_ds_xact_pg_b16_f32"),
+        (2304, "rg_ds_xact_lin_b16_f32"),
+    ):
+        dw = replace(d, expert=w)
+        lg = L.LayerGraph(StubDevice(), f"t_xact_{w}", dw, 2)
+        y = lg.input("y", (2 * w, 1, 4), BF16)
+        sx = lg.input("sx", (1, 4), F32)
+        pe = lg.input("pe", (4,), I32)
+        hq, hs = lg.tensor((w, 1, 4), F8), lg.tensor((1, 4), F32)
+        L._xact_paged(lg, y, sx, pe, hq, hs, w, L.expert_out_dtype(lg), 10.0, 6)
+        guids = [guid for guid, _ins, _outs in lg.g._rw]
+        assert guids == [want], (w, guids)

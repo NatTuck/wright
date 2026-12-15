@@ -186,7 +186,9 @@ def main() -> int:
         # the R-derived constants, re-derived for the requested slice width (cp4.py has them as literals for
         # R = 512 today). `_plan` reads R, WIN_STAGE_KEYS, WIN_STAGE_ROWS and comp_seam's stage_rows.
         _R = args.slice_r
-        _scale = C4.R // _R
+        # the slice count ratio as a RATIONAL: `C4.R // _R` is 0 for _R > C4.R (R=1024 against 512), which
+        # zeroed every per-slice count instead of halving it
+        _from, _to = C4.R, _R
         C4.R = _R
         C4.WIN_STAGE_KEYS = C4.WINDOW + _R
         C4.WIN_STAGE_SLOTS = _R // C4.WIN_SLOT_COLS
@@ -196,9 +198,9 @@ def main() -> int:
         C4.SEAM_ROWS = C4.SEAM_PAGES * 129
         # the per-slice families scale with the slice count; out_tile and cp4/routed do not
         for _k in ("cp4/pre", "out_wo", "cp4/route", "cp4/add", "cp4/attn", "cp4/cmp"):
-            LAUNCHES_PER_ROUND[_k] = LAUNCHES_PER_ROUND[_k] * _scale
+            LAUNCHES_PER_ROUND[_k] = LAUNCHES_PER_ROUND[_k] * _from // _to
         for _k in _SPLIT_LAUNCHES:
-            _SPLIT_LAUNCHES[_k] = _SPLIT_LAUNCHES[_k] * _scale
+            _SPLIT_LAUNCHES[_k] = _SPLIT_LAUNCHES[_k] * _from // _to
         print(
             f"slice-r {_R}: R={C4.R} slots={C4.WIN_STAGE_SLOTS} keys={C4.WIN_STAGE_KEYS} "
             f"pages={C4.WIN_STAGE_PAGES} seam_rows={C4.SEAM_ROWS} "
