@@ -50,6 +50,12 @@ def recipes(device, tmp_path_factory):
 H, E, K, W, LIM, RSCALE, EPS = 5120, 384, 6, 576, 10.0, 1.5, 1e-20
 
 
+def _bf16(codes: np.ndarray) -> np.ndarray:
+    """BF16 codes as float64: the routed product is bf16 since the reduce-scatter is bf16 (the reference's
+    own arithmetic), so the oracle's relative error carries one bf16 rounding of the output."""
+    return (codes.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+
+
 def _case(seed: int, T: int):
     """Synthetic MXFP4 expert slots (device layout) + the four routed tables, and the numpy truth."""
     from resin_models_gaudi.deepseek_v41.weights import (
@@ -101,7 +107,7 @@ def _case(seed: int, T: int):
     dev = {
         "meta": np.array([0, T, 0, 0], np.int32),
         "cp4_xq": xq, "cp4_xs": xs.reshape(1, T), "cp4_ids": ids, "cp4_wts": wts,
-        "cp4_moe_acc": np.zeros((H, T), np.float32),
+        "cp4_moe_acc": np.zeros((H, T), np.uint16),  # bf16: the combine writes bf16 (bf16 reduce-scatter)
         "cp4_zero_b": np.zeros((H, T), np.uint16), "cp4_zero": np.zeros((1, T), np.float32),
         "x13": c13.reshape(E, -1), "x13.s": s13.reshape(E, -1), "x13.k": k13, "x13.c": x13c,
         "x2": c2, "x2.s": s2, "x2.k": k2, "x2.c": x2c,
@@ -151,7 +157,10 @@ def _dims():
 
 @pytest.mark.parametrize("seed", [7])
 def test_cp4_routed_matches_numpy(device, recipes, seed):
-    """`cp4_routed_graph` at the round's real geometry (G = 4096, psh 7 / PS 128) against numpy."""
+    """`cp4_routed_graph` at the round's real geometry (G = 4096, psh 7 / PS 128) against numpy.
+
+    The output is BF16 (the combine writes bf16 for the bf16 reduce-scatter), so the bar stays 1e-2: a bf16
+    rounding of the output is ~0.4 % at most."""
     from resin_models_gaudi.deepseek_v41 import layers as L
 
     T = 4096
@@ -159,7 +168,7 @@ def test_cp4_routed_matches_numpy(device, recipes, seed):
     g = L.cp4_routed_graph(device, _dims(), T, min_page=64)
     # `Run` reads a persistent tensor with its shape REVERSED (dim 0 is the contiguous one), so the (H, T)
     # accumulator comes back as (T, H)
-    got = Run(device, recipes, g)(dev, ["cp4_moe_acc"])["cp4_moe_acc"].astype(np.float64).T
+    got = _bf16(Run(device, recipes, g)(dev, ["cp4_moe_acc"])["cp4_moe_acc"]).T
     rel = float(np.linalg.norm(got - truth) / (np.linalg.norm(truth) + 1e-30))
     print(f"cp4_routed T={T}: |truth| {np.linalg.norm(truth):.4f} |got| {np.linalg.norm(got):.4f} "
           f"rel {rel:.3e}")
@@ -172,9 +181,9 @@ def test_cp4_routed_page_size_does_not_change_the_result(device, recipes, seed):
     from resin_models_gaudi.deepseek_v41 import layers as L
 
     dev, truth, _stage = _case(seed, 2048)
-    small = Run(device, recipes, L.cp4_routed_graph(device, _dims(), 2048, min_page=64))(
+    small = _bf16(Run(device, recipes, L.cp4_routed_graph(device, _dims(), 2048, min_page=64))(
         dev, ["cp4_moe_acc"]
-    )["cp4_moe_acc"].astype(np.float64).T
+    )["cp4_moe_acc"]).T
 
     big_dev = {k: v for k, v in dev.items()}
     big_dev["meta"] = np.array([0, 4096, 0, 0], np.int32)
@@ -199,9 +208,9 @@ def test_cp4_routed_page_size_does_not_change_the_result(device, recipes, seed):
     big_dev["cp4_dbg_hsl"] = np.zeros((1, _S), np.float32)
     big_dev["cp4_dbg_cntm"] = np.zeros((E, 24), np.int32)
     big_dev["cp4_dbg_po"] = np.zeros(E, np.int32)
-    big = Run(device, recipes, L.cp4_routed_graph(device, _dims(), 4096, min_page=64))(
+    big = _bf16(Run(device, recipes, L.cp4_routed_graph(device, _dims(), 4096, min_page=64))(
         big_dev, ["cp4_moe_acc"]
-    )["cp4_moe_acc"].astype(np.float64).T[:, :2048]
+    )["cp4_moe_acc"]).T[:, :2048]
     rel = float(np.linalg.norm(big - small) / (np.linalg.norm(small) + 1e-30))
     print(f"page size: |PS64| {np.linalg.norm(small):.4f} |PS128| {np.linalg.norm(big):.4f} rel {rel:.3e}")
     assert rel < 1e-2, f"the page size changes the routed product by {rel:.3e}"

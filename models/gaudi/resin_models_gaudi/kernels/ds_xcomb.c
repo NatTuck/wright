@@ -3,7 +3,10 @@
 // Prefill pages, after the second batch_gemm: out = sh * shs + sum over the token's routes k with a row
 // (bm[k, t] = r >= 0) of y[:, r] * 2^(C-132) [expert ids[k, t]] * hs[r] * route weight.
 // tensors: 0 y (H, S) f32, or bf16 with Y16  1 c (H, E) f32  2 hs (1, S) f32  3 ids (64, T) i32
-//          4 bm (64, T) i32  5 wts (64, T) f32  6 sh (H, T) f32, or bf16 with Y16  7 shs (1, T) f32 | 8 out (H, T) f32
+//          4 bm (64, T) i32  5 wts (64, T) f32  6 sh (H, T) f32, or bf16 with Y16  7 shs (1, T) f32
+//        | 8 out (H, T) f32, or bf16 with BF16_OUT (the CP4 round's routed product goes straight into a
+//          bf16 reduce-scatter: the reference's own arithmetic -- dsv41_cp4_prefill.cpp casts moe_acc f32 to
+//          bf16 and calls hccl reduce_scatter_bf16 -- and half the bytes on the wire)
 // params: R.  index space: [T]
 //
 // Y16 (ds_xcomb_b16.c): y and sh are BF16 -- the reference's own expert output dtype (fp8_gemm
@@ -53,9 +56,13 @@ void main(tensor y, tensor c, tensor hs, tensor ids, tensor bm, tensor wts, tens
                     a1 = v_f32_mac_b(yv.v2 * fs[k], v_f32_ld_tnsr_b(cc, c), a1);
                 }
                 oc[0] = i;
+#ifdef BF16_OUT
+                v_bf16_st_tnsr(oc, out, cvt_bf16_lin(a0, a1));
+#else
                 v_f32_st_tnsr(oc, out, a0);
                 oc[0] += 64;
                 v_f32_st_tnsr(oc, out, a1);
+#endif
             }
 #else
             for (int i = 0; i < H; i += 64) {
@@ -84,9 +91,13 @@ void main(tensor y, tensor c, tensor hs, tensor ids, tensor bm, tensor wts, tens
                 a1 = v_f32_mac_b(yv.v2 * fs[k], v_f32_ld_tnsr_b(cc, c), a1);
             }
             oc[0] = i;
+#ifdef BF16_OUT
+            v_bf16_st_tnsr(oc, out, cvt_bf16_lin(a0, a1));
+#else
             v_f32_st_tnsr(oc, out, a0);
             oc[0] += 64;
             v_f32_st_tnsr(oc, out, a1);
+#endif
         }
 #else
         for (int i = 0; i < H; i += 64) {

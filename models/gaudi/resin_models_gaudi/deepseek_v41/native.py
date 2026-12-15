@@ -516,8 +516,11 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             send, recv, count = payload
             native.allgather(send, recv, count)
         elif kind == "reduce_scatter:moe_out":
+            # BF16: the reference's own arithmetic (`dsv41_cp4_prefill.cpp`: a f32->bf16 cast of moe_acc, then
+            # `hccl reduce_scatter_bf16`, then a bf16 routed+shared add) and half the bytes on the wire. The
+            # send is `moe_acc` (the combine writes bf16) and the receive `moe_recv` (bf16).
             send, recv, count = payload
-            native.reduce_scatter(send, recv, count, bf16=False)
+            native.reduce_scatter(send, recv, count, bf16=True)
 
     for section in C4.round_sections(rnd, m.cfg, m.n_layers,
                                      engram_layers=m.engram_layers,

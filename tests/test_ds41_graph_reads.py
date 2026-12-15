@@ -614,3 +614,40 @@ def test_the_paged_xact_kernel_selection_by_width():
         L._xact_paged(lg, y, sx, pe, hq, hs, w, L.expert_out_dtype(lg), 10.0, 6)
         guids = [guid for guid, _ins, _outs in lg.g._rw]
         assert guids == [want], (w, guids)
+
+
+def test_the_routed_moe_combines_and_reduce_scatters_in_bf16(cp4_read_write):
+    """The CP4 round's routed product is BF16 end to end: the combine writes bf16
+    (`rg_ds_xcomb_b16_bf16_f32`), the reduce-scatter moves bf16, and `cp4/add` reads it in NATURAL order
+    (`rg_ds_xsum_b16n_f32`, the Y16N arm: SW_LINEAR, not the even/odd widening).
+
+    That is the reference's own arithmetic (`dsv41_cp4_prefill.cpp`: a f32->bf16 cast of moe_acc, then
+    `hccl reduce_scatter_bf16`, then a bf16 routed+shared add) and half the bytes on the wire. The row-order
+    trap is pinned here too: reading a natural bf16 product with the Y16 widening un-permutes it a second
+    time (the cos -0.0135 bug `ds_xsum.c`'s Y32 comment records)."""
+    routed = next(g for k, g in cp4_read_write.items() if k[0] == "cp4/routed")
+    guids = [guid for guid, _ins, _outs in getattr(routed, "_rw", [])]
+    assert "rg_ds_xcomb_b16_bf16_f32" in guids, "the combine does not write the routed product as bf16"
+    assert "rg_ds_xcomb_b16_f32" not in guids, "the f32 combine is still in the routed graph"
+    add = next(g for k, g in cp4_read_write.items() if k[0] == "cp4/add")
+    add_guids = [guid for guid, _ins, _outs in getattr(add, "_rw", [])]
+    assert "rg_ds_xsum_b16n_f32" in add_guids, "cp4/add does not use the natural-order bf16 routed read"
+    assert "rg_ds_xsum_b16y32_f32" not in add_guids, "cp4/add still reads the routed product as f32"
+    assert "rg_ds_xsum_b16_f32" not in add_guids, "cp4/add reads the routed product through the even/odd widening"
+
+
+def test_the_moe_reduce_scatter_is_bf16_and_its_buffers_are_half():
+    """The collective's dtype and the two buffers it moves: `bf16=True`, `moe_acc` (the send) bf16 and
+    `moe_recv` (the receive) bf16. Pinned by source because the alternative is a device run."""
+    import inspect
+
+    from resin_models_gaudi.deepseek_v41 import model as M
+    from resin_models_gaudi.deepseek_v41 import native as N
+
+    src = inspect.getsource(N)
+    assert "native.reduce_scatter(send, recv, count, bf16=True)" in src, (
+        "the MoE reduce-scatter is not bf16"
+    )
+    msrc = inspect.getsource(M.DeepSeekV41Gaudi._cp4_buffers)
+    assert 'b["moe_acc"] = buf(2 * G * H)' in msrc, "moe_acc is not the bf16 size (G * H bf16 = 2 * G * H B)"
+    assert 'b["moe_recv"] = buf(2 * tp * H)' in msrc, "moe_recv is not the bf16 size"

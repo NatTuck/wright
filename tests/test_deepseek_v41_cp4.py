@@ -1755,7 +1755,7 @@ def test_cp4_admits_at_512k_eight_sequences_text_only():
     gib = 1 << 30
     assert a.weights == cp4.arena_bytes(CFG, 40)
     assert abs(a.weights / gib - 5.7063) < 1e-3
-    assert abs(a.activations / gib - 0.7976) < 1e-3
+    assert abs(a.activations / gib - 0.7586) < 1e-3
     # slice_state is only the mHC site's r now: X/X_out/X_prev and the pre-mix tables were a SECOND
     # count of activations_bytes' first and fourth terms (0.0782 GiB at tp=1024), removed in the commit
     # that freed TP=4096. `needed` is the number that must be right, and it is pinned at 1629/1675.
@@ -1789,12 +1789,13 @@ def test_cp4_admits_at_512k_eight_sequences_text_only():
     _text = cp4.admission(free=int(8.3469 * gib), reclaimed=0, cfg=CFG, layers=40, tp=1024,
                           workspace=int(4.1 * gib))
     assert _text.fits, "TP=1024 text (6.75 GiB needed) must fit in 8.35 GiB of real headroom"
-    # 6.7542 not 6.8052: the ledger stopped counting X and the pre-mix tables twice (-0.0782) and gained the
-    # packed global-MoE all-gather's payload + receive buffer (+0.0271: moe_pack + moe_gather)
-    assert abs(a.needed / gib - 6.7542) < 1e-3
+    # 6.7152: 6.7542 less the bf16 reduce-scatter (-0.0391: `moe_acc` is bf16 now -- the combine writes bf16
+    # and the reference does its own f32->bf16 cast + reduce_scatter_bf16), from 6.8052 before the packed
+    # global-MoE all-gather's payload + receive buffer (+0.0271) and the ledger's X/pre-mix double count
+    assert abs(a.needed / gib - 6.7152) < 1e-3
     assert a.fits, a.refusal()
     # the slack RISES by the 0.0779 GiB the ledger stopped double-counting
-    assert abs((a.available - a.needed) / gib - 1.5927) < 1e-3
+    assert abs((a.available - a.needed) / gib - 1.6317) < 1e-3
 
 
 def test_the_admission_ledger_counts_the_compressed_pools_and_grows_with_kmax():
@@ -1831,7 +1832,8 @@ def test_the_admission_ledger_counts_the_compressed_pools_and_grows_with_kmax():
     # activations). The term the test guards -- the compressed pool, absent until ba612a9 -- is still
     # what separates this from the old 8.87, and TP=4096 is now INSIDE the 9.70 GiB available rather
     # than 0.09 short, which is the round-size lever.
-    assert (huge.needed / gib) > 9.3, "TP=4096 with the pool counted needs 9.32 GiB, not 8.87"
+    # 9.27 (was 9.32 before `moe_acc` went bf16: at tp=4096 that term is 4x this geometry's)
+    assert (huge.needed / gib) > 9.2, "TP=4096 with the pool counted needs 9.27 GiB, not 8.87"
 
 
 def test_cp4_is_short_with_media_on_by_the_number_the_formula_gives():
@@ -1842,13 +1844,13 @@ def test_cp4_is_short_with_media_on_by_the_number_the_formula_gives():
     gib = 1 << 30
     assert abs(a.vision_over / gib - 2.59) < 1e-2
     assert not a.fits
-    assert abs((a.needed - a.available) / gib - 0.9973) < 1e-2
+    assert abs((a.needed - a.available) / gib - 0.9582) < 1e-2
     assert "refused by name" in a.refusal()
     # and without the reclaims it is far worse, which is why they were the funding
     b = cp4.admission(
         free=int(3.70 * gib), reclaimed=0, cfg=CFG, layers=40, tp=1024, workspace=int(4.1 * gib)
     )
-    assert not b.fits and abs((b.needed - b.available) / gib - 3.0542) < 1e-2
+    assert not b.fits and abs((b.needed - b.available) / gib - 3.0151) < 1e-2
 
 
 # ------------------------------------------------------------------ the per-step dump hook
@@ -1918,7 +1920,7 @@ def test_the_cp4_arena_is_reserved_out_of_the_kv_pool():
         + cp4.slice_state_bytes(CFG, 1024)
         + cp4.SAFETY_MARGIN
     )
-    assert abs(need / gib - 6.7542) < 1e-3
+    assert abs(need / gib - 6.7152) < 1e-3
     # the same number the admission's `needed` is, so the pool cannot grow into it
     a = cp4.admission(free=0, reclaimed=0, cfg=CFG, layers=40, tp=1024, workspace=0)
     assert a.needed == need

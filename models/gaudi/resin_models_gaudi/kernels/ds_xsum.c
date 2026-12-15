@@ -6,6 +6,12 @@
 //          4 wts (64, T) f32  5 sh (H, T) f32, or bf16 with Y16  6 shs (1, T) f32 | 7 out (H, T) f32
 // params: R.  index space: [H/128, T]
 //
+// THE `y` ARMS (all inside Y16, which makes `sh` bf16 in its even_odd_rows order):
+//   (default)  y bf16 in even_odd_rows order -- the products as the fp8 gemm writes them
+//   Y32        y f32, natural order -- the CP4 round's routed product after a f32 reduce-scatter
+//   Y16N       y bf16, natural order -- the CP4 round's routed product after a BF16 reduce-scatter
+//              (the reference's own arithmetic)
+//
 // Y16 (ds_xsum_b16.c): y and sh are BF16 -- the reference's own expert output dtype (fp8_gemm
 // out_dtype=BF16) -- read 128 rows at a time (a bf16 tensor load is 128 elements) and widened to f32 before the
 // MAC; the sum stays f32.  The widening puts a block's even rows in v1 and its odd rows in v2, which is why the
@@ -34,7 +40,15 @@ void main(tensor y, tensor c, tensor hs, tensor ids, tensor wts, tensor sh, tens
                 e = e < 0 ? 0 : (e >= E ? E - 1 : e);
                 const float f = s_f32_ld_g(gen_addr(ic, wts)) * s_f32_ld_g(gen_addr(hc, hs));
                 int5 yc = {128 * b, 0, s, 0, 0}, cc = {128 * b, e, 0, 0, 0};
-#ifdef Y32
+#ifdef Y16N
+                // THE ROUTED PRODUCT IS BF16 IN NATURAL ROW ORDER (a bf16 reduce-scatter: the CP4 round's
+                // `moe_recv`). The Y16 widening below splits a bf16 load into even/odd lanes -- the inverse
+                // of the `even_odd_rows` permutation the WEIGHTS are stored in -- so it would scramble a
+                // natural-order bf16 tensor (the cos -0.0135 bug the Y32 comment records). SW_LINEAR maps
+                // lane i to lane i instead.
+                const float128 yv =
+                    convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(yc, y), SW_LINEAR);
+#elif defined(Y32)
                 // THE ROUTED PRODUCT IS F32 AND ALREADY IN NATURAL ROW ORDER. `ds_xcomb` writes its output
                 // through `v_f32_st_tnsr` in natural order (it un-permutes `y2`), and the reduce-scatter and
                 // the f32->bf16 cast preserve that, so the bf16 widening below would un-permute it a SECOND

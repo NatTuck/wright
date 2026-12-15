@@ -80,7 +80,7 @@ def case(seed, T):
     dev = {
         "meta": np.array([0, T, 0, 0], np.int32),
         "cp4_xq": xq, "cp4_xs": xs.reshape(1, T), "cp4_ids": ids, "cp4_wts": wts,
-        "cp4_moe_acc": np.zeros((H, T), np.float32),
+        "cp4_moe_acc": np.zeros((H, T), np.uint16),  # bf16
         "cp4_zero_b": np.zeros((H, T), np.uint16), "cp4_zero": np.zeros((1, T), np.float32),
         "x13": c13.reshape(E, -1), "x13.s": s13.reshape(E, -1), "x13.k": k13, "x13.c": x13c,
         "x2": c2, "x2.s": s2, "x2.k": k2, "x2.c": x2c,
@@ -137,7 +137,8 @@ def main():
 
     log("=== cp4_routed_graph")
     run = Run(dev0, recipes, L.cp4_routed_graph(dev0, d, T, min_page=64))
-    got = run(dev, ["cp4_moe_acc"])["cp4_moe_acc"].astype(np.float64).T
+    got = ((run(dev, ["cp4_moe_acc"])["cp4_moe_acc"].astype(np.uint32) << 16).view(np.float32)
+           .astype(np.float64).T)
     report("cp4_routed", got)
 
     log("=== CONTROL A: _paged_experts (the ordinary paged path, same weights and inputs)")

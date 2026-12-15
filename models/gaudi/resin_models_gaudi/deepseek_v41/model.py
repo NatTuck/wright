@@ -1303,7 +1303,8 @@ class DeepSeekV41Gaudi:
         b["moe_xs"] = buf(4 * G)
         b["moe_ids"] = buf(4 * 64 * G)
         b["moe_wts"] = buf(4 * 64 * G)
-        b["moe_acc"] = buf(4 * G * H)
+        # bf16: the routed product goes straight into the bf16 reduce-scatter (the reference's arithmetic)
+        b["moe_acc"] = buf(2 * G * H)
         b["moe_send"] = buf(2 * G * H)
         # THE PACKED GLOBAL-MoE ALL-GATHER: one payload a rank (the token quantization, its scales and the two
         # route tables) and its rank-major receive buffer (4 x the payload). One collective a layer instead of
@@ -1343,7 +1344,7 @@ class DeepSeekV41Gaudi:
         b["dbg_hq"] = buf(_wq * _S)
         b["dbg_hsl"] = buf(4 * _S)
         b["dbg_bm"] = buf(4 * 64 * (self.nranks * tp))
-        b["moe_recv"] = buf(4 * tp * H)  # f32: the reduce-scatter moves the MoE accumulation as f32
+        b["moe_recv"] = buf(2 * tp * H)  # bf16: the reduce-scatter moves the MoE accumulation as bf16
         b["sh"] = buf(2 * tp * H)
         b["sh_s"] = buf(4 * tp)
         # NO TILE TABLES. `moe_tile_idx`/`moe_tile_wt`/`moe_tile_e` (and `max_tiles`) were allocated here and
@@ -4688,8 +4689,10 @@ class DeepSeekV41Gaudi:
                     f"|p_ffn| {np.linalg.norm(_pf):.4f} |x_ffn| {np.linalg.norm(_xf):.4f} "
                     f"finite {np.isfinite(_xf).all()}"
                 )
+            _rc = np.asarray(dev.d2h(_b["moe_recv"], (2 * _H,), np.uint16))
+            _rv = (np.asarray(_rc, np.uint32) << 16).view(np.float32)
             print(f"[cp4 {tag}] combine: sh|{np.linalg.norm(dev.d2h(_b['sh'], (2 * _H,), np.float32)):.4f}| "
-                  f"routed|{np.linalg.norm(dev.d2h(_b['moe_recv'], (2 * _H,), np.float32)):.4f}|")
+                  f"routed|{np.linalg.norm(_rv):.4f}|")
         if "ix_list" in self.io:
             _os.makedirs("/tmp/moe-oracle", exist_ok=True)
             T2 = 2048

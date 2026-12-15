@@ -2971,9 +2971,13 @@ def cp4_routed_graph(
     if capture:
         lg.keep(hq, "cp4_dbg_hq")
         lg.keep(hsl, "cp4_dbg_hsl")
-    acc = lg.input("cp4_moe_acc", (H, T), F32)
+    # THE ROUTED PRODUCT IS BF16 (the reference's own arithmetic: it casts moe_acc f32 -> bf16, calls
+    # reduce_scatter_bf16 and adds the shared expert in bf16), so the combine writes bf16 directly and the
+    # reduce-scatter moves half the bytes. `moe_recv` is bf16 too and `cp4_moe_add_graph` reads it with the
+    # natural-order bf16 arm (`rg_ds_xsum_b16n_f32`).
+    acc = lg.input("cp4_moe_acc", (H, T), BF16)
     lg.node(
-        "rg_ds_xcomb_b16_f32",
+        "rg_ds_xcomb_b16_bf16_f32",
         [
             lg.view(y2, (H, S)),
             lg.input("x2.c", (H, E), F32),
@@ -2993,12 +2997,12 @@ def cp4_routed_graph(
 def cp4_moe_add_graph(device: Device, dims: Dims, tokens: int) -> Graph:
     """The CP4 combine: ``p_out = reduce_scattered routed product + shared expert``, on the owned tokens only.
 
-    The routed product comes back from the reduce-scatter as F32 (hidden, T) in NATURAL row order; the shared
+    The routed product comes back from the reduce-scatter as BF16 (hidden, T) in NATURAL row order; the shared
     expert is this rank's own (hidden, T) BF16 product, in ``even_odd_rows`` order, and its scale. The kernel is
-    ``ffn_graph``'s own sum with the routed product read as f32 (``rg_ds_xsum_b16y32_f32``): its route table is
-    bound to an identity (route ``0`` of column ``t`` is row ``t``, weight 1) and its row factor and activation
-    scale to ones, which leaves ``routed[t] + sh[t] * shs[t]``. Nothing about the accumulation changes -- only
-    how many routes the table names and how the routed product is loaded.
+    ``ffn_graph``'s own sum with the routed product read as natural-order bf16 (``rg_ds_xsum_b16n_f32``): its
+    route table is bound to an identity (route ``0`` of column ``t`` is row ``t``, weight 1) and its row factor
+    and activation scale to ones, which leaves ``routed[t] + sh[t] * shs[t]``. Nothing about the accumulation
+    changes -- only how many routes the table names and how the routed product is loaded.
     """
     d, T = dims, tokens
     lg = LayerGraph(device, f"cp4_moe_add_T{T}", d, T)
@@ -3018,10 +3022,13 @@ def cp4_moe_add_graph(device: Device, dims: Dims, tokens: int) -> Graph:
     # column past 0 read far outside the buffer. Measured: the combine's output at the probe column was 0.005
     # against the ordinary path's 5.1, i.e. the routed product and the shared expert both vanished. The
     # ordinary path binds `y2` as (H, 1, S) for exactly this reason; a reshape gives the kernel that shape.
+    # THE ROUTED PRODUCT IS BF16 IN NATURAL ORDER (a bf16 reduce-scatter), so the kernel is the Y16N arm:
+    # `sh` keeps the even_odd bf16 split load and `y` is loaded bf16 with SW_LINEAR (natural). Reading it
+    # with the Y16 widening would un-permute it a second time -- the cos -0.0135 bug below.
     lg.node(
-        "rg_ds_xsum_b16y32_f32",
+        "rg_ds_xsum_b16n_f32",
         [
-            lg.view(lg.input("cp4_moe_recv", (H, T), F32), (H, 1, T)),
+            lg.view(lg.input("cp4_moe_recv", (H, T), BF16), (H, 1, T)),
             lg.input("cp4_one_c", (H, d.experts), F32),
             lg.input("cp4_one_s", (1, T), F32),
             lg.input("cp4_identity", (64, T), I32),

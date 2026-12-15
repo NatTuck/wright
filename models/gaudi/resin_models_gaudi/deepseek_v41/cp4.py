@@ -1621,9 +1621,9 @@ def activations_bytes(cfg, tp: int, ranks: int = RANKS) -> int:
     n += m_all * H  # x fp8
     n += m_all * 4  # x scales
     n += m_all * cfg.num_experts_per_token * 4 * 2  # topk ids and weights
-    n += m_all * H * 4  # the f32 accumulation
-    n += m_all * H * 2  # the bf16 reduce-scatter send buffer
-    n += m_all * H * 2  # the reduce-scatter receive buffer
+    n += m_all * H * 2  # the bf16 accumulation (`moe_acc`: the combine writes bf16, the reference's path)
+    n += m_all * H * 2  # the bf16 reduce-scatter send buffer (`moe_send`, allocated, bound by nothing)
+    n += m_all * H * 2  # the bf16 reduce-scatter receive buffer (`moe_recv`, a quarter of the send)
     # the packed all-gather: one payload a rank and its rank-major receive buffer
     per_rank = m_loc * H + 4 * m_loc + 4 * 64 * m_loc * 2
     n += per_rank + ranks * per_rank
@@ -1938,7 +1938,7 @@ ACTIVATIONS = (
     "moe_xs",       # (4 * tp,) f32
     "moe_ids",      # (4 * tp, top) i32
     "moe_wts",      # (4 * tp, top) f32
-    "moe_acc",      # (4 * tp, hidden) f32
+    "moe_acc",      # (4 * tp, hidden) bf16
     "moe_send",     # (4 * tp, hidden) bf16
     "moe_pack",     # one rank's packed MoE all-gather payload (tokens + scales + ids + weights)
     "moe_gather",   # its rank-major receive buffer (4 x moe_pack)
