@@ -2202,7 +2202,7 @@ class DeepSeekV41Gaudi:
                              ("moe_xs0", b["moe_xs"], 4 * self.nranks * self.cp4_tp),
                              ("moe_ids0", b["moe_ids"], 4 * 64 * self.nranks * self.cp4_tp),
                              ("moe_wts0", b["moe_wts"], 4 * 64 * self.nranks * self.cp4_tp),
-                             ("moe_acc0", b["moe_acc"], 4 * cfg.hidden_size * self.nranks * self.cp4_tp)],
+                             ("moe_acc0", b["moe_acc"], 2 * cfg.hidden_size * self.nranks * self.cp4_tp)],
                             [b["cap_hq"], b["cap_hsl"], b["cap_bm0"], b["cap_gidx0"],
                              b["cap_moe_x"], b["cap_moe_xs"], b["cap_moe_ids"], b["cap_moe_wts"],
                              b["cap_moe_acc"]],
@@ -2322,7 +2322,7 @@ class DeepSeekV41Gaudi:
                     )
                 prog["combine"][(layer, slice_)] = self._op(
                 self.r["cp4/add", R], layer,
-                    {"cp4_moe_recv": sl("moe_recv", slice_, cfg.hidden_size),
+                    {"cp4_moe_recv": sl("moe_recv", slice_, cfg.hidden_size, 2),
                      "cp4_one_c": b["moe_one_c"], "cp4_one_s": b["moe_one_s"],
                      "cp4_identity": b["moe_identity"], "cp4_one_w": b["moe_one_w"],
                      "cp4_sh": sl("sh", slice_, cfg.hidden_size, 2), "cp4_sh_s": sl("sh_s", slice_, 1),

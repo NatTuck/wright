@@ -67,7 +67,12 @@ void main(tensor arena, tensor list, tensor blocks, tensor loff, tensor slots, t
                 int5 bc = {p[u] >> 7, s, 0, 0, 0};
                 lat[u] = s_i32_ld_g(gen_addr(bc, blocks)) + lat_off;
             }
-            #pragma unroll
+            // UNROLL 4, NOT 16: the full 16-key unroll of the dequant body (fp4_to_bf16_256 twice a key)
+            // exceeds the vector register file once the scale broadcast keeps a few live vectors --
+            // measured 1243 spills at 16 against 23 at 4 -- and at that pressure the kernel was both slower
+            // and miscompiled (test_ds41_fused_ldec.py's bit-exact arm: 1.7 M of 4.2 M words differed).
+            // Four keys a step keeps the loads overlapped and the h vectors in registers.
+            #pragma unroll 4
             for (int u = 0; u < KEYS; u++) {
                 const int gk = kbase + k0 + u;
                 const int r = p[u] & 127;
