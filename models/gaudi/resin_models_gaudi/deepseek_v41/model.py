@@ -2550,21 +2550,39 @@ class DeepSeekV41Gaudi:
         # `C4.R_IX1`/`R_IX2`, set per round). Emitting them as a `take` group -- the same control the ordinary
         # step program uses (`native.take(_R_IX[ratio])`) -- keeps the program shape constant across depths
         # and launches only the visible tiles: 1664 score launches/round became 104 at 20k, 688 at 200k.
+        # THE SELECTION IS A TWO-ARM `select` (plain / candidate-pruned), the ordinary program's own control
+        # (`_step_program`'s `ixchunks` branch): the round's `C4.R_PFSEL[ratio]` register, written per round
+        # from the visible tiles (``C4.prefilter_flag``: 0 below 16 tiles, 1 from 32768 visible keys), picks
+        # the arm at run time. The program shape stays constant across depths; at 20k every round's flag is 0,
+        # so the plain launch runs and the path is bit-identical to before.
         reg = C4.R_IX1 if ratio == 1 else C4.R_IX2
         out: list = []
         chunks = ops.get("ixchunks")
         if chunks:
-            for scores, plain_sel, _pfsel in chunks:
+            for scores, plain_sel, pf_sel in chunks:
                 out.append(("take", reg, list(scores)))
                 if plain_sel is not None:
-                    out.append(plain_sel)
+                    if pf_sel is not None and ratio in C4.R_PFSEL:
+                        out.append(
+                            ("select", [(C4.R_PFSEL[ratio], 2)], [0, 1], [[plain_sel], [pf_sel]])
+                        )
+                    else:
+                        out.append(plain_sel)
             if os.environ.get("RESIN_DS41_CP4_DEBUG"):
                 # WHERE the chain writes, and how many launches it takes: the round's listing came back empty
                 # for four boots and every reader I wrote for it was wrong, so print the writer's own binding.
                 _sel = chunks[0][1]
+
+                def _launches(item) -> int:
+                    if not isinstance(item, tuple):
+                        return 1
+                    if item[0] == "take":
+                        return len(item[2]) + 1
+                    return sum(len(arm) for arm in item[3]) + 1
+
                 print(
                     f"[cp4ix] rank {self.rank} L{layer} slice {slice_} ratio {ratio}: "
-                    f"{sum(len(x[2]) + 1 for x in out)} launches, {len(chunks)} chunks; "
+                    f"{sum(_launches(x) for x in out)} launches, {len(chunks)} chunks; "
                     f"sel ix_list {_sel.addresses[_sel.index('ix_list')]:#x} "
                     f"ix_lslots {_sel.addresses[_sel.index('ix_lslots')]:#x} "
                     f"ix_vis {_sel.addresses[_sel.index('ix_vis')]:#x} "

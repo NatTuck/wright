@@ -599,12 +599,24 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
         elif kind == "attn":
             for item in prog["attn"][(section.layer, section.slice)]:
                 if isinstance(item, tuple):
-                    # a `take` group: the visible index-chain score launches (register C4.R_IX1/R_IX2)
-                    _, reg, ops = item
-                    native.take(reg)
-                    for op in ops:
-                        launch(op)
-                    native.end()
+                    if item[0] == "take":
+                        # a `take` group: the visible index-chain score launches (register C4.R_IX1/R_IX2)
+                        _, reg, ops = item
+                        native.take(reg)
+                        for op in ops:
+                            launch(op)
+                        native.end()
+                    else:
+                        # a two-arm index selection (plain one-pass / candidate-pruned): the round's
+                        # C4.R_PFSEL[ratio] register picks the arm through `native.select`'s table -- the same
+                        # control the ordinary step program emits for its column chunks
+                        _, keys, table, arms = item
+                        native.select(keys, table)
+                        for arm in arms:
+                            native.arm()
+                            for op in arm:
+                                launch(op)
+                        native.end()
                 else:
                     launch(item)
         elif kind == "pad":

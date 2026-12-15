@@ -30,6 +30,7 @@ rows, and only the owner of the round's last real token produces logits and DSpa
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -1723,6 +1724,21 @@ R_PENDING = 9
 """state rows of the round's pending record, one per ratio-2 owner (9 .. 9 + len(pending_owners) - 1)"""
 R_HIST_BASE = 12
 """history block rows of the round's pages: block ``start_pos // 256 + k`` at ``R_HIST_BASE + k`` (k < 16)"""
+R_PFSEL = {1: 28, 2: 29}
+"""the prefilter arm of the round's index selection, per ratio (``native.select`` key: 0 plain, 1 pruned).
+
+The ordinary step program's ``_R_PFSEL`` register does the same job for a plan row; a CP4 round runs no fill,
+so the round computes it from its own depth (``prefilter_flag``: ``Counts::pfsel``'s gate, 16 visible key
+tiles) and writes it into this register per round. The rows arm's selection then emits a two-arm
+``native.select`` per column chunk -- the same control the ordinary program uses -- and the register picks
+the plain or the candidate-pruned launch. ``R_HIST_BASE..R_HIST_BASE + 15`` ends at 27, so 28/29 are the next
+two free registers (``round_registers`` guards that they stay free)."""
+PFSEL_MIN_TILES = 16
+"""visible index-key tiles (of 2048) from which the round's selection takes the prefiltered arm.
+
+Mirrors ``model.PREFILTER_MIN_CHUNKS`` and ``crates/resin-gaudi/src/ds41/mod.rs::PREFILTER_MIN_CHUNKS`` (the
+ordinary fill's ``Counts::pfsel`` gate: 16 tiles = 32768 keys -- the first measured rung where the prefilter
+pays; 0.48x at 4k, 0.85x at 16k, 2.64x at 64k, 4.67x at 400k). A test pins all three to one number."""
 CP4_REGISTERS = 64
 """the CP4 program's register count (mirrors gaudi_ds41.rs::CP4_REGISTERS)"""
 
@@ -1732,18 +1748,48 @@ def scaled(base: int, register: int, scale: int) -> tuple[int, int, int]:
     return (int(base), int(register), int(scale))
 
 
+def visible_tiles(rnd: Round, ratio: int) -> int:
+    """Index-key tiles (of 2048) the round's last column sees at ``ratio``: ``ceil((real_end // ratio) / 2048)``.
+
+    The same count the ordinary fill calls ``chunks`` (``ds41/mod.rs``: ``(seen + INDEX_KEYS - 1) / INDEX_KEYS``
+    with ``seen = (pos0 + real) / ratio``), so the round's prefilter gate (``prefilter_flag``) is the ordinary
+    arm's ``PREFILTER_MIN_CHUNKS`` gate on the same units.
+    """
+    return -(-(rnd.real_end // ratio) // 2048)
+
+
+def prefilter_flag(rnd: Round, ratio: int) -> int:
+    """The round's prefilter select key at ``ratio``: 0 = plain one-pass selection, 1 = candidate-pruned.
+
+    Automatic from the round's depth (``visible_tiles >= PFSEL_MIN_TILES``, the ordinary fill's ``Counts::pfsel``
+    gate: 16 tiles = 32768 keys). ``RESIN_DS41_CP4_PFSEL`` overrides it for the 200k A/B in one build: ``0``
+    forces plain, ``1`` forces pruned, unset/empty is automatic. Any other value is refused rather than silently
+    taking an arm. At 20480 tokens every round has ``real_end <= 20480`` -> ratio-1 tiles <= 10 and ratio-2
+    tiles <= 5 -> 0 on every round, so the 20k path is bit-identical to the plain selection.
+    """
+    env = os.environ.get("RESIN_DS41_CP4_PFSEL", "")
+    if env not in ("", "0", "1"):
+        raise Cp4GeometryError(
+            f"RESIN_DS41_CP4_PFSEL={env!r} is not a valid prefilter arm: leave it unset for automatic "
+            f"(>= {PFSEL_MIN_TILES} visible tiles), or set 0 (plain) / 1 (pruned)"
+        )
+    if env in ("0", "1"):
+        return int(env)
+    return int(visible_tiles(rnd, ratio) >= PFSEL_MIN_TILES)
+
+
 def visible_groups(model, rnd: Round) -> tuple[int, int]:
     """The index-chain score groups a round of this depth needs, for ratio 1 and ratio 2.
 
     The rows arm's chain is built for the whole capacity (`ix_chunks = ceil(kmax / ratio / 2048)` tiles, in
     groups of ``IX_CHAIN_G``), and the ordinary step program takes only the visible groups
     (`native.take(_R_IX[ratio])`). A round's last column sees ``real_end / ratio`` entries; its tiles are
-    ``ceil(visible / 2048)`` and its groups ``ceil(tiles / G)``, clamped to what the chain built.
+    ``visible_tiles`` (``ceil(visible / 2048)``) and its groups ``ceil(tiles / G)``, clamped to what the chain
+    built.
     """
-    real_end = rnd.real_end
     out = []
     for ratio in (1, 2):
-        tiles = -(-(real_end // ratio) // 2048)
+        tiles = visible_tiles(rnd, ratio)
         groups = max(1, -(-tiles // 8))
         out.append(min(groups, len(model.score_groups(ratio))))
     return out[0], out[1]
@@ -1784,7 +1830,9 @@ def round_registers(m, rnd: Round, rank: int, ix_groups: tuple[int, int]) -> lis
     past the plan's table raises its own `ValueError` here instead of being swallowed -- a silent 0 would
     scatter that page onto block 0. The 16-block window (`R_HIST_BASE .. R_HIST_BASE + 15`) is exactly
     enough at TP = 1024 (`n_real <= 4096`: ratio-1 pages <= 32 -> k // 2 <= 15; ratio-2 pages <= 16 ->
-    k <= 15); a larger round is refused by `history_copies`' own bound.
+    k <= 15); a larger round is refused by `history_copies`' own bound. `R_PFSEL[1..2]` carry the round's
+    prefilter arm (``prefilter_flag``: 0 at 20k, 1 from 32,768 visible keys), and the guard above refuses a
+    layout where the history window or the pending owners would run into them.
     """
     regs = [0] * CP4_REGISTERS
     cp4 = m.cp4
@@ -1793,6 +1841,11 @@ def round_registers(m, rnd: Round, rank: int, ix_groups: tuple[int, int]) -> lis
         raise Cp4GeometryError(
             f"{len(geo.pending_owners)} ratio-2 owners need registers {R_PENDING}..{R_PENDING + len(geo.pending_owners) - 1}, "
             f"which collide with R_HIST_BASE ({R_HIST_BASE})"
+        )
+    if R_HIST_BASE + 16 > min(R_PFSEL.values()) or max(R_PFSEL.values()) >= CP4_REGISTERS:
+        raise Cp4GeometryError(
+            f"the fixed register layout collides: history blocks use {R_HIST_BASE}..{R_HIST_BASE + 15}, "
+            f"R_PFSEL is {R_PFSEL}, and the file has {CP4_REGISTERS} registers"
         )
     regs[R_START_POS] = rnd.start_pos
     regs[R_WIN_PRIOR] = int(cp4.win_prior_row or 0)
@@ -1803,6 +1856,8 @@ def round_registers(m, rnd: Round, rank: int, ix_groups: tuple[int, int]) -> lis
     regs[R_OWNER_COL] = owner.slice * R + (owner.local % R)
     regs[R_TAIL_SL] = max(0, rnd.ring_tail_end(rank))
     regs[R_IX1], regs[R_IX2] = ix_groups
+    regs[R_PFSEL[1]] = prefilter_flag(rnd, 1)
+    regs[R_PFSEL[2]] = prefilter_flag(rnd, 2)
     if cp4.pending_block is not None:
         for i, layer in enumerate(geo.pending_owners):
             regs[R_PENDING + i] = int(geo.state_row(cp4.pending_block, layer, rnd.real_end - 1))

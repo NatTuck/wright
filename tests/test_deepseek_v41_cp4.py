@@ -1304,6 +1304,197 @@ def test_the_cp4_index_chain_runs_every_column_chunk_not_only_the_last():
     assert out == want
 
 
+def test_the_cp4_index_selection_is_a_two_arm_select_per_chunk():
+    """Each column chunk's selection is the ordinary program's own two-arm control: a `select` over the round's
+    `C4.R_PFSEL[ratio]` register, arm 0 the plain one-pass selection and arm 1 the candidate-pruned one.
+
+    The register is written per round from the round's visible tiles (`C4.prefilter_flag`), so the program's op
+    list is constant across depths and the 20k rounds (flag 0) launch exactly the plain selection they did
+    before. A build whose `_ix_ops` gives no pruned selection (`pf_sel=None`) still emits the plain op directly.
+    """
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41.model import DeepSeekV41Gaudi, Shape
+
+    s = Shape(cp4.R, True)
+    for ratio, reg, pf_reg in ((1, cp4.R_IX1, cp4.R_PFSEL[1]), (2, cp4.R_IX2, cp4.R_PFSEL[2])):
+        chunks = [
+            ([f"score{c}.{g}" for g in range(2)], f"sel{c}", f"pf{c}") for c in range(4)
+        ]
+        fake = SimpleNamespace(
+            tables={s: SimpleNamespace(off={"cmp_blocks1": 0, "cmp_blocks2": 0})},
+            table=0,
+            cp4=SimpleNamespace(buf={"comp_pool": 0}),
+            _cp4_loff0=0,
+            _ix_ops=lambda *a, **k: {"ixp": chunks[-1][0], "ixsel": chunks[-1][1],
+                                     "ixpf": chunks[-1][2], "ixdense": [], "ixchunks": chunks},
+            r={},
+        )
+        out = DeepSeekV41Gaudi._cp4_ix_ops(fake, s, ratio, 20, 0, {"meta": 0, "tok": 0})
+        want = []
+        for scores, sel, pf in chunks:
+            want.append(("take", reg, scores))
+            want.append(("select", [(pf_reg, 2)], [0, 1], [[sel], [pf]]))
+        assert out == want, (ratio, out)
+
+
+def test_the_prefilter_register_is_zero_at_20k_and_one_from_30722():
+    """The round's prefilter arm is the ordinary fill's `Counts::pfsel` gate on the round's own depth:
+    visible tiles = ceil((real_end // ratio) / 2048) >= 16 -> 1 (the first tile count where the prefilter pays;
+    16 tiles = 32768 keys, so the first even real_end that turns ratio 1 on is 30722). Every round of a
+    20,480-token prompt has real_end <= 20480 -> ratio-1 tiles <= 10, ratio-2 tiles <= 5 -> 0 on every round,
+    so the 20k path is bit-identical to the plain selection.
+    """
+    cases = [
+        (4096, 0, 0), (8192, 0, 0), (12288, 0, 0), (16384, 0, 0), (20480, 0, 0),
+        (30720, 0, 0), (30722, 1, 0), (61440, 1, 0), (61442, 1, 1), (200000, 1, 1),
+    ]
+    for real_end, want1, want2 in cases:
+        rnd = cp4.Round(1024, real_end - 4096, 4096)
+        assert rnd.real_end == real_end
+        assert (cp4.prefilter_flag(rnd, 1), cp4.prefilter_flag(rnd, 2)) == (want1, want2), real_end
+    # visible_tiles is the fill's `chunks`: (seen + INDEX_KEYS - 1) / INDEX_KEYS with seen = (pos0 + real) / ratio
+    for real_end in (20480, 32768, 200000):
+        for ratio in (1, 2):
+            seen = real_end // ratio
+            assert cp4.visible_tiles(cp4.Round(1024, real_end - 4096, 4096), ratio) == -(-seen // 2048)
+
+
+def test_the_prefilter_flag_env_override_forces_either_arm(monkeypatch):
+    """`RESIN_DS41_CP4_PFSEL` is the 200k A/B knob in one build: unset automatic, 0 plain, 1 pruned; any other
+    value is refused rather than silently taking an arm."""
+    shallow = cp4.Round(1024, 16384, 4096)  # real_end 20480 -> automatic 0
+    deep = cp4.Round(1024, 196608, 3392)  # real_end 200000 -> automatic 1
+    monkeypatch.delenv("RESIN_DS41_CP4_PFSEL", raising=False)
+    assert (cp4.prefilter_flag(shallow, 1), cp4.prefilter_flag(deep, 1)) == (0, 1)
+    monkeypatch.setenv("RESIN_DS41_CP4_PFSEL", "0")
+    assert (cp4.prefilter_flag(shallow, 1), cp4.prefilter_flag(deep, 1)) == (0, 0)
+    monkeypatch.setenv("RESIN_DS41_CP4_PFSEL", "1")
+    assert (cp4.prefilter_flag(shallow, 1), cp4.prefilter_flag(deep, 1)) == (1, 1)
+    monkeypatch.setenv("RESIN_DS41_CP4_PFSEL", "yes")
+    with pytest.raises(cp4.Cp4GeometryError, match="RESIN_DS41_CP4_PFSEL"):
+        cp4.prefilter_flag(shallow, 1)
+
+
+def test_the_round_registers_carry_the_prefilter_arm_and_guard_the_layout(monkeypatch):
+    """`round_registers` writes `R_PFSEL[1..2]` from the round's visible tiles (0 at 20k, 1 from 30722/61442),
+    and refuses a register layout whose fixed slots collide."""
+    m = SimpleNamespace(
+        cp4=SimpleNamespace(
+            win_prior_row=None, win_pub_row=None, pending_block=None, hist_block_rows=None
+        ),
+        geo=SimpleNamespace(pending_owners=(2, 8, 14), ratios=(2, 2, 2, 1)),
+    )
+    monkeypatch.delenv("RESIN_DS41_CP4_PFSEL", raising=False)
+    for real_end, want1, want2 in ((20480, 0, 0), (32768, 1, 0), (65536, 1, 1), (200000, 1, 1)):
+        regs = cp4.round_registers(m, cp4.Round(1024, real_end - 4096, 4096), 0, (1, 1))
+        assert len(regs) == cp4.CP4_REGISTERS
+        assert (regs[cp4.R_PFSEL[1]], regs[cp4.R_PFSEL[2]]) == (want1, want2), real_end
+    assert (cp4.R_PFSEL[1], cp4.R_PFSEL[2]) == (28, 29)
+    # the 16-block history window must not run into the prefilter registers
+    assert cp4.R_HIST_BASE + 16 <= min(cp4.R_PFSEL.values())
+    monkeypatch.setenv("RESIN_DS41_CP4_PFSEL", "0")
+    assert cp4.round_registers(m, cp4.Round(1024, 196608, 3392), 0, (1, 1))[cp4.R_PFSEL[1]] == 0
+    monkeypatch.delenv("RESIN_DS41_CP4_PFSEL", raising=False)
+    monkeypatch.setattr(cp4, "R_PFSEL", {1: 27, 2: 28})
+    with pytest.raises(cp4.Cp4GeometryError, match="register layout collides"):
+        cp4.round_registers(m, cp4.Round(1024, 0, 4096), 0, (1, 1))
+
+
+def test_the_prefilter_min_tiles_is_the_ordinary_gate_in_both_languages():
+    """`cp4.PFSEL_MIN_TILES` is the round's copy of the ordinary fill's `PREFILTER_MIN_CHUNKS` gate; all three
+    places (cp4.py, model.py, crates/resin-gaudi/src/ds41/mod.rs) must say 16."""
+    import re
+    from pathlib import Path
+
+    from resin_models_gaudi.deepseek_v41 import model as M
+
+    assert cp4.PFSEL_MIN_TILES == M.PREFILTER_MIN_CHUNKS == 16
+    src = (
+        Path(__file__).resolve().parents[1] / "crates/resin-gaudi/src/ds41/mod.rs"
+    ).read_text()
+    m = re.search(r"pub const PREFILTER_MIN_CHUNKS: i64 = (\d+);", src)
+    assert m and int(m.group(1)) == cp4.PFSEL_MIN_TILES, "ds41/mod.rs's PREFILTER_MIN_CHUNKS moved"
+
+
+class _SelectStub(_Stub):
+    """`_Stub` with one attn section carrying a two-arm selection, to exercise `native.cp4_program`'s select."""
+
+    def _cp4_program(self, rnd):
+        prog = super()._cp4_program(rnd)
+        plain, pruned = self.op("ixr_sel_plain"), self.op("ixr_selpf_pruned")
+        self.select_handles = (plain.recipe.handle, pruned.recipe.handle)
+        prog["attn"][(20, 0)] = [
+            self.op("score"),
+            ("select", [(cp4.R_PFSEL[1], 2)], [0, 1], [[plain], [pruned]]),
+        ]
+        return prog
+
+
+def test_the_cp4_program_selects_the_prefilter_arm_by_the_round_register():
+    """The real `_cp4_program` over a source layer emits a two-arm `select` per column chunk -- arm 0 the plain
+    selection (`ixr_sel`), arm 1 the candidate-pruned one (`ixr_selpf`), keyed by `C4.R_PFSEL[ratio]` -- and
+    `native.cp4_program` resolves the arm from the round's register file (0 -> plain, 1 -> pruned)."""
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41 import native as N
+
+    m = _prog_model()
+    prog = m._cp4_program(cp4.Round(1024, 0, 4096))
+    for ratio, layer in ((1, 20), (2, 2)):
+        items = prog["attn"][(layer, 0)]
+        selects = [it for it in items if isinstance(it, tuple) and it[0] == "select"]
+        assert len(selects) == 4, (layer, len(selects))  # one per column chunk of the slice
+        for _, keys, table, arms in selects:
+            assert keys == [(cp4.R_PFSEL[ratio], 2)] and table == [0, 1]
+            assert len(arms) == 2 and len(arms[0]) == 1 and len(arms[1]) == 1
+            plain, pruned = arms[0][0].recipe.name, arms[1][0].recipe.name
+            assert "ixr_sel" in plain and "ixr_selpf" not in plain, plain
+            assert "ixr_selpf" in pruned, pruned
+        # the take groups still carry only the score launches
+        takes = [it for it in items if isinstance(it, tuple) and it[0] == "take"]
+        assert len(takes) == 4 and all(
+            all("ixr_score" in op.recipe.name for op in t[2]) for t in takes
+        ), layer
+    stub = _SelectStub(CFG, 40, 1024)
+    p, _dyn = N.cp4_program(SimpleNamespace(model=stub), round_of(), allow_partial=True)
+    regs = [0] * cp4.CP4_REGISTERS
+    regs[cp4.R_PFSEL[1]] = 0
+    calls0 = [c[1][0] for c in p.calls(regs, p.sections) if c[0] == "launch"]
+    regs[cp4.R_PFSEL[1]] = 1
+    calls1 = [c[1][0] for c in p.calls(regs, p.sections) if c[0] == "launch"]
+    plain, pruned = stub.select_handles
+    assert plain in calls0 and pruned not in calls0
+    assert pruned in calls1 and plain not in calls1
+
+
+def test_the_cp4_program_op_count_grows_only_by_the_prefilter_arms():
+    """The program's emitted op list at the `_prog_model` geometry (kmax 66560 -> 5 ratio-1 and 3 ratio-2 score
+    groups per chunk): 64 two-arm selects (4 chunks x 8 source layers x 2 slices), 400 index launches (272
+    score launches in the take groups + 128 selection arm launches) and 308 other attention launches -> 708.
+    Without the pruned arm the list is 644: the select adds exactly one launch per selection to the emitted
+    list, and the run-time launch count is unchanged (the round's register picks one arm)."""
+    m = _prog_model()
+    prog = m._cp4_program(cp4.Round(1024, 0, 4096))
+    selects = index_launches = other = 0
+    for items in prog["attn"].values():
+        for it in items:
+            if isinstance(it, tuple):
+                if it[0] == "take":
+                    index_launches += len(it[2])
+                else:
+                    assert it[0] == "select"
+                    selects += 1
+                    assert len(it[3]) == 2
+                    index_launches += sum(len(arm) for arm in it[3])
+            else:
+                other += 1
+    assert selects == 64
+    assert index_launches == 400
+    assert other == 308
+    assert index_launches + other == 708
+
+
 def test_the_bind_guard_sees_the_ordinary_buffers_too():
     """`_cp4_check_binds` must check EVERY allocation, not just the CP4 `buf()` set.
 
