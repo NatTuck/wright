@@ -57,9 +57,10 @@ REPLAY_TOKENS = 0
 # The CP4 round's program cache is BOUNDED: a 512k context is ~128 rounds a request and a program is ~1000
 # ops, so an unbounded cache grows with every request's every round. A miss costs a host walk, not a compile.
 _CP4_PROGRAMS = 8
-# and the round's host tables' ring: an h2d reads pinned host memory asynchronously, so an array must outlive
-# its copy. Eight rounds of slack is far more than one stream is ever behind, and it bounds the memory.
-_CP4_HOST_STEPS = 8
+# and the round's host tables' pinned staging sets: the copies are asynchronous, so a set must not be rewritten
+# while its copies are in flight. Two sets are enough because the wait is then for the round before the previous
+# one -- whose copies landed before that round's kernels started.
+_CP4_PIN_SETS = 2
 
 
 def _write_snapshot(runner, path, phase, sequences) -> None:
@@ -448,22 +449,35 @@ class DeepSeekV41GaudiRunner:
         _mark("a")
         program, upload, registers = self._cp4_programs(rnd)
         _mark("program")
-        # the host tables' ring: this round gets a fresh list and the arrays of `_CP4_HOST_STEPS` rounds ago are
-        # released (see the constant)
-        self._cp4_host_ring.append(self._cp4_host)
-        while len(self._cp4_host_ring) > _CP4_HOST_STEPS:
-            self._cp4_host_ring.pop(0)
-        self._cp4_host = []
-        self._cp4_upload_step_tables(rnd, plan)
+        # WHICH ROWS SAMPLE: the Engine's `sampling_mask`, one flag a row. An intermediate prefill chunk does NOT
+        # sample -- its token is discarded (`engine.rs::prepare_progress` keeps `sampled_tokens` only when
+        # `scheduled.sample`, and `planning.rs` sets that only at the prompt's end) -- and all the Engine requires
+        # of it is a non-empty one-token row (`validate_runner_output`). So a round with no sampled row skips the
+        # head section -- the owner column's gather, the three broadcasts, `cp4/head`'s 331 MB weight read and the
+        # vocabulary all-gather -- and the sampler with its `wait_stage` drain, and returns a placeholder token.
+        # Every rank decides this from the plan, which is the same on every rank, so the collectives stay matched.
+        sampled = [bool(v) for v in plan.sampling_mask]
+        any_sampled = any(sampled)
+        # the round's pinned staging set: the host builds and queues this round's tables while the PREVIOUS
+        # round's kernels still run (`_cp4_pin_begin`)
+        pin = self._cp4_pin_begin()
+        self._cp4_upload_step_tables(rnd, plan, pin)
         _mark("step_tables")
-        self._cp4_upload_tables(rnd, upload)
+        self._cp4_upload_tables(rnd, upload, pin)
         _mark("tables")
-        self.executor.cp4_pass(
-            program, upload, list(range(len(program.sections))), "cp4 round", registers
-        )
+        self._cp4_pin_end(pin)
+        # THE HEAD SECTION IS THE LAST ONE and the only thing that reads the round's last column, so skipping it
+        # is passing every section but it. Indices, not names: `section_of` resolves a name by a linear scan of
+        # the program's ~1000 sections, which for every section would be a scan of the whole program.
+        sections = list(range(len(program.sections)))
+        if not any_sampled:
+            sections = [i for i, name in enumerate(program.sections) if name != "head"]
+        self.executor.cp4_pass(program, upload, sections, "cp4 round", registers)
         _mark("submit")
         self._cp4_print_probe()
-        if os.environ.get("RESIN_DS41_CP4_DEBUG"):
+        if any_sampled and os.environ.get("RESIN_DS41_CP4_DEBUG"):
+            # the dump reads the compact logits the head gathered, so with the head skipped it would print the
+            # PREVIOUS round's logits as this one's
             self._cp4_debug(rnd)
         # DIAGNOSTIC ONLY, and guarded by the same env as the dump it feeds: the step's row identity, so
         # `dump_step` can say WHICH row the logits it prints belong to. Without it a dump that reads one row's
@@ -474,30 +488,44 @@ class DeepSeekV41GaudiRunner:
             m._last_rows = int(rows)
         _top_n = max((int(getattr(p, "top_logprobs", 0) or 0) for p in plan.sampling_params), default=0)
         params = plan_params(plan, m.d.vocab)
-        if os.environ.get("RESIN_DS41_CP4_DEBUG"):
+        if any_sampled and os.environ.get("RESIN_DS41_CP4_DEBUG"):
             print(
                 f"[cp4smp] rank {self.rank} params row0 {np.asarray(params, np.float32)[0].tolist()}",
                 file=__import__("sys").stderr,
                 flush=True,
             )
-        try:
-            tokens, lp, top_ids, top_lp = self.executor.cp4_sample(
-                np.asarray(params, np.float32).tolist(), rows
-            )
-        except Exception:
-            # the sampler refused its own output: show what it was given and what it produced
-            m.device.sync()
-            first = np.asarray(m.device.d2h(m.logits_all, (8,), np.float32))
-            staged = np.asarray(
-                m.device.d2h(m.sampled_buf, (16,), np.int32)
-            )
-            print(
-                f"[cp4smp-fail] rank {self.rank} logits_all[0:8] {first.tolist()} "
-                f"staged[0:16] {staged.tolist()}",
-                file=__import__("sys").stderr,
-                flush=True,
-            )
-            raise
+        if any_sampled:
+            try:
+                tokens, lp, top_ids, top_lp = self.executor.cp4_sample(
+                    np.asarray(params, np.float32).tolist(), rows
+                )
+            except Exception:
+                # the sampler refused its own output: show what it was given and what it produced
+                m.device.sync()
+                first = np.asarray(m.device.d2h(m.logits_all, (8,), np.float32))
+                staged = np.asarray(
+                    m.device.d2h(m.sampled_buf, (16,), np.int32)
+                )
+                print(
+                    f"[cp4smp-fail] rank {self.rank} logits_all[0:8] {first.tolist()} "
+                    f"staged[0:16] {staged.tolist()}",
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
+                raise
+            if len(tokens) != rows:
+                raise RuntimeError(f"the CP4 sampler returned {len(tokens)} tokens for {rows} rows")
+        else:
+            # NO ROW SAMPLES, so no head and no sampler: the Engine discards every one of these tokens and needs
+            # only a non-empty row (`engine.rs::validate_runner_output`). A row's own last prompt token is a real
+            # vocabulary token, so nothing downstream that reads it can be handed an out-of-vocabulary id.
+            tokens = []
+            for r in range(rows):
+                end = int(plan.token_indptr[r + 1])
+                tokens.append(
+                    int(plan.token_ids[end - 1]) if end > int(plan.token_indptr[r]) else 0
+                )
+            lp, top_ids, top_lp = [], [], []
         # THE TOP-K EVIDENCE, printed BEFORE `ForwardOutput` is built: the Engine's
         # `validate_requested_logprobs` runs after this function returns, so a `top_logprobs > 0` request raises
         # there and this print is the only place the sampler's own top-k can be seen.
@@ -505,7 +533,7 @@ class DeepSeekV41GaudiRunner:
         # buffer the tokens came from, read after `wait_stage`. Nothing here reads the device again -- the first
         # version of this diagnostic d2h'd `m.sampled[...]` and the params table, which added three transfers to
         # a request that must add none.
-        if os.environ.get("RESIN_DS41_HEAD_DEBUG"):
+        if any_sampled and os.environ.get("RESIN_DS41_HEAD_DEBUG"):
             from resin_models_gaudi.common.sampling import TOP_MAX
             from resin_models_gaudi.deepseek_v41.topk import row_counts
 
@@ -521,8 +549,6 @@ class DeepSeekV41GaudiRunner:
                 file=__import__("sys").stderr,
                 flush=True,
             )
-        if len(tokens) != rows:
-            raise RuntimeError(f"the CP4 sampler returned {len(tokens)} tokens for {rows} rows")
         _mark("sample")
         if _hp:
             print(
@@ -531,7 +557,8 @@ class DeepSeekV41GaudiRunner:
                 f"step_tables {1e3 * (_t['step_tables'] - _t['program']):7.1f} ms  "
                 f"tables {1e3 * (_t['tables'] - _t['step_tables']):7.1f} ms  "
                 f"submit {1e3 * (_t['submit'] - _t['tables']):7.1f} ms  "
-                f"sample {1e3 * (_t['sample'] - _t['submit']):7.1f} ms",
+                f"sample {1e3 * (_t['sample'] - _t['submit']):7.1f} ms  "
+                f"sampled {int(any_sampled)}",
                 file=__import__("sys").stderr,
                 flush=True,
             )
@@ -1737,7 +1764,56 @@ class DeepSeekV41GaudiRunner:
         self._check_cp4_dyn(dyn, registers)
         return program, upload, registers
 
-    def _cp4_upload_tables(self, rnd, upload) -> None:
+    def _cp4_pin_begin(self) -> int:
+        """This round's pinned host staging set, ready to be written.
+
+        The round's tables are ~86 MB (step tables ~3 MB, the index tables ~33 MB, the Engram tables ~50 MB, the
+        slot tables ~3 MB) and were uploaded with blocking `h2d`, which WAITS FOR THE STREAM: `rg_h2d` waits on
+        its last chunk's event, and an event completes when everything ahead of it on the stream does -- so the
+        host could not build or copy the next round's tables until the previous round's device work was done, and
+        the ~0.3 s of host table work sat BESIDE the ~1.08 s device half instead of behind it. `h2d_async` copies
+        straight from pinned memory ON THE STREAM, so round N+1's tables are ordered after round N's kernels and
+        before round N+1's, and the host does not wait for either.
+
+        The one thing an asynchronous copy needs is a host buffer that is not rewritten while its copy is still
+        in flight, so the pinned buffers are DOUBLE-BUFFERED (`_CP4_PIN_SETS`): a set is waited on before it is
+        refilled, and its event is recorded after its last copy (`_cp4_pin_end`). With two sets that wait is for
+        the round BEFORE the previous one, whose copies landed before that round's kernels started -- so it is a
+        query, not a stall.
+        """
+        k = self._cp4_pin_turn
+        self._cp4_pin_turn = (k + 1) % _CP4_PIN_SETS
+        if self._cp4_pin_pending[k]:
+            self.model.device.wait(self._cp4_pin_events + k)
+            self._cp4_pin_pending[k] = False
+        return k
+
+    def _cp4_pin_end(self, k: int) -> None:
+        """Close staging set ``k``: its event completes when its copies have landed, and then it is free."""
+        self.model.device.record(self._cp4_pin_events + k)
+        self._cp4_pin_pending[k] = True
+
+    def _cp4_send(self, k: int, name: str, address: int, array) -> None:
+        """Stage ``array`` in set ``k``'s pinned buffer ``name`` and queue its copy on the stream.
+
+        ``name`` is the table's identity within a round, so the buffer is reused by the round after next rather
+        than allocated again; it is sized on first use, which for a fixed geometry happens once. The copy is
+        asynchronous and reads pinned host memory, so the array itself is released as soon as it has been
+        memcpy'd -- nothing keeps a round's arrays alive any more.
+        """
+        data = np.ascontiguousarray(array)
+        nbytes = data.nbytes
+        if not nbytes:
+            return
+        pins = self._cp4_pin_sets[k]
+        buf = pins.get(name)
+        if buf is None or buf.nbytes < nbytes:
+            buf = self.model.device.host_buffer(nbytes, np.uint8)
+            pins[name] = buf
+        buf[:nbytes].view(data.dtype)[:] = data.reshape(-1)
+        self.model.device.h2d_async(address, buf[:nbytes])
+
+    def _cp4_upload_tables(self, rnd, upload, pin: int) -> None:
         """Upload the round's host tables, then run the upload program (one section, no launch)."""
 
         m = self.model
@@ -1750,7 +1826,6 @@ class DeepSeekV41GaudiRunner:
             if address is None:
                 continue
             array = np.ascontiguousarray(values, np.int32)
-            self._cp4_host.append(array)
             if os.environ.get("RESIN_DS41_CP4_DEBUG") and (
                 name.startswith("stage_rows.") or name == "win_slots"
             ):
@@ -1773,9 +1848,9 @@ class DeepSeekV41GaudiRunner:
                     ),
                     flush=True,
                 )
-            m.device.h2d(address, array)
+            self._cp4_send(pin, name, address, array)
 
-    def _cp4_upload_step_tables(self, rnd, plan) -> None:
+    def _cp4_upload_step_tables(self, rnd, plan, pin: int) -> None:
         """The round's per-slice STEP tables: the tokens, the rotary tables (both ratios, and their inverses),
         ``meta`` and the round's own INDEX tables.
 
@@ -1799,8 +1874,7 @@ class DeepSeekV41GaudiRunner:
             real = min(max(0, rnd.n_real - first), C4.R)
             piece = np.zeros(C4.R, np.int32)
             piece[:real] = row_tokens[first : first + real]
-            self._cp4_host.append(piece)
-            m.device.h2d(b["cp4_tok"] + 4 * C4.R * sl, piece)
+            self._cp4_send(pin, f"cp4_tok.{sl}", b["cp4_tok"] + 4 * C4.R * sl, piece)
             if os.environ.get("RESIN_DS41_CP4_DEBUG"):
                 back = np.asarray(
                     m.device.d2h(b["cp4_tok"] + 4 * C4.R * sl, (8,), np.int32)
@@ -1815,31 +1889,30 @@ class DeepSeekV41GaudiRunner:
             positions = np.arange(pos0, pos0 + C4.R)
             for r in (0, 1):
                 cs = np.ascontiguousarray(m._cs_all[r][positions], np.float32)
-                self._cp4_host.append(cs)
-                m.device.h2d(b[f"cp4_cs{r}"] + 4 * 128 * C4.R * sl, cs)
+                self._cp4_send(pin, f"cp4_cs{r}.{sl}", b[f"cp4_cs{r}"] + 4 * 128 * C4.R * sl, cs)
                 # the inverse is cs with its last 64 lanes negated (the fill's own rule)
                 inverse = cs.copy()
                 inverse[:, 64:] = -inverse[:, 64:]
-                self._cp4_host.append(inverse)
-                m.device.h2d(b[f"cp4_cs{r}_inv"] + 4 * 128 * C4.R * sl, inverse)
+                self._cp4_send(
+                    pin, f"cp4_cs{r}_inv.{sl}", b[f"cp4_cs{r}_inv"] + 4 * 128 * C4.R * sl, inverse
+                )
             # the compressor's per-round tables: the group rotary at each group's FIRST token, the group
             # records, and the pending rows (a round stores its state explicitly, so all -1)
             cs1 = m._cs_all[1]
             g1 = np.ascontiguousarray(cs1[positions], np.float32)          # (R, 128) per column
-            self._cp4_host.append(g1)
-            m.device.h2d(b["cp4_cs_g1"] + 4 * 128 * C4.R * sl, g1)
+            self._cp4_send(pin, f"cp4_cs_g1.{sl}", b["cp4_cs_g1"] + 4 * 128 * C4.R * sl, g1)
             gpos = positions[0::2]                                          # each ratio-2 group's first token
             g2 = np.ascontiguousarray(cs1[gpos], np.float32)               # (R/2, 128) per group
-            self._cp4_host.append(g2)
-            m.device.h2d(b["cp4_cs_g2"] + 4 * 128 * (C4.R // 2) * sl, g2)
+            self._cp4_send(pin, f"cp4_cs_g2.{sl}", b["cp4_cs_g2"] + 4 * 128 * (C4.R // 2) * sl, g2)
             groups = np.zeros((C4.R // 2, 4), np.int32)
             for g in range(C4.R // 2):
                 c = 2 * g + 1                                              # the group's odd column
                 inside = c < real
                 groups[g, 0] = c - 1 if inside else -1
                 groups[g, 1] = c if inside else 0
-            self._cp4_host.append(groups)
-            m.device.h2d(b["cp4_cmp_groups"] + 4 * 4 * (C4.R // 2) * sl, groups)
+            self._cp4_send(
+                pin, f"cp4_cmp_groups.{sl}", b["cp4_cmp_groups"] + 4 * 4 * (C4.R // 2) * sl, groups
+            )
             # THE PENDING ROW, PER RATIO-2 OWNER. An odd round's last real position opens a group it cannot
             # close; `ds_cstate` writes a record only for a column whose row is >= 0, so leaving every row -1
             # meant nothing was written and the next DECODE completed the group from ZERO state. Each owner
@@ -1851,12 +1924,12 @@ class DeepSeekV41GaudiRunner:
                     rows[real - 1] = int(
                         m.geo.state_row(m.cp4.pending_block, owner_layer, rnd.real_end - 1)
                     )
-                self._cp4_host.append(rows)
-                m.device.h2d(b["cp4_cmp_rows"] + 4 * C4.R * (npend * sl + oi), rows)
+                self._cp4_send(
+                    pin, f"cp4_cmp_rows.{sl}.{oi}", b["cp4_cmp_rows"] + 4 * C4.R * (npend * sl + oi), rows
+                )
             meta = np.zeros(8, np.int32)
             meta[0], meta[1] = pos0, real
-            self._cp4_host.append(meta)
-            m.device.h2d(b["cp4_meta"] + 256 * sl, meta)
+            self._cp4_send(pin, f"cp4_meta.{sl}", b["cp4_meta"] + 256 * sl, meta)
         # THE ROUND'S OWN INDEX GROUP TABLES. The `ixg` launch (`ds_ix_gslot`) derives every tile's slot
         # records and its first key from `blk` and `ix_vis`, and BOTH are written by `Ds41Fill` -- which a
         # round never runs. So every compressed layer built its records out of the previous ORDINARY step's
@@ -1883,10 +1956,9 @@ class DeepSeekV41GaudiRunner:
         )
         _t_ix = time.perf_counter() if _sub else 0.0
         for name, values in index.items():
-            self._cp4_host.append(values)
-            m.device.h2d(b["cp4_" + name], values)
+            self._cp4_send(pin, "ix_" + name, b["cp4_" + name], values)
         _t_ixh = time.perf_counter() if _sub else 0.0
-        self._cp4_upload_engram(rnd, plan, row_tokens)
+        self._cp4_upload_engram(rnd, plan, row_tokens, pin)
         if _sub:
             _t_eg = time.perf_counter()
             print(
@@ -1897,7 +1969,7 @@ class DeepSeekV41GaudiRunner:
                 flush=True,
             )
 
-    def _cp4_upload_engram(self, rnd, plan, row_tokens) -> None:
+    def _cp4_upload_engram(self, rnd, plan, row_tokens, pin: int) -> None:
         """The round's host-Engram gather: one ``(256 * J, R)`` f32 table a (slice, layer).
 
         ``Ds41Fill`` gathers these for a plan row -- ``engram_ids`` then ``engram_gather_into``, one
@@ -1976,10 +2048,10 @@ class DeepSeekV41GaudiRunner:
                 gathered = list(pool.map(gather, jobs))
         else:
             gathered = [gather(job) for job in jobs]
-        # the uploads stay SEQUENTIAL and in the same order, in the caller's thread: the h2d is a blocking
-        # copy on the device stream and must not be issued from several threads at once
+        # the sends stay SEQUENTIAL and in the same order, in the caller's thread: a context's stream is not
+        # thread-safe (`runtime.cpp`: concurrent use of a context is unsupported), so the copies are queued from
+        # one thread even though the gather above is parallel
         for sl, e, layer, rows, data in gathered:
-            self._cp4_host.append(data)
             if os.environ.get("RESIN_DS41_CP4_DEBUG"):
                 # THE ENGRAM TABLE'S OWN NUMBERS at the owner's column, so the two arms' gathered
                 # embeddings compare directly (the ordinary arm prints the same column of its `eg.{layer}`
@@ -1994,9 +2066,10 @@ class DeepSeekV41GaudiRunner:
                     file=__import__("sys").stderr,
                     flush=True,
                 )
-            m.device.h2d(
-                b["cp4_eg_emb"]
-                + 4 * 256 * width * C4.R * (sl * len(layers) + e),
+            self._cp4_send(
+                pin,
+                f"cp4_eg_emb.{sl}.{e}",
+                b["cp4_eg_emb"] + 4 * 256 * width * C4.R * (sl * len(layers) + e),
                 data,
             )
 
@@ -2132,10 +2205,12 @@ class DeepSeekV41GaudiRunner:
                     f"{self.model.cp4_tp})"
                 )
             self._cp4_upload_programs: dict = {}
-            # the uploaded tables must outlive their copies: the current round's arrays, and the previous
-            # rounds' (`_CP4_HOST_STEPS` of them)
-            self._cp4_host: list = []
-            self._cp4_host_ring: list = []
+            # the round's pinned host staging, double-buffered: one dict of pinned arrays a set (allocated on
+            # first use, so the sets hold exactly the tables this geometry uploads), and one event a set
+            self._cp4_pin_sets: list = [{} for _ in range(_CP4_PIN_SETS)]
+            self._cp4_pin_turn = 0
+            self._cp4_pin_pending = [False] * _CP4_PIN_SETS
+            self._cp4_pin_events = self.device.event_slots(_CP4_PIN_SETS)
             self.forward = self._forward_cp4
         else:
             # CP4 IS OFF IN THIS PROCESS: the ordinary full-layer path may serve a prefill only at or below

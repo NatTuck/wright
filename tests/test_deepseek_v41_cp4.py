@@ -2423,7 +2423,7 @@ def test_an_engram_layers_ffn_reads_the_post_engram_stream_not_the_pre_gate_resi
     assert M.cp4_route_input(1, ()) == "x1"
     # the rule must be what the program actually binds: the ROUTE op's own binding dict (found by its first
     # output) must call the helper and must not carry a literal x1
-    src = inspect.getsource(M.DeepSeekV41Gaudi._cp4_program)
+    src = inspect.getsource(M.DeepSeekV41Gaudi._cp4_program_template)
     at = src.index('"cp4_xq": sl("cp4_xq"')
     seg = src[at : at + 900]
     assert "sl(cp4_route_input(layer, self.engram_layers)" in seg, seg[:400]
@@ -2491,7 +2491,7 @@ def test_an_engram_kv_source_collapses_the_post_engram_stream_in_its_compressor(
     assert M.cp4_route_input(2, eng) == "x1", "and the ffn reads the attention's output, a different buffer"
 
     # BOTH bindings use the one helper, so they cannot drift apart again
-    src = inspect.getsource(M.DeepSeekV41Gaudi._cp4_program)
+    src = inspect.getsource(M.DeepSeekV41Gaudi._cp4_program_template)
     at = src.index('self.r["cp4/cmp", R, ratio]')
     seg = src[at : at + 1200]
     assert "cp4_attention_input(layer, self.engram_layers)" in seg, seg[:400]
@@ -2643,3 +2643,418 @@ def test_a_checkpoint_that_routes_more_experts_than_the_kernel_collects_is_REFUS
     # AND THE BOUND IS EXACTLY 8, not "less than 8": 8 routes are all stored (k runs 0..7)
     values["text_config"]["num_experts_per_tok"] = 8
     DeepSeekV41Config.from_hugging_face(values).validate()
+
+
+# ------------------------------------------------------------------ the round's host half: skip and overlap
+def _cp4_round_stub(sampled, *, sections=("embed", "layer 0 seam", "head"), start=cp4.CP4_MIN_TOKENS):
+    """A runner whose `_forward_cp4` reaches its `ForwardOutput` with NO device and NO recipe.
+
+    Stubbed: everything that touches the card (the program cache, the table uploads, the native pass, the sampler
+    and the token record). NOT stubbed: the two decisions these tests are about -- which sections the round
+    submits and whether the sampler runs -- because those are what the code under test decides.
+
+    The row is one full round at ``start``: above ``CP4_MIN_TOKENS``, so it is a round and not selection.
+    """
+    from resin import BatchPhase
+    from resin_models_gaudi.deepseek_v41 import runner as R
+
+    n = cp4.row_tokens(1024)
+    tokens = [(i * 7 + 3) % 1000 for i in range(n)]
+    seen = SimpleNamespace(pass_sections=[], samples=0, pin_order=[], context=[])
+
+    names = list(sections)
+
+    class Program:
+        sections = names
+
+    class Executor:
+        def cp4_pass(self, program, upload, secs, name, registers):
+            seen.pass_sections.append(list(secs))
+
+        def cp4_sample(self, params, rows):
+            seen.samples += 1
+            return [123] * rows, [0.0] * rows, [-1] * (8 * rows), [0.0] * (8 * rows)
+
+    runner = object.__new__(R.DeepSeekV41GaudiRunner)
+    runner.rank = 0
+    runner.cp4_rounds = 0
+    runner.executor = Executor()
+    runner.geometry = SimpleNamespace(window_block_id=lambda slab, slot: 100 * slab + slot)
+    runner.model = SimpleNamespace(cp4_tp=1024, nranks=4, d=SimpleNamespace(vocab=1000))
+
+    def before(sequence, start_pos, first, ids):
+        seen.context.append(("before", start_pos))
+
+    def record_seen(sequence, start_pos, row_tokens):
+        seen.context.append(("seen", start_pos, len(row_tokens)))
+
+    runner._context = SimpleNamespace(before=before, seen=record_seen)
+    runner._cp4_bind_window_page = lambda rnd, plan: None
+    runner._cp4_programs = lambda rnd: (Program(), object(), [0] * 8)
+    runner._cp4_pin_begin = lambda: seen.pin_order.append("begin") or 0
+    runner._cp4_pin_end = lambda k: seen.pin_order.append("end")
+    runner._cp4_upload_step_tables = lambda rnd, plan, pin: seen.pin_order.append("step")
+    runner._cp4_upload_tables = lambda rnd, upload, pin: seen.pin_order.append("tables")
+    group = SimpleNamespace(
+        block_indptr=[0, 2],
+        block_slab_ids=[3, 4],
+        block_slotnums=[5, 6],
+        block_table_start_indices=[0],
+    )
+    params = SimpleNamespace(
+        temperature=0.0, top_p=1.0, top_k=None, top_logprobs=0, logprobs=False, seed=1
+    )
+    plan = SimpleNamespace(
+        phase=BatchPhase.PREFILL,
+        sequence_ids=[7],
+        context_lengths=[start],
+        token_indptr=[0, n],
+        token_ids=tokens,
+        sampling_mask=[sampled],
+        sampling_params=[params],
+        cache_groups=[group],
+        needs_logprobs=False,
+    )
+    return runner, plan, seen, tokens
+
+
+def test_an_unsampled_round_skips_the_head_section_and_the_sampler():
+    """AN INTERMEDIATE PREFILL CHUNK SAMPLES NOTHING, so it runs no head and no sampler.
+
+    The Engine sets `sampling_mask` only for a row whose prompt ends at this step (`planning.rs`), discards the
+    token of every other row (`engine.rs::prepare_progress`), and requires only a non-empty one-token row
+    (`validate_runner_output`). The round used to run the whole head section -- the owner column's gather, the
+    three broadcasts, `cp4/head`'s 331 MB weight read and the vocabulary all-gather -- and then the sampler,
+    whose `wait_stage` DRAINS the stream, for a token nothing reads. On a 128-round 512k prompt that is 127
+    heads and 127 drains.
+
+    What is pinned: the section list the round submits omits `head` (and only `head`), the sampler is not
+    called, and the row still comes back with one token per row -- the row's own last prompt token, which is a
+    real vocabulary token -- with no logprobs. The record still happens: a skipped sample is not a skipped round.
+    """
+    from resin_models_gaudi.deepseek_v41 import runner as R
+
+    runner, plan, seen, tokens = _cp4_round_stub(sampled=False)
+    out = R.DeepSeekV41GaudiRunner._forward_cp4(runner, plan)
+    assert seen.samples == 0, "the sampler ran for a round with no sampled row"
+    # every section but `head`, in the program's order
+    assert seen.pass_sections == [[0, 1]], seen.pass_sections
+    # the row's own last prompt token, not a sampled one, and NO logprobs
+    assert list(out.token_ids) == [tokens[-1]], (list(out.token_ids), tokens[-1])
+    assert out.logprobs is None and out.top_token_ids is None
+    # the round is still recorded, so the next step's Engram hash and the window tails see its tokens
+    assert [c[0] for c in seen.context] == ["before", "seen"], seen.context
+    assert seen.context[1][2] == len(tokens)
+    # and the host tables were staged before the pass and closed after them
+    assert seen.pin_order == ["begin", "step", "tables", "end"], seen.pin_order
+
+
+def test_a_sampled_round_still_runs_the_whole_program_and_the_sampler():
+    """THE CONTROL: the last chunk of a prompt samples, so it runs every section (the head included) and the
+    sampler. Without this, a change that skipped the head ALWAYS would pass the test above."""
+    from resin_models_gaudi.deepseek_v41 import runner as R
+
+    runner, plan, seen, _ = _cp4_round_stub(sampled=True)
+    out = R.DeepSeekV41GaudiRunner._forward_cp4(runner, plan)
+    assert seen.samples == 1, "the sampled round did not run the sampler"
+    assert seen.pass_sections == [[0, 1, 2]], "the sampled round dropped a section"
+    assert list(out.token_ids) == [123], "the sampled token was not returned"
+
+
+def test_a_round_decides_the_head_from_the_plans_own_sampling_mask():
+    """Every rank must agree about the head section, because its collectives are broadcasts and an all-gather:
+    a rank that skipped it would leave the other three waiting. The decision is therefore taken from the PLAN's
+    `sampling_mask` -- the same array on every rank -- and not from anything rank-local."""
+    import inspect
+
+    from resin_models_gaudi.deepseek_v41 import runner as R
+
+    src = inspect.getsource(R.DeepSeekV41GaudiRunner._forward_cp4)
+    assert "sampled = [bool(v) for v in plan.sampling_mask]" in src, (
+        "the head decision does not come from the plan's sampling_mask, so the ranks can disagree"
+    )
+    # and the skip is the head section alone: the program's own name for it
+    assert 'name != "head"' in src, "the skipped section is not named `head`"
+    assert "if not any_sampled:" in src and "if any_sampled:" in src
+
+
+def test_the_rounds_tables_are_staged_in_pinned_memory_not_blocking_uploads():
+    """THE OVERLAP'S MECHANISM: the round's tables are copied with `h2d_async` from pinned host buffers.
+
+    A blocking `h2d` WAITS FOR THE STREAM (`rg_h2d` waits on its last chunk's event, and an event completes when
+    everything ahead of it on the stream does), so while round N's kernels ran the host could not build or copy
+    round N+1's tables: the ~0.3 s of host table work sat beside the ~1.08 s device half instead of behind it.
+    Asynchronous copies from pinned memory are ordered on the stream, so the host queues them and moves on.
+
+    Pinned by source, because the alternative -- a device run -- cannot tell an overlapped round from a lucky one:
+    no `m.device.h2d(` may remain in the three upload methods, each must go through `_cp4_send`, and the pinned
+    buffers must be DOUBLE-BUFFERED with an event a set (`_cp4_pin_begin`/`_cp4_pin_end`).
+    """
+    import inspect
+
+    from resin_models_gaudi.deepseek_v41 import runner as R
+
+    for name in (
+        "_cp4_upload_step_tables",
+        "_cp4_upload_tables",
+        "_cp4_upload_engram",
+    ):
+        src = inspect.getsource(getattr(R.DeepSeekV41GaudiRunner, name))
+        assert ".h2d(" not in src, f"{name} still makes a blocking upload"
+        assert "_cp4_send(" in src, f"{name} does not stage through `_cp4_send`"
+    send = inspect.getsource(R.DeepSeekV41GaudiRunner._cp4_send)
+    assert "h2d_async(" in send and "host_buffer(" in send, (
+        "`_cp4_send` does not copy from a pinned host buffer"
+    )
+    # double buffering with an event a set: the set is waited on before it is refilled and its event recorded
+    # after its last copy
+    begin = inspect.getsource(R.DeepSeekV41GaudiRunner._cp4_pin_begin)
+    end = inspect.getsource(R.DeepSeekV41GaudiRunner._cp4_pin_end)
+    assert ".wait(" in begin and ".record(" in end
+    assert R._CP4_PIN_SETS >= 2, "one staging set cannot overlap: the next round would overwrite it"
+    # and the round closes the set BEFORE the pass, so the event covers the copies and not the kernels
+    src = inspect.getsource(R.DeepSeekV41GaudiRunner._forward_cp4)
+    assert src.index("self._cp4_pin_end(pin)") < src.index("self.executor.cp4_pass("), (
+        "the staging set's event is recorded after the pass, so it waits for the round's kernels too"
+    )
+
+
+# ------------------------------------------------------------------ the round program's geometry cache
+def test_a_new_geometry_re_lists_the_program_instead_of_rebuilding_it():
+    """THE OP LIST IS GEOMETRY-INDEPENDENT, so it is built once and re-listed per round.
+
+    `_cp4_program` was ~500 ms of host time per distinct geometry (`_cp4_programs`'s cache key carries
+    `n_real`, `start_pos == 0` and the owner), and a 20k request visits three geometries (4096, 3840, 256) and a
+    200k one two. Almost none of that is the round's: every address in the op list is a fixed buffer offset or a
+    `Scaled` operand over the register file. What IS the round's is the handful of fields `_cp4_geometry` fills.
+
+    Pinned here by counting the two calls: one template build for three geometries, one re-list each. And with
+    the debug capture on the template is keyed by the owner too, because the capture addresses name the owner's
+    column -- the one case where the op list itself is the owner's.
+    """
+    from resin_models_gaudi.deepseek_v41 import model as M
+
+    calls: list = []
+
+    class Stub:
+        _cp4_capture = False
+
+        def _cp4_program_template(self, tp, owner=None):
+            calls.append(("build", tp, owner))
+            return {"tmpl": tp, "owner": owner}
+
+        def _cp4_geometry(self, tmpl, rnd):
+            calls.append(("list", rnd.n_real))
+            return {"tmpl": tmpl, "rnd": rnd}
+
+    stub = Stub()
+    full = cp4.Round(1024, 0, 4096)          # owner rank 3
+    padded = cp4.Round(1024, 4096, 3840)     # owner rank 3, another geometry
+    short = cp4.Round(1024, 8192, 256)       # owner rank 0, a third
+    p1 = M.DeepSeekV41Gaudi._cp4_program(stub, full)
+    p2 = M.DeepSeekV41Gaudi._cp4_program(stub, padded)
+    p3 = M.DeepSeekV41Gaudi._cp4_program(stub, short)
+    assert calls == [("build", 1024, None), ("list", 4096), ("list", 3840), ("list", 256)], calls
+    assert p1["tmpl"] is p2["tmpl"] is p3["tmpl"], "a new geometry rebuilt the template"
+    assert p3["rnd"] is short and stub._cp4_last == (short, p3), "the round was not recorded for the dump"
+    # the capture build is keyed by the owner: its addresses name the owner's column, so it is the op list's
+    stub._cp4_capture = True
+    calls.clear()
+    M.DeepSeekV41Gaudi._cp4_program(stub, full)
+    M.DeepSeekV41Gaudi._cp4_program(stub, full)
+    M.DeepSeekV41Gaudi._cp4_program(stub, short)
+    assert calls == [
+        ("build", 1024, full.owner), ("list", 4096),
+        ("list", 4096),
+        ("build", 1024, short.owner), ("list", 256),
+    ], calls
+
+
+def test_the_template_build_takes_no_round_and_the_fill_owns_every_round_field():
+    """WHICH FIELDS ARE THE ROUND'S, stated once so the two halves cannot drift: the template build must not
+    read a round at all (a rebuild for a new geometry would then be unavoidable), and `_cp4_geometry` must fill
+    every field that used to come from one.
+
+    A code scan, not a comment scan: the template's prose names the round's helpers, its code may not.
+    """
+    import inspect
+
+    from resin_models_gaudi.deepseek_v41 import model as M
+
+    def code(fn):
+        return "\n".join(
+            ln for ln in inspect.getsource(fn).splitlines() if not ln.strip().startswith("#")
+        )
+
+    tmpl = code(M.DeepSeekV41Gaudi._cp4_program_template)
+    # the ONE place the name may appear is the placeholder key itself
+    reads = [
+        ln
+        for ln in tmpl.splitlines()
+        if "rnd" in ln and '"rnd": None' not in ln
+    ]
+    assert not reads, (
+        "the template build reads a round, so it cannot be shared across geometries:\n"
+        + "\n".join(reads)
+    )
+    # the geometry-dependent fields, each filled from the round
+    fill = code(M.DeepSeekV41Gaudi._cp4_geometry)
+    for field in ("win_copy", "publish", "hist_publish", "seam", "head_bcast", "rnd", "dyn"):
+        assert f'prog["{field}"]' in fill, f"`_cp4_geometry` does not fill `{field}`"
+    # and the template leaves them as placeholders rather than half-built
+    assert '"win_copy": None' in tmpl and '"publish": None' in tmpl and '"rnd": None' in tmpl
+    # the round's own payloads, spelled out: a window seam per round, the seam's collectives per layer, the
+    # publication's copies and the head's broadcast root
+    for call in ("C4.window_seam(rnd", "C4.comp_seam(rnd", "C4.publish_copies(rnd",
+                 "C4.history_copies(rnd", "rnd.owner.rank"):
+        assert call in fill, f"`_cp4_geometry` does not take {call}"
+
+
+def _prog_model():
+    """A model with only the state `_cp4_program` reads, so the REAL builder and its helpers run (no device, no
+    recipe). It SUBCLASSES the model, so `_op`, `_ix_ops`, `_cp4_ix_ops`, `_cp4_weights`, `score_groups` and the
+    `ix_*` sizing are the model's own -- a stub that reimplemented them would test the stub."""
+    from collections import defaultdict
+
+    from resin_models_gaudi.deepseek_v41 import model as M
+
+    class Fake(M.DeepSeekV41Gaudi):
+        pass
+
+    self = object.__new__(Fake)
+
+    # the module's config plus the one method the program build asks it for
+    kv = tuple(CFG.kv_source_layers)
+    self.cfg = SimpleNamespace(
+        **vars(CFG),
+        kv_owner=lambda layer: max([o for o in kv if o <= layer] or [kv[0]]),
+        candidate_source_layer=-1,
+        engram_n_heads=8,
+        vocab_size=129280,
+    )
+    self.n_layers = 40
+    self.nranks = 4
+    self.cp4_tp = 1024
+    self.rank = 0
+    self.engram_layers = tuple(CFG.engram_layer_ids)
+    self._cp4_capture = False
+    self._cp4_dyn = None
+    self.pages = 520
+    self.kmax = 66560
+    self.kc = 4096
+    self.ix_slab, self.ix_visc, self.ix_tile, self.ix_czero = (
+        0x2000000, 0x3000000, 0x4000000, 0x5000000,
+    )
+    self.ix_bbase = 0x6000000
+    self.ix_rbuf = {0: 0x7000000, 1: 0x7100000}
+    self.ix_pbuf = {0: 0x7200000, 1: 0x7300000}
+    self.ix_brbuf = {0: 0x7400000, 1: 0x7500000}
+    self.ix_bpbuf = {0: 0x7600000, 1: 0x7700000}
+    self.loff = defaultdict(lambda: 0x8000000)
+    self._cp4_loff0 = 0x1A0000000
+    self.d = SimpleNamespace(vocab=129280, hidden=5120)
+    self.arena, self.state = 0x100000000, 0x110000000
+    self.logits, self.logits_all = 0x120000000, 0x130000000
+    self.table = 0x140000000
+    self.tables = defaultdict(lambda: SimpleNamespace(off=defaultdict(int)))
+    self.c_identity = defaultdict(lambda: 0x150000000)
+    self.w = defaultdict(lambda: 0x160000000)
+    self.io = defaultdict(lambda: 0x170000000)
+    self.consts = defaultdict(lambda: 0x180000000)
+    self.r = _RecipeDict()
+    self.cp4 = SimpleNamespace(
+        buf=defaultdict(int),
+        buf_size=defaultdict(lambda: 1 << 30),
+        bindings=SimpleNamespace(offsets=defaultdict(int, {"wo_a.groups_here": 2})),
+        weight=lambda layer, name: 0x190000000 + layer,
+        wo_a=lambda layer, g: 0x1A0000000 + 0x10000 * layer + 0x1000 * g,
+        layer=lambda layer: 0x1B0000000 + 0x100000 * layer,
+        win_page_row=lambda layer, publish=False: 1000 + layer,
+        hist_block_rows=None,
+        pending_block=None,
+    )
+    self.cp4.buf.update(
+        {
+            "comp_pool_bytes": 0x1000, "cp4_loff0": 0x1A0000000, "win_slots": 0x1B0000000,
+            "win_lin": 0x1C0000000, "win_src": 0x1D0000000, "cp4_eg_emb": 0x1E0000000,
+            "comp_pool": 0x1F0000000, "cp4_tok": 0x200000000, "cp4_meta": 0x201000000,
+        }
+    )  # fmt: skip
+    self.geo = SimpleNamespace(
+        pending_owners=(2, 8, 14, 20), owners=(2, 8, 14, 20), ratios=(2, 2, 2, 2),
+        owner_pages=lambda owner: 64, owner_offset=lambda owner: 0,
+    )  # fmt: skip
+    self.engram = "host"
+    self._cp4_eg_layers = (1, 14)
+    self.ix_slab_cols = 128
+    self._spans = ()
+    self._cp4_spans = ()
+    return self
+
+
+class _RecipeDict(dict):
+    """A recipe a key: the program build asks for ~30 families and binds no persistent tensor here."""
+
+    def __missing__(self, key):
+        value = SimpleNamespace(name=str(key), handle=len(self) + 1, persistent={},
+                                slot=lambda n: 0)  # fmt: skip
+        self[key] = value
+        return value
+
+
+def test_the_round_program_re_lists_its_ops_and_fills_the_rounds_fields():
+    """THE REAL `_cp4_program` over three geometries: the ops are SHARED and the round's fields DIFFER.
+
+    This is what makes the template cache safe to ship: the op list is built once (`_cp4_templates` holds one
+    entry for three geometries, and the attention/route ops are the same objects) while everything that does
+    depend on the round is filled per round. Each field the fill owns is asserted on a geometry where it moves:
+
+    * `win_copy`: rank 0's slice 0 has NO copy at `start_pos` 0 (there is no previous page to read) and the
+      arena's prior page afterwards; slice 1 always shifts the staging (`win_lin`); rank 1's slice 0 reads the
+      window gather's receive block (`win_src`) instead;
+    * the compressed seam's destination page is `start_pos / ratio / 128`;
+    * the head's broadcast roots are the round's owner rank (3 for a full round, 0 for a 256-token padded one);
+    * an odd round's pending record adds `broadcast:compressor_state` (rooted at the owner), and a bound history
+      table adds the compressed-history scatter.
+    """
+    m = _prog_model()
+    full = cp4.Round(1024, 0, 4096)
+    padded = cp4.Round(1024, 4096, 3840)
+    short = cp4.Round(1024, 8192, 256)
+    p1 = m._cp4_program(full)
+    p2 = m._cp4_program(padded)
+    p3 = m._cp4_program(short)
+    assert len(m._cp4_templates) == 1, "a new geometry built a second template"
+    assert p1["attn"][(0, 0)][0] is p2["attn"][(0, 0)][0] is p3["attn"][(0, 0)][0], "the ops were rebuilt"
+    assert p1["route"][(2, 0)] is p3["route"][(2, 0)]
+    # win_copy: none at position 0 for rank 0's slice 0, the arena's prior page afterwards, the staging for
+    # slice 1
+    assert p1["win_copy"][(0, 0)] is None, "a round at position 0 has no previous page to copy"
+    assert p2["win_copy"][(0, 0)].base == "win_arena"
+    assert p2["win_copy"][(0, 1)].base == "win_lin"
+    # the compressed seam's destination page is the round's start
+    assert [p1["seam"][2]["collectives"][0][1].dst_page,
+            p2["seam"][2]["collectives"][0][1].dst_page,
+            p3["seam"][2]["collectives"][0][1].dst_page] == [0, 16, 32]
+    # the head's broadcast roots are the owner rank
+    assert [pl[3] for _, pl in p1["head_bcast"]] == [3, 3, 3]
+    assert [pl[3] for _, pl in p3["head_bcast"]] == [0, 0, 0]
+    # an even round with no history table bound: no pending broadcast, no scatter
+    assert [n for n, _ in p1["seam"][2]["collectives"]] == ["allgather:compressed", "allgather:window"]
+    assert p1["hist_publish"] == []
+    # an odd round's pending record, and the history scatter when the block table is bound
+    m.cp4.pending_block = 77
+    m.cp4.hist_block_rows = lambda block: 5000 + block
+    odd = m._cp4_program(cp4.Round(1024, 8192, 257))
+    cols = odd["seam"][2]["collectives"]
+    assert [n for n, _ in cols] == [
+        "allgather:compressed", "broadcast:compressor_state", "allgather:window"
+    ], [n for n, _ in cols]
+    assert cols[1][1] == (0, 0), "the pending broadcast's (root, owner index) is not the round's"
+    assert odd["hist_publish"], "a bound history table did not add the compressed-history scatter"
+    assert odd["hist_publish_layer"] == 20
+    # rank 1's slice 0 reads the predecessor's page out of the window gather's receive block
+    m.rank = 1
+    r1 = m._cp4_program(cp4.Round(1024, 4096, 4096))
+    assert r1["win_copy"][(0, 0)].base == "win_src"
+    assert r1["win_copy"][(0, 1)].base == "win_lin"

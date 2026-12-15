@@ -1491,14 +1491,51 @@ class DeepSeekV41Gaudi:
         Every collective shape is fixed at ``tp`` (or at ``R``): the round's real length only decides which
         rows are masked and which tiles are taken, never a shape. The tables the fill writes are per round
         (``cp4.Cp4.slots``) and are uploaded by the executor's ``upload`` section.
-        """
-        """The CP4 round's launches, by section: what ``native.cp4_program`` walks.
 
-        Every collective shape is fixed at ``tp`` (or at ``R``): the round's real length only decides which
-        rows are masked and which tiles are taken, never a shape. The tables the fill writes are per round
-        (``cp4.Cp4.slots``) and are uploaded by the executor's ``upload`` section.
+        THE OP LIST IS GEOMETRY-INDEPENDENT, so it is built ONCE (`_cp4_program_template`) and only RE-LISTED
+        per round: every address in it is either a fixed buffer offset or a `Scaled` operand over the round's
+        register file (`cp4.R_*`), so what actually varies with the round is the handful of fields
+        `_cp4_geometry` fills -- the window copies, the tail pad, the publication and history copies, the seam
+        collectives' payloads and the head's broadcast roots. Building it was ~500 ms of host time per distinct
+        (tp, n_real, start_pos, owner), and a 20k request visits three of those; a rebuild now costs the re-list.
         """
-        tp, R = self.cp4_tp, C4.R
+        key = (rnd.tp, rnd.owner if self._cp4_capture else None)
+        templates = self.__dict__.setdefault("_cp4_templates", {})
+        tmpl = templates.get(key)
+        built = tmpl is None
+        if built:
+            tmpl = self._cp4_program_template(rnd.tp, rnd.owner if self._cp4_capture else None)
+            templates[key] = tmpl
+        _t0 = None
+        if os.environ.get("RESIN_DS41_CP4_HOST_PROF") not in (None, "", "0"):
+            import time as _time
+
+            _t0 = _time.perf_counter()
+        prog = self._cp4_geometry(tmpl, rnd)
+        self._cp4_last = (rnd, prog)
+        if _t0 is not None:
+            import sys as _sys
+            import time as _time
+
+            print(
+                f"[cp4prog] start {rnd.start_pos} geometry {1e3 * (_time.perf_counter() - _t0):7.1f} ms "
+                f"{'BUILT' if built else 'relisted'}  slices {rnd.n_slices}",
+                file=_sys.stderr,
+                flush=True,
+            )
+        return prog
+
+    def _cp4_program_template(self, tp: int, _owner=None) -> dict:
+        """The CP4 round's op list, built once per ``tp``: every op whose bindings do not depend on the round.
+
+        ``_owner`` is the round's owner when the debug capture is on (the capture addresses name the owner's
+        column, so a capture build is keyed by it); ``None`` otherwise. It is underscored because `owner` is
+        this function's own per-layer flag (is the layer a KV source). The geometry-dependent fields are left as
+        placeholders for `_cp4_geometry`: the round itself, the window copies, the tail pad, the publication and
+        history copies, the seam collectives and the head's broadcast roots.
+        """
+        R = C4.R
+        n_slices = tp // R
         G = self.nranks * tp
         cfg = self.cfg
         s = Shape(R, True)
@@ -1561,16 +1598,16 @@ class DeepSeekV41Gaudi:
             return b["cp4_" + name.replace(".", "_")] + per * sl
 
         prog: dict = {
-            "rnd": rnd,
-            # the round-ending window publication, per layer: the copies that put the round's tail page into
-            # the arena's window page. Empty when the block table is not bound (then nothing is published and
-            # a continuation round refuses at its prior copy).
-            "publish": {},
-            "hist_publish": [],  # the compressed-history scatter, after the last KV source's seam
+            # THE GEOMETRY-DEPENDENT FIELDS ARE `None` HERE and filled by `_cp4_geometry` (see the docstring):
+            # the round, the window copies, the publication, the history scatter and the tail pad. The seam
+            # collectives are filled there too, one layer's list a round.
+            "rnd": None,
+            "publish": None,
+            "hist_publish": None,  # the compressed-history scatter, after the last KV source's seam
             "embed": [],
             "engram": {},
             "seam": {},
-            "win_copy": {},
+            "win_copy": None,
             "attn": {},
             "route": {},
             "moe_ag": {},
@@ -1580,7 +1617,7 @@ class DeepSeekV41Gaudi:
             "head": None,
         }
         # 1. embedding for this rank's own tokens, once, before layer 0
-        for slice_ in range(rnd.n_slices):
+        for slice_ in range(n_slices):
             prog["embed"].append(
                 self._op(
                     self.r["embed", s], None,
@@ -1593,7 +1630,7 @@ class DeepSeekV41Gaudi:
         # the embed capture: the first thing that should write the residual stream, and the coefficient
         # table it seeds (lanes 8..23 are the comb matrix's diagonal)
         if self._cp4_capture:
-            _own = rnd.owner
+            _own = _owner
             _ocol = (
                 sl("x0", _own.slice, 4 * cfg.hidden_size)
                 + 4 * 4 * cfg.hidden_size * (_own.local % C4.R)
@@ -1619,7 +1656,7 @@ class DeepSeekV41Gaudi:
                 {"blk": sl_ix(f"blk{r}", slice_), "ix_rec": sl_ix(f"ix{r}.rec", slice_),
                  "ix_gbase": sl_ix(f"ix{r}.gb", slice_)},
             )
-            for slice_ in range(rnd.n_slices)
+            for slice_ in range(n_slices)
             for r in (1, 2)
             if ("ixg", s, r) in self.r
         ]
@@ -1670,7 +1707,7 @@ class DeepSeekV41Gaudi:
             seam: dict = {"kv": [], "tail": None, "collectives": []}
             if owner:
                 # one compressor launch a slice, writing the arena's page layout into the send staging
-                for slice_ in range(rnd.n_slices):
+                for slice_ in range(n_slices):
                     seam["kv"].append(
                         self._op(
                             self.r["cp4/cmp", R, ratio], layer,
@@ -1758,7 +1795,7 @@ class DeepSeekV41Gaudi:
                 # writes its output into x2, which is what the layer's attention reads (the ordinary path's
                 # `_attention_key` marks an engram layer `residual=False`, so its graph starts from X as it
                 # is). One launch a layer left slice 1 with no engram at all and dropped slice 0's output.
-                for slice_ in range(rnd.n_slices):
+                for slice_ in range(n_slices):
                     seam.setdefault("engram_slices", {})[slice_] = self._op(
                         self.r["eg", s], layer,
                         {"X": sl("x0", slice_, 4 * cfg.hidden_size),
@@ -1802,62 +1839,37 @@ class DeepSeekV41Gaudi:
                  "cmp_blocks": t(f"cmp_blocks{ratio}") if ratio else t("cmp_blocks1"),
                  "cmp_loff": b["cp4_loff0"] if ratio else 0},
             )  # fmt: skip
-            if owner:
-                # ONE gather: Wright's history block interleaves the latent page and its index page, so the
-                # compressor's staging already holds both and the same gather moves them (the reference keeps
-                # two pools and two gathers; the rows are the same rows)
-                seam["collectives"].append(("allgather:compressed", C4.comp_seam(rnd, layer, ratio)))
-                # THE PENDING RECORD, for an odd round only. Its last real position opens a ratio-2 group the
-                # round cannot close, and the record is written ONLY on the rank that owns that position while
-                # the DECODE that completes the group runs on every rank -- so it has to be carried across.
-                #
-                # ONE RECORD, NOT THE WHOLE TENSOR. A record is dim0 of `cmp_state` (1024 f32, 4096 bytes) and
-                # dim0 is the contiguous axis, so `comp_state + 4096*row` names it exactly. Broadcasting the
-                # whole tensor instead would be both pointless and destructive: it is ~13.3 GiB at a 512k
-                # geometry, and it would clobber every other row -- which is the real content of the old
-                # warning here, and the reason it was right about the whole-tensor form and wrong about this one.
-                #
-                # SAFE BECAUSE THE ROW CARRIES THE OWNER AND THE BLOCK: `cache.pending_row` is
-                # `(block_id * n_owners + owner_index) * PENDING_SLOTS + slot`, so no two owners' records
-                # share a row and this cannot overwrite a record another rank needs.
-                #
-                # The compressor's launches (`seam["kv"]`) are submitted before `seam["collectives"]` in the
-                # walk, so the owner has written the record by the time this runs.
-                if ratio > 1 and self.cp4.pending_block is not None:
-                    # (root, pending owner index): the state row itself is the round's register
-                    # `cp4.R_PENDING + oi` (cp4.round_registers), so the program does not bake it
-                    seam["collectives"].append(
-                        (
-                            "broadcast:compressor_state",
-                            (
-                                rnd.owner.rank,
-                                self.geo.pending_owners.index(layer),
-                            ),
-                        )
-                    )
-            seam["collectives"].append(("allgather:window", C4.window_seam(rnd, self.rank)))
+            # THE SEAM'S COLLECTIVES ARE THE ROUND'S, not the geometry's: their payloads (a compressed seam's
+            # dst page, the window seam's copies and slots, the pending record's root) come from the round, so
+            # `_cp4_geometry` builds each layer's list. What the template records is the OP side of the seam:
+            #   * one `allgather:compressed` per KV source (its payload is `C4.comp_seam(rnd, layer, ratio)`);
+            #   * ONE PENDING RECORD for an odd round only -- the record is written ONLY on the rank that owns
+            #     the last real position while the DECODE that completes the group runs on every rank, so it
+            #     has to be carried across. One record, not the whole tensor: a record is dim0 of `cmp_state`
+            #     (1024 f32, 4096 bytes) and dim0 is the contiguous axis, so `comp_state + 4096*row` names it
+            #     exactly (the whole tensor is ~13.3 GiB at a 512k geometry, and broadcasting it would clobber
+            #     every other row). Safe because `cache.pending_row` is
+            #     `(block_id * n_owners + owner_index) * PENDING_SLOTS + slot`, so no two owners' records share
+            #     a row. The compressor's launches (`seam["kv"]`) are submitted before `seam["collectives"]` in
+            #     the walk, so the owner has written the record by the time this runs. Its state row is the
+            #     round's register `cp4.R_PENDING + oi`, so the program bakes nothing;
+            #   * one `allgather:window` per layer (`C4.window_seam(rnd, self.rank)`);
+            #   * and the compressed-history scatter AFTER the last KV source's seam, when every owner's pool
+            #     holds this round's pages: what an ordinary tail row, a decode after the round and a
+            #     prefix-cache hit read. Register-relative (start_pos, history block rows), so the program
+            #     does not bake this round's block table.
             if layer == max(C4.kv_source_layers(self.cfg, self.n_layers)):
-                # AFTER the last KV source's seam every owner's pool holds this round's pages, so they can be
-                # scattered into the arena's HISTORY blocks -- what an ordinary tail row, a decode after the
-                # round and a prefix-cache hit read. Register-relative (start_pos, history block rows), so
-                # the program does not bake this round's block table.
                 prog["hist_publish_layer"] = layer
-                if getattr(self.cp4, "hist_block_rows", None) is not None:
-                    prog["hist_publish"] = C4.history_copies(
-                        rnd, self.geo, self.cp4.buf["comp_pool_bytes"]
-                    )
             prog["seam"][layer] = seam
             # 2b. per slice: the pre-slice window copy, the attention, the route
-            for slice_ in range(rnd.n_slices):
-                seam_ = C4.window_seam(rnd, self.rank)
-                copy = seam_.copies[slice_]
+            for slice_ in range(n_slices):
                 # the copy carries its own SOURCE (`IndexCopy.base`): slice > 0 shifts the local previous
                 # slice's last page out of the staging; rank r > 0's slice 0 takes its predecessor's page out
                 # of the window gather's receive block (`win_src`); rank 0's slice 0 of a continuation round
                 # takes the previous round's 128 positions out of the ARENA page the ring publication writes
                 # (`win_arena`). Reading the staging for that last case gave the round's first 128 queries
                 # another layer's keys, with `kmin` 0 so nothing masked them.
-                prog["win_copy"][(layer, slice_)] = copy
+                # (`prog["win_copy"]` itself is filled by `_cp4_geometry`, one copy per (layer, slice).)
                 # the attention reads the coefficients the embed (layer 0) or the previous route (later
                 # layers) wrote and writes the other buffer; its incoming partial is the previous ffn's, or
                 # zero at layer 0
@@ -1928,9 +1940,9 @@ class DeepSeekV41Gaudi:
                 else:
                     ops = [self._op(self.r[key], layer, names)]
                 prog["attn"][(layer, slice_)] = ops
-                _pad = C4.tail_pad_copies(rnd, slice_, rnd.slice_real(self.rank, slice_))
-                if _pad:
-                    prog.setdefault("pad", {})[(layer, slice_)] = _pad
+                # (`prog["pad"]`, the tail pad's copies, is filled by `_cp4_geometry`: it is empty unless the
+                # round's last page spans the owner's slice boundary, which `Round.tail_spans_slices` holds
+                # never happens -- the path is fenced, not wired)
                 prog["route"][(layer, slice_)] = self._op(
                     self.r["cp4/route", R], layer,
                     {**self._cp4_weights(layer), "meta": sl_meta(slice_),
@@ -1954,7 +1966,7 @@ class DeepSeekV41Gaudi:
             # the per-layer capture: the owner's column of x0 (this layer's route's X_out) and of x1 (its
             # attention's), one 4H-float copy a layer
             if self._cp4_capture:
-                owner = rnd.owner
+                owner = _owner
                 orow = owner.local % C4.R
                 # the owner's column of each tensor (a token's features are contiguous)
                 xcol = sl("x0", owner.slice, 4 * cfg.hidden_size) + 4 * 4 * cfg.hidden_size * orow
@@ -2061,7 +2073,7 @@ class DeepSeekV41Gaudi:
                             [b[_nm] + 129 * C4.KV_ROW_BYTES * layer],
                         )
                     )
-                _s = rnd.owner.local % C4.R
+                _s = _owner.local % C4.R
                 _lane = 4 * ((_s // 64) * (cfg.num_attention_heads * 64) + (_s % 64) * cfg.num_attention_heads)
                 prog.setdefault("capture", []).append(
                     (
@@ -2193,27 +2205,10 @@ class DeepSeekV41Gaudi:
                             f"{self.n_layers} slots of {stride} need {stride * self.n_layers}"
                         )
             # 2b-bis. the ring publication for this layer: after its slices have stored their keys, copy the
-            # round's tail page out of the staging into this LAYER's arena window page (`win_page_row`)
-            _page = (
-                self.cp4.win_page_row(layer, publish=True)
-                if hasattr(self.cp4, "win_page_row")
-                else None
-            )
-            prog["publish"][layer] = C4.publish_copies(rnd) if _page is not None else []
-            if self._cp4_capture and layer < 2:
-                # WHICH rows this round publishes: the round's own tail page, its rows 0 .. n-1 (the page is
-                # LEFT-aligned by position) and the page's scale row
-                _pc = prog["publish"][layer]
-                print(
-                    f"[cp4pub] rank {self.rank} L{layer} start {rnd.start_pos} real_end {rnd.real_end} "
-                    f"page_row {_page} copies "
-                    + " ".join(
-                        f"({k},{src // C4.KV_ROW_BYTES}r->{dst // C4.KV_ROW_BYTES}r,{nb}B)"
-                        for k, src, dst, nb in _pc
-                    ),
-                    file=__import__("sys").stderr,
-                    flush=True,
-                )
+            # round's tail page out of the staging into this LAYER's arena window page (`win_page_row`).
+            # `prog["publish"]` is filled by `_cp4_geometry` -- the copies are the round's (its tail's page and
+            # row count), and whether they exist at all is the round's block table (nothing is published when
+            # no window page is bound, and then a continuation round refuses at its prior copy).
             # 2c. the global routed MoE: four gathers, the tiles, one reduce-scatter
             # the gather's count is in f32 ELEMENTS (the runtime's allgather is f32), so a byte buffer's count
             # is its bytes / 4: the token table is fp8, the route tables are i32
@@ -2237,7 +2232,7 @@ class DeepSeekV41Gaudi:
             # and the reference's own pf_t2(H, R_glob) declares the same layout), so the scatter's chunks ARE
             # the ranks' token ranges and each rank keeps its own slice of the MoE output
             prog["moe_rs"][layer] = ("reduce_scatter:moe_out", (b["moe_acc"], b["moe_recv"], tp * cfg.hidden_size))
-            for slice_ in range(rnd.n_slices):
+            for slice_ in range(n_slices):
                 if self._cp4_capture:
                     print(
                         f"[cp4add] rank {self.rank} layer {layer} slice {slice_} "
@@ -2258,7 +2253,7 @@ class DeepSeekV41Gaudi:
         # one-column buffer, the head runs on it, and its logits slice is all-gathered into the compact buffer
         # the sampler reads. The owner's column is a host-computed address: every rank knows which rank, which
         # slice and which row holds the round's last real token.
-        owner = rnd.owner
+        owner = _owner
         # a token's features ARE contiguous (dim0 is the contiguous dim), so the owner's column is a copy;
         # both addresses are affine in R_OWNER_COL = owner.slice * R + owner.local % R
         owner_x = C4.scaled(b["x0"], C4.R_OWNER_COL, 4 * 4 * cfg.hidden_size)
@@ -2269,10 +2264,12 @@ class DeepSeekV41Gaudi:
             {"c": C4.scaled(b["pre_mix1"], C4.R_OWNER_SLICE, 4 * COEF_LANES * R),
              "cols": b["owner_col"], "c_out": b["col_c"]},
         )  # fmt: skip
+        # THE BROADCAST ROOTS ARE THE ROUND'S OWNER RANK: `_cp4_geometry` writes them. The template carries 0,
+        # and the payloads are `(send, recv, count, root)` so the root is the last field.
         prog["head_bcast"] = [
-            ("broadcast:last_x", (owner_x, b["head_x"], 4 * cfg.hidden_size, owner.rank)),
-            ("broadcast:last_p", (owner_p, b["head_p"], cfg.hidden_size, owner.rank)),
-            ("broadcast:last_c", (b["col_c"], b["head_c"], COEF_LANES, owner.rank)),
+            ("broadcast:last_x", (owner_x, b["head_x"], 4 * cfg.hidden_size, 0)),
+            ("broadcast:last_p", (owner_p, b["head_p"], cfg.hidden_size, 0)),
+            ("broadcast:last_c", (b["col_c"], b["head_c"], COEF_LANES, 0)),
         ]
         prog["head"] = self._op(
             self.r["cp4/head"], None,
@@ -2283,9 +2280,8 @@ class DeepSeekV41Gaudi:
             "allgather:logits",
             (self.logits, self.logits_all, self.d.vocab),
         )
-        # the last round, for the per-step dump: a divergence between CP4 and the ordinary path has to be
-        # localised to a layer, and the ordinary path's own dump walks `_programs`
-        self._cp4_last = (rnd, prog)
+        # the dynamic (register) bindings of the whole op list: the round's register file resolves them, so
+        # they are the template's and not the round's (`_cp4_geometry` hands the list on)
         prog["dyn"] = self._cp4_dyn or []
         self._cp4_dyn = None
         if _pp[0]:
@@ -2294,11 +2290,102 @@ class DeepSeekV41Gaudi:
 
             _pp[2] = _time.perf_counter()
             print(
-                f"[cp4prog] start {rnd.start_pos} setup {1e3 * (_pp[1] - _pp[0]):7.1f} ms  "
-                f"layers {1e3 * (_pp[2] - _pp[1]):7.1f} ms  slices {rnd.n_slices}",
+                f"[cp4prog] tp {tp} TEMPLATE setup {1e3 * (_pp[1] - _pp[0]):7.1f} ms  "
+                f"layers {1e3 * (_pp[2] - _pp[1]):7.1f} ms  slices {n_slices}",
                 file=_sys.stderr,
                 flush=True,
             )
+        return prog
+
+    def _cp4_geometry(self, tmpl: dict, rnd: C4.Round) -> dict:
+        """One round's program from the geometry-independent template: a shallow copy with the round's fields.
+
+        WHAT IS THE ROUND'S, and nothing else: the round itself; the window copies (rank 0's slice 0 has none at
+        ``start_pos`` 0, and a continuation's prior copy is the round's own start); the tail pad (a round whose
+        last page spans the owner's slice, which never happens); the publication (the round's tail page's row
+        count) and the compressed-history scatter (the round's page count); the seam collectives' payloads (a
+        compressed seam's destination page, the window seam, the pending record's root and whether an odd round
+        leaves one); and the head's broadcast roots (the owner's rank). Everything else -- every op, its recipe
+        and every address in it -- is the template's.
+        """
+        prog = dict(tmpl)
+        prog["rnd"] = rnd
+        # the window seam of the round: one copy a (layer, slice), and the gather's payload
+        seam_ = C4.window_seam(rnd, self.rank)
+        prog["win_copy"] = {
+            (layer, slice_): seam_.copies[slice_]
+            for layer in range(self.n_layers)
+            for slice_ in range(rnd.n_slices)
+        }
+        # the tail pad: empty unless the round's last page spans the owner's slice boundary (never, see
+        # `Round.tail_spans_slices`), so it is computed once per slice and only kept when non-empty
+        pads = {
+            slice_: C4.tail_pad_copies(rnd, slice_, rnd.slice_real(self.rank, slice_))
+            for slice_ in range(rnd.n_slices)
+        }
+        if any(pads.values()):
+            prog["pad"] = {
+                (layer, slice_): pads[slice_]
+                for layer in range(self.n_layers)
+                for slice_ in range(rnd.n_slices)
+                if pads[slice_]
+            }
+        # the seam collectives, one list a layer
+        kv_sources = C4.kv_source_layers(self.cfg, self.n_layers)
+        seam: dict = {}
+        for layer in range(self.n_layers):
+            base = tmpl["seam"][layer]
+            owner = layer in kv_sources
+            ratio = self._ratio(layer)
+            cols: list = []
+            if owner:
+                cols.append(("allgather:compressed", C4.comp_seam(rnd, layer, ratio)))
+                if ratio > 1 and self.cp4.pending_block is not None:
+                    cols.append(
+                        (
+                            "broadcast:compressor_state",
+                            (rnd.owner.rank, self.geo.pending_owners.index(layer)),
+                        )
+                    )
+            cols.append(("allgather:window", seam_))
+            seam[layer] = {**base, "collectives": cols}
+        prog["seam"] = seam
+        # the compressed-history scatter, after the last KV source's seam
+        prog["hist_publish"] = (
+            C4.history_copies(rnd, self.geo, self.cp4.buf["comp_pool_bytes"])
+            if getattr(self.cp4, "hist_block_rows", None) is not None
+            else []
+        )
+        # the ring publication, one list a layer (the copies are the same for every layer: the destination's
+        # layer row is the `R_WIN_PUB` register's, and `win_page_row` is what says whether one exists at all)
+        copies = C4.publish_copies(rnd)
+        prog["publish"] = {}
+        for layer in range(self.n_layers):
+            page = (
+                self.cp4.win_page_row(layer, publish=True)
+                if hasattr(self.cp4, "win_page_row")
+                else None
+            )
+            prog["publish"][layer] = copies if page is not None else []
+            if self._cp4_capture and layer < 2:
+                # WHICH rows this round publishes: the round's own tail page, its rows 0 .. n-1 (the page is
+                # LEFT-aligned by position) and the page's scale row
+                print(
+                    f"[cp4pub] rank {self.rank} L{layer} start {rnd.start_pos} real_end {rnd.real_end} "
+                    f"page_row {page} copies "
+                    + " ".join(
+                        f"({k},{src // C4.KV_ROW_BYTES}r->{dst // C4.KV_ROW_BYTES}r,{nb}B)"
+                        for k, src, dst, nb in copies
+                    ),
+                    file=__import__("sys").stderr,
+                    flush=True,
+                )
+        # the head's broadcast roots: the round's owner rank
+        prog["head_bcast"] = [
+            (name, (payload[0], payload[1], payload[2], rnd.owner.rank))
+            for name, payload in tmpl["head_bcast"]
+        ]
+        prog["dyn"] = tmpl["dyn"]
         return prog
 
     def _cp4_weights(self, layer: int) -> dict[str, int]:
