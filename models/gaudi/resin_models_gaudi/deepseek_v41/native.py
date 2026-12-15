@@ -302,22 +302,29 @@ def _announce_no_ccl(rank: int) -> None:
     )
 
 
-def _win_copy_sources(m, layer: int, copy) -> list:
-    """The ``src`` addresses of a window copy's rows, as ints or `Scaled` operands (register-relative).
+def _win_copy_address(m, layer: int, copy, row: int):
+    """One row's ``src`` address of a window copy, as an int or a `Scaled` operand (register-relative).
 
-    ``win_arena`` (rank 0's slice 0) is relative to the arena's per-layer window page, whose first row is
-    the round's register ``C4.R_WIN_PRIOR`` (``win_prior_row + layer_rows[layer]``); the other two bases are
-    host constants.
+    Three sources, three buffers: the linear staging (a later slice shifts the previous local slice's last
+    page), the window gather's receive block (rank ``r > 0``'s slice 0 takes its predecessor's page), and the
+    ARENA's per-layer window page (rank 0's slice 0 takes the previous round's 128 positions out of the ring
+    the round publishes). The last one is register-relative: ``C4.R_WIN_PRIOR`` is ``win_prior_row +
+    layer_rows[layer]`` (``cp4.round_registers``), and the row is inside the scaled base, so one operand
+    serves a whole contiguous run of rows too.
     """
     if copy.base == "win_lin":
-        base = m.cp4.buf["win_lin"]
-        return [base + C4.KV_ROW_BYTES * r for r in copy.src]
+        return m.cp4.buf["win_lin"] + C4.KV_ROW_BYTES * row
     if copy.base == "win_src":
-        base = m.cp4.buf["win_src"] + (getattr(m, "rank", 0) - 1) * C4.SEAM_ROWS * C4.KV_ROW_BYTES
-        return [base + C4.KV_ROW_BYTES * r for r in copy.src]
+        # the predecessor's block of the window gather (SEAM_ROWS rows a rank), so its last page is the 128
+        # positions before this rank's slice 0
+        return (
+            m.cp4.buf["win_src"]
+            + (getattr(m, "rank", 0) - 1) * C4.SEAM_ROWS * C4.KV_ROW_BYTES
+            + C4.KV_ROW_BYTES * row
+        )
     if copy.base == "win_arena":
-        row = m.cp4.win_page_row(layer) if hasattr(m.cp4, "win_page_row") else None
-        if row is None:
+        page_row = m.cp4.win_page_row(layer) if hasattr(m.cp4, "win_page_row") else None
+        if page_row is None:
             raise RuntimeError(
                 "CP4 round: rank 0's slice 0 needs the previous round's 128 positions out of this layer's "
                 "ARENA window page, and the round's window-ring publication is not bound yet (the open F5 "
@@ -329,13 +336,15 @@ def _win_copy_sources(m, layer: int, copy) -> list:
                 "prior copy)."
             )
         layer_row = m.cp4.layer_rows[layer]
-        return [
-            C4.scaled(
-                m.arena + (layer_row + r) * C4.KV_ROW_BYTES, C4.R_WIN_PRIOR, C4.KV_ROW_BYTES
-            )
-            for r in copy.src
-        ]
+        return C4.scaled(
+            m.arena + (layer_row + row) * C4.KV_ROW_BYTES, C4.R_WIN_PRIOR, C4.KV_ROW_BYTES
+        )
     raise RuntimeError(f"CP4 window copy from an unknown base {copy.base!r}")
+
+
+def _win_copy_sources(m, layer: int, copy) -> list:
+    """The ``src`` addresses of a window copy's rows, as ints or `Scaled` operands (register-relative)."""
+    return [_win_copy_address(m, layer, copy, r) for r in copy.src]
 
 
 def _win_copy_source(m, layer: int, copy) -> int:
@@ -565,12 +574,25 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             if copy is not None:
                 # the copy names its own source buffer (`IndexCopy.base`): the linear staging, the window
                 # gather's receive block, or the ARENA page the round's ring publication writes
-                copy_multi(
-                    "win_copy",
-                    _win_copy_sources(m, section.layer, copy),
-                    [C4.KV_ROW_BYTES] * len(copy.src),
-                    [m.cp4.buf["win_lin"] + C4.KV_ROW_BYTES * r for r in copy.dst],
-                )
+                run = copy.contiguous_rows()
+                if run is not None:
+                    # ONE descriptor: both sides are contiguous (every window copy is: a whole 129-row page, or
+                    # the arena page's tail and its scale row at the same row numbers), so 129 single-row
+                    # 512-byte descriptors a slice (10,320 a round) become one copy
+                    src0, dst0, rows = run
+                    copy_multi(
+                        "win_copy",
+                        [_win_copy_address(m, section.layer, copy, src0)],
+                        [rows * C4.KV_ROW_BYTES],
+                        [m.cp4.buf["win_lin"] + C4.KV_ROW_BYTES * dst0],
+                    )
+                else:
+                    copy_multi(
+                        "win_copy",
+                        _win_copy_sources(m, section.layer, copy),
+                        [C4.KV_ROW_BYTES] * len(copy.src),
+                        [m.cp4.buf["win_lin"] + C4.KV_ROW_BYTES * r for r in copy.dst],
+                    )
         elif kind == "attn":
             for item in prog["attn"][(section.layer, section.slice)]:
                 if isinstance(item, tuple):

@@ -230,6 +230,37 @@ def test_the_128_row_boundary_is_where_the_seam_switches_source():
     assert cp4.window_prior(129).count == 129
 
 
+def test_every_window_copy_is_one_contiguous_run():
+    """Every window copy is ONE descriptor: both sides are contiguous runs of 512-byte rows, so the per-row
+    form (129 single-row descriptors a slice, 10,320 a round) collapses to one `copy_multi` descriptor that
+    covers exactly the same bytes. `native.cp4_program` emits the coalesced form when `contiguous_rows`
+    returns a run and falls back to the per-row form otherwise."""
+    copies = [
+        cp4.window_prior(0),
+        cp4.window_prior(50),
+        cp4.window_prior(128),
+        cp4.window_prior(4096),
+        cp4.window_prev(),
+        cp4.window_shift(),
+        cp4.window_ring_store(4096),
+    ]
+    for copy in copies:
+        run = copy.contiguous_rows()
+        if copy.count == 0:
+            assert run is None
+            continue
+        assert run is not None, copy
+        src0, dst0, rows = run
+        assert rows == len(copy.src) == copy.count
+        # the run covers exactly the per-row byte set
+        old = set(zip(copy.src, copy.dst, strict=True))
+        new = {(src0 + k, dst0 + k) for k in range(rows)}
+        assert new == old, (copy.base, src0, dst0, rows)
+    # a copy with a `-1` row (no row) or a gap is not coalesced: the per-row form handles it
+    assert cp4.IndexCopy((1, -1, 3), (0, 1, 2)).contiguous_rows() is None
+    assert cp4.IndexCopy((1, 2, 4), (0, 1, 2)).contiguous_rows() is None
+
+
 def test_the_round_ending_tail_is_one_whole_window_page():
     """Wright's arena page is 128 keys plus their scale row, and its window is 128 positions, so the round
     publishes the owner's last page: 129 rows, in place."""
@@ -1152,8 +1183,12 @@ def test_the_capture_copies_are_their_count_in_bytes_not_four_times_it():
             n = args[0]
             yield args[1 : 1 + n], args[1 + n : 1 + 2 * n], args[1 + 2 * n :]
 
-    # a capture probe is ONE copy a source; a window copy is 129 rows, so the length tells them apart
-    caps = [(src, byt, dst) for src, byt, dst in copies() if len(src) == 1]
+    # A CAPTURE probe is one copy a source whose count is that probe's byte size; a WINDOW copy is ONE
+    # contiguous descriptor of whole 512-byte rows into the staging (it used to be 129 single-row descriptors,
+    # so the descriptor count no longer tells the two kinds apart -- the byte count does: a probe's size is in
+    # `cap_sizes`, a window copy's is `rows * KV_ROW_BYTES` for 129 rows, 66,048 bytes).
+    all_copies = list(copies())
+    caps = [(src, byt, dst) for src, byt, dst in all_copies if len(byt) == 1 and byt[0] in sizes.values()]
     # the embed capture: the owner's 4-stream column, one copy of `4 * 4 * H` bytes
     assert caps[0] == ([0x5000], [4 * 4 * stub.cfg.hidden_size], [0x6000])
     # one copy a probe, in the list's order: 9 probes x 40 layers
@@ -1168,12 +1203,17 @@ def test_the_capture_copies_are_their_count_in_bytes_not_four_times_it():
             assert byt == [size], (name, byt, size)
             assert src == [0x7000 + size * layer], (name, src)
             assert dst == [0x9000 + size * layer], (name, dst)
-    # a window copy is the other kind: 129 rows of 512 bytes each, so the two are distinguishable
-    win = [(src, byt, dst) for src, byt, dst in copies() if len(src) > 1]
-    assert win
+    # a window copy is the other kind: ONE descriptor moving a whole 129-row page into the staging. This round
+    # starts at position 0, so rank 0's slice 0 has no copy and slice 1 shifts the staging's page 4 (rows
+    # 516..644) to page 0 (rows 0..128), one a layer.
+    win = [(src, byt, dst) for src, byt, dst in all_copies if len(byt) == 1 and byt[0] not in sizes.values()]
+    assert len(win) == 40, len(win)
+    win_lin = 0x18000  # the stub's `win_lin` (the 9th buffer)
     for src, byt, dst in win:
-        assert len(src) == len(byt) == len(dst)
-        assert set(byt) == {cp4.KV_ROW_BYTES}, byt[:4]
+        assert len(src) == len(byt) == len(dst) == 1, (src, byt, dst)
+        assert byt == [129 * cp4.KV_ROW_BYTES], byt
+        assert src == [win_lin + 4 * 129 * cp4.KV_ROW_BYTES], src
+        assert dst == [win_lin], dst
 
 
 def test_the_cp4_index_chain_runs_every_column_chunk_not_only_the_last():
@@ -1554,7 +1594,6 @@ def test_the_rounds_uploaded_tables_include_one_store_table_a_slice():
         "win_slots",
         # the head's gather reads the owner's local column (a (T, 24) coefficient table's lanes are strided)
         "owner_col",
-        "win_mask", "comp_mask_r1", "comp_mask_r2", "comp_pos", "rope_pos", "comp_gpos_r2",
         "stage_rows.0", "stage_rows.1",
         # the compressor STORE's rows, one table a ratio and a slice: the fill writes these for a plan row and
         # a round runs no fill, so every compressed store wrote staging row 0 of its pair
@@ -1565,6 +1604,9 @@ def test_the_rounds_uploaded_tables_include_one_store_table_a_slice():
     # round wrote the same 33 MiB twice -- and the slower of the two cost 0.43 s of the round's host time.
     assert not {"ix_vis1", "ix_vis2", "blk1", "blk2", "ix_visb1", "ix_visb2",
                 "cmp_blocks1", "cmp_blocks2"} & set(slots)
+    # and the six dead mask/position tables are gone: no CP4 recipe declares any of them
+    assert not {"win_mask", "comp_mask_r1", "comp_mask_r2", "comp_pos", "rope_pos",
+                "comp_gpos_r2"} & set(slots)
     # a slice's table: 8 fields x 8 slots, the frame the staging's keys live in
     table = slots["win_slots"]
     assert len(table) == 2 * 64
@@ -1591,6 +1633,40 @@ def test_the_rounds_uploaded_tables_include_one_store_table_a_slice():
     second = slice_fields(64)
     assert second["kmin"] == [0] * 8
     assert slots["stage_rows.0"] == cp4.stage_rows(r, 0, 0)
+
+
+def test_every_slot_table_has_an_upload_address_and_the_dead_tables_are_gone():
+    """A `Cp4.slots` table with no address branch is SILENTLY SKIPPED by `_cp4_upload_tables` (`address is
+    None: continue`) -- that is how `owner_col` (the head's gather column index, which `cp4/col` binds as
+    `cols`) went unuploaded: its branch sat inside the upload loop, after the `None` check, and no address
+    branch named it, so the gather read column 0 (or stale memory) instead of the round's owner column.
+    The six mask/position tables were the opposite fault: built and uploaded every round although no CP4
+    recipe declares them, with a uint16 payload cast to int32 (2x their tables; `comp_mask_r2` wrote 1 MB
+    past its table into the ordinary step tables)."""
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41 import runner as R
+    from resin_models_gaudi.deepseek_v41.model import Shape
+
+    r = round_of()
+    stub = cp4.Cp4(tp=1024, arena=0, layers=40, bytes=0, bindings=cp4.layer_layout(CFG))
+    slots = stub.slots(r, 0)
+    off = {"cp4_rows": 0x1000, "cp4_comp_store1": 0x9000, "cp4_comp_store2": 0x11000}
+    fake = SimpleNamespace(
+        model=SimpleNamespace(
+            tables={Shape(512, True): SimpleNamespace(off=off)},
+            table=0x20000,
+            cp4=SimpleNamespace(buf={"win_slots": 0x30000, "owner_col": 0x31000}),
+        )
+    )
+    for name in slots:
+        assert R.DeepSeekV41GaudiRunner._cp4_table_address(fake, name, r) is not None, (
+            f"{name} has no upload address, so `_cp4_upload_tables` skips it"
+        )
+    # the head's gather column is the CP4 buffer `cp4/col` binds as `cols`
+    assert R.DeepSeekV41GaudiRunner._cp4_table_address(fake, "owner_col", r) == 0x31000
+    for dead in ("win_mask", "comp_mask_r1", "comp_mask_r2", "comp_pos", "rope_pos", "comp_gpos_r2"):
+        assert R.DeepSeekV41GaudiRunner._cp4_table_address(fake, dead, r) is None
 
 
 # ------------------------------------------------------------------ the ledger at the serving config

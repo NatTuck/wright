@@ -2740,7 +2740,7 @@ def cp4_col_graph(device: Device, dims: Dims, tokens: int) -> Graph:
 
 
 def cp4_routed_graph(
-    device: Device, dims: Dims, tokens: int, *, min_page: int = 64
+    device: Device, dims: Dims, tokens: int, *, min_page: int = 64, capture: bool = False
 ) -> Graph:
     """The CP4 routed MoE over the round's **whole global token set** (``tokens = 4 * Tp``), with the expert
     shards and the device-side fixed-capacity pages the paged prefill path already builds.
@@ -2753,6 +2753,10 @@ def cp4_routed_graph(
 
     ``dims.expert`` is the **sharded** width, so this is the one sub-layer of CP4 that carries the routed
     experts' TP4 split.
+
+    ``capture`` (``RESIN_DS41_CP4_DEBUG``): keep the SwiGLU'd activation ``hq`` and its scales ``hsl`` in the
+    persistent ``cp4_dbg_hq``/``cp4_dbg_hsl`` buffers for the debug dump. Off by default: the two memcpys are
+    43 MB a layer (1.7 GB a round) that nothing reads.
     """
     from resin_models_gaudi.glm5_3_flash.layers import paged_shape
 
@@ -2823,11 +2827,14 @@ def cp4_routed_graph(
     # the weighted scatter-add over the pages, with NO shared-expert term: `zero_b` and `zero` are bound to a
     # zero bf16 row buffer and a zero f32 row buffer, so `sh * shs` contributes nothing and the reduce-scatter
     # afterwards is the identity on the shared expert
-    # THE SWIGLU'D ACTIVATION, COPIED OUT BY `keep`. `y2` is (H, PS, P) = 754 MB and cannot be kept; this
-    # is 42 MB and is the stage between the two GEMMs. A persistent `input()` bound as the node's output
-    # came back all-zero while `cp4_moe_acc` from the same launch did not, so the copy is explicit here.
-    lg.keep(hq, "cp4_dbg_hq")
-    lg.keep(hsl, "cp4_dbg_hsl")
+    # THE SWIGLU'D ACTIVATION, COPIED OUT BY `keep` -- DEBUG ONLY (`capture`). `y2` is (H, PS, P) = 754 MB and
+    # cannot be kept; this is 42 MB and is the stage between the two GEMMs. A persistent `input()` bound as the
+    # node's output came back all-zero while `cp4_moe_acc` from the same launch did not, so the copy is explicit
+    # here. Unconditional it was 43 MB a layer (1.7 GB a round) of device traffic for a buffer only the debug
+    # dump reads (`RESIN_DS41_CP4_DEBUG`).
+    if capture:
+        lg.keep(hq, "cp4_dbg_hq")
+        lg.keep(hsl, "cp4_dbg_hsl")
     acc = lg.input("cp4_moe_acc", (H, T), F32)
     lg.node(
         "rg_ds_xcomb_b16_f32",

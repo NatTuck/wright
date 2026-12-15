@@ -540,13 +540,8 @@ class _Tables:
             # ratio-2 slice 256, and the two shapes' lane tables are not the same table
             add("cp4_comp_store1", i32, 8, 512 * 8)
             add("cp4_comp_store2", i32, 8, 512 * 8)
-            # the round's host tables: the window and compressed masks, the positions, the compressor state
-            add("cp4_win_mask", i32, 1024 * 256 // 2)
-            add("cp4_comp_mask_r1", i32, 1024 * 512 // 2)
-            add("cp4_comp_mask_r2", i32, 1024 * 512 // 2)
-            add("cp4_comp_pos", i32, 1024)
-            add("cp4_rope_pos", i32, 1024)
-            add("cp4_comp_gpos_r2", i32, 1024)
+            # (the round's masks/positions are NOT step tables: no CP4 recipe declares `win_mask`,
+            # `comp_mask_r{1,2}`, `comp_pos`, `rope_pos` or `comp_gpos_r2` -- see `Cp4.slots`)
         add("ix_visb", i32, T)
         add("ix_visb2", i32, T)
         add("ix_visc", i32, T)
@@ -2560,7 +2555,7 @@ class DeepSeekV41Gaudi:
         # the owner's coefficient row, gathered (a (T, 24) table's lanes are strided)
         graphs["cp4/col"] = L.cp4_col_graph(dev, attn, R)
         graphs["cp4/add", R] = L.cp4_moe_add_graph(dev, attn, R)
-        graphs["cp4/routed", G] = L.cp4_routed_graph(dev, routed, G)
+        graphs["cp4/routed", G] = L.cp4_routed_graph(dev, routed, G, capture=self._cp4_capture)
         stage_rows = C4.comp_seam(
             C4.Round(self.cp4_tp, 0, self.nranks * self.cp4_tp, self.nranks), 2, 1
         ).stage_rows(self.cp4_tp)
@@ -2602,7 +2597,11 @@ class DeepSeekV41Gaudi:
             # key never named, against 4/8 at 4K, 4/4 at 8K and 4/4 at 16K).
             #
             # `pre` with `source=True` is the ordinary path's own first launch: it computes the index queries
-            # and writes the listing's inputs, plus this slice's `q_all`, `o1`, `m1`, `l1` and the window store.
+            # and writes the listing's inputs, plus this slice's `q_all` and the window store.
+            # `window_attn=False`: `out` is the fused listed path (`_listed_fused`, which gathers its own
+            # window blocks from the arena), so the pre-graph's window attention part (o1/m1/l1) is dead work
+            # here exactly as it is on the ordinary path (model.py:3971) -- win_stored, a persistent output,
+            # keeps the window store alive without a consumer.
             # `out` is the ordinary path's last launch: it gathers THIS slice's fresh `ix_list`/`ix_lslots`,
             # merges them with the window part and the sink, and runs wo_a and the four-block wo_b.
             graphs["cp4/pre", layer] = L.attention_pre_graph(
@@ -2611,7 +2610,7 @@ class DeepSeekV41Gaudi:
                 # has `ix_wq_b`/`ix_wproj` in its weights, and only its listing is written; a compressed layer
                 # that merely consumes a listing must not try to compute one.
                 owner=False, source=layer in cfg.index_source_layers, groups=R, residual=residual,
-                query_block=qb,
+                query_block=qb, window_attn=False,
                 # NO `capture=`: the fused graph the round used to run did not pass it either, and it makes
                 # `pre` write `dsp_main`, which the round's program does not bind
             )  # fmt: skip

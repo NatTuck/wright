@@ -344,6 +344,26 @@ class IndexCopy:
     def count(self) -> int:
         return sum(1 for s in self.src if s >= 0)
 
+    def contiguous_rows(self) -> tuple[int, int, int] | None:
+        """``(src0, dst0, rows)`` when every entry is a real row and BOTH sides are one contiguous run, so the
+        copy is ONE descriptor (``[src0]``, ``[rows * KV_ROW_BYTES]``, ``[dst0]``) instead of one a row.
+
+        Every window copy is contiguous -- ``window_prior`` moves the arena page's tail (n latents and the
+        page's scale row) into the staging's page 0 at the same row numbers, ``window_prev``/``window_shift``
+        move a whole 129-row page to page 0 -- so the per-row form emitted 129 single-row 512-byte descriptors
+        per slice (10,320 a round). Returns None for a copy with a ``-1`` entry or a non-contiguous side; the
+        caller then falls back to the per-row descriptors.
+        """
+        if not self.src or len(self.src) != len(self.dst):
+            return None
+        if any(s < 0 or d < 0 for s, d in zip(self.src, self.dst, strict=True)):
+            return None
+        if any(b != a + 1 for a, b in zip(self.src, self.src[1:], strict=False)):
+            return None
+        if any(b != a + 1 for a, b in zip(self.dst, self.dst[1:], strict=False)):
+            return None
+        return self.src[0], self.dst[0], len(self.src)
+
 
 def stage_scale_row(page: int) -> int:
     """The staging row holding ``page``'s 128 token scales: a page is 129 rows, the last one its scales."""
@@ -1786,25 +1806,24 @@ class Cp4:
         rank: int,
         heads: int = 64,
     ) -> dict[str, list]:
-        """Every host table the round's slices upload, by the name the fill writes: the per-row masks, the
-        positions, the linear-window slots, the staging's store rows per slice and the seam copies.
+        """Every host table the round's slices upload, by the name the fill writes: the linear-window slots,
+        the head's owner column, the staging's store rows per slice and the compressor store's rows.
 
         **The four INDEX tables are NOT here.** They are the round's STEP tables -- ``cp4.index_tables`` is
         their one implementation and ``runner._cp4_upload_step_tables`` writes them into the round's own
         buffers (``cp4_ix_vis{r}``/``cp4_blk{r}``/``cp4_ix_visb{r}``/``cp4_cmp_blocks{r}``), which is where
         every graph binds them. This method used to build them too, so each round wrote the same 33 MiB twice
         from two implementations of the same arithmetic -- and the slower of the two cost 0.43 s a round."""
+        # NO `win_mask` / `comp_mask_r{1,2}` / `comp_pos` / `rope_pos` / `comp_gpos_r2`: no CP4 recipe declares
+        # any of those names (the round's attention reads the slot table `win_slots`, and the compressed masks
+        # are the ordinary fill's). They were built and uploaded every round -- ~2.6 MB, and `window_mask` /
+        # `compressed_mask` return uint16 while `_cp4_upload_tables` cast to int32, so the uploads were 2x
+        # their tables and `comp_mask_r2` wrote 1 MB past `cp4_comp_gpos_r2` into the ordinary step tables.
         out = {
             # the staging's slot tables (the attention's mask and its klen), a slice each
             "win_slots": win_slots(rnd, rank, heads),
             # the head's gather reads the owner's local column
             "owner_col": [rnd.owner.local % R],
-            "win_mask": window_mask(rnd, rank),
-            "comp_mask_r1": compressed_mask(rnd, rank, 1),
-            "comp_mask_r2": compressed_mask(rnd, rank, 2),
-            "comp_pos": compressed_positions(rnd, rank),
-            "rope_pos": rope_positions(rnd, rank),
-            "comp_gpos_r2": ratio2_group_positions(rnd, rank),
         }
         for sl in range(rnd.n_slices):
             out[f"stage_rows.{sl}"] = stage_rows(rnd, rank, sl)

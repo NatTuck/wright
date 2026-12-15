@@ -38,6 +38,30 @@ def test_primes():
     assert next_prime(13, {17}) == 19
 
 
+def test_engram_expand_is_bit_identical_to_the_two_dimensional_lut():
+    """`_engram_expand` gathers ONE flat 65,536-entry LUT (`(scale << 8) | code`) with `np.take` in row
+    chunks; the 2-D advanced index it replaced broadcast two index arrays and was ~3x slower (18.3 ms
+    against 6.0 ms for 12,288 rows). Bit-identical -- the same LUT, so the values (including the 254/255
+    rows that overflow to inf/NaN) must match exactly, every shape and every scale byte."""
+    from resin_models_gaudi.deepseek_v41.weights import _ENGRAM_LUT, _engram_expand
+
+    rng = np.random.default_rng(7)
+    for rows in (0, 1, 3, 255, 256, 257, 1000):
+        w = rng.integers(0, 256, (rows, 256), dtype=np.uint8)
+        s = rng.integers(0, 256, (rows, 8), dtype=np.uint8)
+        want = _ENGRAM_LUT[s.reshape(rows, 8)[:, :, None], w.reshape(rows, 8, 32)].reshape(rows, 256)
+        got = _engram_expand(w, s)
+        assert got.dtype == np.float32 and got.shape == (rows, 256)
+        np.testing.assert_array_equal(got, want)
+    # every scale byte against every code, once: scale 254/255 rows carry inf/NaN and must match bit for bit
+    w = np.tile(np.arange(256, dtype=np.uint8), (32, 1))
+    s = np.arange(256, dtype=np.uint8).reshape(32, 8)
+    want = _ENGRAM_LUT[s[:, :, None], w.reshape(32, 8, 32)].reshape(32, 256)
+    got = _engram_expand(w, s)
+    np.testing.assert_array_equal(got, want)
+    assert got.view(np.uint32).tolist() == want.view(np.uint32).tolist()
+
+
 @pytest.mark.skipif(
     not (CHECKPOINT / "inference/engram.py").exists(),
     reason="DS41_CHECKPOINT is not set",

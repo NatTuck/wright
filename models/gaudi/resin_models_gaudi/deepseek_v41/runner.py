@@ -19,6 +19,7 @@ import hashlib as _hashlib
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -1741,8 +1742,8 @@ class DeepSeekV41GaudiRunner:
 
         m = self.model
         # THE INDEX TABLES ARE NOT HERE: they are step tables and `_cp4_upload_step_tables` writes them, once,
-        # from `cp4.index_tables` (see that method). `Cp4.slots` returns the masks, the positions and the
-        # staging's rows.
+        # from `cp4.index_tables` (see that method). `Cp4.slots` returns the slot table, the owner column and
+        # the staging/compressor store rows.
         tables = m.cp4.slots(rnd, self.rank, m.cfg.num_attention_heads)
         for name, values in tables.items():
             address = self._cp4_table_address(name, rnd)
@@ -1750,12 +1751,6 @@ class DeepSeekV41GaudiRunner:
                 continue
             array = np.ascontiguousarray(values, np.int32)
             self._cp4_host.append(array)
-            if name == "owner_col":
-                # a CP4 BUFFER: the head's gather column index
-                array = np.ascontiguousarray(values, np.int32)
-                self._cp4_host.append(array)
-                m.device.h2d(m.cp4.buf["owner_col"], array)
-                continue
             if os.environ.get("RESIN_DS41_CP4_DEBUG") and (
                 name.startswith("stage_rows.") or name == "win_slots"
             ):
@@ -1941,6 +1936,7 @@ class DeepSeekV41GaudiRunner:
             inside = (t >= 0) & (t < vocab)
             return np.where(inside, h.token_map[np.clip(t, 0, vocab - 1)], pad)
 
+        jobs: list[tuple[int, int, int, np.ndarray]] = []
         for sl in range(rnd.n_slices):
             first = self.rank * rnd.tp + sl * C4.R
             real = min(max(0, rnd.n_real - first), C4.R)
@@ -1958,54 +1954,69 @@ class DeepSeekV41GaudiRunner:
             hist[len(before) : len(before) + real] = compress(toks[first : first + real])
             ids = h.ids(hist, np.arange(pos0, pos0 + C4.R), offset=pos0 - len(before))
             for e, layer in enumerate(layers):
-                weight, scale = m.eg_host[layer]
                 rows = ids[:, m.cfg.engram_layer_ids.index(layer), :].reshape(-1)
+                weight = m.eg_host[layer][0]
                 if rows.size and (rows.min() < 0 or rows.max() >= len(weight)):
                     raise RuntimeError(
                         f"CP4 round Engram gather: rows {int(rows.min())}..{int(rows.max())} are outside "
                         f"layer {layer}'s host table of {len(weight)} rows"
                     )
-                data = _engram_expand(weight[rows], scale[rows])
-                self._cp4_host.append(data)
-                if os.environ.get("RESIN_DS41_CP4_DEBUG"):
-                    # THE ENGRAM TABLE'S OWN NUMBERS at the owner's column, so the two arms' gathered
-                    # embeddings compare directly (the ordinary arm prints the same column of its `eg.{layer}`
-                    # step table): an ids or layout error shows here, before any attention reads it
-                    _r = rnd.owner.local % C4.R
-                    _flat = np.asarray(data, np.float32).reshape(-1)
-                    _col = _flat[_r * 256 * width : (_r + 1) * 256 * width]
-                    print(
-                        f"[cp4eg] rank {self.rank} L{layer} slice {sl} row {_r}: |eg column| "
-                        f"{float(np.linalg.norm(_col)):.4f} head {np.round(_col[:6], 6).tolist()} "
-                        f"ids head {rows[_r * width : _r * width + 4].tolist()}",
-                        file=__import__("sys").stderr,
-                        flush=True,
-                    )
-                m.device.h2d(
-                    b["cp4_eg_emb"]
-                    + 4 * 256 * width * C4.R * (sl * len(layers) + e),
-                    data,
+                jobs.append((sl, e, layer, rows))
+
+        def gather(job: tuple[int, int, int, np.ndarray]) -> tuple[int, int, int, np.ndarray, np.ndarray]:
+            """One (slice, layer): the rows out of the host mmap tables and the dequant. Pure numpy on
+            read-only mmap views, so the four run in threads (numpy releases the GIL in the fancy index and
+            the LUT gather): ~2x wall on the host half of the engram table build."""
+            sl, e, layer, rows = job
+            weight, scale = m.eg_host[layer]
+            return sl, e, layer, rows, _engram_expand(weight[rows], scale[rows])
+
+        if len(jobs) > 1:
+            with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                gathered = list(pool.map(gather, jobs))
+        else:
+            gathered = [gather(job) for job in jobs]
+        # the uploads stay SEQUENTIAL and in the same order, in the caller's thread: the h2d is a blocking
+        # copy on the device stream and must not be issued from several threads at once
+        for sl, e, layer, rows, data in gathered:
+            self._cp4_host.append(data)
+            if os.environ.get("RESIN_DS41_CP4_DEBUG"):
+                # THE ENGRAM TABLE'S OWN NUMBERS at the owner's column, so the two arms' gathered
+                # embeddings compare directly (the ordinary arm prints the same column of its `eg.{layer}`
+                # step table): an ids or layout error shows here, before any attention reads it
+                _r = rnd.owner.local % C4.R
+                _flat = np.asarray(data, np.float32).reshape(-1)
+                _col = _flat[_r * 256 * width : (_r + 1) * 256 * width]
+                print(
+                    f"[cp4eg] rank {self.rank} L{layer} slice {sl} row {_r}: |eg column| "
+                    f"{float(np.linalg.norm(_col)):.4f} head {np.round(_col[:6], 6).tolist()} "
+                    f"ids head {rows[_r * width : _r * width + 4].tolist()}",
+                    file=__import__("sys").stderr,
+                    flush=True,
                 )
+            m.device.h2d(
+                b["cp4_eg_emb"]
+                + 4 * 256 * width * C4.R * (sl * len(layers) + e),
+                data,
+            )
 
     def _cp4_table_address(self, name: str, rnd) -> int | None:
-        """Where a round table lives in the step tables (the fill's layout)."""
+        """Where a round table lives: a CP4 buffer for the per-round slot tables and the owner column, a step
+        table (the fill's layout) for the staging/compressor store rows. A name with no address here is
+        SKIPPED by `_cp4_upload_tables`, so every name `Cp4.slots` returns must have one (a test holds it)."""
         from resin_models_gaudi.deepseek_v41.model import Shape
 
         m = self.model
         tb = m.tables[Shape(512, True)]
-        if name == "win_mask":
-            return m.table + tb.off["cp4_win_mask"]
-        if name in ("comp_mask_r1", "comp_mask_r2"):
-            return m.table + tb.off["cp4_" + name]
-        if name == "comp_pos":
-            return m.table + tb.off["cp4_comp_pos"]
-        if name == "rope_pos":
-            return m.table + tb.off["cp4_rope_pos"]
-        if name == "comp_gpos_r2":
-            return m.table + tb.off["cp4_comp_gpos_r2"]
         if name == "win_slots":
             # a CP4 BUFFER: the staging's per-round slot tables, a slice each
             return m.cp4.buf["win_slots"]
+        if name == "owner_col":
+            # a CP4 BUFFER: the head's gather column index (`cp4/col`'s `cols`). It used to be handled by a
+            # branch INSIDE the upload loop, after `address is None: continue` -- and no address branch
+            # named it, so the upload never ran and the gather read column 0 (or stale memory) instead of
+            # the round's owner column.
+            return m.cp4.buf["owner_col"]
         if name in ("ix_vis1", "ix_vis2", "blk1", "blk2", "ix_visb1", "ix_visb2",
                     "cmp_blocks1", "cmp_blocks2"):
             # the round's own index tables: one buffer, a slice after another
