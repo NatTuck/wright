@@ -7,12 +7,16 @@
 //! chunker "should" do.
 //!
 //! The measured answer, at the CP4 geometry (chunk 4096, alignment 256, replay 256): the chunker does NOT
-//! prefer even splits, but it NO LONGER leaves a ragged tail. A row that can finish the prompt within the
-//! chunk budget is not rounded down to a checkpoint, so the last row is the whole remainder: 20,480 ->
-//! [4096 x 5] (one row per round, no tail), 14,336 -> [4096, 4096, 4096, 2048], 200,000 ->
-//! [48 x 4096, 3392]. Before that rule 14,336 was [4096, 4096, 4096, 1792, 256]: 14,336 real tokens in 5
-//! rounds = 20,480 round-token slots, 42.9% overhead, and the 256-token tail was a row of its own (an
-//! ordinary row at ~1.1 s of step wall, or a padded round at ~1.6 s) for 1.25% of the tokens.
+//! prefer even splits, but a FINISHING ROW AFTER A PREVIOUS ROW no longer leaves a ragged tail: it is not
+//! rounded down to a checkpoint, so the last row is the whole remainder -- 20,480 -> [4096 x 5] (one row per
+//! round, no tail), 14,336 -> [4096, 4096, 4096, 2048], 200,000 -> [48 x 4096, 3392]. Before that rule
+//! 14,336 was [4096, 4096, 4096, 1792, 256]: 14,336 real tokens in 5 rounds = 20,480 round-token slots,
+//! 42.9% overhead, and the 256-token tail was a row of its own (an ordinary row at ~1.1 s of step wall, or a
+//! padded round at ~1.6 s) for 1.25% of the tokens.
+//!
+//! A PROMPT THAT FITS ONE CHUNK KEEPS THE ROUNDING (the `logical_context == 0` arm of `planning.rs`'s
+//! condition): its rounded row end is the only checkpoint a repeat can hit, so 4,096 is still [3840, 256] and
+//! 8,192 is [4096, 4096].
 //!
 //! A remainder below `cp4.CP4_MIN_ROUND_TOKENS` (2,560) is an allowed tail -- the ordinary path serves it
 //! rather than a padded 4,096-token round. With the prefix cache OFF there is no alignment, so a tail is the
@@ -71,7 +75,7 @@ fn the_cp4_split_is_full_chunks_then_the_remainder_not_even_rows() {
     // the measured split, at the CP4 geometry the deployment uses: full chunks, then the whole remainder in
     // ONE row (the ragged <=256-token tail is merged into the row that can carry it)
     for (len, want) in [
-        (4096u32, vec![4096]),
+        (4096, vec![3840, 256]),
         (4100, vec![3840, 260]),
         (8192, vec![4096, 4096]),
         (8193, vec![4096, 3840, 257]),
@@ -112,10 +116,12 @@ fn the_tail_is_merged_so_the_padding_is_one_partial_row_not_a_round_plus_a_tail(
          (and any optimisation built on it) needs re-deriving"
     );
     assert!(rows[..3].iter().all(|&row| row == 4096));
-    // the merged remainder is always <= the chunk: a prompt that divides the chunk has no tail at all
-    for len in [4096u32, 8192, 20480, 32768] {
+    // a prompt that divides the chunk has no tail once it spans more than one chunk
+    for len in [8192u32, 20480, 32768] {
         assert!(split(len, 4096, Some(256)).iter().all(|&row| row == 4096), "L={len}");
     }
+    // ... while a prompt that fits ONE chunk keeps its rounded checkpoint (a repeat's only hit)
+    assert_eq!(split(4096, 4096, Some(256)), [3840, 256]);
 }
 
 #[test]

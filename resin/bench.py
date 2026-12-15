@@ -1109,7 +1109,12 @@ class Chunking:
         )
 
     def fresh(self, length: int) -> list[tuple[int, int]]:
-        """The chunks of a prompt of ``length`` tokens that the prefix cache does not hold."""
+        """The chunks of a prompt of ``length`` tokens that the prefix cache does not hold.
+
+        `planning.rs::schedule_ready_prefix`'s rule, including the two cases the merge added: a row that
+        FINISHES the prompt is not rounded down to a checkpoint (`proposed < length`), unless it is the FIRST
+        row (`start == 0`) -- a prompt that fits one chunk keeps its rounded checkpoint, which is the only one
+        a repeat can hit."""
         chunks, start = [], 0
         while start < length:
             count = min(length - start, self.chunk, self.budget or self.chunk)
@@ -1117,7 +1122,7 @@ class Chunking:
                 proposed = start + count
                 restorable = max(0, length - max(self.replay, 1))
                 end = min(proposed, restorable) // self.alignment * self.alignment
-                if start < end < proposed:
+                if start < end < proposed and (proposed < length or start == 0):
                     count = end - start
             chunks.append((start, start + count))
             start += count

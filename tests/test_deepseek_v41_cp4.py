@@ -950,13 +950,14 @@ def test_a_row_below_the_policy_floor_is_an_allowed_tail_not_a_padded_round():
 
 
 def test_a_prefix_cached_prompt_s_last_row_carries_the_whole_remainder():
-    """The chunker merges the ragged tail into the row that can carry it: a row that FINISHES the prompt is
-    not rounded down to a checkpoint (the prefix cache never matches the whole prompt anyway -- `find` leaves
-    one block unmatched), so a 4096-token prompt is ONE row of 4096 and a 20,480-token one is [4096 x 5],
-    with no 256-token tail row. A row that cannot finish still rounds down (8193 -> 4096, 3840, 257)."""
+    """The chunker merges a ragged tail into the row that can carry it: a finishing row AFTER a previous row
+    is not rounded down to a checkpoint, so 20,480 is [4096 x 5], 14,336 is [4096 x 3, 2048] and 200,000 is
+    [48 x 4096, 3392], with no 256-token tail row. A prompt that fits ONE chunk keeps its rounded checkpoint
+    (a repeat's only hit), so 4,096 is still [3840, 256]. A row that cannot finish rounds down (8193's middle
+    row)."""
     rows = _planner_rows(128 + cp4.row_tokens(1024) - 1, 4096, alignment=256)
     lengths = [length for _, row in rows for length in row]
-    assert lengths == [4096], "the ragged tail was not merged into the finishing row"
+    assert lengths == [3840, 256], "a one-chunk prompt must keep its rounded checkpoint"
     rows = _planner_rows(128 + cp4.row_tokens(1024) - 1, 20480, alignment=256)
     assert [length for _, row in rows for length in row] == [4096] * 5
     # 14,336 and 200,000 too: full chunks and ONE remainder row

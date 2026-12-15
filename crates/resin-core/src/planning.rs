@@ -98,17 +98,24 @@ pub fn schedule_ready_prefix(
                 .saturating_sub(config.replay_suffix_tokens.max(1));
             let checkpoint_limit = proposed_end.min(restorable);
             let checkpoint_end = checkpoint_limit / alignment.get() * alignment.get();
-            // A ROW THAT FINISHES THE PROMPT IS NOT ROUNDED DOWN. The checkpoint rounding leaves the last row
-            // as the ragged remainder of `prefill_length` (a <=256-token tail on every aligned prompt), which
-            // is a row of its own -- an ordinary row at ~1.1 s on a CP4 build, or a padded round -- for at
-            // most 256 tokens of work. When this row can carry the whole remainder within the chunk budget it
-            // does: 20,480 -> [4096 x 5], 14,336 -> [4096 x 3, 2048], 200,000 -> [48 x 4096, 3392].
-            // The prefix cache is unaffected: `prefix.rs::find` never matches the whole prompt (it leaves
-            // `alignment` tokens unmatched), so a repeat still restores a block-complete prefix and rebuilds
-            // the rest; the last published checkpoint is the previous row's end.
+            // A FINISHING ROW THAT IS NOT THE FIRST ROW IS NOT ROUNDED DOWN. The checkpoint rounding leaves
+            // the last row as the ragged remainder of `prefill_length` (a <=256-token tail on every aligned
+            // prompt), which is a row of its own -- an ordinary row at ~1.1 s on a CP4 build, or a padded
+            // round -- for at most 256 tokens of work. When such a row can carry the whole remainder within
+            // the chunk budget it does: 20,480 -> [4096 x 5], 14,336 -> [4096 x 3, 2048], 200,000 ->
+            // [48 x 4096, 3392].
+            //
+            // A PROMPT THAT FITS ONE CHUNK KEEPS THE ROUNDING (`logical_context == 0` is the disjunction's
+            // second arm, NOT a conjunct: a single-chunk prompt's row is the finishing row, so a conjunct
+            // would drop the rounding instead of the merge). The published checkpoints are the row ends, and
+            // `find` never matches the whole prompt (it leaves `alignment` tokens unmatched), so a single-row
+            // prompt's rounded row end is the ONLY checkpoint a repeat can hit. Merging it makes every repeat
+            // of a short prompt a full miss. After a previous row the merge only coarsens the hit to the
+            // previous row's end (a chunk, which on the CP4 build is one round at ~0.9 s against the ~1.1 s
+            // ordinary tail row it replaces).
             if checkpoint_end > request.logical_context
                 && checkpoint_end < proposed_end
-                && proposed_end < request.prefill_length
+                && (proposed_end < request.prefill_length || request.logical_context == 0)
             {
                 count = checkpoint_end - request.logical_context;
             }
@@ -223,53 +230,88 @@ mod tests {
     }
 
     #[test]
-    fn a_finishing_row_is_not_rounded_down_to_a_checkpoint() {
-        // A ROW THAT FINISHES THE PROMPT TAKES THE WHOLE REMAINDER. The checkpoint rounding used to stop it at
-        // the last aligned boundary before the prompt's end (10 -> 8, then a 2-token tail row), which on the
-        // CP4 build is a row of its own at ~1.1 s of step wall for at most 256 tokens of work. The cache is
-        // unaffected: `prefix.rs::find` never matches the whole prompt (it leaves `alignment` tokens
-        // unmatched), and the published checkpoints are the row ends.
-        let config = PlanningConfig {
-            max_batch_tokens: None,
-            prefill_chunk_size: NonZeroU32::new(32).unwrap(),
-            checkpoint_alignment: NonZeroU32::new(4),
-            replay_suffix_tokens: 0,
-        };
-        let whole = schedule_ready_prefix(&[prefill(10, 0)], config).unwrap();
-        assert_eq!(whole[0].token_end(), Some(10));
-        assert!(whole[0].sample);
-        // and an aligned prompt that fits the chunk is one row too
-        let exact = schedule_ready_prefix(&[prefill(8, 0)], config).unwrap();
-        assert_eq!(exact[0].token_end(), Some(8));
-        assert!(exact[0].sample);
-        // a prompt that does NOT fit the chunk is full chunks and then the remainder
-        let small = PlanningConfig {
-            prefill_chunk_size: NonZeroU32::new(8).unwrap(),
-            ..config
-        };
-        let first = schedule_ready_prefix(&[prefill(10, 0)], small).unwrap();
+    fn recurrent_prefill_stops_once_at_the_last_checkpoint_before_prompt_end() {
+        // A PROMPT THAT FITS ONE CHUNK KEEPS ITS ROUNDED CHECKPOINT: a single-row prompt's row end is the only
+        // checkpoint a repeat can hit (`find` leaves `alignment` tokens unmatched), so it is not merged.
+        let first = schedule_ready_prefix(
+            &[prefill(10, 0)],
+            PlanningConfig {
+                max_batch_tokens: None,
+                prefill_chunk_size: NonZeroU32::new(32).unwrap(),
+                checkpoint_alignment: NonZeroU32::new(4),
+                replay_suffix_tokens: 0,
+            },
+        )
+        .unwrap();
         assert_eq!(first[0].token_end(), Some(8));
         assert!(!first[0].sample);
-        let rest = schedule_ready_prefix(&[prefill(10, 8)], small).unwrap();
-        assert_eq!(rest[0].token_end(), Some(10));
-        assert!(rest[0].sample);
+
+        let suffix = schedule_ready_prefix(
+            &[prefill(10, 8)],
+            PlanningConfig {
+                max_batch_tokens: None,
+                prefill_chunk_size: NonZeroU32::new(32).unwrap(),
+                checkpoint_alignment: NonZeroU32::new(4),
+                replay_suffix_tokens: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(suffix[0].token_end(), Some(10));
+        assert!(suffix[0].sample);
+
+        let exact = schedule_ready_prefix(
+            &[prefill(8, 0)],
+            PlanningConfig {
+                max_batch_tokens: None,
+                prefill_chunk_size: NonZeroU32::new(32).unwrap(),
+                checkpoint_alignment: NonZeroU32::new(4),
+                replay_suffix_tokens: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(exact[0].token_end(), Some(4));
+        assert!(!exact[0].sample);
     }
 
     #[test]
-    fn replay_prefill_keeps_the_restorable_checkpoint_for_a_row_that_cannot_finish() {
+    fn a_finishing_row_after_a_previous_row_takes_the_whole_remainder() {
+        // A FINISHING ROW THAT IS NOT THE FIRST ROW IS NOT ROUNDED DOWN: 16 tokens in 8-token chunks is
+        // [8, 8], not [8, 4, 4] (the ragged <=alignment tail is a row of its own at ~1.1 s on a CP4 build).
+        let config = PlanningConfig {
+            max_batch_tokens: None,
+            prefill_chunk_size: NonZeroU32::new(8).unwrap(),
+            checkpoint_alignment: NonZeroU32::new(4),
+            replay_suffix_tokens: 0,
+        };
+        let first = schedule_ready_prefix(&[prefill(16, 0)], config).unwrap();
+        assert_eq!(first[0].token_end(), Some(8));
+        assert!(!first[0].sample);
+        let second = schedule_ready_prefix(&[prefill(16, 8)], config).unwrap();
+        assert_eq!(second[0].token_end(), Some(16));
+        assert!(second[0].sample);
+        // and a remainder smaller than a chunk is one row too: 20 -> [8, 8, 4]
+        let third = schedule_ready_prefix(&[prefill(20, 16)], config).unwrap();
+        assert_eq!(third[0].token_end(), Some(20));
+        assert!(third[0].sample);
+    }
+
+    #[test]
+    fn replay_prefill_stops_at_the_last_checkpoint_a_hit_may_restore() {
         let config = PlanningConfig {
             max_batch_tokens: None,
             prefill_chunk_size: NonZeroU32::new(2048).unwrap(),
             checkpoint_alignment: NonZeroU32::new(256),
             replay_suffix_tokens: 256,
         };
-        // A row that FINISHES the prompt takes the whole remainder (1051), aligned or not: the hit cap is
-        // `restore_prefix`'s (`tokens.len() - replay_suffix_tokens`) and `find`'s `usable`, not the planner's.
+        // A hit on 1051 tokens ends at or before 795: the chunk stops at 768, not 1024. (One chunk, so the
+        // first-row checkpoint is kept -- see `a_finishing_row_after_a_previous_row_takes_the_whole_remainder`.)
         let first = schedule_ready_prefix(&[prefill(1051, 0)], config).unwrap();
-        assert_eq!(first[0].token_end(), Some(1051));
-        assert!(first[0].sample);
-        // An intermediate row that passes the restorable end (795) still stops at the checkpoint below it
-        // (768): this row does not finish the prompt, so it must leave the suffix to a later row.
+        assert_eq!(first[0].token_end(), Some(768));
+        assert!(!first[0].sample);
+        let suffix = schedule_ready_prefix(&[prefill(1051, 768)], config).unwrap();
+        assert_eq!(suffix[0].token_end(), Some(1051));
+        assert!(suffix[0].sample);
+        // An intermediate chunk that passes the restorable end stops there too.
         let budget = PlanningConfig {
             prefill_chunk_size: NonZeroU32::new(512).unwrap(),
             ..config
@@ -282,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn a_row_boundary_never_splits_an_atomic_prefill_span() {
+    fn checkpoint_rounding_never_splits_an_atomic_prefill_span() {
         let mut request = prefill(284, 0);
         request.atomic_prefill_spans = vec![(14, 280)];
         let wide = PlanningConfig {
@@ -291,11 +333,12 @@ mod tests {
             checkpoint_alignment: NonZeroU32::new(64),
             replay_suffix_tokens: 0,
         };
-        // the finishing row covers the whole prompt, and the span (14, 280) is inside it
+        // one chunk: the checkpoint rounds the row to 256, which is INSIDE the span, so the span moves the
+        // row's end to the span's own end (280) -- never to the alignment boundary
         let first = schedule_ready_prefix(&[request.clone()], wide).unwrap();
         assert_eq!(first[0].tokens.start, 0);
-        assert_eq!(first[0].token_end(), Some(284));
-        assert!(first[0].sample);
+        assert_eq!(first[0].token_end(), Some(280));
+        assert!(!first[0].sample);
         // a chunk that would end INSIDE the span stops BEFORE it: the row ends at 14, never at 192
         let narrow = PlanningConfig {
             prefill_chunk_size: NonZeroU32::new(200).unwrap(),
