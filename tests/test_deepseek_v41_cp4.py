@@ -759,9 +759,11 @@ def test_the_collective_count_of_a_round_is_the_designs():
     kv = [2, 8, 14, 20]
     # 40 layers of one window gather + four MoE gathers + one reduce-scatter, the four KV sources' one
     # compressed gather each, and the head's three broadcasts and one logits gather
-    expected = 40 * (1 + 4 + 1) + len(kv) * 1 + 4
-    assert len(collectives) == expected == 248
+    expected = 40 * (1 + 1 + 1) + len(kv) * 1 + 4
+    assert len(collectives) == expected == 128
     assert collectives.count("allgather:window") == 40
+    # ONE packed global MoE gather a layer (the four tables share one payload), not four
+    assert collectives.count("allgather:moe_all") == 40
     # ONE reduce-scatter of the round's whole accumulator: Wright's (features, tokens) tensors are TOKEN-major
     # (dim0 contiguous), so the scatter's chunks ARE the ranks' token ranges
     assert collectives.count("reduce_scatter:moe_out") == 40
@@ -1154,10 +1156,9 @@ class _Stub:
                 prog["route"][(layer, slice_)] = self.op("route")
                 prog["combine"][(layer, slice_)] = self.op("add")
             prog["moe_ag"][layer] = [
-                ("allgather:moe_tokens", (0, 0, 0)),
-                ("allgather:moe_scales", (0, 0, 0)),
-                ("allgather:moe_ids", (0, 0, 0)),
-                ("allgather:moe_weights", (0, 0, 0)),
+                ("copy_multi", "moe_ag_pack", ([0] * 4, [0] * 4, [0] * 4)),
+                ("allgather:moe_all", (0, 0, 0)),
+                ("copy_multi", "moe_ag_unpack", ([0] * 16, [0] * 16, [0] * 16)),
             ]
             prog["moe"][layer] = self.op("routed")
             prog["moe_rs"][layer] = ("reduce_scatter:moe_out", (0, 0, 0))
@@ -1407,7 +1408,7 @@ def test_the_round_program_makes_exactly_the_plans_collectives_in_its_order():
     # the plan names each collective for what it moves; the stream records the primitive. The ORDER is what
     # this compares, and the plan's own test already pins the detailed counts.
     assert got == [name.split(":")[0] for name in cp4.section_collectives(plan)]
-    assert got.count("allgather") == 40 + 4 + 40 * 4 + 1
+    assert got.count("allgather") == 40 + 4 + 40 * 1 + 1
     assert got.count("broadcast") == 3
     assert got.count("reduce_scatter") == 40
     # and nothing is waited for between a collective and the next launch: the step's end event is the wait
@@ -1754,7 +1755,7 @@ def test_cp4_admits_at_512k_eight_sequences_text_only():
     gib = 1 << 30
     assert a.weights == cp4.arena_bytes(CFG, 40)
     assert abs(a.weights / gib - 5.7063) < 1e-3
-    assert abs(a.activations / gib - 0.7705) < 1e-3
+    assert abs(a.activations / gib - 0.7976) < 1e-3
     # slice_state is only the mHC site's r now: X/X_out/X_prev and the pre-mix tables were a SECOND
     # count of activations_bytes' first and fourth terms (0.0782 GiB at tp=1024), removed in the commit
     # that freed TP=4096. `needed` is the number that must be right, and it is pinned at 1629/1675.
@@ -1775,24 +1776,25 @@ def test_cp4_admits_at_512k_eight_sequences_text_only():
     # the guard therefore REFUSES both configurations that do not really fit
     _real = cp4.admission(free=int(8.3469 * gib), reclaimed=0, cfg=CFG, layers=40, tp=4096,
                           workspace=int(4.1 * gib))
-    assert not _real.fits, "TP=4096 text (8.87 GiB needed) must be refused at 8.35 GiB of real headroom"
-    # and TP=1024 with the vision tower: 9.40 GiB needed against the same 8.35 -- also admitted on the old code
+    assert not _real.fits, "TP=4096 text (8.98 GiB needed) must be refused at 8.35 GiB of real headroom"
+    # and TP=1024 with the vision tower: 9.34 GiB needed against the same 8.35 -- also admitted on the old code
     # `vision_over` is the grid BEYOND the recipe workspace slot (the tower and the largest recipe share one
     # slot), so the grid has to exceed the workspace before it adds anything: 4.1 + 2.59 = 6.7 GiB of grid is
     # the ~2.59 GiB of real media overhead (9.3955 needed against 6.8055 for text), which clears the 1.54 GiB
     # of slack and makes the assertion about the GUARD rather than about a tuned constant
     _media = cp4.admission(free=int(8.3469 * gib), reclaimed=0, cfg=CFG, layers=40, tp=1024,
                            workspace=int(4.1 * gib), vision_grid=int(6.7 * gib))
-    assert not _media.fits, "TP=1024 media (9.40 GiB needed) must be refused at 8.35 GiB of real headroom"
+    assert not _media.fits, "TP=1024 media (9.34 GiB needed) must be refused at 8.35 GiB of real headroom"
     # and the serving config itself still fits, so the guard is not simply refusing everything
     _text = cp4.admission(free=int(8.3469 * gib), reclaimed=0, cfg=CFG, layers=40, tp=1024,
                           workspace=int(4.1 * gib))
-    assert _text.fits, "TP=1024 text (6.81 GiB needed) must fit in 8.35 GiB of real headroom"
-    # 6.7273 not 6.8052: the ledger stopped counting X and the pre-mix tables twice
-    assert abs(a.needed / gib - 6.7273) < 1e-3
+    assert _text.fits, "TP=1024 text (6.75 GiB needed) must fit in 8.35 GiB of real headroom"
+    # 6.7542 not 6.8052: the ledger stopped counting X and the pre-mix tables twice (-0.0782) and gained the
+    # packed global-MoE all-gather's payload + receive buffer (+0.0271: moe_pack + moe_gather)
+    assert abs(a.needed / gib - 6.7542) < 1e-3
     assert a.fits, a.refusal()
     # the slack RISES by the 0.0779 GiB the ledger stopped double-counting
-    assert abs((a.available - a.needed) / gib - 1.6196) < 1e-3
+    assert abs((a.available - a.needed) / gib - 1.5927) < 1e-3
 
 
 def test_the_admission_ledger_counts_the_compressed_pools_and_grows_with_kmax():
@@ -1840,13 +1842,13 @@ def test_cp4_is_short_with_media_on_by_the_number_the_formula_gives():
     gib = 1 << 30
     assert abs(a.vision_over / gib - 2.59) < 1e-2
     assert not a.fits
-    assert abs((a.needed - a.available) / gib - 0.9702) < 1e-2
+    assert abs((a.needed - a.available) / gib - 0.9973) < 1e-2
     assert "refused by name" in a.refusal()
     # and without the reclaims it is far worse, which is why they were the funding
     b = cp4.admission(
         free=int(3.70 * gib), reclaimed=0, cfg=CFG, layers=40, tp=1024, workspace=int(4.1 * gib)
     )
-    assert not b.fits and abs((b.needed - b.available) / gib - 3.0273) < 1e-2
+    assert not b.fits and abs((b.needed - b.available) / gib - 3.0542) < 1e-2
 
 
 # ------------------------------------------------------------------ the per-step dump hook
@@ -1916,7 +1918,7 @@ def test_the_cp4_arena_is_reserved_out_of_the_kv_pool():
         + cp4.slice_state_bytes(CFG, 1024)
         + cp4.SAFETY_MARGIN
     )
-    assert abs(need / gib - 6.7273) < 1e-3
+    assert abs(need / gib - 6.7542) < 1e-3
     # the same number the admission's `needed` is, so the pool cannot grow into it
     a = cp4.admission(free=0, reclaimed=0, cfg=CFG, layers=40, tp=1024, workspace=0)
     assert a.needed == need
@@ -3042,6 +3044,12 @@ def _prog_model():
     from resin_models_gaudi.deepseek_v41.model import Shape as _Shape
 
     self.attn_tile_off = {_Shape(cp4.R, True): 0x300000000}
+    # distinct bases for the packed global-MoE gather's ten buffers, so its descriptor arithmetic is checked
+    self.cp4.buf.update({
+        "cp4_xq": 0x400000000, "cp4_xs": 0x410000000, "cp4_ids": 0x420000000, "cp4_wts": 0x430000000,
+        "moe_x": 0x500000000, "moe_xs": 0x510000000, "moe_ids": 0x520000000, "moe_wts": 0x530000000,
+        "moe_pack": 0x600000000, "moe_gather": 0x610000000,
+    })
     self._spans = ()
     self._cp4_spans = ()
     return self
@@ -3181,3 +3189,50 @@ def test_the_round_program_launches_the_bounded_stream_for_a_compressed_layer():
     # a ratio-0 layer keeps the single slot launch
     zero = names(prog["attn"][(0, 0)])
     assert len(zero) == 1 and "cp4/attn" in zero[0], zero
+
+
+# ------------------------------------------------------------------ the packed global MoE gather
+def test_the_moe_ag_plan_packs_the_four_tables_256_aligned_and_unpacks_them_where_they_were():
+    """The packed global-MoE all-gather: one payload a rank, one gather, a 16-descriptor unpack back into the
+    four buffers -- at the offsets the FOUR gathers wrote, which is what makes it byte-identical.
+
+    hcclAllGather writes rank r's `count` values at `recv + r * count * 4` bytes, so four separate gathers put
+    rank r's block of each table at `moe_x + r*tp*H`, `moe_xs + r*4*tp`, `moe_ids + r*4*64*tp`,
+    `moe_wts + r*4*64*tp`. The unpack reproduces exactly those destinations from rank r's slice of the packed
+    receive buffer (`moe_gather + r * payload + offset`). Every offset and size is a multiple of 256 bytes.
+    """
+    for tp, H, ranks in ((1024, 5120, 4), (2048, 5120, 4), (1024, 5120, 8)):
+        payload, sizes, offsets = cp4.moe_ag_plan(tp, H, ranks)
+        assert sizes == [tp * H, 4 * tp, 4 * 64 * tp, 4 * 64 * tp]
+        assert payload == sum(sizes) == tp * (H + 4 + 256 + 256)
+        assert offsets == [0, tp * H, tp * H + 4 * tp, tp * H + 4 * tp + 4 * 64 * tp]
+        assert all(v % 256 == 0 for v in sizes + offsets) and payload % 256 == 0
+        # the gather's count is in f32 ELEMENTS (the runtime's allgather is f32)
+        assert payload % 4 == 0 and payload // 4 * 4 == payload
+        # the unpack reassembles each destination buffer EXACTLY: one descriptor a rank, at r * size, so the
+        # last rank's block ends at ranks * size -- the buffer's own size
+        for size in sizes:
+            blocks = [(r * size, (r + 1) * size) for r in range(ranks)]
+            assert blocks[0][0] == 0 and blocks[-1][1] == ranks * size
+            assert all(a[1] == b[0] for a, b in zip(blocks, blocks[1:]))
+        assert cp4.MOE_AG_PACK_BYTES(tp, H, ranks) == payload
+
+
+def test_the_round_program_packs_the_moe_gather_and_unpacks_into_the_routed_buffers():
+    """The program's `moe_ag` list is pack -> ONE allgather -> unpack, with the exact descriptor counts."""
+    m = _prog_model()
+    prog = m._cp4_program(cp4.Round(1024, 0, 4096, 4))
+    items = prog["moe_ag"][2]
+    assert [it[0] for it in items] == ["copy_multi", "allgather:moe_all", "copy_multi"], items
+    _, pack_site, (srcs, sizes, dsts) = items[0]
+    assert pack_site == "moe_ag_pack" and len(srcs) == len(sizes) == len(dsts) == 4
+    _, (send, recv, count) = items[1]
+    assert count == cp4.moe_ag_plan(1024, 5120, 4)[0] // 4
+    assert send == 0x600000000 and recv == 0x610000000, (hex(send), hex(recv))
+    _, unpack_site, (usrcs, usizes, udsts) = items[2]
+    assert unpack_site == "moe_ag_unpack" and len(usrcs) == len(usizes) == len(udsts) == 4 * 4
+    # every table's size appears once per rank in the unpack, and the source/destination are the packed
+    # payload and the four routed-MoE input buffers
+    sizes4 = cp4.moe_ag_plan(1024, 5120, 4)[1]
+    assert usizes == sizes4 * 4
+    assert len(set(usrcs)) == 16 and len(set(udsts)) == 16

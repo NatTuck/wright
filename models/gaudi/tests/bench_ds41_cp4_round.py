@@ -34,7 +34,8 @@ Caveats, stated so the numbers are read correctly:
     round. A per-rep ``sync`` (the older benches' method) inflates the absolute by ~2.4x on this class of
     recipe and is available as ``--sync-each`` for comparison;
   * one card, so no TP4 co-tenant and no collectives. The round's collectives are ~0.4 GB a round (measured
-    from the plan: 4 moe_ag gathers + one f32 reduce-scatter + 2 seam gathers a layer) and cannot show here.
+    from the plan: one packed moe_ag gather + one f32 reduce-scatter + 2 seam gathers a layer) and cannot
+  show here.
 
 usage: bench_ds41_cp4_round.py [--tp 1024] [--reps 20] [--json OUT.json] [--only NAME[,NAME...]]
 """
