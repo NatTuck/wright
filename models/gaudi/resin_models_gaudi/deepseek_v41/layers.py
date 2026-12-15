@@ -2436,6 +2436,9 @@ def attention_out_tile_graph(
         # B is PER BLOCK: the window set is WINDOW keys, the listed set is INDEX_TOP keys, and the kernels take
         # B as a runtime parameter, so nothing forces them to match.
         B = ATTN_WIN_BLK if blk < ATTN_WIN_BLOCKS else ATTN_LIST_BLK
+        # `rg_ds_attn_online_f32` masks keys only by their idx (-1), NOT by lane >= B: every 64-lane vector
+        # of the block must be full (the kernel's contract).
+        assert B % 64 == 0, f"ds_attn_online needs B a multiple of 64, got {B}"
         ks_blk = lg.tensor((D, B, Q), BF16)
         idx = lg.tensor((B, Q), I32)
         sc = lg.tensor((B, nh, Q), F32)
