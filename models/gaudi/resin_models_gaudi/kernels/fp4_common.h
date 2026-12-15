@@ -36,31 +36,33 @@ static inline bfloat128 e4m3_scale_to_bf16(uchar256 sb)
     const ushort128 bits = v_u16_sel_eq_u16_b(se, (ushort128)0, sub, normal);
     return __builtin_bit_cast(bfloat128, bits);
 }
-// broadcast sf lane (base+g) to group g's 16 lanes of a 64-lane f32 vector (g=0..3)
-static inline float64 scale4_broadcast(float64 sf, int base)
-{
-    const int64 lane = (int64)read_lane_id_4b_b();
-    float64 s = 0.0f;
-    #pragma unroll
-    for (int g = 0; g < 4; g++)
-        s = v_f32_sel_eq_i32_b(lane, (int64)(16 * g), lane_bcast(sf, base + g), s);
-    return v_f32_shuffle_b(s, SHUF_IDX(0), 0, s);
-}
-
 // bf (128 bf16 codes, 8 groups of 16) * sbf (lanes base..base+7 = 8 e4m3 scales) -> 128 bf16 (natural).
 // Direct bf16 multiply (as the fp8 gather ds_gather_list does f.v1 * su): the fp4 product
-// e2m1(1 mantissa bit) x e4m3(3 bits) needs <= 4 significant bits and fits bf16 exactly.  The scale is
-// broadcast in f32 natural order (scale4_broadcast) then mapped to the bf16 REGISTER order with
-// convert_float128_to_bfloat128 SW_LINEAR -- the exact inverse of the codes' bf16->f32 SW_LINEAR widen,
-// so it matches bf's register order (v_convert_f32_to_bf16_all_b does NOT; it misaligns the groups).
-// bf16 multiply by a positive scale preserves -0.
+// e2m1(1 mantissa bit) x e4m3(3 bits) needs <= 4 significant bits and fits bf16 exactly, and bf16 multiply
+// by a positive scale preserves -0.
+//
+// THE SCALE BROADCAST IS ONE DUAL-GROUP REPLICATE + ONE BYTE SHUFFLE, in the bf16 register order itself --
+// no widen to f32, no 4 x sel_eq per 64 lanes, no narrow back. It used to do all three (scale4_broadcast
+// + convert_float128_to_bfloat128 SW_LINEAR): 303 -> 151 VLIW bundles a member of ds_ldec_f4 (a tpc-clang
+// -S count), and the kernel is the largest TPC node in the round's device trace.
+//
+// Byte i of the result is byte 2 * (base + i / 32) + (i & 1) of the 16-scale block in sbf's first 32 bytes
+// (bf16 lanes 0..15): the shuffle index carries the 0x80 flag every shuffle control in this tree does
+// (mx4_dec.c's TABLE, common.h's SHUF_IDX) and stays inside 0x80..0x9F, the range mx4_dec already uses.
+// The source is dual-group-0 replicated first (mx4_dec's BCAST_Q), so a per-dual-group and a global 64-byte
+// reading of the shuffle agree. The values are IDENTICAL to the f32 path: same 16 bf16 scales, same exact
+// product, same sign re-application.
 static inline bfloat128 mul_scale128(bfloat128 bf, bfloat128 sbf, int base)
 {
-    const float128 sf = convert_bfloat128_to_float128(sbf, SW_LINEAR);
-    float128 sb2;
-    sb2.v1 = scale4_broadcast(sf.v1, base);
-    sb2.v2 = scale4_broadcast(sf.v1, base + 4);
-    const bfloat128 su = convert_float128_to_bfloat128(sb2, SW_RHNE | SW_LINEAR);
+    const uchar256 lane = read_lane_id_1b_b();
+    const uchar256 sb = __builtin_bit_cast(uchar256, sbf);
+    const uchar256 rep =
+        v_u8_mov_dual_group_all_b(sb, 0xFFFFFFFF, 0, 0, 0, 0, MkWrA(0b11, 0b11, 0b11, 0b11), sb);
+    const uchar256 idx = v_u8_or_b(
+        v_u8_add_b(v_u8_shl_b(v_u8_shr_b(lane, (char256)5), (char256)1), (uchar256)(2 * base)),
+        v_u8_or_b(v_u8_and_b(lane, (uchar256)1), (uchar256)0x80));
+    const bfloat128 su = __builtin_bit_cast(
+        bfloat128, v_u8_shuffle_b(rep, idx, 0, (uchar256)0));
     const bfloat128 out = bf * su;
     const ushort128 sign = v_u16_and_b(__builtin_bit_cast(ushort128, bf), (ushort128)0x8000);
     return __builtin_bit_cast(bfloat128, v_u16_or_b(__builtin_bit_cast(ushort128, out), sign));
