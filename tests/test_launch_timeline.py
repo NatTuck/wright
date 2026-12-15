@@ -197,6 +197,24 @@ def test_the_attention_tile_floor_is_dominated_by_its_gathered_key_slab():
     # and it is still not a small-tile case: one launch moves hundreds of MB
     assert moved > 4e8
 
+    # THE ONE-SHOT 640-KEY BLOCK (graph name suffix `_O1`): one gather, one mixed dequant, one QK, one
+    # online (a global max), one PV, fin -- no init and no per-block acc_o. Its floor is declared from the
+    # `_O1` name: strictly fewer bytes than the 2-block at the same Q (it drops the init + both acc_o terms
+    # and one pv, and pays only the window keys' staging round-trip), still dominated by the key slab, and
+    # still hundreds of MB a launch.
+    from scripts.span_floors import ATTN_ONE_KEYS, _attn_out_tile_bytes_oneblock
+
+    assert ATTN_ONE_KEYS == 640
+    one = floor("ds41_attn_out_tile_T512_Q128_B64_A27588_O1")
+    assert one is not None, "the one-shot tile floor must be declared"
+    one_moved, one_regime, _ = one
+    assert one_regime == "tpc"
+    assert one_moved == _attn_out_tile_bytes_oneblock(q)
+    assert one_moved < moved, "the one-shot block must move fewer bytes than the 2-block at the same Q"
+    keys_one = 3 * 512 * ATTN_ONE_KEYS * q * 2
+    assert keys_one / one_moved > 0.5, "the gathered key slab must be the largest term of the one-shot"
+    assert one_moved > 4e8
+
 
 def test_a_version_one_log_still_reads(tmp_path, capsys):
     """A log written before the monotonic anchor existed (version 1, 40-byte header) must still read."""

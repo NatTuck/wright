@@ -173,6 +173,15 @@ def stages(device, recipes, d, Q, reps):
     lg.node("reshape", [lg.view(ks2, (D * 640 * Q,))], [lg.input("sink", (D * 640 * Q,), L.BF16)])
     run("ldec_640keys", lg.g, {})
 
+    # ---- the ONE-SHOT's mixed dequant alone, over the same 640 keys (the unified staging's shapes)
+    lg = L.LayerGraph(device, f"bench_tile_ldec_wl_Q{Q}", d, Q)
+    codes = lg.input("codes", (D, 640 * Q), L.U8)
+    scales = lg.input("scales", (32, 640 * Q), L.U8)
+    ks2 = lg.tensor((D, 640 * Q), L.BF16)
+    lg.node("rg_ds_ldec_wl_f32", [codes, scales], [ks2], _struct.pack("i", 640))
+    lg.node("reshape", [lg.view(ks2, (D * 640 * Q,))], [lg.input("sink", (D * 640 * Q,), L.BF16)])
+    run("ldec_wl_640keys", lg.g, {})
+
     # ---- the listed gather alone, over the same 640 keys
     lg = L.LayerGraph(device, f"bench_tile_gather_Q{Q}", d, Q)
     codes = lg.tensor((D // 2, 640, Q), L.U8)
@@ -207,20 +216,26 @@ def main() -> None:
     out = {}
 
     cases = [
-        # (label, win_blk, list_blk, Q)  -- the control is the shipping geometry at f20406e
-        ("5blk_128_Q256", 128, 128, 256),
-        ("2blk_512_Q256", 128, 512, 256),
-        ("3blk_256_Q256", 128, 256, 256),
-        ("2blk_512_Q128", 128, 512, 128),
-        ("5blk_128_Q128", 128, 128, 128),
-        ("5blk_128_Q512", 128, 128, 512),
-        ("2blk_512_Q512", 128, 512, 512),
+        # (label, win_blk, list_blk, Q, one_block)  -- the control is the shipping geometry at f20406e
+        ("5blk_128_Q256", 128, 128, 256, False),
+        ("2blk_512_Q256", 128, 512, 256, False),
+        ("3blk_256_Q256", 128, 256, 256, False),
+        ("2blk_512_Q128", 128, 512, 128, False),
+        ("5blk_128_Q128", 128, 128, 128, False),
+        ("5blk_128_Q512", 128, 128, 512, False),
+        ("2blk_512_Q512", 128, 512, 512, False),
+        # the ONE-SHOT 640-key block (graph name suffix `_O1`): one gather, one mixed dequant, one QK, one
+        # global-max online, one PV, fin -- no init, no acc. Compare row for row against the 2blk at the
+        # same Q; the 2blk rows above are the A/B.
+        ("1blk_640_Q256", 128, 512, 256, True),
+        ("1blk_640_Q512", 128, 512, 512, True),
+        ("1blk_640_Q128", 128, 512, 128, True),
     ]
 
-    for label, win_blk, list_blk, Q in cases:
+    for label, win_blk, list_blk, Q, one_block in cases:
         set_geometry(win_blk, list_blk)
         g = L.attention_out_tile_graph(device, d, T, NB, CPAGES, win_slots=1, win_keys=2048,
-                                       win_pages=WP, tile_q=Q)
+                                       win_pages=WP, tile_q=Q, one_block=one_block)
         rc = recipes.compile(g)
         addr = {}
         try:
@@ -233,11 +248,13 @@ def main() -> None:
             ms, med = timeit(rc.launch, args.reps)
             launches = (T // Q) * LAYERS
             chunk = launches * ms
+            blocks = 1 if one_block else L.ATTN_BLOCKS
             out[label] = {"min_ms": round(ms, 3), "median_ms": round(med, 3), "workspace_mib":
-                          round(rc.workspace / 2**20, 1), "nodes": len(g.tensors), "blocks": L.ATTN_BLOCKS,
-                          "Q": Q, "launches_per_chunk": launches, "out_tile_ms_per_chunk": round(chunk, 1)}
+                          round(rc.workspace / 2**20, 1), "nodes": len(g.tensors), "blocks": blocks,
+                          "one_block": one_block, "Q": Q, "launches_per_chunk": launches,
+                          "out_tile_ms_per_chunk": round(chunk, 1)}  # fmt: skip
             print(f"{label:16s} {ms:7.3f} ms/launch  ws {rc.workspace / 2**20:7.1f} MiB  "
-                  f"blocks {L.ATTN_BLOCKS}  launches/chunk {launches:4d}  "
+                  f"blocks {blocks}  launches/chunk {launches:4d}  "
                   f"out_tile {chunk:7.1f} ms/chunk", flush=True)
         finally:
             for a in addr.values():

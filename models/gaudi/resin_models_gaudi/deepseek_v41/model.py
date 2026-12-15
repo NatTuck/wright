@@ -2586,7 +2586,8 @@ class DeepSeekV41Gaudi:
 
         ``_compile`` sizes them from the ordinary recipes; the CP4 family uses constants the ordinary path
         never does (the window attention's ``rope_s64``/``rope_b64`` for 64 heads), so it runs again after the
-        CP4 compile. Every one is a ones or a zeros buffer of its largest use.
+        CP4 compile. Every one is a ones, zeros or (for ``mx_init``, ds_attn_online's finite init max) -1e30
+        buffer of its largest use.
         """
         sizes: dict[str, int] = {}
         for recipe in self.r.values():
@@ -2596,14 +2597,19 @@ class DeepSeekV41Gaudi:
                     "dep",
                     "ix_none",
                     "rope_pages",
+                    "mx_init",
+                    "sm_init",
                 ):
                     sizes[n] = max(sizes.get(n, 0), t.nbytes)
         for n, nbytes in sizes.items():
             if n in self.consts:
                 continue
             a = np.ones if n.startswith("rope_b") or n == "one" else np.zeros
+            fill = a(max(256, nbytes) // 4, np.float32)
+            if n == "mx_init":
+                fill = np.full(max(256, nbytes) // 4, -1.0e30, np.float32)
             self.consts[n] = self._malloc(max(256, nbytes))
-            self.device.h2d(self.consts[n], a(max(256, nbytes) // 4, np.float32))
+            self.device.h2d(self.consts[n], fill)
 
     def _cp4_check_binds(self, recipe, bound: dict[str, int]) -> None:
         """Refuse a binding whose recipe-declared tensor does not fit inside the CP4 buffer it lands in.
@@ -4271,7 +4277,8 @@ class DeepSeekV41Gaudi:
         for g in graphs.values():
             g.destroy()
         self.compiles_at_start = self.device.compile_count
-        # constant inputs, one buffer per name: ones for rope_b* and one, zeros for the rest, each as large as
+        # constant inputs, one buffer per name: ones for rope_b* and one, -1e30 for mx_init (ds_attn_online's
+        # finite init max, the one-shot tile's initial running state), zeros for the rest, each as large as
         # its largest use
         sizes: dict[str, int] = {}
         for recipe in self.r.values():
@@ -4281,13 +4288,25 @@ class DeepSeekV41Gaudi:
                     "dep",
                     "ix_none",
                     "rope_pages",
+                    "mx_init",
+                    "sm_init",
                 ):
                     sizes[n] = max(sizes.get(n, 0), t.nbytes)
+        if self.cp4_requested:
+            # the CP4 round's tile is wider than the ordinary one's (all 64 heads a rank vs 16): its (nh, Q)
+            # initial-state constants are the largest use, and `_refresh_consts` does not grow an already
+            # allocated constant, so size them here for both families
+            need = 4 * self.cfg.num_attention_heads * min(L.ATTN_TILE_Q, C4.R)
+            for n in ("mx_init", "sm_init"):
+                sizes[n] = max(sizes.get(n, 0), need)
         self.consts = {}
         for n, nbytes in sizes.items():
             a = np.ones if n.startswith("rope_b") or n == "one" else np.zeros
+            fill = a(max(256, nbytes) // 4, np.float32)
+            if n == "mx_init":
+                fill = np.full(max(256, nbytes) // 4, -1.0e30, np.float32)
             self.consts[n] = self._malloc(max(256, nbytes))
-            self.device.h2d(self.consts[n], a(max(256, nbytes) // 4, np.float32))
+            self.device.h2d(self.consts[n], fill)
 
     @property
     def compiles_after_start(self) -> int:
