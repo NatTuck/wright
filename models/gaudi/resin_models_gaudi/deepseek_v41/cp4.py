@@ -139,18 +139,19 @@ ordinary path measured 408 us/token at 4 K and 526 at 8 K on four cards. The cro
 is one ordinary row and a prompt above it is CP4's business.
 
 ROUTING IS PER ROW ON THE ROW'S END, and a row is ``4 * Tp`` = 4,096 tokens wide, so this threshold decides
-which CHUNKS of a longer prompt are rounds. A 20,480-token prompt with the prefix cache on splits
-``[4096, 4096, 4096, 4096, 3840, 256]`` (``crates/resin-core/tests/cp4_chunking.rs``), i.e. rows ending
-4096 / 8192 / 12288 / 16384 / 20224 / 20480; at 8,192 the first two were ordinary and those two chunks cost
-3.83 s of a measured 8.13 s prompt, while at 2,048 the first five are rounds and the 256-token last row is
-an ALLOWED TAIL (``CP4_MIN_ROUND_TOKENS``).
+which CHUNKS of a longer prompt are rounds. A 20,480-token prompt splits ``[4096 x 5]``
+(``crates/resin-core/tests/cp4_chunking.rs``): the chunker merges a ragged tail into the row that can carry
+it, so every row is a full round and there is no tail row. At 8,192 the first two chunks were ordinary and
+those two cost 3.83 s of a measured 8.13 s prompt; at 2,048 all five are rounds. A prompt whose remainder is
+below ``CP4_MIN_ROUND_TOKENS`` (2,560) still ends in one ordinary row (14,336 -> ``[4096 x 3, 2048]``, whose
+2,048-token last row is an allowed tail).
 
-THE SAWTOOTH IS STILL REAL: a round is always ``4 * Tp`` tokens and a row that does not fill one pays for
-the padding, and the chunker does NOT split a prompt evenly -- a 14,336-token prompt becomes
-``[4096, 4096, 4096, 1792, 256]``, 20,480 round-token slots for 14,336 real tokens (42.9 % overhead). What
-the tail floor changed is who pays it: the 1,792- and 256-token rows of that split are now ordinary rows, so
-only the full rows are rounds. Making the planner prefer even rows across the rounds a prompt needs is still
-the bigger lever for a prompt that does not divide the round.
+THE SAWTOOTH IS MOSTLY GONE, what is left is one partial row: a round is always ``4 * Tp`` tokens and a row
+that does not fill one pays for the padding, and the chunker does NOT split a prompt evenly -- a 14,336-token
+prompt is ``[4096, 4096, 4096, 2048]``, 16,384 round-token slots for 14,336 real tokens (14.3 % overhead, and
+the 2,048 row is ordinary, so CP4 pads nothing there). Before the merge the same prompt was
+``[4096, 4096, 4096, 1792, 256]`` (42.9 %). Making the planner prefer even rows across the rounds a prompt
+needs is still a lever for a prompt that does not divide the round.
 """
 
 CP4_MIN_ROUND_TOKENS = 2560
@@ -158,12 +159,14 @@ CP4_MIN_ROUND_TOKENS = 2560
 
 ``MIN_ROUND_TOKENS`` (176) is the geometric floor and stays; this is the other question -- which
 implementation is FASTER for a short row. A padded round is a full ``4 * Tp``-token round in SHAPE, so it
-costs ~0.82-0.96 s whatever its real length, while the ordinary path costs ~0.45 ms a token. The measured
-case is the prefix-cache tail: ``replay_suffix_tokens = 256`` leaves every aligned split with a 256-token
-last row, which as a padded round cost **1.607 s** (submit 839 ms + sample 667 ms -- the tail is the prompt's
-END, so it is the row that samples) for 1.25 % of a 20k prompt's tokens, against ~0.10-0.26 s as an ordinary
-row. The break-even is ~2,048-2,560 tokens (a padded round ~0.9 s against ~0.45 ms/token), and 2,560 is also
-the length the ordinary path takes in two rows.
+costs ~0.82-0.96 s whatever its real length, while the ordinary path costs ~0.45 ms a token of row work. The
+measured case is the prefix-cache tail: ``replay_suffix_tokens = 256`` leaves every aligned split with a
+256-token last row, which as a padded round cost **1.607 s** (submit 839 ms + sample 667 ms -- the tail is
+the prompt's END, so it is the row that samples) for 1.25 % of a 20k prompt's tokens. As an ordinary row that
+step costs **1.088 s** of wall, not 0.15 s: the ordinary path carries its own ~0.9 s of fixed step cost, so
+the tail floor saves ~0.5 s a request and not the ~1.4 s a per-token estimate suggested. The break-even is
+~2,048-2,560 tokens (a padded round ~0.9 s against ~0.45 ms/token of row work), and 2,560 is also the length
+the ordinary path takes in two rows.
 
 Applied in ``plan_route`` (a row's route), NOT in ``plan_round``: ``plan_round`` is the geometric question
 "can this row be a round at all", and a padded 256-token round is perfectly expressible -- it is simply not

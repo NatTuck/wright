@@ -256,6 +256,10 @@ def _row_split(model, tokens: list[int]) -> dict:
     the round itself, so the decision, the reason and the round cannot disagree. It is called here exactly as
     the runner calls it -- ONE ROW per plan, because a CP4 round is one row and the runner declares
     `prefill_rows_per_step=1`, which makes the scheduler truncate a prefill cohort to a single row.
+
+    THE SPLIT ITSELF IS NOMINAL (`chunk` tokens a row, then the remainder). Since the chunker merges a ragged
+    tail into the row that can carry it (`crates/resin-core/src/planning.rs`), that IS the Engine's own split
+    for the production layout (`replay_suffix_tokens = 0`): 20,480 -> [4096 x 5], 14,336 -> [4096 x 3, 2048].
     """
     try:
         from resin_models_gaudi.deepseek_v41 import cp4 as _C4

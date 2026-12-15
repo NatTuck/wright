@@ -398,11 +398,12 @@ class DeepSeekV41GaudiRunner:
         #   * SELECTION -- the row's prompt ends at or below `min_prompt` (2049 at TMAX=2048), so the
         #     ordinary path is the cheaper one. That is a choice, and it is the whole of the <= 2048 rule.
         #   * AN ALLOWED TAIL -- a row shorter than `CP4_MIN_ROUND_TOKENS` (2,560) at the end of a long
-        #     prompt. A padded round is a full round in SHAPE, so it costs ~0.9 s whatever the row's length,
-        #     while the ordinary path serves the prefix-cache tail (256 tokens) in ~0.1 s. Below the
-        #     round's window ring (176) a row cannot be padded at all. It reads the KV and the Engram
-        #     Context the rounds before it wrote; the round publishes its 176 real rows into every rank's
-        #     window ring for exactly that.
+        #     prompt. A padded round is a full round in SHAPE, so it costs ~0.9 s whatever the row's length;
+        #     the ordinary path serves the prefix-cache tail (256 tokens) in ~1.1 s of step wall (it has its
+        #     own ~0.9 s fixed cost), so the tail floor is worth ~0.5 s a request. Below the round's window
+        #     ring (176) a row cannot be padded at all. It reads the KV and the Engram Context the rounds
+        #     before it wrote; the round publishes its 176 real rows into every rank's window ring for
+        #     exactly that.
         # The third outcome is the one this whole change is about: a row that SHOULD have been a round and
         # was not. That was a silent delegation to a different implementation, and it raises.
         rnd, reason = C4.plan_route(m.cp4_tp, m.nranks, TMAX, rows, starts, lengths)

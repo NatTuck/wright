@@ -949,19 +949,32 @@ def test_a_row_below_the_policy_floor_is_an_allowed_tail_not_a_padded_round():
     assert reason is not None and "chunking bug" in reason
 
 
-def test_a_prefix_cached_prompt_s_tail_rows_are_still_rounds():
-    """With the prefix cache on, the planner rounds the last row down to a checkpoint (a later request can
-    restore it), so a 4096-token prompt is 3840 + 256. Both are rounds -- neither is wider than the ordinary
-    path's buckets, and neither is shorter than the window ring -- so no row falls to the ordinary path."""
+def test_a_prefix_cached_prompt_s_last_row_carries_the_whole_remainder():
+    """The chunker merges the ragged tail into the row that can carry it: a row that FINISHES the prompt is
+    not rounded down to a checkpoint (the prefix cache never matches the whole prompt anyway -- `find` leaves
+    one block unmatched), so a 4096-token prompt is ONE row of 4096 and a 20,480-token one is [4096 x 5],
+    with no 256-token tail row. A row that cannot finish still rounds down (8193 -> 4096, 3840, 257)."""
     rows = _planner_rows(128 + cp4.row_tokens(1024) - 1, 4096, alignment=256)
-    starts = [start for _, row in rows for start in _]
     lengths = [length for _, row in rows for length in row]
-    assert lengths == [3840, 256]
-    # the runner plans a row's round from the row's END (``cp4_round(starts[r] + lengths[r], starts[r])``),
-    # which is what makes a checkpoint-rounded row a padded round rather than a full one
-    for start, length in zip(starts, lengths):
-        rnd = cp4.plan_round(1024, start, start + length)
-        assert rnd is not None and rnd.n_real == length and rnd.is_padded == (length < 4096)
+    assert lengths == [4096], "the ragged tail was not merged into the finishing row"
+    rows = _planner_rows(128 + cp4.row_tokens(1024) - 1, 20480, alignment=256)
+    assert [length for _, row in rows for length in row] == [4096] * 5
+    # 14,336 and 200,000 too: full chunks and ONE remainder row
+    for length, want in (
+        (14336, [4096, 4096, 4096, 2048]),
+        (200000, [4096] * 48 + [3392]),
+    ):
+        rows = _planner_rows(128 + cp4.row_tokens(1024) - 1, length, alignment=256)
+        assert [n for _, row in rows for n in row] == want, length
+    # a row that cannot finish the prompt still rounds down to a checkpoint (the replay-256 layout only)
+    rows = _planner_rows(128 + cp4.row_tokens(1024) - 1, 8193, alignment=256)
+    lengths = [length for _, row in rows for length in row]
+    assert lengths == [4096, 4096, 1], lengths
+    # every row of the 20,480 split is a full round, so the runner plans it from its end as an unpadded round
+    rows = _planner_rows(128 + cp4.row_tokens(1024) - 1, 20480, alignment=256)
+    for starts, lens in rows:
+        rnd = cp4.plan_round(1024, starts[0], starts[0] + lens[0])
+        assert rnd is not None and rnd.n_real == lens[0] and not rnd.is_padded
 
 
 def test_a_multi_row_plan_is_refused_not_delegated():

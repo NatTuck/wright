@@ -235,12 +235,15 @@ def _plan(cfg, tp: int, state_rows: int):
             dev, attn, R, ratio=1, groups=R, state_rows=state_rows, stage_rows=stage_rows)),
         ("cp4/cmp r2", lambda dev: L.cp4_compress_graph(
             dev, attn, R, ratio=2, groups=R // 2, state_rows=state_rows, stage_rows=stage_rows)),
+        # `window_attn=False` as `model._cp4_graphs` passes it: the round's `cp4/out` is the fused listed path
+        # (`_listed_fused`), so the pre-graph's window attention (o1/m1/l1, C=640 keys a slot) is dead work --
+        # measuring it here priced a recipe the round stopped building in 2286d26.
         ("cp4/pre (index source)", lambda dev: L.attention_pre_graph(
             dev, attn, R, slots, C4.WIN_STAGE_KEYS, stage_blocks, ratio=2, owner=False, source=True,
-            groups=R, residual=True, query_block=qb)),
+            groups=R, residual=True, query_block=qb, window_attn=False)),
         ("cp4/pre (listing consumer)", lambda dev: L.attention_pre_graph(
             dev, attn, R, slots, C4.WIN_STAGE_KEYS, stage_blocks, ratio=2, owner=False, source=False,
-            groups=R, residual=True, query_block=qb)),
+            groups=R, residual=True, query_block=qb, window_attn=False)),
         ("cp4/out", lambda dev: L.attention_out_graph(
             dev, attn, R, stage_blocks, pages, win_slots=slots, win_keys=C4.WIN_STAGE_KEYS,
             kblocks=4, cmp_arena_blocks=pool_blocks)),

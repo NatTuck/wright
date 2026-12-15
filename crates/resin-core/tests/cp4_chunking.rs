@@ -7,22 +7,20 @@
 //! chunker "should" do.
 //!
 //! The measured answer, at the CP4 geometry (chunk 4096, alignment 256, replay 256): the chunker does NOT
-//! prefer even splits. It emits full chunks and then a ragged tail rounded down to the checkpoint, e.g.
-//! 14,336 -> [4096, 4096, 4096, 1792, 256]. That is 14,336 real tokens in 5 rounds = 20,480 round-token
-//! slots, i.e. 42.9% overhead at that length. So the sawtooth is NOT handled, and
-//! chunker alignment is a real optimisation -- a bigger one than `CP4_MIN_TOKENS` for lengths that do not
-//! divide the round. `cp4.CP4_MIN_TOKENS`'s note records this.
+//! prefer even splits, but it NO LONGER leaves a ragged tail. A row that can finish the prompt within the
+//! chunk budget is not rounded down to a checkpoint, so the last row is the whole remainder: 20,480 ->
+//! [4096 x 5] (one row per round, no tail), 14,336 -> [4096, 4096, 4096, 2048], 200,000 ->
+//! [48 x 4096, 3392]. Before that rule 14,336 was [4096, 4096, 4096, 1792, 256]: 14,336 real tokens in 5
+//! rounds = 20,480 round-token slots, 42.9% overhead, and the 256-token tail was a row of its own (an
+//! ordinary row at ~1.1 s of step wall, or a padded round at ~1.6 s) for 1.25% of the tokens.
 //!
-//! The tail is 256 (or 256 + r) whenever the prefix cache is on, because the checkpoint rounding stops at
-//! `prefill_length - replay_suffix_tokens`; it is never below `MIN_ROUND_TOKENS` (the 176-row window ring).
-//! It IS below `cp4.CP4_MIN_ROUND_TOKENS` (2,560), the POLICY floor on a round's row, so that tail is an
-//! allowed tail: the ordinary path serves it (~0.1 s) rather than a padded 4,096-token round (~1.6 s, and the
-//! tail is the prompt's end so it is the row that samples). With the prefix cache OFF there is no alignment
-//! and no replay suffix, so a tail is the raw remainder and can be below the ring as well.
+//! A remainder below `cp4.CP4_MIN_ROUND_TOKENS` (2,560) is an allowed tail -- the ordinary path serves it
+//! rather than a padded 4,096-token round. With the prefix cache OFF there is no alignment, so a tail is the
+//! raw remainder and can be below the window ring as well.
 //!
 //! The split itself is the CHUNKER's and these tests pin it; which arm serves each row is `cp4.plan_route`'s
 //! (a row is a round when its end is above `CP4_MIN_TOKENS` and its length is at least
-//! `CP4_MIN_ROUND_TOKENS`). At this geometry that makes rows 1792 and 256 of the 14,336 split ordinary.
+//! `CP4_MIN_ROUND_TOKENS`). At this geometry that makes the 2048-token row of the 14,336 split ordinary.
 
 use std::num::NonZeroU32;
 
@@ -69,20 +67,25 @@ fn padding(split: &[u32], round: u32) -> f64 {
 }
 
 #[test]
-fn the_cp4_split_is_full_chunks_then_a_ragged_tail_not_even_rows() {
-    // the measured split, at the CP4 geometry the deployment uses
+fn the_cp4_split_is_full_chunks_then_the_remainder_not_even_rows() {
+    // the measured split, at the CP4 geometry the deployment uses: full chunks, then the whole remainder in
+    // ONE row (the ragged <=256-token tail is merged into the row that can carry it)
     for (len, want) in [
-        (4096u32, vec![3840, 256]),
+        (4096u32, vec![4096]),
         (4100, vec![3840, 260]),
-        (8192, vec![4096, 3840, 256]),
+        (8192, vec![4096, 4096]),
         (8193, vec![4096, 3840, 257]),
-        (12288, vec![4096, 4096, 3840, 256]),
-        (14336, vec![4096, 4096, 4096, 1792, 256]),
-        (16384, vec![4096, 4096, 4096, 3840, 256]),
-        (
-            32768,
-            vec![4096, 4096, 4096, 4096, 4096, 4096, 4096, 3840, 256],
-        ),
+        (12288, vec![4096, 4096, 4096]),
+        (14336, vec![4096, 4096, 4096, 2048]),
+        (16384, vec![4096, 4096, 4096, 4096]),
+        (20000, vec![4096, 4096, 4096, 4096, 3616]),
+        (20480, vec![4096, 4096, 4096, 4096, 4096]),
+        (200000, {
+            let mut v = vec![4096u32; 48];
+            v.push(3392);
+            v
+        }),
+        (32768, vec![4096; 8]),
     ] {
         assert_eq!(split(len, 4096, Some(256)), want, "L={len}");
         assert_eq!(
@@ -94,28 +97,33 @@ fn the_cp4_split_is_full_chunks_then_a_ragged_tail_not_even_rows() {
 }
 
 #[test]
-fn the_sawtooth_is_real_and_chunker_alignment_is_the_lever() {
-    // 14,336 real tokens occupy 5 rounds = 20,480 slots: 42.9% overhead, and the last two rows are 1,792
-    // and 256 real tokens in 4,096-token rounds. This is the number that says chunker alignment is worth
-    // more than the threshold at lengths that do not divide the round.
+fn the_tail_is_merged_so_the_padding_is_one_partial_row_not_a_round_plus_a_tail() {
+    // 14,336 real tokens: three full chunks and a 2,048-token remainder. As round slots that is 4 x 4,096 =
+    // 16,384 for 14,336 real (1.143), and the 2,048 row is BELOW `cp4.CP4_MIN_ROUND_TOKENS` (2,560), so it
+    // is an ORDINARY row and CP4 pads nothing at this length. Before the merge it was
+    // [4096, 4096, 4096, 1792, 256] = 5 rounds = 20,480 slots (1.429), with the 256-token tail as a row of
+    // its own.
     let rows = split(14_336, 4096, Some(256));
-    assert_eq!(rows, [4096, 4096, 4096, 1792, 256]);
+    assert_eq!(rows, [4096, 4096, 4096, 2048]);
     let ratio = padding(&rows, 4096);
     assert!(
-        ratio > 1.40,
-        "the padding ratio moved to {ratio:.3}: the sawtooth changed and the note in cp4.CP4_MIN_TOKENS \
+        ratio < 1.20,
+        "the padding ratio moved to {ratio:.3}: the split changed and the note in cp4.CP4_MIN_TOKENS \
          (and any optimisation built on it) needs re-deriving"
     );
-    // and it is the TAIL, not the full chunks: the first three rows are exact rounds
     assert!(rows[..3].iter().all(|&row| row == 4096));
+    // the merged remainder is always <= the chunk: a prompt that divides the chunk has no tail at all
+    for len in [4096u32, 8192, 20480, 32768] {
+        assert!(split(len, 4096, Some(256)).iter().all(|&row| row == 4096), "L={len}");
+    }
 }
 
 #[test]
 fn every_row_a_cp4_prompt_splits_into_clears_the_window_ring() {
-    // GEOMETRICALLY every row clears the ring: with the prefix cache on, the checkpoint rounding stops the
-    // last row at `prefill_length - replay_suffix_tokens` = 256 tokens of real work, and 256 >=
-    // MIN_ROUND_TOKENS (176), so no row of an aligned split is a row CP4 cannot pad. (That 256-token tail is
-    // still an allowed tail -- by the POLICY floor `CP4_MIN_ROUND_TOKENS` = 2,560, not by the ring.)
+    // GEOMETRICALLY every row clears the ring: the ragged tail is merged, so the last row of an aligned
+    // split is the remainder (>= 257 for a length that does not divide the chunk) and 8193's 257 >=
+    // MIN_ROUND_TOKENS (176). A remainder below `CP4_MIN_ROUND_TOKENS` (2,560) is still an allowed tail --
+    // by the POLICY floor, not by the ring.
     for len in [8193u32, 12288, 14336, 32768] {
         for row in split(len, 4096, Some(256)) {
             assert!(
