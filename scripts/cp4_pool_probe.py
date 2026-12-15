@@ -35,6 +35,15 @@ so the probe DIRTIES the pool with a different document first, then runs a cache
   down_hit_off  pool dirty, seed OFF -> must DIVERGE (the negative control: the arm really exercises the bug;
                                         without it a match would not prove the arm tests anything).
 
+WHAT THE TOKEN-LEVEL NEGATIVE CONTROL CAN AND CANNOT SHOW (measured, three boots).  With the flag in the boot
+environment -- so all four ranks read it -- `down_hit_off` STILL matched the reference.  The round does read
+the pool's prefix pages (the listed gather indexes `cmp_blocks` by `p >> 7`, the round's own absolute pool
+ramp, and the index chain binds `arena = pool_of(layer)` with `cmp_loff` 0), but the sampled column's top-512
+selection and the 4.7-10 nat argmax margins absorb the corrupted prefix keys.  THE MECHANISM CHECK IS THE
+BYTE-LEVEL ONE: `RESIN_DS41_CP4_POOL_VERIFY=1` prints `[cp4seed] ... N of M bytes differ` (the pool's prefix
+pages against the arena's HISTORY rows).  Measured: seeded 0 of 30,990,336 bytes differ over all seeded arms
+and all four ranks; seed skipped (flag 0, dirty pool) 2,070,128 of 2,383,872.
+
 THE INTERMITTENT DECODE FLIP (p20k_down only; the prefill's own token matches, a decode token flips at index
 22 non-deterministically in the solo CACHE-HIT arm -- seen on the pre-101154d trees, ~2/5, and not at all in
 the first probe boot: 0 of 10 cache-hit arms.  The "flip at 18" of the batch-2 arm was the step budget cutting
@@ -257,9 +266,10 @@ def run_cp4_pool_probe(engine, raw, spec, checkpoint, options) -> int:
         )
     elif on_ok and on2_ok and off_ok is True:
         verdicts.append(
-            "B1 NOT EXERCISED: down_hit_off (seed off on all four ranks -- the boot env guarantees the flag "
-            "reached every rank) ALSO matches the reference -> the arm does not read the pool for the restored "
-            "prefix; the positive result proves nothing yet"
+            "B1 NOT EXERCISED AT TOKEN LEVEL: down_hit_off (seed off on all four ranks -- the boot env "
+            "guarantees the flag reached every rank) ALSO matches the reference -> the tokens are insensitive "
+            "to the pool's prefix pages (the sampled column's top-512 selection + the argmax margins absorb "
+            "them). Run with RESIN_DS41_CP4_POOL_VERIFY=1 for the byte-level mechanism check ([cp4seed])"
         )
     else:
         verdicts.append(f"B1 INCONCLUSIVE: on {on_txt}; on2 {on2_txt}; off {off_txt}")
