@@ -3773,3 +3773,76 @@ def test_the_pool_seed_can_be_switched_off_for_the_negative_control(tmp_path, mo
     flag.write_text("1\n")
     seed(stub, C4.Round(1024, 8192, 404, 4), SimpleNamespace(sequence_ids=[3]), upload, registers)
     assert calls == ["cp4 pool seed"], "the flag file's 1 did not seed"
+
+
+def test_the_dynamic_binding_guard_is_vectorised_and_still_refuses_an_overflow():
+    """`_check_cp4_dyn` runs per round over every dynamic (register) binding.  It was a Python loop
+    (`[cp4hprof]` `program` phase 16-46 ms a round at 20k); the numpy form must accept what the loop accepted
+    and refuse the same overflows, with the same span table (`_span_of` is the reference here)."""
+    import bisect
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41.runner import DeepSeekV41GaudiRunner
+
+    class _Spans:
+        def __init__(self, merged):
+            self._spans = merged
+            self._cp4_spans = ()
+            self._span_cache = None
+            self.r = {
+                "rec": SimpleNamespace(name="rec", persistent={"buf": SimpleNamespace(nbytes=1024)})
+            }
+
+        def _span_table(self):
+            spans_obj = getattr(self, "_spans", ()) or ()
+            cp4_obj = getattr(self, "_cp4_spans", ()) or ()
+            key = (id(spans_obj), len(spans_obj), id(cp4_obj), len(cp4_obj))
+            cached = getattr(self, "_span_cache", None)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            merged = list(cp4_obj) + list(spans_obj)
+            merged.sort()
+            self._span_cache = (key, merged, [s for s, _ in merged])
+            return merged
+
+        def _span_of(self, address):
+            table = self._span_table()
+            if not table:
+                return None
+            _, merged, starts = self._span_cache
+            i = bisect.bisect_right(starts, address) - 1
+            if i >= 0 and address < merged[i][1]:
+                return merged[i]
+            return None
+
+    stub = SimpleNamespace(model=_Spans([(0x1000, 0x2000), (0x4000, 0x5000)]))
+    dyn = [("rec", "buf", (0x1000, 0, 1)), ("rec", "buf", (0x4000, 1, 1))]
+    check = DeepSeekV41GaudiRunner._check_cp4_dyn
+
+    check(stub, dyn, [0, 0])  # both land at the start of their span: fits
+    check(stub, dyn, [0x800, 0x800])  # 0x1800+1024 <= 0x2000, 0x4800+1024 <= 0x5000: fits
+    assert id(dyn) in stub._cp4_dyn_arrays, "the arrays were not cached per binding list"
+    # one binding overflows its span by 1 byte -> refused, naming the recipe and the register
+    try:
+        check(stub, dyn, [0xF01, 0])
+    except RuntimeError as error:
+        assert "rec: buf" in str(error) and "register 0" in str(error), error
+    else:
+        raise AssertionError("an overflowing dynamic binding was accepted")
+    # a binding that lands in no span at all is skipped, as `_span_of` returns None for it
+    outside = [("rec", "buf", (0x9000, 0, 1))]
+    check(stub, outside, [0x10000])
+    # the numpy check agrees with the reference loop on a grid of register values
+    for r in (0, 1, 0x7FF, 0x800, 0xC00, 0xC01, 0x1000):
+        want = []
+        for recipe_name, name, (base, reg, scale) in dyn:
+            address = base + r * scale
+            hit = stub.model._span_of(address)
+            if hit is not None and 1024 and address + 1024 > hit[1]:
+                want.append((recipe_name, name))
+        got = []
+        try:
+            check(stub, dyn, [r, r])
+        except RuntimeError:
+            got.append(("rec", "buf"))
+        assert bool(got) == bool(want), (r, got, want)

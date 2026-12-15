@@ -1839,36 +1839,71 @@ class DeepSeekV41GaudiRunner:
         `_cp4_check_binds` guards the static bindings at build time; a dynamic binding's address is only known
         once the round's registers are, so the same guard runs here, per round, over the dynamic bindings the
         program carries (bisect over the sorted spans).
+
+        THE SAME TEST IN NUMPY, NOT A PYTHON LOOP.  Measured with `[cp4hprof]` at 20k: the `program` phase (this
+        guard, the register build and the dict lookup) was 16-46 ms of every round, and the loop over the
+        binding list is the bulk of it.  The arrays are compiled once per program (keyed by the list object
+        itself, kept alive by the cache) and the span table is the model's own `_span_cache`, so the check is
+        a searchsorted over a few thousand entries: well under a millisecond, same bindings, same spans, same
+        error.
         """
         m = self.model
-        sizes = self.__dict__.setdefault("_cp4_dyn_sizes", {})
-        for recipe_name, name, (base, reg, scale) in dyn:
-            address = base + int(registers[reg]) * scale
-            hit = m._span_of(address)
-            if hit is None:
-                continue
-            start, stop = hit
-            key = (recipe_name, name)
-            nbytes = sizes.get(key)
-            if nbytes is None:
-                recipe = next((r for r in m.r.values() if r.name == recipe_name), None)
-                if recipe is None:
-                    raise RuntimeError(
-                        f"CP4 round: dynamic binding names recipe {recipe_name!r}, which the model does not "
-                        "hold: the recipe-name key is wrong and the binding would go unchecked"
-                    )
-                tensor = recipe.persistent.get(name)
-                if tensor is None:
-                    raise RuntimeError(
-                        f"CP4 round: dynamic binding {name!r} is not a persistent tensor of {recipe_name}"
-                    )
-                nbytes = tensor.nbytes
-                sizes[key] = nbytes
-            if nbytes and address + nbytes > stop:
-                raise RuntimeError(
-                    f"CP4 round: {recipe_name}: {name} resolves to {address:#x} + {nbytes} bytes past the "
-                    f"buffer at {start:#x}..{stop:#x} (register {reg} = {registers[reg]})"
-                )
+        cache = self.__dict__.setdefault("_cp4_dyn_arrays", {})
+        entry = cache.get(id(dyn))
+        if entry is None or entry[0] is not dyn:
+            sizes = self.__dict__.setdefault("_cp4_dyn_sizes", {})
+            bases, regs, scales, nbytes, labels = [], [], [], [], []
+            for recipe_name, name, (base, reg, scale) in dyn:
+                key = (recipe_name, name)
+                n = sizes.get(key)
+                if n is None:
+                    recipe = next((r for r in m.r.values() if r.name == recipe_name), None)
+                    if recipe is None:
+                        raise RuntimeError(
+                            f"CP4 round: dynamic binding names recipe {recipe_name!r}, which the model does "
+                            "not hold: the recipe-name key is wrong and the binding would go unchecked"
+                        )
+                    tensor = recipe.persistent.get(name)
+                    if tensor is None:
+                        raise RuntimeError(
+                            f"CP4 round: dynamic binding {name!r} is not a persistent tensor of {recipe_name}"
+                        )
+                    n = tensor.nbytes
+                    sizes[key] = n
+                bases.append(base)
+                regs.append(reg)
+                scales.append(scale)
+                nbytes.append(n)
+                labels.append(f"{recipe_name}: {name}")
+            entry = (
+                dyn,
+                np.asarray(bases, np.int64),
+                np.asarray(regs, np.int64),
+                np.asarray(scales, np.int64),
+                np.asarray(nbytes, np.int64),
+                labels,
+            )
+            cache[id(dyn)] = entry
+        _, bases, regs, scales, nbytes, labels = entry
+        if not len(bases) or not m._span_table():
+            return
+        _, merged, starts = m._span_cache
+        reg_arr = np.asarray(registers, np.int64)
+        addr = bases + reg_arr[regs] * scales
+        starts_arr = np.asarray(starts, np.int64)
+        stops_arr = np.asarray([s[1] for s in merged], np.int64)
+        i = np.searchsorted(starts_arr, addr, side="right") - 1
+        at = np.maximum(i, 0)
+        stop = stops_arr[at]
+        inside = (i >= 0) & (addr < stop)
+        bad = inside & (nbytes > 0) & (addr + nbytes > stop)
+        if bad.any():
+            j = int(np.flatnonzero(bad)[0])
+            raise RuntimeError(
+                f"CP4 round: {labels[j]} resolves to {int(addr[j]):#x} + {int(nbytes[j])} bytes past the "
+                f"buffer at {int(starts_arr[at[j]]):#x}..{int(stop[j]):#x} (register {int(regs[j])} = "
+                f"{int(reg_arr[regs[j]])})"
+            )
 
     def _cp4_programs(self, rnd):
         """The round's program, upload program and register values -- the program built ONCE per geometry.
