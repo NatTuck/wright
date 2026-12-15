@@ -73,9 +73,6 @@ LAUNCHES_PER_ROUND = {
     "cp4/head": 1,
     # the bounded stream (the round's cp4/out_tile + cp4/out_wo since route (b)): 2 tiles + 1 wo a slice
     "out_tile": 152,
-    # the ONE-SHOT 640-key tile (graph suffix `_O1`), same launch count: `--one-block` adds this row beside
-    # the 2-block `cp4/out_tile` row so the A/B is one bench run (and prints both workspaces)
-    "cp4/out_tile_1b": 152,
     "out_wo": 76,
 }
 
@@ -176,8 +173,6 @@ def main() -> int:
     ap.add_argument("--sync-each", action="store_true")
     ap.add_argument("--json", default="")
     ap.add_argument("--cache", default="/tmp/cp4-overhead/bench-recipes")
-    ap.add_argument("--one-block", action="store_true",
-                    help="also bench the ONE-SHOT 640-key tile (cp4/out_tile_1b) beside the 2-block row")
     args = ap.parse_args()
 
     import json as _json
@@ -228,7 +223,7 @@ def main() -> int:
     out: dict[str, dict] = {}
     rows = []
     total_ms = 0.0
-    for name, make in _plan(cfg, args.tp, args.state_rows, args.one_block):
+    for name, make in _plan(cfg, args.tp, args.state_rows):
         if wanted and name not in wanted:
             continue
         graph = make(device)
@@ -280,11 +275,8 @@ def main() -> int:
     return 0
 
 
-def _plan(cfg, tp: int, state_rows: int, one_block: bool = False):
-    """``(name, make(device) -> Graph)`` in the round's own order, so the output reads like ``cp4_pass``.
-
-    ``one_block``: append the ONE-SHOT 640-key tile (``cp4/out_tile_1b``, graph name suffix ``_O1``) beside
-    the 2-block ``cp4/out_tile`` row, so the tile A/B and both workspaces come from one bench run."""
+def _plan(cfg, tp: int, state_rows: int):
+    """``(name, make(device) -> Graph)`` in the round's own order, so the output reads like ``cp4_pass``."""
     d, attn, shared = dims_of(cfg)
     R, G = C4.R, 4 * tp
     slots, qb = R // C4.WIN_SLOT_COLS, C4.WIN_SLOT_COLS
@@ -311,11 +303,7 @@ def _plan(cfg, tp: int, state_rows: int, one_block: bool = False):
         # block and the replicated pool for the listed block
         ("cp4/out_tile", lambda dev: L.attention_out_tile_graph(
             dev, attn, R, stage_blocks, pages, win_slots=slots, win_keys=C4.WIN_STAGE_KEYS,
-            win_pages=kmax // 128, cmp_arena_blocks=pool_blocks, one_block=False)),
-        *([("cp4/out_tile_1b", lambda dev: L.attention_out_tile_graph(
-            dev, attn, R, stage_blocks, pages, win_slots=slots, win_keys=C4.WIN_STAGE_KEYS,
-            win_pages=kmax // 128, cmp_arena_blocks=pool_blocks, one_block=True))]
-          if one_block else []),
+            win_pages=kmax // 128, cmp_arena_blocks=pool_blocks)),
         ("cp4/out_wo", lambda dev: L.attention_out_wo_graph(dev, attn, R, kblocks=4)),
         ("cp4/attn (ratio 0)", lambda dev: L.attention_window_graph(
             dev, attn, R, slots, C4.WIN_STAGE_KEYS, stage_blocks, residual=True,

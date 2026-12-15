@@ -80,10 +80,6 @@ HEADS = 64
 ATTN_WIN_BLK = 128
 ATTN_LIST_BLK = 512
 ATTN_BLOCKS = 2
-ATTN_ONE_KEYS = 640
-"""The ONE-SHOT block's key count (WINDOW 128 + INDEX_TOP 512): one gather, one mixed dequant, one QK, one
-online (a global max), one PV, fin reading the fresh PV output as the accumulator -- no init, no acc. The
-recipe name carries `_O1`."""
 
 
 def _attn_out_tile_bytes(name: str) -> float:
@@ -98,8 +94,6 @@ def _attn_out_tile_bytes(name: str) -> float:
     # shipping value
     found = re.search(r"_Q(\d+)_B\d+_A", name)
     q = int(found.group(1)) if found else 128
-    if "_O1" in name:
-        return _attn_out_tile_bytes_oneblock(q)
 
     def block(b: int) -> float:
         return (
@@ -111,21 +105,6 @@ def _attn_out_tile_bytes(name: str) -> float:
         )
 
     return block(ATTN_WIN_BLK) + block(ATTN_LIST_BLK) + 2 * HEAD_DIM * HEADS * q * 4
-
-
-def _attn_out_tile_bytes_oneblock(q: int) -> float:
-    """The ONE-SHOT 640-key block (graph name suffix `_O1`): one launch over one query tile of Q columns.
-    One gather + one mixed dequant producing the key slab (written once, read by both GEMMs), the staging
-    slab written by the gather and read by the dequant, one QK, one online, one PV (written once, read by
-    fin), fin writes o_tile. No init and no per-block acc_o."""
-    b = ATTN_ONE_KEYS
-    ks = 3 * HEAD_DIM * b * q * 2
-    staging = 2 * ((HEAD_DIM + 4) * ATTN_WIN_BLK * q + (HEAD_DIM // 2 + 32) * ATTN_LIST_BLK * q)
-    sc = 2 * b * HEADS * q * 4
-    p = 2 * b * HEADS * q * 2
-    pv = 2 * HEAD_DIM * HEADS * q * 4
-    out = HEAD_DIM * HEADS * q * 4
-    return ks + staging + sc + p + pv + out
 
 
 def _attn_out_tile_bytes_5block(name: str) -> float:
@@ -174,9 +153,7 @@ FLOORS: dict[str, Floor] = {
         _attn_out_tile_bytes,
         "two online-softmax blocks (128-key window + 512-key listed), each ks_blk(3x) + sc(2x) + P(2x) + "
         "pv(2x) + acc_o(2x) in D=512, nh=64, then fin reads acc_o and writes o_tile; dominated by the gathered "
-        "bf16 ks_blk slab, whose 3 passes are the term the OneCat-shaped wide GEMM removes. The one-shot "
-        "variant (name suffix `_O1`) is one 640-key block: ks(3x) + the mixed staging (2x, window fp8+scale "
-        "and listed fp4+scales) + sc(2x) + P(2x) + pv(2x) + o_tile, no init and no acc_o",
+        "bf16 ks_blk slab, whose 3 passes are the term the OneCat-shaped wide GEMM removes",
     ),
     "ds41_attn_out_wo": Floor(
         "tpc",

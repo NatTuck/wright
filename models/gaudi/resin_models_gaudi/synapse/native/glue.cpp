@@ -506,16 +506,11 @@ static GeomFn geom_glm(const char* n) {
     if (is("ds_ix_qacc_tile")) return geom_ix_qacc_tile;  // before the ds_ix_qacc prefix
     if (is("ds_ix_qacc")) return geom_ix_qacc;
     if (is("ds_gather_win_blk")) return geom_mla_gather;
-    // the one-shot tile's unified 640-key gather (two-arena form + its ONE_ARENA include variant): 16 keys a
-    // member, the same grid as the listed gather it merges
-    if (is("ds_gather_winlist_blk")) return geom_gather16;
     if (is("ds_gather_list_blk_f4")) return geom_gather16;  // (prefix: before ds_gather_list)
     // the fused variant: same 16-keys-a-member grid, its own name so it does not fall to the default
     if (is("ds_gather_list_blk_bf16")) return geom_gather16;
     if (is("ds_gather_list")) return geom_gather16;
     if (is("ds_ldec_f4")) return geom_ldec_f4;
-    // the one-shot tile's mixed fp8-window + fp4-listed dequant: one column (512 elements) a member
-    if (is("ds_ldec_wl")) return geom_ldec_f4;
     if (is("ds_gather_dense_f4")) return geom_mla_gather;
     if (is("ds_smean")) return geom_elem64;
     if (is("ds_argmax")) return geom_columns;
@@ -759,33 +754,6 @@ static void ap_gather_win_blk(const HabanaKernelParams* p, HabanaKernelInstantia
     x.allRequired = 0;
     amap(x, 0, 1, 32, 0, 31); amap(x, 1, 2, 1, 0, 0);
 }
-// ds_gather_winlist_blk (+ _local): the one-shot tile's unified 640-key staging, 16 keys a member (the
-// gather16 grid). codes is (512, B, Q) u8: the window keys fill all 512 rows (fp8 latent bytes), the listed
-// keys rows 0..255 (packed fp4 codes); scales (32, B, Q) u8; idx (B, Q) i32.
-static void ap_gather_winlist(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) {
-    const int D = int(sz(p, true, 0, 0));
-    TensorAccessPattern& c = inst->outputTensorAccessPattern[0];
-    c.allRequired = 0;
-    amap(c, 0, 0, D, 0, D - 1); amap(c, 1, 1, 16, 0, 15); amap(c, 2, 2, 1, 0, 0);
-    TensorAccessPattern& s = inst->outputTensorAccessPattern[1];
-    s.allRequired = 0;
-    amap(s, 0, 0, 32, 0, 31); amap(s, 1, 1, 16, 0, 15); amap(s, 2, 2, 1, 0, 0);
-    TensorAccessPattern& x = inst->outputTensorAccessPattern[2];
-    x.allRequired = 0;
-    amap(x, 0, 1, 16, 0, 15); amap(x, 1, 2, 1, 0, 0);
-}
-// ds_ldec_wl: dequant one column of the mixed staging, codes (512) + scales (32) -> 512 bf16
-static void ap_ldec_wl(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) {
-    TensorAccessPattern& c = inst->inputTensorAccessPattern[0];
-    c.allRequired = 0;
-    amap(c, 0, 0, 512, 0, 511); amap(c, 1, 1, 1, 0, 0);
-    TensorAccessPattern& s = inst->inputTensorAccessPattern[1];
-    s.allRequired = 0;
-    amap(s, 0, 0, 32, 0, 31); amap(s, 1, 1, 1, 0, 0);
-    TensorAccessPattern& o = inst->outputTensorAccessPattern[0];
-    o.allRequired = 0;
-    amap(o, 0, 0, 512, 0, 511); amap(o, 1, 1, 1, 0, 0);
-}
 // ds_ldec_f4: dequant one column of codes (256) + scales (32) -> 512 bf16
 static void ap_ldec_f4(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) {
     for (int t = 0; t < 2; t++) {
@@ -866,9 +834,7 @@ static ApFn ap_for(const char* n) {
     if (strcmp(n, "ds_gather_list_blk_f4") == 0) return ap_gather_list_blk_f4;
     if (strcmp(n, "ds_gather_list_blk_bf16") == 0) return ap_gather_list_blk_bf16;
     if (strcmp(n, "ds_gather_win_blk") == 0) return ap_gather_win_blk;
-    if (strncmp(n, "ds_gather_winlist_blk", 21) == 0) return ap_gather_winlist;
     if (strcmp(n, "ds_ldec_f4") == 0) return ap_ldec_f4;
-    if (strcmp(n, "ds_ldec_wl") == 0) return ap_ldec_wl;
     if (strcmp(n, "attn_slot_q") == 0) return ap_slot_q;
     if (strcmp(n, "kv_gather") == 0 || strcmp(n, "kv_gather8") == 0) return ap_kv_gather;
     return nullptr;

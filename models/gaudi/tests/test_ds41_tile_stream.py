@@ -125,32 +125,6 @@ def _official_attn_stream(q16, keys, kidx, sink, scale, dtype):
     return o
 
 
-def _official_attn_global(q16, kv_b, sink, topk, scale, dtype):
-    """The ONE-SHOT block's math: ONE global max over all <=640 keys, bf16 P cast, ONE PV sum -- no online
-    recurrence and no accumulator rescale. The same function as _official_attn with a single block of
-    ``len(topk)`` keys; the one-shot tile (graph suffix `_O1`) is gated against THIS oracle, because the
-    f32-accumulation online oracle carries its own ~1.6e-4 rescale noise (see the file docstring)."""
-    T, nh, D = q16.shape
-    q16b = q16.astype(dtype)
-    kvf = kv_b.astype(dtype)
-    o = np.zeros((T, nh, D), dtype=dtype)
-    for t in range(T):
-        idx = topk[t]
-        valid = idx >= 0
-        kb = np.where(valid[:, None], kvf[np.clip(idx, 0, None)], dtype(0.0))
-        acc_s = (q16b[t] @ kb.T.astype(dtype)) * dtype(scale)
-        acc_s = np.where(valid[None, :], acc_s, dtype(-np.inf))
-        smax = acc_s.max(axis=1)
-        P = np.exp(acc_s - smax[:, None])
-        sum_exp = P.sum(axis=1)
-        Pb = P.astype(np.float32).view(np.uint32)
-        Pb = ((Pb + 0x7FFF + ((Pb >> 16) & 1)) & 0xFFFF0000).view(np.float32).astype(dtype)
-        acc_o = Pb @ kb.astype(dtype)
-        den = sum_exp + np.exp(sink.astype(dtype) - smax)
-        o[t] = acc_o / den[:, None]
-    return o
-
-
 def test_tile_stream_vs_official(device, recipes):
     from test_ds41_index_composition import Chain, _bf16_to_f32, _rope_swap
     from test_ds41_kernels import bf16_round, fp8_byte, fp8_value, pow2_scale
@@ -235,12 +209,7 @@ def test_tile_stream_vs_official(device, recipes):
     g_score = L.index_score_graph(device, d, T, 8, 2048, 1, ixrows, query_block=qb, parts=2, cpages=cpages)
     g_merge = L.index_merge_graph(device, d, T, ixrows, run)
     g_tile = L.attention_out_tile_graph(
-        device, d, T, 1, cpages, win_slots=1, win_keys=C, win_pages=WP, one_block=False
-    )
-    # the ONE-SHOT 640-key block (suffix `_O1`): the same keys and queries, one gather + one mixed dequant +
-    # one QK + one global-max online + one PV + fin (no init, no acc)
-    g_tile1 = L.attention_out_tile_graph(
-        device, d, T, 1, cpages, win_slots=1, win_keys=C, win_pages=WP, one_block=True
+        device, d, T, 1, cpages, win_slots=1, win_keys=C, win_pages=WP
     )
     g_wo = L.attention_out_wo_graph(device, d, T)
     # RED control: the current single-pass global-max listed attention at T=128 (>64 keys)
@@ -281,29 +250,7 @@ def test_tile_stream_vs_official(device, recipes):
     g_kdbg.node("reshape", [_scales], [_s2])
     g_kdbg.node("rg_ds_ldec_f4_f32", [_c2, _s2], [_kl2])
     g_kdbg.node("reshape", [_kl2], [g_kdbg.input("kl", (D, K, T), BF16)])
-    # the one-shot's debug graph: the SAME one-arena gather + mixed dequant the one-shot tile runs, with the
-    # staging, ks and idx as persistent outputs so the gate can compare them with the 2-block's keys bit-for-bit
-    g_kdbg1 = Graph(device, "kdbg1")
-    _a1 = g_kdbg1.input("arena", (512, PR, 1), U8)
-    _c1 = g_kdbg1.tensor((D, 640, T), U8)
-    _s1 = g_kdbg1.tensor((32, 640, T), U8)
-    _i1 = g_kdbg1.tensor((640, T), I32)
-    g_kdbg1.node(
-        "rg_ds_gather_winlist_blk_local_f32",
-        [_a1, _wp, _to, _ws, _meta, g_kdbg1.input("ix_list", (K, T), I32),
-         g_kdbg1.input("cmp_blocks", (cpages, T), I32), g_kdbg1.input("cmp_loff", (64,), I32),
-         g_kdbg1.input("ix_lslots", (8, T), I32), _dep],
-        [_c1, _s1, _i1],
-    )
-    _c1f = g_kdbg1.tensor((D, 640 * T), U8)
-    _s1f = g_kdbg1.tensor((32, 640 * T), U8)
-    _k1f = g_kdbg1.tensor((D, 640 * T), BF16)
-    g_kdbg1.node("reshape", [_c1], [_c1f])
-    g_kdbg1.node("reshape", [_s1], [_s1f])
-    g_kdbg1.node("rg_ds_ldec_wl_f32", [_c1f, _s1f], [_k1f], struct.pack("i", 640))
-    g_kdbg1.node("reshape", [_k1f], [g_kdbg1.input("ks1", (D, 640, T), BF16)])
-    g_kdbg1.node("reshape", [_i1], [g_kdbg1.input("idx1", (640, T), I32)])
-    graphs = [g_pre, g_gslot, g_score, g_merge, g_tile, g_wo, g_red, g_kdbg, g_tile1, g_kdbg1]
+    graphs = [g_pre, g_gslot, g_score, g_merge, g_tile, g_wo, g_red, g_kdbg]
     chain = Chain(device, recipes, graphs)
     arena = np.zeros((1, PR, 512), np.uint8)
     devd = {
@@ -326,10 +273,6 @@ def test_tile_stream_vs_official(device, recipes):
         "o_out": np.zeros((D, nh, T), np.float32),
         "o_red": np.zeros((D, nh, T), np.float32),
         "p_out": np.zeros((T, H), np.float32),
-        # ds_attn_online's initial running state for the one-shot block: (-1e30, 0), the same values
-        # rg_ds_attn_online_init writes (the model binds these from self.consts)
-        "mx_init": np.full((nh, T), -1.0e30, np.float32),
-        "sm_init": np.zeros((nh, T), np.float32),
     }
     devd.update(wl)
     devd.update(wc)
@@ -374,23 +317,6 @@ def test_tile_stream_vs_official(device, recipes):
     # q_all is BF16 on device: download as uint16 and widen to f32 (reading bf16 bytes as f32 mis-pairs them).
     # (W, D) token-major (w = t*nh+h), same layout as o_out — the proven composition/fused convention.
     _qall = _bf16_to_f32(chain.download("q_all", (W, D), np.uint16)).reshape(T, nh, D)
-    # ---- the ONE-SHOT block (graph index 8) into o_out, then wo (5) -> p_out, then the one-shot debug
-    # gather+dequant (9) -> ks1 / idx1. Download with the device's dim0-fastest layout as the transposed
-    # shape (T, keys, D) / (T, keys) — the same convention `_qall` above uses.
-    chain.launch(8, {"o_tile": chain.bufs["o_out"][0]})
-    chain.launch(5)  # wo -> p_out for the one-shot (reads o_out)
-    chain.sync()
-    od1 = chain.download("o_out", (W, D), np.float32)
-    po1 = chain.download("p_out", (T, H), np.float32)
-    chain.launch(9)  # one-shot gather + mixed dequant -> ks1 / idx1
-    chain.sync()
-    ks1 = chain.download("ks1", (T, 640, D), np.uint16)  # bf16 raw bits
-    idx1 = chain.download("idx1", (T, 640), np.int32)
-    kw0_raw = chain.download("kw0", (T, 64, D), np.uint16)
-    kw1_raw = chain.download("kw1", (T, 64, D), np.uint16)
-    kl_raw = chain.download("kl", (T, K, D), np.uint16)
-    kw0i_raw = chain.download("kw0i", (T, 64), np.int32)
-    kw1i_raw = chain.download("kw1i", (T, 64), np.int32)
     chain.free()
     for g in graphs:
         g.destroy()
@@ -531,40 +457,6 @@ def test_tile_stream_vs_official(device, recipes):
     # (4) p_out fidelity: fp8 wo_a/wo_b pow2-boundary amplification of the f32 noise (MEASURED 4.6e-3)
     assert rel_p <= 1e-2, f"tile stream p_out diverges: {rel_p:.4e}"
 
-    # ---- the ONE-SHOT 640-key block ----------------------------------------------------------------
-    # (a) the key slab and idx are the 2-block path's, bit for bit: the unified staging + mixed dequant
-    # reproduce the window fp8 and listed fp4 keys exactly (RED on any addressing or dequant bug).
-    expected_ks = np.concatenate([kw0_raw, kw1_raw, kl_raw], axis=1)  # (T, 640, D) bf16 bits
-    gk = np.arange(K, dtype=np.int32)[None, :]
-    listed_idx = np.where(gk < _lslots[:, 4:5], gk, -1)
-    expected_idx = np.concatenate([kw0i_raw, kw1i_raw, listed_idx], axis=1)  # (T, 640)
-    assert np.array_equal(ks1, expected_ks), (
-        f"one-shot ks differs from the 2-block keys: {int((ks1 != expected_ks).sum())} of {ks1.size} values"
-    )
-    assert np.array_equal(idx1, expected_idx), (
-        f"one-shot idx differs from the 2-block idx: {int((idx1 != expected_idx).sum())} of {idx1.size} values"
-    )
-    # (b) the one-shot's single global-max softmax vs its own oracle (f64 and f32), and p_out.
-    o_g64 = _official_attn_global(q16, kv_b, sink, topk, scale, np.float64)
-    o_g32 = _official_attn_global(q16, kv_b, sink, topk, scale, np.float32)
-    o_g64_inv, o_g32_inv = inv(o_g64), inv(o_g32)
-    p_off1 = official_wo(o_g64_inv.reshape(T, nh, D))
-    rel_g64 = rel(od1, o_g64_inv)
-    rel_g32 = rel(od1, o_g32_inv)
-    rel_p1 = rel(po1, p_off1)
-    rel_one_two = rel(od1, od)
-    print(f"  ONESHOT o_inv vs f64 global-max oracle: norm_rel={rel_g64:.4e} (gate <=1e-4)")
-    print(f"  ONESHOT o_inv vs f32 global-max oracle: norm_rel={rel_g32:.4e} (gate <=1e-4)")
-    print(f"  ONESHOT p_out vs official_wo:           norm_rel={rel_p1:.4e} (gate <=1e-2)")
-    print(f"  ONESHOT vs 2-block o_inv:               norm_rel={rel_one_two:.4e} (reported: bf16 P at a "
-          "different max + one f32 sum order, expected ~1.6e-4)")
-    # The one-shot is a global-max softmax (one block), so the f64 oracle is the right reference; a 1e-4 gate
-    # against the *online* oracle would fail it on that oracle's own rescale noise (the RED control above
-    # measures 1.65e-4 for a correct global-max attention against the f32 online oracle).
-    assert rel_g64 <= 1e-4, f"one-shot o_inv diverges from f64 global-max oracle: {rel_g64:.4e}"
-    assert rel_g32 <= 1e-4, f"one-shot o_inv diverges from f32 global-max oracle: {rel_g32:.4e}"
-    assert rel_p1 <= 1e-2, f"one-shot p_out diverges: {rel_p1:.4e}"
-
 
 def test_tile_stream_working_set_bounded(device, recipes):
     """The bounded tile recipe's compile workspace is ~289 MiB vs the full-T listed attention_out_graph
@@ -577,21 +469,13 @@ def test_tile_stream_working_set_bounded(device, recipes):
     d = L.Dims.of(cfg, 1, cfg.vocab_size)
     T, nb, pages = 2048, 288, 288
     g_full = L.attention_out_graph(device, d, T, nb, pages, win_slots=T // 128, win_keys=384)
-    g_tile = L.attention_out_tile_graph(
-        device, d, T, nb, pages, win_slots=T // 128, win_keys=384, win_pages=pages, one_block=False
-    )
-    g_tile1 = L.attention_out_tile_graph(
-        device, d, T, nb, pages, win_slots=T // 128, win_keys=384, win_pages=pages, one_block=True
-    )
+    g_tile = L.attention_out_tile_graph(device, d, T, nb, pages, win_slots=T // 128, win_keys=384, win_pages=pages)
     r_full = recipes.compile(g_full)
     r_tile = recipes.compile(g_tile)
-    r_tile1 = recipes.compile(g_tile1)
-    ws_full, ws_tile, ws_one = r_full.workspace, r_tile.workspace, r_tile1.workspace
+    ws_full, ws_tile = r_full.workspace, r_tile.workspace
     g_full.destroy()
     g_tile.destroy()
-    g_tile1.destroy()
-    print(f"  WORKSPACE full-T listed: {ws_full / 2**20:.1f} MiB   tile stream: {ws_tile / 2**20:.1f} MiB"
-          f"   one-shot tile: {ws_one / 2**20:.1f} MiB")
+    print(f"  WORKSPACE full-T listed: {ws_full / 2**20:.1f} MiB   tile stream: {ws_tile / 2**20:.1f} MiB")
     assert ws_full > 512 << 20, f"full-T listed workspace unexpectedly small: {ws_full}"
     # The gate is PER TILE COLUMN, because that is the property that is actually invariant. MEASURED at T=2048:
     # 1.13 MiB/col at both Q=256 (288.9 MiB total) and Q=512 (578 MiB total, extrapolated from the same
@@ -614,14 +498,4 @@ def test_tile_stream_working_set_bounded(device, recipes):
     # and the T/Q relationship holds: the tile's total is ~T/Q of the slab's, times the 640/512 key ratio.
     assert ws_tile * (T // L.ATTN_TILE_Q) < ws_full * 2, (
         f"tile stream workspace scales worse than T/Q: {ws_tile / 2**20:.1f} MiB at Q={L.ATTN_TILE_Q}"
-    )
-    # the ONE-SHOT tile's workspace: the same bounded property (the unified staging adds a (512,640,Q) codes
-    # slab and drops the per-block acc_o/pv/init). Gate it loosely at 2.5 MiB per tile column and print it
-    # beside the 2-block's so the device run can pin the real number.
-    per_column_one = ws_one / (L.ATTN_TILE_Q << 20)
-    assert per_column_one < 2.5, (
-        f"one-shot tile workspace not bounded: {ws_one / 2**20:.1f} MiB = {per_column_one:.2f} MiB/col"
-    )
-    assert ws_one < ws_full, (
-        f"one-shot tile not smaller than the slab it replaces: {ws_one / 2**20:.1f} vs {ws_full / 2**20:.1f} MiB"
     )
