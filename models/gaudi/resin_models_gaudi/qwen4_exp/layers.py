@@ -629,7 +629,8 @@ def _attn_pre_nodes(
     ``lo_out`` here (the module's second half runs as its own launch)."""
     d, T = lg.d, lg.T
     G, hpg = d.kv_groups, d.hpg
-    Tv = 128 if 1 < T < 128 else T
+    # V rows are sigma-permuted within 128-key blocks: the staging tensor rounds up to a whole block
+    Tv = 1 if T == 1 else -(-T // 128) * 128
     W = hpg * T
     xo, xn, rt = lg.enter("hca.w", last=last)
     m16, _, lo = lg.hc(xo, xn, rt, "hca")

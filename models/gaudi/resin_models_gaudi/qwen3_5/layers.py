@@ -539,7 +539,8 @@ def attn_pre_graph(
         name += f"_kv{kv8}"
     lg = LayerGraph(device, _gathered(name, ranks), dims, tokens)
     d, T, G = dims, tokens, dims.kv_groups
-    Tv = 128 if 1 < T < 128 else T
+    # V rows are sigma-permuted within 128-key blocks: the staging tensor rounds up to a whole block
+    Tv = 1 if T == 1 else -(-T // 128) * 128
     W = d.hpg * T
     if split:  # the residual plus the last MLP's partial, normed: post reads hs from this carry out
         _, h8, hs, _ = split_entry(lg, False, "attn_norm", ranks)
