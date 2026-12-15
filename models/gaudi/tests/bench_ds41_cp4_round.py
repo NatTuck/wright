@@ -77,6 +77,32 @@ LAUNCHES_PER_ROUND = {
 }
 
 
+# the plan rows whose names carry a suffix or a split, so `LAUNCHES_PER_ROUND` cannot be looked up by them
+_SPLIT_LAUNCHES = {
+    # 8 index-source layers x 2 slices; the other 30 compressed layers x 2 slices
+    "cp4/pre (index source)": 16,
+    "cp4/pre (listing consumer)": 60,
+    "cp4/attn (ratio 0)": 4,
+    # the 4 KV sources are ratios (2, 2, 2, 1): one ratio-1 layer and three ratio-2, x 2 slices
+    "cp4/cmp r1": 2,
+    "cp4/cmp r2": 6,
+}
+
+
+def _launches(name: str) -> int:
+    """The round's launch count for a plan row: its own entry, else the entry of the name without its
+    parenthetical / ratio suffix (`cp4/pre (index source)` -> `cp4/pre`, `cp4/cmp r1` -> `cp4/cmp`)."""
+    if name in _SPLIT_LAUNCHES:
+        return _SPLIT_LAUNCHES[name]
+    base = name.split(" (")[0]
+    if base in LAUNCHES_PER_ROUND:
+        return LAUNCHES_PER_ROUND[base]
+    # the stream rows are named `cp4/out_tile` / `cp4/out_wo` while the table keys them `out_tile` / `out_wo`
+    if base.startswith("cp4/") and base[4:] in LAUNCHES_PER_ROUND:
+        return LAUNCHES_PER_ROUND[base[4:]]
+    return LAUNCHES_PER_ROUND.get(base.split(" r")[0], 0)
+
+
 def fill(shape, dtype):
     if dtype == F32:
         return np.zeros(shape, np.float32)
@@ -141,6 +167,9 @@ def main() -> int:
     ap.add_argument("--reps", type=int, default=20)
     ap.add_argument("--state-rows", type=int, default=512)
     ap.add_argument("--only", default="")
+    # the slice width the round's recipes are built at: 512 (today) or 1024 (one slice a rank). A BENCH-ONLY
+    # override of cp4.py's R-derived constants -- see the module docstring.
+    ap.add_argument("--slice-r", type=int, default=512)
     ap.add_argument("--sync-each", action="store_true")
     ap.add_argument("--json", default="")
     ap.add_argument("--cache", default="/tmp/cp4-overhead/bench-recipes")
@@ -153,6 +182,29 @@ def main() -> int:
     cfg = DeepSeekV41Config.from_hugging_face(
         _json.load(open(pathlib.Path(CKPT) / "config.json"))
     )
+    if args.slice_r != C4.R:
+        # the R-derived constants, re-derived for the requested slice width (cp4.py has them as literals for
+        # R = 512 today). `_plan` reads R, WIN_STAGE_KEYS, WIN_STAGE_ROWS and comp_seam's stage_rows.
+        _R = args.slice_r
+        _scale = C4.R // _R
+        C4.R = _R
+        C4.WIN_STAGE_KEYS = C4.WINDOW + _R
+        C4.WIN_STAGE_SLOTS = _R // C4.WIN_SLOT_COLS
+        C4.WIN_STAGE_PAGES = 1 + _R // C4.WINDOW
+        C4.WIN_STAGE_ROWS = C4.WIN_STAGE_PAGES * 129
+        C4.SEAM_PAGES = _R // C4.WINDOW
+        C4.SEAM_ROWS = C4.SEAM_PAGES * 129
+        # the per-slice families scale with the slice count; out_tile and cp4/routed do not
+        for _k in ("cp4/pre", "out_wo", "cp4/route", "cp4/add", "cp4/attn", "cp4/cmp"):
+            LAUNCHES_PER_ROUND[_k] = LAUNCHES_PER_ROUND[_k] * _scale
+        for _k in _SPLIT_LAUNCHES:
+            _SPLIT_LAUNCHES[_k] = _SPLIT_LAUNCHES[_k] * _scale
+        print(
+            f"slice-r {_R}: R={C4.R} slots={C4.WIN_STAGE_SLOTS} keys={C4.WIN_STAGE_KEYS} "
+            f"pages={C4.WIN_STAGE_PAGES} seam_rows={C4.SEAM_ROWS} "
+            f"launches {dict(LAUNCHES_PER_ROUND)} split {_SPLIT_LAUNCHES}",
+            flush=True,
+        )
     card = os.environ.get("RESIN_GAUDI_CARD")
     device = open_device(None if card is None else int(card))
     print(
@@ -183,7 +235,7 @@ def main() -> int:
             for tensor_name in recipe.persistent:
                 recipe.bind(tensor_name, address[tensor_name])
             ms, med = timeit(recipe.launch, device.sync, args.reps, args.sync_each)
-            launches = LAUNCHES_PER_ROUND.get(name, 0)
+            launches = _launches(name)
             per_round = launches * ms
             total_ms += per_round
             rows.append((name, ms, med, recipe.workspace / 2**20, launches, per_round))
@@ -225,7 +277,7 @@ def _plan(cfg, tp: int, state_rows: int):
     """``(name, make(device) -> Graph)`` in the round's own order, so the output reads like ``cp4_pass``."""
     d, attn, shared = dims_of(cfg)
     R, G = C4.R, 4 * tp
-    slots, qb = R // 64, 64
+    slots, qb = R // C4.WIN_SLOT_COLS, C4.WIN_SLOT_COLS
     kmax = -(-(512000 + 2048) // 4096) * 4096
     pages = kmax // PAGE_TOKENS
     stage_blocks = -(-C4.WIN_STAGE_ROWS // C4.ARENA_BLOCK_ROWS)
