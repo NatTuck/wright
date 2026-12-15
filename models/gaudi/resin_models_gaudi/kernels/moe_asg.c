@@ -43,14 +43,27 @@ void main(tensor ids, tensor meta, tensor cntm, tensor po, tensor pe, tensor gid
     // per-expert state
     int cur[MAXE], lim[MAXE], tot[MAXE];
     for (int j = off[0]; j < end[0]; j++) {
-        for (int e = 0; e < E; e++) { tot[e] = 0; cur[e] = 0; }
-        for (int jj = 0; jj < NW; jj++)
-            for (int e = 0; e < E; e++) {
+        // THE cntm SCAN WAS THE BULK OF THIS KERNEL (799 us a launch measured, ~9 216 iterations a member).
+        // The old jj-outer form did, per (e, jj): one serialised scalar global load, two local-memory
+        // read-modify-writes (tot[e], cur[e]) and a predicated add -- 33 bundles of which 24 were NOPs
+        // (the exposed load latency), i.e. ~304k bundles a member.
+        // e OUTER, jj INNER, unrolled over the constant NW: tot/cur are SCALAR accumulators (registers) so
+        // the inner loop has no local-memory traffic at all, its 24 global loads are independent and overlap
+        // (the asm issues them 5+ in flight), and each expert stores tot/cur once. 133 bundles per expert =
+        // ~51k a member, 6x fewer, and the results are bit-identical: same values, same accumulation order
+        // per element.
+        for (int e = 0; e < E; e++) {
+            int t_ = 0, c_ = 0;
+            #pragma unroll
+            for (int jj = 0; jj < NW; jj++) {
                 int5 c = {e, jj, 0, 0, 0};
                 const int v = s_i32_ld_g(gen_addr(c, cntm));
-                tot[e] += v;
-                cur[e] += jj < j ? v : 0;
+                t_ += v;
+                c_ += jj < j ? v : 0;
             }
+            tot[e] = t_;
+            cur[e] = c_;
+        }
         int used = 0;                                   // pages in use (= first unallocated page)
         for (int e = 0; e < E; e++) {
             int5 oc = {e, 0, 0, 0, 0};
