@@ -2309,17 +2309,24 @@ ATTN_KEY_BLK = ATTN_LIST_BLK  # the listed block's B (the name span_floors.py an
 def _stream_listed_block(
     lg: LayerGraph, arena_blocks: int, blocks: int, b0: int, B: int, Q: int,
     codes: Tensor, scales: Tensor, idx: Tensor, codes2: Tensor, scales2: Tensor,
-    ks2: Tensor, ks_blk: Tensor,
+    ks2: Tensor, ks_blk: Tensor, cmp_arena_blocks: int = 0,
 ) -> int:
     """One listed key-block (b0) of a query-tile into the REUSED staging: gather the fp4 codes+scales of the
     block's B listed latents for the tile's Q columns (ds_gather_list_blk_f4, runtime tile_off) plus the
     block's per-column key indices idx (B, Q) (-1 past the column's count), then dequant to ks_blk (D, B, Q)
     bf16 (ds_ldec_f4, the separate SRAM-slicable producer). Returns the gather node index (for the block
-    control dependency)."""
+    control dependency).
+
+    ``cmp_arena_blocks``: the LISTED keys' arena, when it is not the window's. A CP4 round's window keys are
+    its linear staging and its compressed keys the replicated pool, so one `arena` input cannot serve both --
+    the listed gather would read `cmp_blocks` rows out of the staging (the wrong keys, silently)."""
+    # the listed keys' arena: a CP4 round's own pool; on the ordinary path it is `arena` itself, and binding
+    # both inputs to one range makes Synapse refuse the launch (status 30), so the graph keeps one arena there
+    listed_arena = cmp_arena(lg, cmp_arena_blocks) if cmp_arena_blocks else lg.arena(arena_blocks)
     if FUSE_LDEC:  # the gather writes the bf16 keys itself: no codes/scales staging, no ldec pass
         return lg.g.node(
             "rg_ds_gather_list_blk_bf16_f32",
-            [lg.arena(arena_blocks), lg.input("ix_list", (INDEX_TOP, lg.T), I32),
+            [listed_arena, lg.input("ix_list", (INDEX_TOP, lg.T), I32),
              lg.input("cmp_blocks", (blocks, lg.T), I32), lg.input("cmp_loff", (64,), I32),
              lg.input("ix_lslots", (8, lg.T), I32), lg.input("tile_off", (1,), I32), lg.dep()],
             [ks_blk, idx],
@@ -2327,7 +2334,7 @@ def _stream_listed_block(
         )  # fmt: skip
     gn = lg.g.node(
         "rg_ds_gather_list_blk_f4_f32",
-        [lg.arena(arena_blocks), lg.input("ix_list", (INDEX_TOP, lg.T), I32),
+        [listed_arena, lg.input("ix_list", (INDEX_TOP, lg.T), I32),
          lg.input("cmp_blocks", (blocks, lg.T), I32), lg.input("cmp_loff", (64,), I32),
          lg.input("ix_lslots", (8, lg.T), I32), lg.input("tile_off", (1,), I32), lg.dep()],
         [codes, scales, idx],
@@ -2377,6 +2384,7 @@ def attention_out_tile_graph(
     win_pages: int = 0,
     tile_q: int = 0,
     dbg_o: str = "",
+    cmp_arena_blocks: int = 0,
 ) -> Graph:
     """ONE query-tile of the bounded listed attention stream: ``tile_q`` columns (default min(ATTN_TILE_Q, T))
     attend over the unified 640-key set as ATTN_BLOCKS unrolled key-blocks -- one window block of
@@ -2398,7 +2406,15 @@ def attention_out_tile_graph(
     d, T = dims, tokens
     D, nh = d.head_dim, d.heads
     Q = tile_q or min(ATTN_TILE_Q, T)
-    lg = LayerGraph(device, f"attn_out_tile_T{T}_Q{Q}_B{blocks}_A{arena_blocks}", d, T)
+    # the name carries the two arenas: a CP4 round's (staging + replicated pool) is a different graph from
+    # the ordinary path's (one arena) at the same T
+    lg = LayerGraph(
+        device,
+        f"attn_out_tile_T{T}_Q{Q}_B{blocks}_A{arena_blocks}"
+        + (f"_C{cmp_arena_blocks}" if cmp_arena_blocks else ""),
+        d,
+        T,
+    )
     q_tile = lg.view(lg.input("q_all", (D, nh * Q), BF16), (D, nh, Q))
     # The loop-carried online-softmax state is SSA across the blocks of ONE recipe: Synapse treats
     # input-only tensors as immutable within a recipe (in-place writes only commit across separate
@@ -2436,7 +2452,8 @@ def attention_out_tile_graph(
             scales2 = lg.tensor((D // 16, B * Q), U8)
             ks2 = lg.tensor((D, B * Q), BF16)
             _stream_listed_block(
-                lg, arena_blocks, blocks, b0, B, Q, codes, scales, idx, codes2, scales2, ks2, ks_blk
+                lg, arena_blocks, blocks, b0, B, Q, codes, scales, idx, codes2, scales2, ks2, ks_blk,
+                cmp_arena_blocks,
             )
         # No control dependency on the previous block: every block's staging is its own tensor (ks_blk, idx, sc,
         # P, sscale, pv are all allocated inside this loop), so the gathers and the QK GEMMs of both blocks can be
@@ -2461,15 +2478,22 @@ def attention_out_tile_graph(
     return lg.g
 
 
-def attention_out_wo_graph(device: Device, dims: Dims, tokens: int) -> Graph:
+def attention_out_wo_graph(device: Device, dims: Dims, tokens: int, kblocks: int = 1) -> Graph:
     """The bounded stream's output projection over the full T: the tiles' inverse-roped outputs ``o_out``
     (D, nh*T) f32 -> wo_a per group (FP8) -> wo_b -> this rank's partial ``p_out``. Identical to the tail of
-    the single-launch attention_out_graph (_attention_out), run as its own recipe after the T/Q tile launches."""
+    the single-launch attention_out_graph (_attention_out), run as its own recipe after the T/Q tile launches.
+
+    ``kblocks``: the wo_b product as that many K-blocks, summed (a CP4 round's wo_b spans all eight groups,
+    K = 8192, and that one fp8 GEMM does not execute on the card -- the round's own `cp4/attn` and
+    `cp4/out_wo` pass the same four). The graph name carries it, so the round's recipe cannot collide with the ordinary
+    path's one-block `attn_out_wo_T512`."""
     d, T = dims, tokens
     D, nh = d.head_dim, d.heads
-    lg = LayerGraph(device, f"attn_out_wo_T{T}", d, T)
+    lg = LayerGraph(
+        device, f"attn_out_wo_T{T}" + (f"_K{kblocks}" if kblocks > 1 else ""), d, T
+    )
     o = lg.input("o_out", (D, nh * T), F32)
-    _attention_out(lg, o)
+    _attention_out(lg, o, "", kblocks)
     return lg.g
 
 

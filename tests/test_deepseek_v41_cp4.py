@@ -3038,6 +3038,10 @@ def _prog_model():
     self.engram = "host"
     self._cp4_eg_layers = (1, 14)
     self.ix_slab_cols = 128
+    # the bounded attention stream's per-tile step-column offsets (`tile * Q`), one constant table a shape
+    from resin_models_gaudi.deepseek_v41.model import Shape as _Shape
+
+    self.attn_tile_off = {_Shape(cp4.R, True): 0x300000000}
     self._spans = ()
     self._cp4_spans = ()
     return self
@@ -3109,3 +3113,71 @@ def test_the_round_program_re_lists_its_ops_and_fills_the_rounds_fields():
     r1 = m._cp4_program(cp4.Round(1024, 4096, 4096))
     assert r1["win_copy"][(0, 0)].base == "win_src"
     assert r1["win_copy"][(0, 1)].base == "win_lin"
+
+
+# ------------------------------------------------------------------ the bounded stream (route (b))
+def test_the_stream_tables_name_the_staging_pages_and_each_column_s_visible_count():
+    """`cp4.stream_tables` is what binds the bounded stream's window gather to a round's LINEAR STAGING.
+
+    `rg_ds_gather_win_blk_f32` reads `win_pages[pos >> 7]` (the first latent row of the ABSOLUTE page holding
+    `pos`, -1 = zeros) and `wslots[c * 8 + 4]` (column c's visible key count). The staging is WIN_STAGE_PAGES
+    pages of 129 rows, page q at row 129 q, holding absolute positions [slice_start - 128 + 128 q, +127]:
+    absolute page slice_start // 128 - 1 + q. Every other page is -1 (a key outside the staging reads zeros).
+    """
+    pages = 4032
+    rnd = cp4.Round(1024, 4096, 4096, 4)          # rank 1 slice 0 starts at 4096 + 1024 = 5120
+    t = cp4.stream_tables(rnd, 1, pages)
+    wp = t["win_pages"]
+    assert len(wp) == 2 * pages
+    for sl in (0, 1):
+        slice_start = 4096 + 1024 + sl * cp4.R
+        page0 = slice_start // 128 - 1
+        table = wp[sl * pages : (sl + 1) * pages]
+        assert [table[page0 + q] for q in range(cp4.WIN_STAGE_PAGES)] == [
+            129 * q for q in range(cp4.WIN_STAGE_PAGES)
+        ], slice_start
+        # and nothing else is resident: the count of non-(-1) entries is exactly the staging's five pages
+        assert sum(1 for v in table if v != -1) == cp4.WIN_STAGE_PAGES
+    # a round at position 0: page 0 of the staging holds positions -128..-1, which are not in the table
+    first = cp4.stream_tables(cp4.Round(1024, 0, 4096, 4), 0, pages)["win_pages"]
+    assert first[: cp4.WIN_STAGE_PAGES - 1] == [129 * (q + 1) for q in range(cp4.WIN_STAGE_PAGES - 1)]
+    # wslots: field 4 of column c is slice_start + c + 1 for a real column and 0 for a padded one
+    ws = t["wslots"]
+    assert len(ws) == 2 * 8 * cp4.R
+    for sl in (0, 1):
+        slice_start = 4096 + 1024 + sl * cp4.R
+        band = ws[sl * 8 * cp4.R : (sl + 1) * 8 * cp4.R]
+        assert [band[c * 8 + 4] for c in range(cp4.R)] == [slice_start + c + 1 for c in range(cp4.R)]
+        assert all(band[c * 8 + f] == 0 for c in range(cp4.R) for f in (0, 1, 2, 3, 5, 6, 7))
+    # a padded round: columns past the real end see no keys (klen 0)
+    padded = cp4.stream_tables(cp4.Round(1024, 0, 256, 4), 0, pages)["wslots"]
+    assert [padded[c * 8 + 4] for c in range(256, cp4.R)] == [0] * (cp4.R - 256)
+    assert padded[0 * 8 + 4] == 1 and padded[255 * 8 + 4] == 256
+
+
+def test_the_round_program_launches_the_bounded_stream_for_a_compressed_layer():
+    """A compressed layer's `attn` section is `cp4/pre` + the index chain + TWO `cp4/out_tile` (Q=256 over
+    R=512) + ONE `cp4/out_wo` -- the ordinary prefill's own stream arm, not the fused `cp4/out` slot launch."""
+    m = _prog_model()
+    prog = m._cp4_program(cp4.Round(1024, 0, 4096, 4))
+
+    def names(items):
+        """the recipe names of a section's ops, unwrapping the take/select control items"""
+        out = []
+        for item in items:
+            if isinstance(item, tuple):
+                if item[0] == "take":
+                    out.extend(op.recipe.name for op in item[2])
+                else:
+                    out.append("select")
+            else:
+                out.append(item.recipe.name)
+        return out
+
+    compressed = names(prog["attn"][(2, 0)])
+    assert sum("out_tile" in n for n in compressed) == 2, compressed
+    assert sum("out_wo" in n for n in compressed) == 1, compressed
+    assert not any("'cp4/out'" in n for n in compressed), compressed
+    # a ratio-0 layer keeps the single slot launch
+    zero = names(prog["attn"][(0, 0)])
+    assert len(zero) == 1 and "cp4/attn" in zero[0], zero

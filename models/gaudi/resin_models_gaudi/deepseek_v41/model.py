@@ -1361,6 +1361,10 @@ class DeepSeekV41Gaudi:
         # the slot tables are PER ROUND and PER SLICE (qpos0, klen and kmin depend on the round's start and
         # its real length), so they are a buffer the round uploads, not a constant: 64 i32 a slice
         b["win_slots"] = buf(4 * 64 * (tp // C4.R))
+        # the bounded attention stream's window tables (`cp4/out_tile`), a slice a band: the GLOBAL positional
+        # page table (self.pages i32 a slice) and the per-column visible key counts (8 x R i32 a slice)
+        b["cp4_win_pages"] = buf(4 * self.pages * (tp // C4.R))
+        b["cp4_wslots"] = buf(4 * 8 * C4.R * (tp // C4.R))
         # the round's per-slice STEP tables: the tokens, the rotary tables (both ratios and their inverses) and
         # meta. The ordinary fill writes these for a plan row and its tables are TMAX wide, while a round is
         # 4*Tp tokens, so the round carries its own -- one slice each -- and binds them per slice.
@@ -1815,7 +1819,7 @@ class DeepSeekV41Gaudi:
                     )  # fmt: skip
             # THE TAIL IS `cp4/pre` FOR A COMPRESSED LAYER: it only has to STORE the tail slice's window
             # keys (its side outputs go to scratch), and `pre` is the half of the split that stores them.
-            # `cp4/out` would gather and run wo_a/wo_b for a product nobody reads.
+            # `cp4/out_tile` would gather and run the listed part for a product nobody reads.
             seam["tail"] = self._op(
                 self.r["cp4/pre", layer] if ratio else self.r[key], layer,
                 {**common, **attn_io, **self._cp4_weights(layer),
@@ -1909,7 +1913,7 @@ class DeepSeekV41Gaudi:
                             if self._cp4_capture else {}),
                          # THE LISTED GATHER'S BLOCK TABLE IS THE ROUND'S OWN, a slice a band. It used to be
                          # the STEP table (`t(f"cmp_blocks{ratio}")`), which a round never fills -- `Ds41Fill`
-                         # writes it for a plan row -- so `cp4/out`'s gather read the last ordinary step's
+                         # writes it for a plan row -- so the stream's listed gather read the last ordinary step's
                          # page map: the right count of entries at the wrong pool rows. `_cp4_ix_ops` already
                          # bound the round's own table (through `sl_ix`); this half did not.
                          "cmp_blocks": sl_ix(f"cmp_blocks{ratio}", slice_) if ratio
@@ -1936,7 +1940,32 @@ class DeepSeekV41Gaudi:
                                 ),
                             )
                         )
-                    ops.append(self._op(self.r["cp4/out", layer], layer, names))
+                    # THE BOUNDED STREAM (`attention_out_tile_graph` + `attention_out_wo_graph`): T/Q tile
+                    # launches then one wo, the ordinary prefill's own arm. The fused `cp4/out` scored 640
+                    # window keys a 64-column slot plus the 512 listed keys and materialised a 268 MB `ks`
+                    # (3.76 ms a launch, 286 ms a round); the stream gathers only the 128-key window block a
+                    # column sees and one 512-key listed block (2.03 + 0.37 ms a launch, 182 ms a round,
+                    # workspace 472 -> 319 MiB -- measured 1-card). `q_all` / `cs_inv` / `o_tile` are bound at
+                    # each tile's column band, and `tile_off` is the tile's first step-column: the same
+                    # constant table the step program binds (`self.attn_tile_off[Shape(R, True)]`, 256 bytes
+                    # a tile).
+                    _qt = min(L.ATTN_TILE_Q, R)
+                    _nhd = cfg.num_attention_heads * cfg.head_dim
+                    for _tile in range(R // _qt):
+                        _co = _tile * _qt
+                        ops.append(
+                            self._op(
+                                self.r["cp4/out_tile", layer], layer,
+                                {**names,
+                                 "q_all": sl("q_all", slice_, _nhd, 2) + 2 * _nhd * _co,
+                                 "cs_inv": sl_cs(slice_, ratio, True) + 4 * 128 * _co,
+                                 "o_tile": sl("o_out", slice_, _nhd) + 4 * _nhd * _co,
+                                 "tile_off": self.attn_tile_off[s] + 256 * _tile,
+                                 "win_pages": b["cp4_win_pages"] + 4 * self.pages * slice_,
+                                 "wslots": b["cp4_wslots"] + 4 * 8 * R * slice_},
+                            )
+                        )
+                    ops.append(self._op(self.r["cp4/out_wo", layer], layer, names))
                 else:
                     ops = [self._op(self.r[key], layer, names)]
                 prog["attn"][(layer, slice_)] = ops
@@ -2651,10 +2680,11 @@ class DeepSeekV41Gaudi:
                 dev, attn, R, ratio=ratio, groups=R // ratio,
                 state_rows=self.state_rows, stage_rows=stage_rows,
             )  # fmt: skip
-        # The CP4 attention is the SLOT-based graph, one launch a slice: `slots` query slots of `qb = 64`
-        # columns over a 640-key window, every slot reading the SAME five staging pages. The tiled stream
-        # (`attention_out_tile_graph`) is not usable here: it gathers its window block from the arena's
-        # positional page table, and a CP4 round's window is the linear staging.
+        # The ratio-0 layers keep the SLOT-based graph (`cp4/attn`), one launch a slice: `slots` query slots
+        # of `qb = 64` columns over a 640-key window, every slot reading the SAME five staging pages. The
+        # compressed layers take the bounded stream (`cp4/out_tile` + `cp4/out_wo`, below), which gathers its
+        # window block through the round's per-slice `win_pages` table (`cp4.stream_tables`): the round's
+        # window IS the linear staging, and that table is what names its pages in absolute terms.
         slots, qb = R // 64, 64
         # the staging buffer's OWN block count, not the KV pool's: `arena` is a graph shape, and declaring the
         # pool's blocks made the section 7.7 GiB at an address 330 KiB long -- Synapse's out-of-range check
@@ -2701,16 +2731,21 @@ class DeepSeekV41Gaudi:
                 # NO `capture=`: the fused graph the round used to run did not pass it either, and it makes
                 # `pre` write `dsp_main`, which the round's program does not bind
             )  # fmt: skip
-            graphs["cp4/out", layer] = L.attention_out_graph(
-                dev, attn, R, stage_blocks, self.pages, win_slots=slots,
-                win_keys=C4.WIN_STAGE_KEYS,
-                # the same four-block wo_b product the ratio-0 layers take: a round's wo_b spans all eight
-                # groups (K = 8192) and that ONE fp8 GEMM does not execute on the card
-                kblocks=self.nranks,
-                # the LISTED gathers read the replicated compressed pool, not the window staging: one arena
-                # input cannot serve both (the listed gather read staging rows as keys, silently)
-                cmp_arena_blocks=-(-((self.kmax // 128 + 2) * C4.PAIR_ROWS) // C4.ARENA_BLOCK_ROWS),
+            # THE BOUNDED STREAM, not the fused slot launch: T/Q tile launches then one wo (route (b) of the
+            # batch-4 design). It gathers only the 128-key window block a column sees -- through the
+            # per-slice `win_pages`/`wslots` tables the round uploads (`cp4.stream_tables`) -- and one
+            # 512-key listed block out of the replicated pool (`cmp_arena_blocks`, its own arena input; the
+            # window keys are the staging). Measured 1-card: 2.028 + 0.371 ms a slice against 3.760 fused,
+            # 182 ms a round against 314, workspace 472 -> 319 MiB.
+            graphs["cp4/out_tile", layer] = L.attention_out_tile_graph(
+                dev, attn, R, stage_blocks, self.pages, win_slots=slots, win_keys=C4.WIN_STAGE_KEYS,
+                win_pages=self.pages, cmp_arena_blocks=_pool_blocks,
             )  # fmt: skip
+            # the same four-block wo_b product the ratio-0 layers take: a round's wo_b spans all eight groups
+            # (K = 8192) and that ONE fp8 GEMM does not execute on the card
+            graphs["cp4/out_wo", layer] = L.attention_out_wo_graph(
+                dev, attn, R, kblocks=self.nranks
+            )
         return graphs
 
     def _cp4_compile(self) -> None:

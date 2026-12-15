@@ -13,7 +13,8 @@ The round's launch counts, for turning a per-launch figure into a per-round one 
 Tp=1024, 2 slices of R=512, 40 layers of which 38 are compressed):
 
   cp4/pre    2 a layer x 38 compressed layers                        =  76
-  cp4/out    2 a layer x 38                                         =  76
+  cp4/out_tile 2 a layer x 38 x 2 tiles (Q=256)                     = 152
+  cp4/out_wo  2 a layer x 38                                        =  76
   cp4/attn   2 a layer x 2 ratio-0 layers (the slot graph)           =   4
   cp4/route  2 a layer x 40                                          =  80
   cp4/add    2 a layer x 40                                          =  80
@@ -62,7 +63,6 @@ CKPT = os.environ.get(
 LAUNCHES_PER_ROUND = {
     # from `cp4.round_sections` at Tp=1024: 2 slices, 38 compressed layers, 4 KV sources, 2 ratio-0 layers
     "cp4/pre": 76,
-    "cp4/out": 76,
     "cp4/attn": 4,
     "cp4/route": 80,
     "cp4/add": 80,
@@ -70,8 +70,8 @@ LAUNCHES_PER_ROUND = {
     "cp4/cmp": 8,
     "cp4/col": 1,
     "cp4/head": 1,
-    # the candidate replacement for cp4/out: T/Q tiles + one wo, per slice per compressed layer
-    "out_tile": 76,
+    # the bounded stream (the round's cp4/out_tile + cp4/out_wo since route (b)): 2 tiles + 1 wo a slice
+    "out_tile": 152,
     "out_wo": 76,
 }
 
@@ -235,7 +235,7 @@ def _plan(cfg, tp: int, state_rows: int):
             dev, attn, R, ratio=1, groups=R, state_rows=state_rows, stage_rows=stage_rows)),
         ("cp4/cmp r2", lambda dev: L.cp4_compress_graph(
             dev, attn, R, ratio=2, groups=R // 2, state_rows=state_rows, stage_rows=stage_rows)),
-        # `window_attn=False` as `model._cp4_graphs` passes it: the round's `cp4/out` is the fused listed path
+        # `window_attn=False` as `model._cp4_graphs` passes it: the round's out launch is the fused listed path
         # (`_listed_fused`), so the pre-graph's window attention (o1/m1/l1, C=640 keys a slot) is dead work --
         # measuring it here priced a recipe the round stopped building in 2286d26.
         ("cp4/pre (index source)", lambda dev: L.attention_pre_graph(
@@ -244,13 +244,12 @@ def _plan(cfg, tp: int, state_rows: int):
         ("cp4/pre (listing consumer)", lambda dev: L.attention_pre_graph(
             dev, attn, R, slots, C4.WIN_STAGE_KEYS, stage_blocks, ratio=2, owner=False, source=False,
             groups=R, residual=True, query_block=qb, window_attn=False)),
-        ("cp4/out", lambda dev: L.attention_out_graph(
+        # the round's own family since route (b): the bounded stream with the staging arena for the window
+        # block and the replicated pool for the listed block
+        ("cp4/out_tile", lambda dev: L.attention_out_tile_graph(
             dev, attn, R, stage_blocks, pages, win_slots=slots, win_keys=C4.WIN_STAGE_KEYS,
-            kblocks=4, cmp_arena_blocks=pool_blocks)),
-        ("out_tile (candidate)", lambda dev: L.attention_out_tile_graph(
-            dev, attn, R, stage_blocks, pages, win_slots=slots, win_keys=C4.WIN_STAGE_KEYS,
-            win_pages=kmax // 128)),
-        ("out_wo", lambda dev: L.attention_out_wo_graph(dev, attn, R)),
+            win_pages=kmax // 128, cmp_arena_blocks=pool_blocks)),
+        ("cp4/out_wo", lambda dev: L.attention_out_wo_graph(dev, attn, R, kblocks=4)),
         ("cp4/attn (ratio 0)", lambda dev: L.attention_window_graph(
             dev, attn, R, slots, C4.WIN_STAGE_KEYS, stage_blocks, residual=True,
             query_block=qb, kblocks=4)),

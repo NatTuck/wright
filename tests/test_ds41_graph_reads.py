@@ -481,7 +481,8 @@ def test_the_cp4_sweep_covers_the_round(cp4_read_write):
 
     The counts are the round's structure, not a magic number: one head, one route, one combine, one routed
     MoE, two compressors (one a ratio), the rows-arm index family at the round's own pool, and one attention
-    graph a layer -- `cp4/attn` for a ratio-0 layer and the `cp4/pre`+`cp4/out` pair for a compressed one.
+    graph a layer -- `cp4/attn` for a ratio-0 layer and `cp4/pre` + `cp4/out_tile` + `cp4/out_wo` for a
+    compressed one.
     """
     from resin_models_gaudi.deepseek_v41 import cp4 as C4
 
@@ -498,8 +499,9 @@ def test_the_cp4_sweep_covers_the_round(cp4_read_write):
     ratios = [m.cfg.compress_ratios[i] for i in range(m.n_layers)]
     zero = ratios.count(0)
     assert kinds.get("cp4/attn") == zero, f"{zero} ratio-0 layers, each with its own attention graph"
-    assert kinds.get("cp4/pre") == m.n_layers - zero, "a compressed layer is pre+out, not one launch"
-    assert kinds.get("cp4/out") == m.n_layers - zero
+    assert kinds.get("cp4/pre") == m.n_layers - zero, "a compressed layer is pre + stream, not one launch"
+    assert kinds.get("cp4/out_tile") == m.n_layers - zero, "one tile recipe a compressed layer"
+    assert kinds.get("cp4/out_wo") == m.n_layers - zero, "and its wo projection"
     # and the index family is built at the ROUND's pool, not the ordinary arena's
     assert kinds.get("cp4/", 0) >= 10, "the rows-arm index family at the round's own block count"
     assert len(cp4_read_write) >= 90, (

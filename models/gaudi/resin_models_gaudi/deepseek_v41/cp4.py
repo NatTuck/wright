@@ -762,6 +762,39 @@ def win_slots(rnd: Round, rank: int, heads: int = 64) -> list[int]:
     return out
 
 
+def stream_tables(rnd: Round, rank: int, pages: int) -> dict[str, list[int]]:
+    """The bounded attention stream's per-slice window tables (``attention_out_tile_graph``): one GLOBAL
+    positional page table ``win_pages`` (``pages`` i32 a slice) and one per-column ``wslots`` (8, R) i32.
+
+    ``win_pages[pos >> 7]`` is the first latent row of the page holding the ABSOLUTE position ``pos``
+    (``-1`` = zeros) -- ``rg_ds_gather_win_blk_f32``'s contract. For a round the window is the linear staging:
+    ``WIN_STAGE_PAGES`` pages of 129 rows, page ``q`` at row ``129 q``, holding absolute positions
+    ``[slice_start - WINDOW + 128 q, +127]``, i.e. absolute page ``slice_start // 128 - 1 + q``.
+
+    ``wslots[c * 8 + 4]`` is column ``c``'s visible key count ``klen``: ``slice_start + c + 1`` for a real
+    column (the causal window includes its own position) and ``0`` for a padded one -- the ordinary fill's own
+    rule (``ds41/mod.rs``: ``pos[c] + 1``; a padded column sees no keys).
+
+    Both are SLICE-major in the flat table, because each slice binds its own band of the round's buffer."""
+    out_pages: list[int] = []
+    out_slots: list[int] = []
+    for sl in range(rnd.n_slices):
+        slice_start = rnd.my_start(rank) + sl * R
+        real = min(max(0, rnd.n_real - (rank * rnd.tp + sl * R)), R)
+        table = [-1] * pages
+        page0 = slice_start // WINDOW - 1
+        for q in range(WIN_STAGE_PAGES):
+            p = page0 + q
+            if 0 <= p < pages:
+                table[p] = 129 * q
+        out_pages.extend(table)
+        slots = [0] * (8 * R)
+        for c in range(real):
+            slots[c * 8 + 4] = slice_start + c + 1
+        out_slots.extend(slots)
+    return {"win_pages": out_pages, "wslots": out_slots}
+
+
 def win_lat_pages() -> list[int]:
     """The linear staging's ``lat_pages`` table, flat: ``WIN_STAGE_SLOTS * WIN_STAGE_PAGES`` i32, one
     (page, slot) table for every query slot.

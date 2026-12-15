@@ -1818,11 +1818,17 @@ class DeepSeekV41GaudiRunner:
     def _cp4_upload_tables(self, rnd, upload, pin: int) -> None:
         """Upload the round's host tables, then run the upload program (one section, no launch)."""
 
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
         m = self.model
         # THE INDEX TABLES ARE NOT HERE: they are step tables and `_cp4_upload_step_tables` writes them, once,
         # from `cp4.index_tables` (see that method). `Cp4.slots` returns the slot table, the owner column and
-        # the staging/compressor store rows.
-        tables = m.cp4.slots(rnd, self.rank, m.cfg.num_attention_heads)
+        # the staging/compressor store rows; `cp4.stream_tables` the bounded attention stream's per-slice
+        # window tables (`win_pages`, `wslots`) that `cp4/out_tile` gathers through.
+        tables = {
+            **m.cp4.slots(rnd, self.rank, m.cfg.num_attention_heads),
+            **C4.stream_tables(rnd, self.rank, m.pages),
+        }
         for name, values in tables.items():
             address = self._cp4_table_address(name, rnd)
             if address is None:
@@ -2086,6 +2092,9 @@ class DeepSeekV41GaudiRunner:
         if name == "win_slots":
             # a CP4 BUFFER: the staging's per-round slot tables, a slice each
             return m.cp4.buf["win_slots"]
+        if name in ("win_pages", "wslots"):
+            # the bounded attention stream's window tables (`cp4/out_tile`), a slice a band
+            return m.cp4.buf["cp4_" + name]
         if name == "owner_col":
             # a CP4 BUFFER: the head's gather column index (`cp4/col`'s `cols`). It used to be handled by a
             # branch INSIDE the upload loop, after `address is None: continue` -- and no address branch
