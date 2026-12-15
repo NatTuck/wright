@@ -2294,12 +2294,6 @@ def _dense_fused(
 #
 # Q stays 256, which divides every prefill bucket (32, 128, 512, 1024, 2048) exactly at min(Q, T), so the
 # T//Q tile loop covers every column.
-# Fuse the fp4 dequant into the listed gather: ds_gather_list_blk_bf16 writes the bf16 keys directly instead
-# of an fp4 codes/scales staging slab that ds_ldec_f4 then re-reads -- 94 MB of the ~640 MB a launch moves,
-# and one launch per block. OFF until its bit-exactness gate has run on a device (the fused value must equal
-# codes+scales dequantized EXACTLY: it is the same chain on the same bytes, so the gate has zero tolerance).
-# RESIN_DS41_FUSE_LDEC=1 turns it on.
-FUSE_LDEC = os.environ.get("RESIN_DS41_FUSE_LDEC", "0") == "1"
 ATTN_TILE_Q = 256
 # Keys per block, WINDOW and LISTED SEPARATELY. The block count is the whole cost of this recipe: each block
 # round-trips the loop-carried acc_o (D, nh, Q) f32 accumulator and adds one serialized
@@ -2340,15 +2334,6 @@ def _stream_listed_block(
     # the listed keys' arena: a CP4 round's own pool; on the ordinary path it is `arena` itself, and binding
     # both inputs to one range makes Synapse refuse the launch (status 30), so the graph keeps one arena there
     listed_arena = cmp_arena(lg, cmp_arena_blocks) if cmp_arena_blocks else lg.arena(arena_blocks)
-    if FUSE_LDEC:  # the gather writes the bf16 keys itself: no codes/scales staging, no ldec pass
-        return lg.g.node(
-            "rg_ds_gather_list_blk_bf16_f32",
-            [listed_arena, lg.input("ix_list", (INDEX_TOP, lg.T), I32),
-             lg.input("cmp_blocks", (blocks, lg.T), I32), lg.input("cmp_loff", (64,), I32),
-             lg.input("ix_lslots", (8, lg.T), I32), lg.input("tile_off", (1,), I32), lg.dep()],
-            [ks_blk, idx],
-            struct.pack("iii", b0, B, Q),
-        )  # fmt: skip
     gn = lg.g.node(
         "rg_ds_gather_list_blk_f4_f32",
         [listed_arena, lg.input("ix_list", (INDEX_TOP, lg.T), I32),
