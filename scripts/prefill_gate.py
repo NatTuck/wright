@@ -761,7 +761,6 @@ def run_prefill_gate(engine, raw, spec, checkpoint, options) -> int:
                 oracle[name] = {"error": "the reference has no generated_tokens for this id"}
                 print(f"[pgate] {name}: NO reference ids", flush=True)
                 continue
-            got = arms[f"{name}_solo"]["generated"]
             oracle[name] = {"reference_ids": want}
             for arm_name in ("solo", "batch"):
                 arm = arms[f"{name}_{arm_name}"]

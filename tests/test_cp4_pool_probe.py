@@ -236,3 +236,52 @@ def test_the_probe_refuses_a_seed_flag_env_it_set_itself(tmp_path, monkeypatch):
         with pytest.raises(RuntimeError, match="BOOT ENVIRONMENT"):
             probe.run_cp4_pool_probe(engine, None, None, None, None)
     assert engine.log == [], "a refused control must not run any arm"
+
+
+def test_a_match_with_a_rank_log_showing_the_control_is_inconclusive(tmp_path, monkeypatch):
+    """A seed-off arm whose match is not backed by FOUR ranks' own `-> SEED SKIPPED` lines is INCONCLUSIVE.
+
+    The driver's env is not proof the followers inherited the flag (they are spawned before the driver runs):
+    the first probe boot read a rank-0-only control as "not exercised". The boot log's per-rank `[cp4seed]`
+    lines are the proof, and the probe must refuse the verdict without them.
+    """
+    a, b, refs, seed_file = _setup(tmp_path, monkeypatch)
+    dirty = probe._dirty_prompt(a, None)
+    names = {tuple(a): "up", tuple(b): "down", tuple(dirty): "dirty"}
+
+    class _NoBug(_FakeEngine):
+        def submit(self, ids, sampling_params=None):
+            lease = _Lease(self.next_id, 0)
+            self.next_id += 1
+            name = self.names[tuple(ids)]
+            self.log.append((name, 0, True))
+            self.pending[lease.request_id] = [
+                lease,
+                list(self.refs[name]),
+                0,
+                name,
+                tuple(ids[:16384]),
+            ]
+            return lease
+
+    log = tmp_path / "boot.log"
+    line = (
+        "[cp4seed] rank {r} start 16384 seq {s} flag 0 file /x/seed.flag -> SEED SKIPPED (flag 0): "
+        "the pool holds the previous request's pages"
+    )
+    monkeypatch.setenv("RESIN_CP4_POOL_PROBE_LOG", str(log))
+    engine = _NoBug(names, refs, str(seed_file))
+    # only two of the four ranks logged the skip: the control did not reach every rank
+    log.write_text("\n".join(line.format(r=r, s=s) for r, s in ((0, 3), (1, 4))) + "\n")
+    rc = probe.run_cp4_pool_probe(engine, None, None, None, None)
+    assert rc == 0
+    report = json.loads(Path(os.environ["RESIN_CP4_POOL_PROBE_OUT"]).read_text())
+    assert "B1 INCONCLUSIVE" in report["verdicts"][0], report["verdicts"]
+    assert "only 2 rank(s)" in report["verdicts"][0], report["verdicts"]
+
+    # all four ranks logged it -> the verdict is NOT EXERCISED again
+    log.write_text("\n".join(line.format(r=r, s=r + 1) for r in range(4)) + "\n")
+    rc = probe.run_cp4_pool_probe(engine, None, None, None, None)
+    assert rc == 0
+    report = json.loads(Path(os.environ["RESIN_CP4_POOL_PROBE_OUT"]).read_text())
+    assert "B1 NOT EXERCISED AT TOKEN LEVEL" in report["verdicts"][0], report["verdicts"]

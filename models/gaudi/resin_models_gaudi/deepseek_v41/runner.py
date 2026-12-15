@@ -1723,28 +1723,40 @@ class DeepSeekV41GaudiRunner:
 
         m = self.model
         seq = int(plan.sequence_ids[0])
+        # THE POOL HOLDS THIS REQUEST'S PAGES FROM ITS PREVIOUS ROUND ONLY IF THAT ROUND ENDED WHERE THIS ONE
+        # STARTS.  The skip used to be keyed on the sequence id alone, which trusts the id: this engine never
+        # reuses one (`engine.rs`: `next_request_id` is monotonic, refused at exhaustion), but a pool left by a
+        # SKIPPED seed (flag 0) or by a round that did not finish must not be trusted either, and the pair
+        # costs nothing.  The seed is idempotent, so a re-seed on a miss is always safe.
+        same = (
+            getattr(self, "_cp4_pool_seq", None) == seq
+            and getattr(self, "_cp4_pool_end", None) == rnd.start_pos
+        )
+        _flag = os.environ.get("RESIN_DS41_CP4_POOL_SEED")
+        _file = os.environ.get("RESIN_DS41_CP4_POOL_SEED_FILE")
         how = "seeded"
         if rnd.start_pos <= 0:
             # nothing before position 0: this request's own rounds write every page it reads
-            self._cp4_pool_seq = seq
+            self._cp4_pool_seq, self._cp4_pool_end = seq, rnd.real_end
             how = "no prefix (start_pos 0)"
-        elif getattr(self, "_cp4_pool_seq", None) == seq:
-            # this request's own earlier rounds wrote the prefix's pages (the pool accumulates within a request)
+        elif same:
+            # this request's own earlier round wrote the prefix's pages (the pool accumulates within a request)
+            self._cp4_pool_end = rnd.real_end
             how = "already held (same request's earlier round)"
         else:
             # DIAGNOSTIC ONLY (the negative control for the B1 fix): `RESIN_DS41_CP4_POOL_SEED=0`, or a flag FILE
             # (`RESIN_DS41_CP4_POOL_SEED_FILE`, whose content is read per round) skips the seed, so one process can
             # run the seeded and un-seeded arms of the same request back to back. The FILE exists because the
             # round runs on all four ranks and the driver only controls its own process's environment.
-            _flag = os.environ.get("RESIN_DS41_CP4_POOL_SEED")
-            _file = os.environ.get("RESIN_DS41_CP4_POOL_SEED_FILE")
             if _file:
                 try:
                     _flag = Path(_file).read_text().strip()
                 except OSError:
                     _flag = None
             if _flag == "0":
-                self._cp4_pool_seq = seq
+                # `_cp4_pool_end = -1`: the pool does NOT hold this request's pages, so the next round of this
+                # request must not take the skip above
+                self._cp4_pool_seq, self._cp4_pool_end = seq, -1
                 how = "SEED SKIPPED (flag 0): the pool holds the previous request's pages"
             else:
                 block_rows = getattr(m.cp4, "hist_block_rows", None)
@@ -1765,7 +1777,17 @@ class DeepSeekV41GaudiRunner:
                     )
                     program.finish()
                     self.executor.cp4_pass(program, upload, [0], "cp4 pool seed", registers)
-                self._cp4_pool_seq = seq
+                self._cp4_pool_seq, self._cp4_pool_end = seq, rnd.real_end
+        # ONE DECISION LINE A RANK, when the probe's flag file is in play (or the byte check is on): the
+        # followers are separate processes, so their own line is the only proof the flag reached them.  The
+        # probe reads the boot log for it (`RESIN_CP4_POOL_PROBE_LOG`) before trusting a seed-off arm.
+        if _file or os.environ.get("RESIN_DS41_CP4_POOL_VERIFY") not in (None, "", "0"):
+            print(
+                f"[cp4seed] rank {getattr(self, 'rank', '-')} start {rnd.start_pos} seq {seq} flag "
+                f"{_flag if _flag is not None else '-'} file {_file or '-'} -> {how}",
+                file=__import__("sys").stderr,
+                flush=True,
+            )
         if os.environ.get("RESIN_DS41_CP4_POOL_VERIFY") not in (None, "", "0"):
             self._cp4_pool_verify(rnd, how)
 

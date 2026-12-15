@@ -3656,16 +3656,20 @@ def test_the_runner_seeds_the_compressed_pool_once_per_request_before_the_round(
     seed(stub, C4.Round(1024, 0, 4096, 4), SimpleNamespace(sequence_ids=[7]), upload, registers)
     assert calls == [] and stub._cp4_pool_seq == 7
     # a round at a restored prefix of a NEW sequence seeds, before the round
-    seed(stub, C4.Round(1024, 8192, 404, 4), SimpleNamespace(sequence_ids=[8]), upload, registers)
+    seed(stub, C4.Round(1024, 8192, 4096, 4), SimpleNamespace(sequence_ids=[8]), upload, registers)
     assert [c[0] for c in calls] == ["cp4 pool seed"]
     assert calls[0][1] == [0] and calls[0][2] == ["cp4 pool seed"]
-    assert stub._cp4_pool_seq == 8
-    # the SAME request's next round does not seed again: its own earlier round wrote those pages
-    seed(stub, C4.Round(1024, 16384, 4096, 4), SimpleNamespace(sequence_ids=[8]), upload, registers)
-    assert len(calls) == 1
+    assert stub._cp4_pool_seq == 8 and stub._cp4_pool_end == 12288
+    # the SAME request's next round, at the position its earlier round ended, does not seed again
+    seed(stub, C4.Round(1024, 12288, 4096, 4), SimpleNamespace(sequence_ids=[8]), upload, registers)
+    assert len(calls) == 1 and stub._cp4_pool_end == 16384
+    # the same sequence id at a position the pool was NOT filled to (20480, not the 16384 the last round
+    # ended at) re-seeds: the skip keys on the PAIR (sequence, position), not on the id alone
+    seed(stub, C4.Round(1024, 20480, 4096, 4), SimpleNamespace(sequence_ids=[8]), upload, registers)
+    assert len(calls) == 2 and stub._cp4_pool_end == 24576
     # an INTERLEAVED other request seeds again (the pool is one per card: the other request overwrote it)
-    seed(stub, C4.Round(1024, 16384, 4096, 4), SimpleNamespace(sequence_ids=[9]), upload, registers)
-    assert len(calls) == 2
+    seed(stub, C4.Round(1024, 20480, 4096, 4), SimpleNamespace(sequence_ids=[9]), upload, registers)
+    assert len(calls) == 3
     # and a round at a prefix with no history table to seed from is refused, not served with zeros
     stub.model.cp4.hist_block_rows = None
     try:
@@ -3679,6 +3683,49 @@ def test_the_runner_seeds_the_compressed_pool_once_per_request_before_the_round(
 
     src = inspect.getsource(DeepSeekV41GaudiRunner._forward_cp4)
     assert src.index("_cp4_seed_pool(") < src.index('"cp4 round"'), "the seed must be submitted before the round"
+
+
+def test_a_skipped_seed_is_not_trusted_by_the_next_round(tmp_path, monkeypatch):
+    """A flag-0 round leaves the pool holding another request's pages, so the NEXT round of the same request
+    must not take the "already held" skip: the skip keys on (sequence, position) AND on the pool actually
+    having been filled (`_cp4_pool_end` = -1 after a skip)."""
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41 import cp4 as C4
+    from resin_models_gaudi.deepseek_v41.runner import DeepSeekV41GaudiRunner
+
+    geo = _history_geo()
+    calls = []
+
+    class Exec:
+        def cp4_pass(self, program, upload, sections, name, registers):
+            calls.append(name)
+
+    stub = SimpleNamespace(
+        model=SimpleNamespace(
+            arena=0x2000000,
+            cp4=SimpleNamespace(
+                buf={"comp_pool": 0x3000000, "comp_pool_bytes": 0x1000000},
+                hist_block_rows=lambda block: 1000 * block,
+            ),
+        ),
+        geometry=geo,
+        executor=Exec(),
+    )
+    seed = DeepSeekV41GaudiRunner._cp4_seed_pool
+    upload, registers = object(), [0] * 8
+    flag = tmp_path / "seed.flag"
+    flag.write_text("0\n")
+    monkeypatch.setenv("RESIN_DS41_CP4_POOL_SEED_FILE", str(flag))
+    monkeypatch.delenv("RESIN_DS41_CP4_POOL_SEED", raising=False)
+
+    seed(stub, C4.Round(1024, 8192, 4096, 4), SimpleNamespace(sequence_ids=[1]), upload, registers)
+    assert calls == [] and stub._cp4_pool_end == -1
+    # the same request's next round re-attempts: the skipped round did NOT fill the pool
+    flag.write_text("1\n")
+    seed(stub, C4.Round(1024, 12288, 4096, 4), SimpleNamespace(sequence_ids=[1]), upload, registers)
+    assert calls == ["cp4 pool seed"], "a round after a skipped seed took the already-held skip"
+    assert stub._cp4_pool_end == 16384
 
 
 def test_the_pool_seed_can_be_switched_off_for_the_negative_control(tmp_path, monkeypatch):

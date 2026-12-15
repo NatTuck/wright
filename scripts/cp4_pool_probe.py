@@ -16,6 +16,10 @@ and the card claim):
                                                           tokens differ from both gate prompts)
     RESIN_CP4_POOL_PROBE_HITS=<n>                        (optional: how many repeats of the cache-hit arm
                                                           sample the decode flip; default 6)
+    RESIN_CP4_POOL_PROBE_LOG=<path>                      (optional but expected: the boot's log file, which
+                                                          carries every rank's `[cp4seed]` decision line; the
+                                                          probe requires all four ranks' SEED SKIPPED line for
+                                                          the seed-off arm before it calls the arm exercised)
 
 THE NEGATIVE CONTROL MUST REACH ALL FOUR RANKS. The ranks are separate processes spawned by the launcher
 (`resin.process.spawn` re-execs and inherits the parent's env AT SPAWN TIME), which is BEFORE this driver runs:
@@ -65,6 +69,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -105,6 +110,31 @@ def _dirty_prompt(first: list[int], spec: str | None) -> list[int]:
                 return [int(v) for v in payload]
     k = min(4096, len(first) // 2)
     return list(first[k:]) + list(first[:k])
+
+
+def _rank_control(log_path: str | None) -> tuple[int, list[int]]:
+    """How many ranks' own log lines show the seed-off round actually skipping the seed.
+
+    The driver's refusal (RESIN_DS41_CP4_POOL_SEED_FILE in the boot environment) proves the DRIVER's
+    environment only: the followers are separate processes spawned before the driver ran, so only each
+    follower's own `[cp4seed] rank R ... flag 0 ... -> SEED SKIPPED` line proves the flag reached it.  A
+    seed-off arm whose match is not backed by four such lines is INCONCLUSIVE, not NOT EXERCISED -- the first
+    probe boot read a rank-0-only control as "not exercised".
+    Returns (-1, []) when no log path is given.
+    """
+    if not log_path:
+        return -1, []
+    try:
+        text = Path(log_path).read_text(errors="replace")
+    except OSError:
+        return -1, []
+    ranks: set[int] = set()
+    for line in text.splitlines():
+        if "[cp4seed]" in line and "-> SEED SKIPPED" in line and " flag 0 " in line:
+            hit = re.search(r"rank (\d+)", line)
+            if hit:
+                ranks.add(int(hit.group(1)))
+    return len(ranks), sorted(ranks)
 
 
 def _write_flag(path: str, on: bool) -> None:
@@ -259,7 +289,13 @@ def run_cp4_pool_probe(engine, raw, spec, checkpoint, options) -> int:
     on_ok, on_txt = ref_ok("down_hit_on")
     on2_ok, on2_txt = ref_ok("down_hit_on2")
     off_ok, off_txt = ref_ok("down_hit_off")
-    if on_ok and on2_ok and off_ok is False:
+    n_ranks, which_ranks = _rank_control(os.environ.get("RESIN_CP4_POOL_PROBE_LOG"))
+    if off_ok is True and 0 <= n_ranks < 4:
+        verdicts.append(
+            f"B1 INCONCLUSIVE: down_hit_off matched but only {n_ranks} rank(s) ({which_ranks}) logged "
+            "`-> SEED SKIPPED` with flag 0 at start 16384: the seed-off control did not reach every rank"
+        )
+    elif on_ok and on2_ok and off_ok is False:
         verdicts.append(
             "B1 CONFIRMED: down_hit_on / down_hit_on2 MATCH the reference on a dirty pool, down_hit_off "
             "(seed off on all four ranks) DIVERGES -> the fix works and the arm exercises the bug"
@@ -267,7 +303,8 @@ def run_cp4_pool_probe(engine, raw, spec, checkpoint, options) -> int:
     elif on_ok and on2_ok and off_ok is True:
         verdicts.append(
             "B1 NOT EXERCISED AT TOKEN LEVEL: down_hit_off (seed off on all four ranks -- the boot env "
-            "guarantees the flag reached every rank) ALSO matches the reference -> the tokens are insensitive "
+            f"guarantees the flag reached every rank; rank-log check: {n_ranks if n_ranks >= 0 else 'skipped'}) "
+            "ALSO matches the reference -> the tokens are insensitive "
             "to the pool's prefix pages (the sampled column's top-512 selection + the argmax margins absorb "
             "them). Run with RESIN_DS41_CP4_POOL_VERIFY=1 for the byte-level mechanism check ([cp4seed])"
         )
