@@ -2148,6 +2148,25 @@ class DeepSeekV41GaudiRunner:
         # term (~82 ms at 20k) and it is random-row latency over the mmap tables, so its pool runs while this
         # thread builds and sends the index tables (~22 ms of it).
         _eg = self._cp4_engram_begin(rnd, plan, row_tokens, pin)
+        nsl = rnd.n_slices
+        index_bytes = {
+            "ix_vis1": 4 * C4.R * nsl,
+            "ix_vis2": 4 * C4.R * nsl,
+            "ix_visb1": 4 * C4.R * nsl,
+            "ix_visb2": 4 * C4.R * nsl,
+            "blk1": 4 * 2 * C4.R * nsl,
+            "blk2": 4 * 2 * C4.R * nsl,
+            "cmp_blocks1": 4 * m.pages * C4.R * nsl,
+            "cmp_blocks2": 4 * m.pages * C4.R * nsl,
+        }
+        # THE TABLES ARE BUILT IN PLACE IN THE PINNED UPLOAD BUFFERS: the `cmp_blocks` pair is 33 MiB, and
+        # building it into a fresh array and copying it into the pinned set cost a 33 MiB allocation, a 33 MiB
+        # fill, a 33 MiB concatenate and a 33 MiB copy every round (`[cp4step]` index_build 16-33 ms +
+        # index_h2d 8-21 ms at 20k).  `out=` writes straight into the set; the copy is queued from there.
+        index_buffers = {
+            name: self._cp4_pin_buffer(pin, "ix_" + name, nbytes)
+            for name, nbytes in index_bytes.items()
+        }
         index = C4.index_tables(
             rnd,
             self.rank,
@@ -2156,10 +2175,11 @@ class DeepSeekV41GaudiRunner:
             pages=m.pages,
             kmax=m.kmax,
             pair_rows=C4.PAIR_ROWS,
+            out=index_buffers,
         )
         _t_ix = time.perf_counter() if _sub else 0.0
         for name, values in index.items():
-            self._cp4_send(pin, "ix_" + name, b["cp4_" + name], values)
+            self._cp4_send_buffer(pin, "ix_" + name, b["cp4_" + name], index_bytes[name])
         _t_ixh = time.perf_counter() if _sub else 0.0
         self._cp4_engram_finish(_eg)
         if _sub:

@@ -926,6 +926,7 @@ def index_tables(
     pages: int,
     kmax: int,
     pair_rows: int,
+    out: dict[str, np.ndarray] | None = None,
 ) -> dict[str, np.ndarray]:
     """The round's own INDEX tables, flat per slice: the four the tiled chain reads by column.
 
@@ -964,20 +965,36 @@ def index_tables(
             f"`Shape.qb`, which `ds_ix_gslot` reads it at), not {qb}: a narrower block mislabels every block "
             "after the first with the wrong first position and half the entries its last column can see"
         )
-    out: dict[str, np.ndarray] = {}
+    # `out` (optional): caller-owned buffers to write INTO (the round's pinned upload buffers, so the 33 MiB
+    # `cmp_blocks` is built in place and never copied to the pinned set or concatenated -- the per-round
+    # allocate + fill + concatenate + pinned-copy was ~30 ms of every round at 20k, `[cp4step]`).
+    nsl = rnd.n_slices
+    written: dict[str, np.ndarray] = {}
+
+    def _buffer(name: str, shape: tuple[int, ...]) -> np.ndarray:
+        """``out[name]`` viewed as int32 ``shape`` (filled here), or a fresh array when no buffer was given."""
+        want = int(np.prod(shape))
+        if out is not None and name in out:
+            buf = out[name]
+            return buf[: 4 * want].view(np.int32).reshape(shape)
+        return np.empty(shape, np.int32)
+
     # a column's visible entries are `(pos + 1) // ratio`, and its `cmp_blocks` row is the pool's page ramp
     # `i * pair_rows` for the pages those entries fill and -1 past them -- a per-column prefix of ONE ramp
     ramp = (np.arange(pages, dtype=np.int64) * pair_rows).astype(np.int32)
     columns = np.arange(R, dtype=np.int64)
     for ratio in (1, 2):
-        vis_all, blk_all, visb_all, blocks_all = [], [], [], []
-        for sl in range(rnd.n_slices):
+        vis_all = _buffer(f"ix_vis{ratio}", (nsl, R))
+        blk_all = _buffer(f"blk{ratio}", (nsl, 2 * R))
+        visb_all = _buffer(f"ix_visb{ratio}", (nsl, R))
+        blocks = _buffer(f"cmp_blocks{ratio}", (nsl, R, pages))
+        for sl in range(nsl):
             pos0 = rnd.my_start(rank) + sl * R
             real = min(max(0, rnd.n_real - (rank * rnd.tp + sl * R)), R)
             vis = np.where(
                 columns < real, (pos0 + columns + 1) // ratio, 0
             ).astype(np.int32)
-            vis_all.append(vis)
+            vis_all[sl] = vis
             # each query block: its first position and the entries its last column sees
             blk = np.zeros(2 * R, np.int32)
             seen_all = (pos0 + real) // ratio
@@ -987,28 +1004,26 @@ def index_tables(
                 b = b0 // qb
                 blk[2 * b] = q
                 blk[2 * b + 1] = seen
-            blk_all.append(blk)
-            visb_all.append(
-                np.minimum(
-                    ((vis.astype(np.int64) + 7) // 8 + 63) // 64 * 64, kmax // 8
-                ).astype(np.int32)
-            )
+            blk_all[sl] = blk
+            visb_all[sl] = np.minimum(
+                ((vis.astype(np.int64) + 7) // 8 + 63) // 64 * 64, kmax // 8
+            ).astype(np.int32)
             # the same table, built per run of columns that see the same page count (at most 5 runs a slice)
             # instead of an int64 where() over the whole (R, pages) block: 37 ms -> ~3 ms at 512k, same values
             seen = -(-vis.astype(np.int64) // 128)
-            block = np.full((R, pages), -1, np.int32)
+            block = blocks[sl]
+            block.fill(-1)
             if real > 0:
                 bounds = [0, *(np.flatnonzero(seen[1:real] != seen[: real - 1]) + 1).tolist(), real]
                 for a, b in zip(bounds, bounds[1:]):
                     n = min(int(seen[a]), pages)
                     if n > 0:
                         block[a:b, :n] = ramp[:n]
-            blocks_all.append(block.reshape(-1))
-        out[f"ix_vis{ratio}"] = np.concatenate(vis_all)
-        out[f"blk{ratio}"] = np.concatenate(blk_all)
-        out[f"ix_visb{ratio}"] = np.concatenate(visb_all)
-        out[f"cmp_blocks{ratio}"] = np.concatenate(blocks_all)
-    return out
+        written[f"ix_vis{ratio}"] = vis_all.reshape(-1)
+        written[f"blk{ratio}"] = blk_all.reshape(-1)
+        written[f"ix_visb{ratio}"] = visb_all.reshape(-1)
+        written[f"cmp_blocks{ratio}"] = blocks.reshape(-1)
+    return written
 
 
 def window_linear_slots(rnd: Round, rank: int, sl: int, row: int) -> tuple[int, int]:

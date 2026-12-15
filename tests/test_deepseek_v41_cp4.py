@@ -1805,6 +1805,30 @@ def test_the_vectorised_index_tables_are_the_scalar_arithmetic_and_are_not_a_rou
                 assert np.array_equal(np.asarray(values, np.int32), got[name]), (
                     tp, start, nreal, pages, rank, name
                 )
+    # `out=`: caller-owned buffers (the round's pinned upload buffers) are written IN PLACE and give the same
+    # values -- the production round builds the 33 MiB `cmp_blocks` pair straight into the pinned set
+    rnd = cp4.Round(1024, 8192, 4096, 4)
+    want = cp4.index_tables(
+        rnd, 1, heads=64, qb=cp4.QUERY_BLOCK, pages=64, kmax=8192, pair_rows=cp4.PAIR_ROWS
+    )
+    nsl = rnd.n_slices
+    sizes = {
+        "ix_vis1": 4 * cp4.R * nsl, "ix_vis2": 4 * cp4.R * nsl,
+        "ix_visb1": 4 * cp4.R * nsl, "ix_visb2": 4 * cp4.R * nsl,
+        "blk1": 4 * 2 * cp4.R * nsl, "blk2": 4 * 2 * cp4.R * nsl,
+        "cmp_blocks1": 4 * 64 * cp4.R * nsl, "cmp_blocks2": 4 * 64 * cp4.R * nsl,
+    }  # fmt: skip
+    buffers = {name: np.full(nbytes, 0x5A, np.uint8) for name, nbytes in sizes.items()}
+    got = cp4.index_tables(
+        rnd, 1, heads=64, qb=cp4.QUERY_BLOCK, pages=64, kmax=8192, pair_rows=cp4.PAIR_ROWS,
+        out=buffers,
+    )  # fmt: skip
+    for name, values in want.items():
+        assert np.array_equal(values, got[name]), name
+        # the returned array IS the caller's buffer, not a copy of it
+        assert got[name].base is buffers[name] or got[name].ctypes.data == buffers[name].ctypes.data, name
+        assert np.array_equal(buffers[name].view(np.int32), values), name
+
     # the production geometry, once: the round's own cost bound
     kmax = -(-(512000 + 2048) // 4096) * 4096
     rnd = cp4.Round(1024, 0, 4096, 4)
