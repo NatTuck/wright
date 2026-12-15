@@ -112,7 +112,7 @@ def _dirty_prompt(first: list[int], spec: str | None) -> list[int]:
     return list(first[k:]) + list(first[:k])
 
 
-def _rank_control(log_path: str | None) -> tuple[int, list[int]]:
+def _rank_control(log_path: str | None, start: int | None = None) -> tuple[int, list[int]]:
     """How many ranks' own log lines show the seed-off round actually skipping the seed.
 
     The driver's refusal (RESIN_DS41_CP4_POOL_SEED_FILE in the boot environment) proves the DRIVER's
@@ -130,10 +130,16 @@ def _rank_control(log_path: str | None) -> tuple[int, list[int]]:
         return -1, []
     ranks: set[int] = set()
     for line in text.splitlines():
-        if "[cp4seed]" in line and "-> SEED SKIPPED" in line and " flag 0 " in line:
-            hit = re.search(r"rank (\d+)", line)
-            if hit:
-                ranks.add(int(hit.group(1)))
+        if "[cp4seed]" not in line or "-> SEED SKIPPED" not in line or " flag 0 " not in line:
+            continue
+        hit = re.search(r"rank (\d+)", line)
+        if not hit:
+            continue
+        if start is not None:
+            at = re.search(r"start (\d+)", line)
+            if not at or int(at.group(1)) != start:
+                continue
+        ranks.add(int(hit.group(1)))
     return len(ranks), sorted(ranks)
 
 
@@ -289,11 +295,16 @@ def run_cp4_pool_probe(engine, raw, spec, checkpoint, options) -> int:
     on_ok, on_txt = ref_ok("down_hit_on")
     on2_ok, on2_txt = ref_ok("down_hit_on2")
     off_ok, off_txt = ref_ok("down_hit_off")
-    n_ranks, which_ranks = _rank_control(os.environ.get("RESIN_CP4_POOL_PROBE_LOG"))
-    if off_ok is True and 0 <= n_ranks < 4:
+    # the seed-off round's start position is the prefix the cache restored (the arm's cached_tokens)
+    off_start = int((arms.get("down_hit_off") or {}).get("cached_tokens") or 0) or None
+    n_ranks, which_ranks = _rank_control(
+        os.environ.get("RESIN_CP4_POOL_PROBE_LOG"), off_start
+    )
+    if 0 <= n_ranks < 4:
         verdicts.append(
-            f"B1 INCONCLUSIVE: down_hit_off matched but only {n_ranks} rank(s) ({which_ranks}) logged "
-            "`-> SEED SKIPPED` with flag 0 at start 16384: the seed-off control did not reach every rank"
+            f"B1 INCONCLUSIVE: only {n_ranks} rank(s) ({which_ranks}) logged `-> SEED SKIPPED` with flag 0 "
+            f"at start {off_start}: the seed-off control did not reach every rank (down_hit_off "
+            f"{off_txt})"
         )
     elif on_ok and on2_ok and off_ok is False:
         verdicts.append(
