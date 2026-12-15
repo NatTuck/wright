@@ -2435,6 +2435,11 @@ class DeepSeekV41Gaudi:
             if getattr(self.cp4, "hist_block_rows", None) is not None
             else []
         )
+        # THE POOL'S PREFIX IS SEEDED PER ROUND BY THE RUNNER, NOT HERE: the seed's descriptors name the round's
+        # own start_pos and its own plan's history blocks, and this dict is built once per GEOMETRY key
+        # `(tp, n_real, min(start_pos, 128), owner.rank)` -- a seed baked here would be reused by a later round
+        # or a later request with a different prefix (the exact bug it exists to fix). See
+        # `DeepSeekV41GaudiRunner._cp4_seed_pool`.
         # the ring publication, one list a layer (the copies are the same for every layer: the destination's
         # layer row is the `R_WIN_PUB` register's, and `win_page_row` is what says whether one exists at all)
         copies = C4.publish_copies(rnd)

@@ -2251,6 +2251,57 @@ def test_a_padded_round_publishes_only_the_history_its_real_entries_fill():
     assert len(full) == 16 * 3 + 32
 
 
+def test_a_round_at_a_restored_prefix_seeds_the_pool_from_the_arena():
+    """B1: a CP4 round that STARTS AT A RESTORED PREFIX attends to the pool, not the request's KV.
+
+    The round's compressed attention and its index selection read `comp_pool` at ABSOLUTE page rows
+    (`comp_tables`'s `cmp_blocks` ramp `i * PAIR_ROWS`), and the round's own compression writes there at the
+    absolute page `start_pos/ratio/WINDOW + k`. Within one request the pool accumulates round by round, so a
+    from-scratch prefill is right -- but a round with start_pos > 0 whose prefix was restored from the prefix
+    cache (so the prefix's pages are in the ARENA's HISTORY blocks, not in the pool) reads zeros or the previous
+    request's compressed KV for the whole prefix. `pool_seed_copies` is the fix: the prefix's pages, arena ->
+    pool, emitted in the round's `embed` section.
+
+    The invariant pinned here: the seed is EXACTLY `comp_history_copies` reversed for those pages -- the same
+    (page, owner) -> (arena row, pool byte) pairs, with src and dst swapped.
+    """
+    geo = _history_geo()
+    pool = 0x1000000  # 16 MB a slot: room for 64 pages of 97 rows (3.2 MB)
+    start = 8192
+    rnd = cp4.Round(1024, start, 404, 4)
+    seed = cp4.pool_seed_copies(rnd, geo, lambda block: 1000 * block, pool)
+    # the prefix's own pages: 32 a ratio-2 owner, 64 for the ratio-1 owner
+    assert len(seed) == 32 * 3 + 64, len(seed)
+    # what publishing the same prefix (a round from 0 with start_pos tokens) would scatter
+    prefix = cp4.Round(2048, 0, start, 4)  # tp 2048: 4*2048 = 8192 tokens, one round from 0
+    pub = cp4.comp_history_copies(prefix, geo, lambda block: 1000 * block, pool)
+    assert len(pub) == len(seed)
+    # owner-major, page-minor in both: each seed descriptor is the publish descriptor reversed
+    for (psrc, pdst, prows), (srow, pbyte, srows) in zip(pub, seed, strict=True):
+        assert psrc == pbyte, (psrc, pbyte)
+        assert pdst == srow, (pdst, srow)
+        assert prows == srows == cp4.PAIR_ROWS
+    # the first page of the first owner (ratio 2): arena block 0, its offset -> pool page 0 of slot 0
+    assert seed[0] == (geo.owner_offset(2), 0, cp4.PAIR_ROWS)
+    # page 1 of a ratio-2 owner is the NEXT history block (one page pair a block), pool page 1
+    assert seed[1][0] == 1000 * 1 + geo.owner_offset(2)
+    assert seed[1][1] == cp4.PAIR_ROWS * cp4.KV_ROW_BYTES
+    # the ratio-1 owner packs TWO pages a block: its second page is 97 rows into the SAME block
+    ratio1 = seed[32 * 3 :]
+    assert ratio1[1][0] == geo.owner_offset(20) + cp4.PAIR_ROWS
+    assert ratio1[1][1] == 3 * pool + 1 * cp4.PAIR_ROWS * cp4.KV_ROW_BYTES
+    # a round from position 0 seeds nothing (its own compression writes every page it reads)
+    assert cp4.pool_seed_copies(cp4.Round(1024, 0, 4096, 4), geo, lambda block: 1000 * block, pool) == []
+    # and the round's own pages are NOT in the seed: the prefix is [0, start/ratio/WINDOW) only
+    pageb = cp4.PAIR_ROWS * cp4.KV_ROW_BYTES
+    for slot in range(4):
+        pages = [(pbyte - slot * pool) // pageb
+                 for _s, pbyte, _r in seed if slot * pool <= pbyte < (slot + 1) * pool]
+        want = 32 if slot < 3 else 64
+        assert len(pages) == want, (slot, len(pages))
+        assert max(pages) == want - 1, (slot, max(pages))
+
+
 def test_the_history_block_binding_raises_outside_the_rows_table():
     """The binding CLAMPED (`min(max(block, 0), width - 1)`), which is the same class of bug as the window
     page's clamp: a block the plan does not have scatters onto the last one it does. An empty table made the
@@ -2937,6 +2988,9 @@ def _cp4_round_stub(sampled, *, sections=("embed", "layer 0 seam", "head"), star
     runner._context = SimpleNamespace(before=before, seen=record_seen)
     runner._cp4_bind_window_page = lambda rnd, plan: None
     runner._cp4_programs = lambda rnd: (Program(), object(), [0] * 8)
+    # the pool seed (B1) touches the card (a copy_multi program over the arena and comp_pool): stubbed like
+    # every other card call here, and pinned by its own test
+    runner._cp4_seed_pool = lambda rnd, plan, upload, registers: None
     runner._cp4_pin_begin = lambda: seen.pin_order.append("begin") or 0
     runner._cp4_pin_end = lambda k: seen.pin_order.append("end")
     runner._cp4_upload_step_tables = lambda rnd, plan, pin: seen.pin_order.append("step")
@@ -3524,3 +3578,75 @@ def test_the_round_program_packs_the_moe_gather_and_unpacks_into_the_routed_buff
     sizes4 = cp4.moe_ag_plan(1024, 5120, 4)[1]
     assert usizes == sizes4 * 4
     assert len(set(usrcs)) == 16 and len(set(udsts)) == 16
+
+
+
+
+def test_the_runner_seeds_the_compressed_pool_once_per_request_before_the_round():
+    """B1's fix, pinned in the runner: the round's compressed attention and its top-512 selection read
+    ``comp_pool`` at ABSOLUTE page rows, and the round's own compression writes its pages there at
+    ``start_pos/ratio/WINDOW + k``. Within one request the pool accumulates round by round; a PREFIX-CACHE HIT
+    (the prefix is in the ARENA's history blocks) or an INTERLEAVED SECOND REQUEST (the pool is one per card)
+    leaves the prefix's pages missing -- the round then reads zeros or another request's compressed KV.
+
+    So the runner emits ``cp4.pool_seed_copies`` as its own small program BEFORE the round's ``cp4_pass``,
+    exactly once per request (the pool accumulates within a request), and refuses a round at a prefix it has no
+    history table to seed from. Per ROUND and not part of the cached round program: the descriptors name the
+    round's ``start_pos`` and its plan's history blocks, and the round program is cached by a geometry key
+    ``(tp, n_real, min(start_pos, 128), owner.rank)`` that carries neither -- a seed baked there would be reused
+    by a later round or request with a different prefix (the bug itself).
+    """
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41 import cp4 as C4
+    from resin_models_gaudi.deepseek_v41.runner import DeepSeekV41GaudiRunner
+
+    geo = _history_geo()
+    pool_bytes, arena, pool = 0x1000000, 0x2000000, 0x3000000
+    calls = []
+
+    class Exec:
+        def cp4_pass(self, program, upload, sections, name, registers):
+            calls.append((name, list(sections), list(program.sections)))
+
+    stub = SimpleNamespace(
+        model=SimpleNamespace(
+            arena=arena,
+            cp4=SimpleNamespace(
+                buf={"comp_pool": pool, "comp_pool_bytes": pool_bytes},
+                hist_block_rows=lambda block: 1000 * block,
+            ),
+        ),
+        geometry=geo,
+        executor=Exec(),
+    )
+    seed = DeepSeekV41GaudiRunner._cp4_seed_pool
+    upload, registers = object(), [0] * 8
+
+    # a round at position 0 seeds nothing: its own compression writes every page it reads
+    seed(stub, C4.Round(1024, 0, 4096, 4), SimpleNamespace(sequence_ids=[7]), upload, registers)
+    assert calls == [] and stub._cp4_pool_seq == 7
+    # a round at a restored prefix of a NEW sequence seeds, before the round
+    seed(stub, C4.Round(1024, 8192, 404, 4), SimpleNamespace(sequence_ids=[8]), upload, registers)
+    assert [c[0] for c in calls] == ["cp4 pool seed"]
+    assert calls[0][1] == [0] and calls[0][2] == ["cp4 pool seed"]
+    assert stub._cp4_pool_seq == 8
+    # the SAME request's next round does not seed again: its own earlier round wrote those pages
+    seed(stub, C4.Round(1024, 16384, 4096, 4), SimpleNamespace(sequence_ids=[8]), upload, registers)
+    assert len(calls) == 1
+    # an INTERLEAVED other request seeds again (the pool is one per card: the other request overwrote it)
+    seed(stub, C4.Round(1024, 16384, 4096, 4), SimpleNamespace(sequence_ids=[9]), upload, registers)
+    assert len(calls) == 2
+    # and a round at a prefix with no history table to seed from is refused, not served with zeros
+    stub.model.cp4.hist_block_rows = None
+    try:
+        seed(stub, C4.Round(1024, 8192, 404, 4), SimpleNamespace(sequence_ids=[10]), upload, registers)
+    except RuntimeError as error:
+        assert "history block table" in str(error), error
+    else:
+        raise AssertionError("a round at a prefix with no history table was not refused")
+    # the call sits BEFORE the round's own cp4_pass in _forward_cp4
+    import inspect
+
+    src = inspect.getsource(DeepSeekV41GaudiRunner._forward_cp4)
+    assert src.index("_cp4_seed_pool(") < src.index('"cp4 round"'), "the seed must be submitted before the round"

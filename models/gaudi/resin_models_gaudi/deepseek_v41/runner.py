@@ -485,6 +485,8 @@ class DeepSeekV41GaudiRunner:
         sections = list(range(len(program.sections)))
         if not any_sampled:
             sections = [i for i, name in enumerate(program.sections) if name != "head"]
+        # THE POOL'S PREFIX, arena -> pool, BEFORE the round's first attention reads it (B1).
+        self._cp4_seed_pool(rnd, plan, upload, registers)
         self.executor.cp4_pass(program, upload, sections, "cp4 round", registers)
         _mark("submit")
         self._cp4_print_probe()
@@ -1694,6 +1696,58 @@ class DeepSeekV41GaudiRunner:
                     file=__import__("sys").stderr,
                     flush=True,
                 )
+
+    def _cp4_seed_pool(self, rnd, plan, upload, registers) -> None:
+        """Make the round's compressed POOL hold this request's prefix pages, arena -> pool, before the round's
+        attention reads it (the review's B1).
+
+        THE ROUND READS ``comp_pool`` AT ABSOLUTE PAGE ROWS (``comp_tables``'s ``cmp_blocks`` ramp
+        ``i * PAIR_ROWS``) and its own compression writes its pages there at ``start_pos/ratio/WINDOW + k``.
+        Within one request the pool therefore accumulates round by round. TWO CASES LEAVE THE PREFIX MISSING:
+          * a PREFIX-CACHE HIT: the prefix lives in the ARENA's HISTORY blocks -- that is what the cache
+            restored -- and nothing ever copied them into the pool, so the round's compressed attention and its
+            top-512 selection read zeros (fresh boot) or the PREVIOUS REQUEST's compressed KV;
+          * TWO REQUESTS INTERLEAVED (a batch): the pool is ONE per card, so another request's rounds overwrite
+            this request's pages.
+        The 20k gate cannot see either (its two prompts share the first 20,434 tokens, so the pool's leftovers
+        are the same tokens) and the ordinary arm is unaffected (it reads the arena's history blocks).
+
+        ``cp4.pool_seed_copies`` is ``comp_history_copies`` reversed for the prefix's pages; it is emitted as its
+        own small program BEFORE the round's whenever the pool does not already hold this request's pages. Per
+        ROUND and not part of the cached round program on purpose: the descriptors name this round's
+        ``start_pos`` and this plan's history blocks, and the round program is cached by a geometry key that
+        does not carry them (a seed baked there would be reused by a later round or request -- the bug itself).
+        """
+        from resin._resin import GaudiProgram
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+        m = self.model
+        seq = int(plan.sequence_ids[0])
+        if rnd.start_pos <= 0:
+            # nothing before position 0: this request's own rounds write every page it reads
+            self._cp4_pool_seq = seq
+            return
+        if getattr(self, "_cp4_pool_seq", None) == seq:
+            # this request's own earlier rounds wrote the prefix's pages (the pool accumulates within a request)
+            return
+        block_rows = getattr(m.cp4, "hist_block_rows", None)
+        if block_rows is None:
+            raise RuntimeError(
+                f"a CP4 round at start_pos {rnd.start_pos} has no history block table to seed its compressed "
+                "pool from: the prefix's compressed pages would be read as zeros or another request's KV"
+            )
+        seed = C4.pool_seed_copies(rnd, self.geometry, block_rows, m.cp4.buf["comp_pool_bytes"])
+        if seed:
+            program = GaudiProgram(1)
+            program.section("cp4 pool seed")
+            program.copy_multi(
+                [m.arena + src * C4.KV_ROW_BYTES for src, _dst, _rows in seed],
+                [rows * C4.KV_ROW_BYTES for _src, _dst, rows in seed],
+                [m.cp4.buf["comp_pool"] + dst for _src, dst, _rows in seed],
+            )
+            program.finish()
+            self.executor.cp4_pass(program, upload, [0], "cp4 pool seed", registers)
+        self._cp4_pool_seq = seq
 
     def _cp4_registers(self, rnd, ix_groups) -> list[int]:
         """The round's CP4 register values (``cp4.R_*``), written before `cp4_pass`.

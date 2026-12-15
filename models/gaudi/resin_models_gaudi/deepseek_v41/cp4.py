@@ -646,6 +646,46 @@ def comp_history_copies(rnd: Round, geo, block_row, pool_bytes: int) -> list[tup
     return out
 
 
+def pool_seed_copies(rnd: Round, geo, block_row, pool_bytes: int) -> list[tuple[int, int, int]]:
+    """The RESTORED PREFIX's compressed pages, arena -> pool: ``(src arena row, dst pool byte, rows)``.
+
+    THE ROUND'S COMPRESSED ATTENTION AND ITS INDEX SELECTION READ ``comp_pool`` AT ABSOLUTE PAGE ROWS
+    (``comp_tables``'s ``cmp_blocks`` ramp ``i * PAIR_ROWS``), and the round's own compression writes its pages
+    there at the absolute page ``p = start_pos / ratio / WINDOW + k``. Within one request the pool therefore
+    accumulates round by round and a from-scratch prefill is right.
+
+    A ROUND THAT STARTS AT A RESTORED PREFIX HAS NONE OF THE PREFIX'S PAGES THERE. The prefix lives in the
+    ARENA's HISTORY blocks -- that is what the prefix cache restored -- so the round's compressed attention and
+    its top-512 selection read zeros (fresh boot) or the PREVIOUS REQUEST's compressed KV for the whole prefix.
+    The 20k gate cannot see it (its two prompts share the first 20,434 tokens, so the pool's leftovers are the
+    same tokens) and the ordinary arm is unaffected (it reads the arena's history blocks).
+
+    This is ``comp_history_copies`` (pool -> arena) REVERSED for the prefix's pages: one descriptor a page an
+    owner,
+      src = block_row(p * ratio * WINDOW // HISTORY_TOKENS) + owner_offset(owner) + PAIR_ROWS * (p % per_block)
+      dst = slot * pool_bytes + p * PAIR_ROWS * KV_ROW_BYTES
+    and it is IDEMPOTENT: on a later round of the same request the arena rows it reads are the ones the earlier
+    rounds published (``history_copies`` writes exactly those rows), so a caller may emit it on every round
+    with ``start_pos > 0``. ``block_row`` is the plan's history-block table (``hist_block_rows``), which raises
+    outside the row's own table rather than clamping onto another owner's block.
+    """
+    out: list[tuple[int, int, int]] = []
+    if rnd.start_pos <= 0:
+        return out
+    for slot, owner in enumerate(geo.owners):
+        ratio = geo.ratios[geo.owners.index(owner)]
+        first = rnd.start_pos // ratio // WINDOW
+        per_block = geo.owner_pages(owner)
+        for p in range(first):
+            src = (
+                int(block_row(p * ratio * WINDOW // HISTORY_TOKENS))
+                + geo.owner_offset(owner)
+                + PAIR_ROWS * (p % per_block)
+            )
+            out.append((src, slot * pool_bytes + p * PAIR_ROWS * KV_ROW_BYTES, PAIR_ROWS))
+    return out
+
+
 def _unused_page_runs(first: int, count: int, arena_row: int, dst_row: int) -> list[tuple[str, int, int, int]]:
     """The staging -> page copies for columns ``first .. first+count-1``, split at staging page boundaries.
 
