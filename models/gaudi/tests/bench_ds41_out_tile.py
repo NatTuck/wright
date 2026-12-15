@@ -100,6 +100,87 @@ def fill(shape, dtype):
     raise SystemExit(f"bench: no fixture for dtype {dtype}")
 
 
+def dense_band(device, recipes, d, Q, reps):
+    """The dense-band window GEMM pair against the window block's batched pair.
+
+    Design: /tmp/managerial-jay/dense-band-window-design.md. For a query tile of ``Q`` columns the window
+    keys of all columns are ONE contiguous band of ``Q + 127`` positions (383 at ``Q = 256``, padded to
+    ``N = 384``), where the current window block gathers ``Q * 128`` key-columns (85.6x redundant) and runs
+    both GEMMs batched over ``Q`` at ``M = nh``.
+
+      batched (today)  QK  batch=Q, M=nh,   N=128, K=D     PV  batch=Q, M=nh,   N=D, K=128
+      dense band       QK  batch=1, M=nh*Q, N=384, K=D     PV  batch=1, M=nh*Q, N=D, K=384
+
+    The dense pair does 3x the FLOPs (384 vs 128 keys) and pays only if its FLOP RATE is >= ~4x the
+    batched pair's, i.e. if the dense pair's milliseconds are <= 0.75x the batched pair's. The kernels are
+    the existing ``batch_gemm`` (no new GEMM kernel), which is why this is a bench and not a build.
+    """
+    D, nh = d.head_dim, d.heads
+    out = {}
+
+    def run(label, g, flops):
+        rc = recipes.compile(g)
+        addr = {}
+        try:
+            for name, t in rc.persistent.items():
+                a = fill(t.shape, t.dtype)
+                addr[name] = device.malloc(max(int(a.nbytes), 256))
+                device.h2d(addr[name], np.ascontiguousarray(a))
+                rc.bind(name, addr[name])
+            ms, med = timeit(rc.launch, reps)
+            tflops = flops / (ms * 1e-3) / 1e12
+            out[label] = {"min_ms": round(ms, 4), "median_ms": round(med, 4),
+                          "flops": flops, "tflops": round(tflops, 1),
+                          "workspace_mib": round(rc.workspace / 2**20, 1)}
+            print(f"  {label:22s} {ms:7.4f} ms  {tflops:6.1f} TFLOP/s  "
+                  f"ws {rc.workspace / 2**20:7.1f} MiB", flush=True)
+            return ms
+        finally:
+            for a in addr.values():
+                device.free(a)
+            g.destroy()
+
+    # the batched window pair (today): one node pair, batch = Q, N = 128
+    lg = L.LayerGraph(device, f"bench_band_batched_Q{Q}", d, Q)
+    qt = lg.view(lg.input("q", (D, nh * Q), L.BF16), (D, nh, Q))
+    ks = lg.input("ks", (D, 128, Q), L.BF16)
+    sc = lg.tensor((128, nh, Q), L.F32)
+    lg.node("batch_gemm", [qt, ks], [sc], L.GEMM_NT)
+    P = lg.tensor((128, nh, Q), L.BF16)
+    pv = lg.tensor((D, nh, Q), L.F32)
+    lg.node("batch_gemm", [P, ks], [pv], L.GEMM_NN)
+    lg.node("reshape", [lg.view(pv, (D * nh * Q,))], [lg.input("sink", (D * nh * Q,), L.F32)])
+    batched_flops = 2 * (nh * Q) * 128 * D * 2  # QK + PV
+    batched = run("batched_N128", lg.g, batched_flops)
+
+    # the dense band pair: batch = 1, M = nh * Q, N = 384 (Q + 127 padded to 128)
+    N = ((Q + 127 + 127) // 128) * 128
+    lg = L.LayerGraph(device, f"bench_band_dense_Q{Q}", d, Q)
+    qa = lg.view(lg.input("q", (D, nh * Q), L.BF16), (D, nh * Q, 1))
+    kb = lg.view(lg.input("ks", (D, N), L.BF16), (D, N, 1))
+    sc = lg.tensor((N, nh * Q, 1), L.F32)
+    lg.node("batch_gemm", [qa, kb], [sc], L.GEMM_NT)
+    P = lg.tensor((N, nh * Q, 1), L.BF16)
+    pv = lg.tensor((D, nh * Q, 1), L.F32)
+    lg.node("batch_gemm", [P, kb], [pv], L.GEMM_NN)
+    lg.node("reshape", [lg.view(pv, (D * nh * Q,))], [lg.input("sink", (D * nh * Q,), L.F32)])
+    dense_flops = 2 * (nh * Q) * N * D * 2
+    dense = run(f"dense_N{N}", lg.g, dense_flops)
+
+    out["_verdict"] = {
+        "Q": Q, "N": N, "batched_ms": round(batched, 4), "dense_ms": round(dense, 4),
+        "ms_ratio": round(dense / batched, 3),
+        "tflops_ratio": round(out[f"dense_N{N}"]["tflops"] / out["batched_N128"]["tflops"], 2),
+        "build_if_ms_ratio_le": 0.75,
+        "go": bool(dense / batched <= 0.75),
+    }
+    print(f"  -> dense/batched ms ratio {dense / batched:.3f} "
+          f"(FLOP-rate ratio {out[f'dense_N{N}']['tflops'] / out['batched_N128']['tflops']:.2f}x); "
+          f"build the band kernels if the ms ratio is <= 0.75: "
+          f"{'GO' if dense / batched <= 0.75 else 'NO-GO'}", flush=True)
+    return out
+
+
 def stages(device, recipes, d, Q, reps):
     """Which sub-term of the tile the milliseconds are in, at a FIXED total key count (640) and Q.
 
@@ -195,6 +276,8 @@ def main() -> None:
     ap.add_argument("--reps", type=int, default=9)
     ap.add_argument("--json", default="")
     ap.add_argument("--stages", action="store_true", help="also run the fixed-key-count stage ablation")
+    ap.add_argument("--dense-band", action="store_true",
+                    help="also time the dense-band window GEMM pair against the batched pair")
     args = ap.parse_args()
 
     card = os.environ.get("RESIN_GAUDI_CARD")
@@ -275,6 +358,10 @@ def main() -> None:
               f"({st['gather_640keys']['min_ms']:.3f} ms) are geometry-independent: "
               f"{st['ldec_640keys']['min_ms'] + st['gather_640keys']['min_ms']:.3f} ms of every launch "
               f"that no blocking choice removes")
+
+    if args.dense_band:
+        print("\n=== dense-band window GEMM pair vs the batched window pair ===")
+        out["_dense_band"] = dense_band(device, recipes, d, 256, args.reps)
 
     if args.json:
         open(args.json, "w").write(json.dumps(out, indent=1) + "\n")
