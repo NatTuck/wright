@@ -1933,6 +1933,18 @@ def round_registers(m, rnd: Round, rank: int, ix_groups: tuple[int, int]) -> lis
     regs[R_IX1], regs[R_IX2] = ix_groups
     regs[R_PFSEL[1]] = prefilter_flag(rnd, 1)
     regs[R_PFSEL[2]] = prefilter_flag(rnd, 2)
+    # THE A/B's OWN PROOF LINE: `RESIN_DS41_CP4_PFSEL` is an env var the followers only inherit at spawn (the
+    # same trap the seed flag had), so with it set each rank prints the arm it RESOLVED -- a log with four
+    # ranks' lines at the expected value is the evidence that the forced arm ran, and a rank missing from it
+    # means the env did not reach it.
+    _pfsel_env = os.environ.get("RESIN_DS41_CP4_PFSEL", "")
+    if _pfsel_env:
+        print(
+            f"[cp4pf] rank {rank} start {rnd.start_pos} n_real {rnd.n_real} pfsel "
+            f"{regs[R_PFSEL[1]]}/{regs[R_PFSEL[2]]} env {_pfsel_env}",
+            file=__import__("sys").stderr,
+            flush=True,
+        )
     if cp4.pending_block is not None:
         for i, layer in enumerate(geo.pending_owners):
             regs[R_PENDING + i] = int(geo.state_row(cp4.pending_block, layer, rnd.real_end - 1))
