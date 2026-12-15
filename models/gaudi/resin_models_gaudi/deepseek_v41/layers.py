@@ -2304,6 +2304,19 @@ ATTN_WIN_BLOCKS = WINDOW // ATTN_WIN_BLK  # 1
 ATTN_LIST_BLOCKS = INDEX_TOP // ATTN_LIST_BLK  # 1
 ATTN_BLOCKS = ATTN_WIN_BLOCKS + ATTN_LIST_BLOCKS  # 2 blocks in the unified stream
 ATTN_KEY_BLK = ATTN_LIST_BLK  # the listed block's B (the name span_floors.py and the tests still read)
+ATTN_ONE_BLOCK = os.environ.get("RESIN_DS41_TILE_ONE_BLOCK", "") not in ("", "0")
+"""The ONE-SHOT 640-key attention block: one gather (window fp8 + listed fp4 into one unified staging), one
+mixed dequant node, ONE QK gemm, ONE `ds_attn_online` (B=640, a global max), ONE PV gemm, then
+`ds_attn_online_fin` reading the fresh PV output as the accumulator -- no init, no per-block `acc`.
+
+OFF BY DEFAULT until the device gate says otherwise (the 1-card tile bench, the 20k prefill gate and
+`models/gaudi/tests/test_ds41_tile_stream.py`'s one-shot arm): `RESIN_DS41_TILE_ONE_BLOCK=1` turns it on, and
+`attention_out_tile_graph(one_block=True/False)` overrides the flag explicitly (the bench does). The 2-block
+path stays available for the A/B; its graph name carries no suffix, the one-shot's carries `_O1`.
+See /tmp/prefill-read/attn-oneshot-design.md (one-shot design) and notes/prefill-4k-budget.md (the 5->2 block
+collapse this extends: block count, not key count, is the tile's cost)."""
+ATTN_ONE_KEYS = WINDOW + INDEX_TOP  # 640 keys in the one-shot block
+ATTN_ONE_BLOCK_WIN = WINDOW // 16  # 16 keys a member: 8 window members, then 32 listed members
 
 
 def _stream_listed_block(
@@ -2372,6 +2385,44 @@ def _stream_window_block(
     return gn
 
 
+def _stream_winlist_block(
+    lg: LayerGraph, arena_blocks: int, blocks: int, B: int, Q: int, win_pages: int,
+    cmp_arena_blocks: int, codes: Tensor, scales: Tensor, idx: Tensor,
+) -> None:
+    """The ONE-SHOT stream's ONE gather: window keys 0..127 (positional fp8 latents) and listed keys 128..639
+    (indexed fp4 latents) into the unified staging ``codes``/``scales`` and the validity index ``idx``
+    (window: absolute position; listed: listed key index; -1 = invalid -- ``ds_attn_online`` reads only its
+    sign). Invalid keys also write zero codes/scales so the dequant yields exactly 0.
+
+    Two arenas on a CP4 round (window = the round's linear staging, listed = the replicated compressed pool)
+    and one on the ordinary path (both in the KV arena). Binding two tensor inputs to one address range is
+    refused by Synapse (status 30), so the one-arena form is its own kernel (``ds_gather_winlist_blk_local``,
+    the ``ONE_ARENA`` include variant of ``ds_gather_winlist_blk``)."""
+    tables = [
+        lg.input("win_pages", (win_pages,), I32),
+        lg.input("tile_off", (1,), I32),
+        lg.input("wslots", (8, lg.T), I32),
+        lg.meta(),
+        lg.input("ix_list", (INDEX_TOP, lg.T), I32),
+        lg.input("cmp_blocks", (blocks, lg.T), I32),
+        lg.input("cmp_loff", (64,), I32),
+        lg.input("ix_lslots", (8, lg.T), I32),
+        lg.dep(),
+    ]
+    if cmp_arena_blocks:
+        lg.g.node(
+            "rg_ds_gather_winlist_blk_f32",
+            [lg.arena(arena_blocks), cmp_arena(lg, cmp_arena_blocks), *tables],
+            [codes, scales, idx],
+        )
+    else:
+        lg.g.node(
+            "rg_ds_gather_winlist_blk_local_f32",
+            [lg.arena(arena_blocks), *tables],
+            [codes, scales, idx],
+        )
+
+
 def attention_out_tile_graph(
     device: Device,
     dims: Dims,
@@ -2385,18 +2436,29 @@ def attention_out_tile_graph(
     tile_q: int = 0,
     dbg_o: str = "",
     cmp_arena_blocks: int = 0,
+    one_block: bool | None = None,
 ) -> Graph:
     """ONE query-tile of the bounded listed attention stream: ``tile_q`` columns (default min(ATTN_TILE_Q, T))
-    attend over the unified 640-key set as ATTN_BLOCKS unrolled key-blocks -- one window block of
-    ATTN_WIN_BLK = 128 keys, then one listed block of ATTN_LIST_BLK = 512 keys -- with the online-softmax
-    accumulator acc_o / max / sum loop-carried device-resident across them (ONE recurrence — no
-    split-then-merge). The staging tensors (ks_blk / sc / P / pv / idx / codes / scales) are per block; the
-    blocks are independent (no control dependency), so both gathers and both QK GEMMs can be in flight
-    together and only the online-softmax/acc chain is serial.
+    attend over the unified 640-key set.
+
+    TWO geometries, the same keys and queries:
+
+    - ``one_block=True`` (``RESIN_DS41_TILE_ONE_BLOCK=1``; graph name suffix ``_O1``): ONE 640-key block --
+      one gather (``_stream_winlist_block``), one mixed dequant node (``ds_ldec_wl``, still a separate
+      producer so the compiler SRAM-slices it into the QK GEMM), ONE QK batch_gemm (N=640), ONE
+      ``ds_attn_online`` (B=640, a global max over the 640 keys), ONE PV batch_gemm (K=640), then
+      ``ds_attn_online_fin`` reading the fresh PV output as the accumulator: no ``online_init``, no per-block
+      ``acc``. The softmax's initial state is the two ``mx_init``/``sm_init`` constants (-1e30 / 0), so the
+      block is a plain global-max softmax. 10 nodes (6 real), 2 GEMMs.
+    - ``one_block=False`` (the default until the device gate; no suffix): the 2-block online recurrence --
+      one window block of ATTN_WIN_BLK = 128 keys and one listed block of ATTN_LIST_BLK = 512 keys, with
+      acc_o / max / sum loop-carried across them. 17 nodes (13 real), 4 GEMMs. Kept bit-for-bit for the A/B.
+
+    ``one_block=None`` reads ``ATTN_ONE_BLOCK`` (the env flag, off by default).
 
     The block count, not the key count, is this recipe's cost: each block round-trips the (D, nh, Q) f32
-    accumulator and adds a serialized gather -> dequant -> QK -> softmax -> PV -> acc step. That is why the two
-    sets are blocked at their natural sizes (one block each) rather than at a shared 128.
+    accumulator and adds a serialized gather -> dequant -> QK -> softmax -> PV -> acc step (the 5->2 collapse
+    measured -25.4 % for the same keys; see notes/prefill-4k-budget.md).
 
     The tile's q_all / cs_inv / o_tile are bound to the tile's column slice of the persistent buffers; the
     listed gather reads the FULL ix_list / ix_lslots / cmp_blocks at column tile_off + q (tile_off a runtime
@@ -2406,16 +2468,64 @@ def attention_out_tile_graph(
     d, T = dims, tokens
     D, nh = d.head_dim, d.heads
     Q = tile_q or min(ATTN_TILE_Q, T)
+    one_block = ATTN_ONE_BLOCK if one_block is None else bool(one_block)
     # the name carries the two arenas: a CP4 round's (staging + replicated pool) is a different graph from
-    # the ordinary path's (one arena) at the same T
+    # the ordinary path's (one arena) at the same T; the one-shot's suffix keeps its recipe distinct from
+    # the 2-block's (the 2-block name is unchanged, so the A/B and the trace's `_Q.._B.._A` regex still read)
     lg = LayerGraph(
         device,
         f"attn_out_tile_T{T}_Q{Q}_B{blocks}_A{arena_blocks}"
-        + (f"_C{cmp_arena_blocks}" if cmp_arena_blocks else ""),
+        + (f"_C{cmp_arena_blocks}" if cmp_arena_blocks else "")
+        + ("_O1" if one_block else ""),
         d,
         T,
     )
     q_tile = lg.view(lg.input("q_all", (D, nh * Q), BF16), (D, nh, Q))
+    o_tile = lg.input("o_tile", (D, nh, Q), F32)
+    if one_block:
+        # ONE 640-key block: one gather -> one mixed dequant -> QK -> global-max softmax -> PV -> fin. The
+        # dequant is its own node (ds_ldec_wl) on purpose: the compiler SRAM-slices its output into the GEMM
+        # and overlaps TPC-dequant with MME-GEMM (fusing it into the gather measured -27 %).
+        B = ATTN_ONE_KEYS
+        codes = lg.tensor((D, B, Q), U8)  # window: 512 fp8 bytes; listed: 256 fp4 code bytes
+        scales = lg.tensor((32, B, Q), U8)  # window: f32 scale in bytes 0..3; listed: 32 e4m3 bytes
+        idx = lg.tensor((B, Q), I32)
+        _stream_winlist_block(
+            lg, arena_blocks, blocks, B, Q, win_pages, cmp_arena_blocks, codes, scales, idx
+        )
+        codes2 = lg.tensor((D, B * Q), U8)
+        scales2 = lg.tensor((32, B * Q), U8)
+        ks2 = lg.tensor((D, B * Q), BF16)
+        lg.node("reshape", [codes], [codes2])
+        lg.node("reshape", [scales], [scales2])
+        lg.node("rg_ds_ldec_wl_f32", [codes2, scales2], [ks2], struct.pack("i", B))
+        ks = lg.tensor((D, B, Q), BF16)
+        lg.node("reshape", [ks2], [ks])
+        sc = lg.tensor((B, nh, Q), F32)
+        lg.node("batch_gemm", [q_tile, ks], [sc], GEMM_NT)
+        P = lg.tensor((B, nh, Q), BF16)
+        sscale = lg.tensor((nh, Q), F32)
+        mx = lg.tensor((nh, Q), F32)
+        sm = lg.tensor((nh, Q), F32)
+        # the initial running state is the constant (-1e30, 0): the block's max is the global max over all 640
+        # keys, its sum the whole sum, and sscale = exp(-1e30 - max) = 0 so the initial sum/acc contribute 0.
+        lg.node(
+            "rg_ds_attn_online_f32",
+            [sc, lg.input("mx_init", (nh, Q), F32), lg.input("sm_init", (nh, Q), F32), idx],
+            [P, sscale, mx, sm],
+            struct.pack("fii", d.scale, nh, B),
+        )  # fmt: skip
+        pv = lg.tensor((D, nh, Q), F32)
+        lg.node("batch_gemm", [P, ks], [pv], GEMM_NN)
+        # with one block the fresh PV output IS the accumulator: no acc node, fin reads pv directly
+        lg.g.node(
+            "rg_ds_attn_online_fin_f32",
+            [pv, mx, sm, lg.input("attn_sink", (nh,), F32), lg.input("cs_inv", (128, Q), F32)],
+            [o_tile],
+        )  # fmt: skip
+        if dbg_o:
+            lg.node("memcpy", [o_tile], [lg.input(dbg_o, (D, nh, Q), F32)])
+        return lg.g
     # The loop-carried online-softmax state is SSA across the blocks of ONE recipe: Synapse treats
     # input-only tensors as immutable within a recipe (in-place writes only commit across separate
     # launches), so each block PRODUCES the next block's state as a FRESH single-producer output.
@@ -2467,7 +2577,6 @@ def attention_out_tile_graph(
         )  # fmt: skip
         lg.node("batch_gemm", [P, ks_blk], [pv], GEMM_NN)
         lg.g.node("rg_ds_attn_acc_f32", [acc_o[blk], sscale, pv], [acc_o[blk + 1]])
-    o_tile = lg.input("o_tile", (D, nh, Q), F32)
     lg.g.node(
         "rg_ds_attn_online_fin_f32",
         [acc_o[ATTN_BLOCKS], mx[ATTN_BLOCKS], sm[ATTN_BLOCKS], lg.input("attn_sink", (nh,), F32), lg.input("cs_inv", (128, Q), F32)],
