@@ -36,11 +36,16 @@ so the probe DIRTIES the pool with a different document first, then runs a cache
                                         without it a match would not prove the arm tests anything).
 
 THE INTERMITTENT DECODE FLIP (p20k_down only; the prefill's own token matches, a decode token flips at index
-22 in solo and 18 in the batch-2 arm, non-deterministically, only in cache-hit arms so far):
+22 non-deterministically in the solo CACHE-HIT arm -- seen on the pre-101154d trees, ~2/5, and not at all in
+the first probe boot: 0 of 10 cache-hit arms.  The "flip at 18" of the batch-2 arm was the step budget cutting
+the arm off, not a flip -- fixed in `_budget`, and a cut-off arm is INVALID, not a DEFECT):
   down_cold x2     is the flip there from scratch?
-  down_hit  x6     its rate in the cache-hit arm (the arm it was seen in);
+  down_hit  xN     its rate in the cache-hit arm (the arm it was seen in; N = RESIN_CP4_POOL_PROBE_HITS);
   up_hit   x1      the control prompt (never flipped);
-  batch_hit        up+down in one cohort (the arm that flipped at 18 twice).
+  batch_hit        up+down in one cohort, both cache hits;
+  batch_cold       up+down in one cohort against an EMPTY cache -- the interleaved cold prefill of bs 2..8.
+A CROSS-PREFIX line compares the synthetic document's cold and cache-hit arms by ids: it has no reference, so
+equality is the check that a hit whose prefix is another document's reads the right pages.
 The isolation is from the PASSIVE probes set in the environment, not from this script: the boundary probe
 (`RESIN_DS41_BOUNDARY_PROBE`) for the residue set and for whether two turns with identical pre-hashes still
 diverge, the Engram log (`RESIN_DS41_ENGRAM_LOG`) for the tokens each verify step committed, and the draft
@@ -212,6 +217,11 @@ def run_cp4_pool_probe(engine, raw, spec, checkpoint, options) -> int:
     cohort(
         "batch_hit", [A, B], clear=False, seed=True
     )  # the batch arm that flipped at 18
+    # THE COLD COHORT: two requests admitted together against an EMPTY cache, both prefilled by CP4 rounds --
+    # the serving shape's interleaved case (bs 2..8), where one card's compressed pool holds whichever
+    # request's round ran last and each round must re-seed from its own arena. Both arms are compared to the
+    # reference; `_budget` now sizes a cohort's token phase too, so both run to 24 tokens.
+    cohort("batch_cold", [A, B], clear=True, seed=True)
     one("down_cold", B, clear=True, seed=True)  # is the flip there from scratch?
     one("down_cold2", B, clear=True, seed=True)
 
@@ -262,6 +272,24 @@ def run_cp4_pool_probe(engine, raw, spec, checkpoint, options) -> int:
         f"{sum(1 for ok, _ in hits if ok is False)} of {n_hits} diverge "
         f"({'; '.join(flips) if flips else 'none'}); "
         f"up_hit {ref_ok('up_hit')[1]}; batch_hit {ref_ok('batch_hit:' + A)[1]} / {ref_ok('batch_hit:' + B)[1]}"
+    )
+    def same(x: str, y: str) -> str:
+        ra, rb = arms.get(x), arms.get(y)
+        if ra is None or rb is None:
+            return "missing"
+        if ra["generated"] == rb["generated"]:
+            return "EQUAL"
+        a_ids, b_ids = ra["generated"], rb["generated"]
+        at = next(
+            (i for i, (u, v) in enumerate(zip(a_ids, b_ids)) if u != v),
+            min(len(a_ids), len(b_ids)),
+        )
+        return f"DIFFER at {at}"
+
+    verdicts.append(
+        f"CROSS-PREFIX: dirty cold vs hit {same('dirty_cold', 'dirty_hit')} / "
+        f"{same('dirty_cold', 'dirty_hit2')} (no reference for the synthetic document: equality is the check); "
+        f"batch_cold {ref_ok('batch_cold:' + A)[1]} / {ref_ok('batch_cold:' + B)[1]}"
     )
     for line in verdicts:
         print(f"[c4probe] VERDICT {line}", flush=True)

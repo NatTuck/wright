@@ -64,21 +64,24 @@ class _FakeEngine:
         if hit and self.pool != name and not seed_on:
             # THE B1 FAILURE: the round read another document's compressed KV for the prefix
             tokens[0] = 999
-        self.pending[lease.request_id] = [lease, tokens, 0, name]
+        # the prefill writes this document's pages into the pool
+        self.pool = name
+        self.pending[lease.request_id] = [lease, tokens, 0, name, key]
         return lease
 
     def step(self):
         events = []
         for rid, state in list(self.pending.items()):
-            lease, tokens, at, name = state
+            lease, tokens, at, name, key = state
             last = at == len(tokens) - 1
             events.append(_Event(rid, tokens[at], last))
             state[2] += 1
             if last:
                 lease.done = True
-                self.cached.add(
-                    tuple(tokens[:0])
-                )  # no-op: the prefix key is added below
+                # the prefix cache is filled when the request FINISHES, not at submit: a cohort's members are
+                # all submitted before the first step, so a cold cohort misses on both (the real engine's
+                # `_run_batch` relies on exactly that)
+                self.cached.add(key)
                 del self.pending[rid]
         return events
 
@@ -129,17 +132,6 @@ def test_the_probe_runs_the_planned_arms_and_confirms_the_seed(tmp_path, monkeyp
     dirty = probe._dirty_prompt(a, None)
     names = {tuple(a): "up", tuple(b): "down", tuple(dirty): "dirty"}
     engine = _FakeEngine(names, refs, str(seed_file))
-    # the fake engine caches a prefix when a request finishes: wrap submit to record the key
-    real_submit = engine.submit
-
-    def submit(ids, sampling_params=None):
-        lease = real_submit(ids, sampling_params)
-        engine.cached.add(tuple(ids[:16384]))
-        engine.pool = engine.names[tuple(ids)]
-        return lease
-
-    engine.submit = submit
-
     rc = probe.run_cp4_pool_probe(engine, None, None, None, None)
     assert rc == 0
     report = json.loads(Path(os.environ["RESIN_CP4_POOL_PROBE_OUT"]).read_text())
@@ -153,7 +145,7 @@ def test_the_probe_runs_the_planned_arms_and_confirms_the_seed(tmp_path, monkeyp
         "down",
         "dirty",
         "down",
-        # phase 2: up_hit, down_hit x6, the batch cohort (up + down), then down_cold x2
+        # phase 2: up_hit, down_hit x6, the hit cohort, the cold cohort, then down_cold x2
         "up",
         "down",
         "down",
@@ -162,24 +154,31 @@ def test_the_probe_runs_the_planned_arms_and_confirms_the_seed(tmp_path, monkeyp
         "down",
         "down",
         "up",
-        "down",
+        "down",  # batch_hit
+        "up",
+        "down",  # batch_cold
         "down",
         "down",
     ], order
     # the seed flag per arm: OFF only for the negative control (the 5th request), ON everywhere else
     seeds = [seed for _n, _c, seed in engine.log]
-    assert seeds == [True] * 4 + [False] + [True] * 13, seeds
+    assert seeds == [True] * 4 + [False] + [True] * 15, seeds
     # the cached column: the cold arms are misses, the hit arms are 16,384-token hits
     cached = [c for _n, c, _s in engine.log]
     assert cached[0] == 0 and cached[1] == 0, (
         cached
     )  # up_cold, dirty_cold (cold by construction)
-    assert all(c == 16384 for c in cached[2:16]), cached  # the hit arms, the cohort
+    assert all(c == 16384 for c in cached[2:16]), cached  # the hit arms and the hit cohort
     assert cached[16] == 0 and cached[17] == 0, (
+        cached
+    )  # batch_cold: a cohort admitted against an empty cache misses on both
+    assert cached[18] == 0 and cached[19] == 0, (
         cached
     )  # down_cold, down_cold2 (the clears empty the cache)
     assert "B1 CONFIRMED" in report["verdicts"][0], report["verdicts"]
     assert "FLIP:" in report["verdicts"][1]
+    assert "CROSS-PREFIX: dirty cold vs hit EQUAL / EQUAL" in report["verdicts"][2], report["verdicts"]
+    assert "batch_cold MATCH / MATCH" in report["verdicts"][2], report["verdicts"]
     # the dirty prompt is a rotation of the first: its prefix differs from both gate prompts
     assert dirty[:8] != a[:8] and dirty[:16384] != a[:16384]
     assert len(dirty) == len(a)
@@ -198,7 +197,13 @@ def test_a_match_with_the_seed_off_is_reported_as_not_exercised(tmp_path, monkey
             self.next_id += 1
             name = self.names[tuple(ids)]
             self.log.append((name, 0, True))
-            self.pending[lease.request_id] = [lease, list(self.refs[name]), 0, name]
+            self.pending[lease.request_id] = [
+                lease,
+                list(self.refs[name]),
+                0,
+                name,
+                tuple(ids[:16384]),
+            ]
             return lease
 
     engine = _NoBug(names, refs, str(seed_file))
@@ -206,6 +211,7 @@ def test_a_match_with_the_seed_off_is_reported_as_not_exercised(tmp_path, monkey
     assert rc == 0
     report = json.loads(Path(os.environ["RESIN_CP4_POOL_PROBE_OUT"]).read_text())
     assert "B1 NOT EXERCISED" in report["verdicts"][0], report["verdicts"]
+    assert "CROSS-PREFIX:" in report["verdicts"][2], report["verdicts"]
 
 
 def test_the_probe_refuses_a_seed_flag_env_it_set_itself(tmp_path, monkeypatch):
