@@ -3165,9 +3165,15 @@ def test_the_rounds_tables_are_staged_in_pinned_memory_not_blocking_uploads():
         "the Engram gather must START before the index tables are built, so it overlaps their build"
     )
     assert step.index("_cp4_engram_finish(") > step.index("C4.index_tables(")
-    eg = inspect.getsource(R.DeepSeekV41GaudiRunner._cp4_engram_begin)
+    # the gather itself lives in `_cp4_engram_start` (the begin wrapper adds the prefetch hand-off)
+    eg = inspect.getsource(R.DeepSeekV41GaudiRunner._cp4_engram_start)
     assert "_cp4_pin_buffer(" in eg and "pool.submit(" in eg, (
         "the Engram gather does not write into the pinned buffer over the pool"
+    )
+    # the NEXT round's gather is started before this round's pass, so it runs while the kernels do
+    fwd = inspect.getsource(R.DeepSeekV41GaudiRunner._forward_cp4)
+    assert fwd.index("_cp4_engram_prefetch(") < fwd.index('"cp4 round"'), (
+        "the Engram prefetch must be started before the round's pass"
     )
     assert "_cp4_send_buffer(" in inspect.getsource(R.DeepSeekV41GaudiRunner._cp4_engram_finish)
     send = inspect.getsource(R.DeepSeekV41GaudiRunner._cp4_send)
@@ -3870,3 +3876,63 @@ def test_the_dynamic_binding_guard_is_vectorised_and_still_refuses_an_overflow()
         except RuntimeError:
             got.append(("rec", "buf"))
         assert bool(got) == bool(want), (r, got, want)
+
+
+def test_the_engram_prefetch_is_taken_only_when_the_round_matches():
+    """The next round's Engram gather runs while this round's kernels do, and is USED only on an exact match.
+
+    `_cp4_engram_prefetch` gathers the prompt's next `4 * Tp` tokens into the NEXT pinned set; the round that
+    arrives must be the same sequence, start position, real count and tokens, or the prefetch is joined and
+    discarded and the round gathers for itself (a wrong acceptance would read another position's embeddings).
+    """
+    from types import SimpleNamespace
+
+    from resin_models_gaudi.deepseek_v41 import cp4 as C4
+    from resin_models_gaudi.deepseek_v41 import runner as R
+
+    calls = []
+
+    def start(rnd, toks, prompt, pin):
+        calls.append((rnd.start_pos, rnd.n_real, int(toks[0]), int(toks[-1]), pin))
+        return (rnd, pin, [], [], 24)
+
+    runner = object.__new__(R.DeepSeekV41GaudiRunner)
+    runner.model = SimpleNamespace(
+        _cp4_eg_layers=(1, 14), device=SimpleNamespace(wait=lambda ev: None)
+    )
+    runner._cp4_pin_turn = 1
+    runner._cp4_pin_pending = [False, False]
+    runner._cp4_pin_events = 0x1000
+    runner._cp4_engram_start = start
+
+    prompt = (np.arange(20480, dtype=np.int64) * 7 + 3) % 1000
+    plan = SimpleNamespace(prefill_prompt=prompt, sequence_ids=[5])
+    rnd = C4.Round(1024, 8192, 4096, 4)
+
+    R.DeepSeekV41GaudiRunner._cp4_engram_prefetch(runner, rnd, plan)
+    assert calls == [(12288, 4096, int(prompt[12288]), int(prompt[12288 + 4095]), 1)], calls
+    # the next round matches in every key: the prefetch is taken, no second gather
+    row = prompt[12288 : 12288 + 4096]
+    next_rnd = C4.Round(1024, 12288, 4096, 4)
+    got = R.DeepSeekV41GaudiRunner._cp4_engram_begin(
+        runner, next_rnd, SimpleNamespace(prefill_prompt=prompt, sequence_ids=[5]), row, 1
+    )
+    assert got == (next_rnd, 1, [], [], 24) and len(calls) == 1 and runner._cp4_engram_pf is None
+    # another sequence, another pin set, other tokens: each discards the prefetch and gathers again
+    for seq, pin, bad_row in (
+        (6, 1, row),
+        (5, 0, row),
+        (5, 1, row + 1),
+    ):
+        R.DeepSeekV41GaudiRunner._cp4_engram_prefetch(runner, rnd, plan)
+        before = len(calls)
+        R.DeepSeekV41GaudiRunner._cp4_engram_begin(
+            runner, next_rnd, SimpleNamespace(prefill_prompt=prompt, sequence_ids=[seq]), bad_row, pin
+        )
+        assert len(calls) == before + 1, (seq, pin)
+    # a prompt whose next chunk is a tail (< CP4_MIN_ROUND_TOKENS) prefetches nothing
+    calls.clear()
+    R.DeepSeekV41GaudiRunner._cp4_engram_prefetch(
+        runner, C4.Round(1024, 16384, 4096, 4), SimpleNamespace(prefill_prompt=prompt, sequence_ids=[5])
+    )
+    assert calls == [] and getattr(runner, "_cp4_engram_pf", None) is None

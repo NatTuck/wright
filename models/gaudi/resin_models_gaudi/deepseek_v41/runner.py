@@ -487,6 +487,8 @@ class DeepSeekV41GaudiRunner:
             sections = [i for i, name in enumerate(program.sections) if name != "head"]
         # THE POOL'S PREFIX, arena -> pool, BEFORE the round's first attention reads it (B1).
         self._cp4_seed_pool(rnd, plan, upload, registers)
+        # the next round's Engram gather runs on the pool while this round's kernels run (see the method)
+        self._cp4_engram_prefetch(rnd, plan)
         self.executor.cp4_pass(program, upload, sections, "cp4 round", registers)
         _mark("submit")
         self._cp4_print_probe()
@@ -2215,20 +2217,81 @@ class DeepSeekV41GaudiRunner:
         NOT in ``token_ids``: they are the prompt's, which the plan carries (``prefill_prompt``) for exactly
         this reason. Returns None when the model has no host-Engram layer.
         """
+        m = self.model
+        if not getattr(m, "_cp4_eg_layers", None):
+            return None
+        pf = getattr(self, "_cp4_engram_pf", None)
+        self._cp4_engram_pf = None
+        if pf is not None:
+            if pf["pin"] == pin and pf["seq"] == int(plan.sequence_ids[0]) and (
+                pf["start"] == rnd.start_pos and pf["n_real"] == rnd.n_real
+            ):
+                toks = np.asarray(row_tokens, np.int64)
+                if len(toks) >= len(pf["tokens"]) and np.array_equal(toks[: len(pf["tokens"])], pf["tokens"]):
+                    return pf["handle"]
+            # A STALE PREFETCH (another request's round, a tail, a re-plan): join its tasks before this
+            # round's gather can touch the same buffers, then discard it
+            for future in pf["handle"][3]:
+                future.result()
+        return self._cp4_engram_start(
+            rnd, np.asarray(row_tokens, np.int64), plan.prefill_prompt, pin
+        )
+
+    def _cp4_engram_prefetch(self, rnd, plan) -> None:
+        """Gather the NEXT round's Engram rows while THIS round's kernels run on the device.
+
+        The round's host work is serialised with its device work (the walk inside `cp4_pass` blocks ~1.0-1.3 s
+        at 20k-200k) and the Engram gather is its largest host term (`[cp4step]` ~100 ms a round at 20k, ~54 ms
+        of it exposed after the index tables).  The next round's tokens are not a guess: a chunked prefill's
+        next chunk is the prompt's next `4 * Tp` tokens (`plan.prefill_prompt` carries the whole prompt -- the
+        same fact `_cp4_engram_begin` uses for the hash window's head), so the rows are gathered into the NEXT
+        pinned set's buffers now and `_cp4_engram_begin` takes them directly when that round arrives.  It
+        accepts the prefetch only when the sequence, start position, real count and tokens all match, and
+        joins and discards it otherwise.  `RESIN_DS41_CP4_EG_PREFETCH=0` turns it off.
+        """
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+        m = self.model
+        if not getattr(m, "_cp4_eg_layers", None) or os.environ.get("RESIN_DS41_CP4_EG_PREFETCH", "1") == "0":
+            return
+        prompt = getattr(plan, "prefill_prompt", None)
+        if prompt is None:
+            return
+        prompt = np.asarray(prompt, np.int64)
+        start = rnd.real_end
+        n = min(rnd.round_tokens, len(prompt) - start)
+        if n < C4.CP4_MIN_ROUND_TOKENS:
+            return  # the next chunk is a tail the ordinary path serves: no round to prefetch for
+        toks = prompt[start : start + n]
+        next_rnd = C4.Round(rnd.tp, start, n, rnd.ranks)
+        pin_next = self._cp4_pin_turn
+        if self._cp4_pin_pending[pin_next]:
+            # the set's previous copies (two rounds back) have landed: a query, not a stall
+            self.model.device.wait(self._cp4_pin_events + pin_next)
+            self._cp4_pin_pending[pin_next] = False
+        handle = self._cp4_engram_start(next_rnd, toks, prompt, pin_next)
+        self._cp4_engram_pf = {
+            "pin": pin_next,
+            "start": start,
+            "n_real": n,
+            "seq": int(plan.sequence_ids[0]),
+            "tokens": toks,
+            "handle": handle,
+        }
+
+    def _cp4_engram_start(self, rnd, toks, prompt, pin: int):
+        """Compute the round's Engram row ids and start the gather in the pool (see `_cp4_engram_begin`)."""
         from resin_models_gaudi.deepseek_v41 import cp4 as C4
 
         m = self.model
         layers = m._cp4_eg_layers
-        if not layers:
-            return None
-
         h = m._engram_hash()
         n = h.multipliers.shape[1]
         keep = n - 1
         width = keep * m.cfg.engram_n_heads
-        toks = np.asarray(row_tokens, np.int64)
+        toks = np.asarray(toks, np.int64)
+        prompt = np.asarray(prompt, np.int64)
         start = rnd.start_pos
-        prompt = np.asarray(plan.prefill_prompt, np.int64)
         pad = int(h.pad_id)
         vocab = len(h.token_map)
 
