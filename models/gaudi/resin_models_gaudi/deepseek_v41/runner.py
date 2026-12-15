@@ -1723,45 +1723,82 @@ class DeepSeekV41GaudiRunner:
 
         m = self.model
         seq = int(plan.sequence_ids[0])
+        how = "seeded"
         if rnd.start_pos <= 0:
             # nothing before position 0: this request's own rounds write every page it reads
             self._cp4_pool_seq = seq
-            return
-        if getattr(self, "_cp4_pool_seq", None) == seq:
+            how = "no prefix (start_pos 0)"
+        elif getattr(self, "_cp4_pool_seq", None) == seq:
             # this request's own earlier rounds wrote the prefix's pages (the pool accumulates within a request)
-            return
-        # DIAGNOSTIC ONLY (the negative control for the B1 fix): `RESIN_DS41_CP4_POOL_SEED=0`, or a flag FILE
-        # (`RESIN_DS41_CP4_POOL_SEED_FILE`, whose content is read per round) skips the seed, so one process can
-        # run the seeded and un-seeded arms of the same request back to back. The FILE exists because the
-        # round runs on all four ranks and the driver only controls its own process's environment.
-        _flag = os.environ.get("RESIN_DS41_CP4_POOL_SEED")
-        _file = os.environ.get("RESIN_DS41_CP4_POOL_SEED_FILE")
-        if _file:
-            try:
-                _flag = Path(_file).read_text().strip()
-            except OSError:
-                _flag = None
-        if _flag == "0":
-            self._cp4_pool_seq = seq
-            return
+            how = "already held (same request's earlier round)"
+        else:
+            # DIAGNOSTIC ONLY (the negative control for the B1 fix): `RESIN_DS41_CP4_POOL_SEED=0`, or a flag FILE
+            # (`RESIN_DS41_CP4_POOL_SEED_FILE`, whose content is read per round) skips the seed, so one process can
+            # run the seeded and un-seeded arms of the same request back to back. The FILE exists because the
+            # round runs on all four ranks and the driver only controls its own process's environment.
+            _flag = os.environ.get("RESIN_DS41_CP4_POOL_SEED")
+            _file = os.environ.get("RESIN_DS41_CP4_POOL_SEED_FILE")
+            if _file:
+                try:
+                    _flag = Path(_file).read_text().strip()
+                except OSError:
+                    _flag = None
+            if _flag == "0":
+                self._cp4_pool_seq = seq
+                how = "SEED SKIPPED (flag 0): the pool holds the previous request's pages"
+            else:
+                block_rows = getattr(m.cp4, "hist_block_rows", None)
+                if block_rows is None:
+                    raise RuntimeError(
+                        f"a CP4 round at start_pos {rnd.start_pos} has no history block table to seed its "
+                        "compressed pool from: the prefix's compressed pages would be read as zeros or another "
+                        "request's KV"
+                    )
+                seed = C4.pool_seed_copies(rnd, self.geometry, block_rows, m.cp4.buf["comp_pool_bytes"])
+                if seed:
+                    program = GaudiProgram(1)
+                    program.section("cp4 pool seed")
+                    program.copy_multi(
+                        [m.arena + src * C4.KV_ROW_BYTES for src, _dst, _rows in seed],
+                        [rows * C4.KV_ROW_BYTES for _src, _dst, rows in seed],
+                        [m.cp4.buf["comp_pool"] + dst for _src, dst, _rows in seed],
+                    )
+                    program.finish()
+                    self.executor.cp4_pass(program, upload, [0], "cp4 pool seed", registers)
+                self._cp4_pool_seq = seq
+        if os.environ.get("RESIN_DS41_CP4_POOL_VERIFY") not in (None, "", "0"):
+            self._cp4_pool_verify(rnd, how)
+
+    def _cp4_pool_verify(self, rnd, how: str) -> None:
+        """DIAGNOSTIC (`RESIN_DS41_CP4_POOL_VERIFY=1`): the pool's prefix pages vs the arena's HISTORY rows.
+
+        THE MECHANISM CHECK FOR THE SEED THAT DOES NOT DEPEND ON THE SAMPLED TOKEN.  The 20k probe's token-level
+        negative control could not see the difference: with the seed OFF on all four ranks (the pool dirty with
+        another document's KV) `down_hit_off` still matched the reference, because the sampled column's top-512
+        selection and the 4.7-10 nat argmax margins absorb the corrupted prefix keys.  This reads the bytes:
+        with the seed ON every page here must equal the arena's HISTORY rows byte for byte, with it OFF (a
+        dirty pool) they must differ.
+        """
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+        m = self.model
         block_rows = getattr(m.cp4, "hist_block_rows", None)
-        if block_rows is None:
-            raise RuntimeError(
-                f"a CP4 round at start_pos {rnd.start_pos} has no history block table to seed its compressed "
-                "pool from: the prefix's compressed pages would be read as zeros or another request's KV"
+        if block_rows is None or rnd.start_pos <= 0:
+            return
+        m.device.sync()
+        spots = C4.pool_verify_spots(rnd, self.geometry, block_rows, m.cp4.buf["comp_pool_bytes"])
+        for slot, page, pool_off, arena_off, rows in spots:
+            n = rows * C4.KV_ROW_BYTES
+            pool = np.asarray(m.device.d2h(m.cp4.buf["comp_pool"] + pool_off, (n,), np.uint8))
+            arena = np.asarray(m.device.d2h(m.arena + arena_off, (n,), np.uint8))
+            bad = int((pool != arena).sum())
+            print(
+                f"[cp4seed] rank {self.rank} start {rnd.start_pos} {how} | owner_slot {slot} page {page}: "
+                f"{bad} of {n} bytes differ from the arena | pool {pool[:8].tolist()} "
+                f"arena {arena[:8].tolist()}",
+                file=__import__("sys").stderr,
+                flush=True,
             )
-        seed = C4.pool_seed_copies(rnd, self.geometry, block_rows, m.cp4.buf["comp_pool_bytes"])
-        if seed:
-            program = GaudiProgram(1)
-            program.section("cp4 pool seed")
-            program.copy_multi(
-                [m.arena + src * C4.KV_ROW_BYTES for src, _dst, _rows in seed],
-                [rows * C4.KV_ROW_BYTES for _src, _dst, rows in seed],
-                [m.cp4.buf["comp_pool"] + dst for _src, dst, _rows in seed],
-            )
-            program.finish()
-            self.executor.cp4_pass(program, upload, [0], "cp4 pool seed", registers)
-        self._cp4_pool_seq = seq
 
     def _cp4_registers(self, rnd, ix_groups) -> list[int]:
         """The round's CP4 register values (``cp4.R_*``), written before `cp4_pass`.

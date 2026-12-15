@@ -686,6 +686,41 @@ def pool_seed_copies(rnd: Round, geo, block_row, pool_bytes: int) -> list[tuple[
     return out
 
 
+def pool_verify_spots(rnd: Round, geo, block_row, pool_bytes: int) -> list[tuple[int, int, int, int, int]]:
+    """The pool/arena byte spots ``_cp4_pool_verify`` compares: ``(slot, page, pool byte, arena byte, rows)``.
+
+    The first, middle and last prefix page of EVERY owner -- so a wrong owner stride, a wrong owner offset and
+    a wrong history block row each show up as differing bytes.  ``pool_verify_spots`` is
+    ``pool_seed_copies``' own arithmetic read the other way round: the pool offset is the seed's destination and
+    the arena offset is the seed's source, so a seed that lands anywhere else fails here by construction.
+    """
+    out: list[tuple[int, int, int, int, int]] = []
+    if rnd.start_pos <= 0:
+        return out
+    for slot, owner in enumerate(geo.owners):
+        ratio = geo.ratios[geo.owners.index(owner)]
+        first = rnd.start_pos // ratio // WINDOW
+        per_block = geo.owner_pages(owner)
+        for p in sorted({0, first // 2, first - 1}):
+            if not 0 <= p < first:
+                continue
+            src = (
+                int(block_row(p * ratio * WINDOW // HISTORY_TOKENS))
+                + geo.owner_offset(owner)
+                + PAIR_ROWS * (p % per_block)
+            )
+            out.append(
+                (
+                    slot,
+                    p,
+                    slot * pool_bytes + p * PAIR_ROWS * KV_ROW_BYTES,
+                    src * KV_ROW_BYTES,
+                    PAIR_ROWS,
+                )
+            )
+    return out
+
+
 def _unused_page_runs(first: int, count: int, arena_row: int, dst_row: int) -> list[tuple[str, int, int, int]]:
     """The staging -> page copies for columns ``first .. first+count-1``, split at staging page boundaries.
 

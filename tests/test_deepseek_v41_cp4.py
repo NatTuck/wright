@@ -2302,6 +2302,35 @@ def test_a_round_at_a_restored_prefix_seeds_the_pool_from_the_arena():
         assert max(pages) == want - 1, (slot, max(pages))
 
 
+def test_the_pool_verify_spots_read_the_seeds_own_arithmetic():
+    """`pool_verify_spots` (the `RESIN_DS41_CP4_POOL_VERIFY` diagnostic) must name the SAME pool byte and arena
+    row the seed copies -- otherwise a byte comparison could pass on the wrong pages and "verify" nothing.
+
+    The token-level negative control cannot see the seed: with the seed off on all four ranks and the pool
+    dirty, `down_hit_off` still matched the reference (the sampled column's top-512 selection and the 4.7-10 nat
+    margins absorb the corrupted prefix keys). The byte check is the mechanism check, so it has to be exact."""
+    geo = _history_geo()
+    pool = 0x1000000
+    start = 8192
+    rnd = cp4.Round(1024, start, 404, 4)
+    seed = cp4.pool_seed_copies(rnd, geo, lambda block: 1000 * block, pool)
+    spots = cp4.pool_verify_spots(rnd, geo, lambda block: 1000 * block, pool)
+    # three pages an owner: the first, the middle and the last prefix page (4 owners)
+    assert len(spots) == 4 * 3, len(spots)
+    pageb = cp4.PAIR_ROWS * cp4.KV_ROW_BYTES
+    want = {}
+    for src_row, dst_byte, _rows in seed:
+        slot = dst_byte // pool
+        want[(slot, (dst_byte - slot * pool) // pageb)] = (dst_byte, src_row * cp4.KV_ROW_BYTES)
+    for slot, page, pool_off, arena_off, rows in spots:
+        assert rows == cp4.PAIR_ROWS
+        assert (pool_off, arena_off) == want[(slot, page)], (slot, page)
+    # every owner's first, middle and last page is covered, and no page is the round's own
+    per_owner = {slot: sorted(p for s, p, *_ in spots if s == slot) for slot in range(4)}
+    assert per_owner[0] == [0, 16, 31] and per_owner[3] == [0, 32, 63], per_owner
+    assert cp4.pool_verify_spots(cp4.Round(1024, 0, 4096, 4), geo, lambda b: 1000 * b, pool) == []
+
+
 def test_the_history_block_binding_raises_outside_the_rows_table():
     """The binding CLAMPED (`min(max(block, 0), width - 1)`), which is the same class of bug as the window
     page's clamp: a block the plan does not have scatters onto the last one it does. An empty table made the
