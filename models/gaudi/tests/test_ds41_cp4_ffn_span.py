@@ -119,24 +119,38 @@ def _case(seed: int, T: int):
 
     truth = np.zeros((H, T), np.float64)
     stage = {}  # per (token, route) the SwiGLU'd activation and its scale, for the first few tokens
+    # GROUPED BY EXPERT, ONE DEQUANT A EXPERT. The dequant of both expert matrices (8.8 M values) was inside
+    # the token x route loop (T * K = 24,576 iterations): the oracle took tens of minutes and OOM'd, which
+    # kept the routed-MoE gates from running. One dequant a expert (E = 384) and one matmul a expert over its
+    # (token, route) pairs is the same arithmetic -- every pair is a column, and the K routes of a token are
+    # distinct experts, so no column repeats inside a group.
+    xq_f = fp8_value(xq) * xs[None, :]  # (H, T) float64: the token quantization the round's gather carries
+    pairs: dict[int, list[tuple[int, int]]] = {}
     for i in range(T):
-        xv = fp8_value(xq[:, i]) * xs[i]
         for k in range(K):
-            e = int(ids[k, i])
-            W13 = mx4_values(c13[e].reshape(2 * W, H // 2), s13[e].reshape(2 * W, H // 32))
-            yy = bf16_round((W13 @ xv).astype(np.float32))
-            gate = np.concatenate([yy[:w0], yy[2 * w0 : 2 * w0 + t]])
-            up = np.concatenate([yy[w0 : 2 * w0], yy[2 * w0 + t :]])
-            g = np.minimum(gate.astype(np.float64), LIM)
-            u = np.clip(up.astype(np.float64), -LIM, LIM)
-            hsw = g * (1.0 / (1.0 + np.exp(-g))) * u
-            sc = pow2_scale(float(np.abs(hsw).max()))
-            hv = fp8_value(fp8_byte(hsw / sc, np.zeros(W, np.int64))) * sc
-            W2 = mx4_values(c2n[e].reshape(H, W // 2), s2n[e].reshape(H, W // 32))
-            y2k = bf16_round((W2 @ hv).astype(np.float32))
-            truth[:, i] += float(wts[k, i]) * y2k
+            pairs.setdefault(int(ids[k, i]), []).append((i, k))
+    for e, plist in pairs.items():
+        cols = np.array([i for i, _ in plist], np.int64)
+        ks_ = np.array([k for _, k in plist], np.int64)
+        W13 = mx4_values(c13[e].reshape(2 * W, H // 2), s13[e].reshape(2 * W, H // 32))
+        yy = bf16_round((W13 @ xq_f[:, cols]).astype(np.float32))  # (2W, m)
+        gate = np.concatenate([yy[:w0], yy[2 * w0 : 2 * w0 + t]], axis=0)
+        up = np.concatenate([yy[w0 : 2 * w0], yy[2 * w0 + t :]], axis=0)
+        g = np.minimum(gate.astype(np.float64), LIM)
+        u = np.clip(up.astype(np.float64), -LIM, LIM)
+        hsw = g * (1.0 / (1.0 + np.exp(-g))) * u  # (W, m)
+        sc = np.array(
+            [pow2_scale(float(np.abs(hsw[:, j]).max())) for j in range(hsw.shape[1])], np.float64
+        )
+        hv = (
+            fp8_value(fp8_byte(hsw / sc[None, :], np.zeros(hsw.shape, np.int64))) * sc[None, :]
+        )  # (W, m)
+        W2 = mx4_values(c2n[e].reshape(H, W // 2), s2n[e].reshape(H, W // 32))
+        y2k = bf16_round((W2 @ hv).astype(np.float32))  # (H, m)
+        truth[:, cols] += y2k * wts[ks_, cols][None, :].astype(np.float64)
+        for j, (i, k) in enumerate(plist):
             if i < 3:
-                stage[(i, k)] = (hsw, sc, y2k)
+                stage[(i, k)] = (hsw[:, j], sc[j], y2k[:, j])
     return dev, truth, stage
 
 
