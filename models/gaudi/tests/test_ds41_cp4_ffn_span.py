@@ -178,6 +178,7 @@ def test_cp4_routed_matches_numpy(device, recipes, seed):
     The output is BF16 (the combine writes bf16 for the bf16 reduce-scatter), so the bar stays 1e-2: a bf16
     rounding of the output is ~0.4 % at most."""
     from resin_models_gaudi.deepseek_v41 import layers as L
+    from resin_models_gaudi.deepseek_v41.weights import even_odd_rows
 
     T = 4096
     dev, truth, _stage = _case(seed, T)
