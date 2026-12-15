@@ -330,9 +330,13 @@ def test_prefill_compressed_span(device, recipes, seed):
     try:
         chain.launch(0)  # pre
         chain.launch(1)  # gslot
-        # part p's slots table at byte 4*8*Sp*p of the launch's records (Sp = 4)
+        # part p's slots table is `Sp` columns of `IX_SLOT_STRIDE` i32 = 4*IX_SLOT_STRIDE*Sp bytes apart
+        # (Sp = 4: 1024 B), and each section address must be 256-byte aligned. `128 * p` was the pre-cf37108
+        # stride (8 i32 per record): with IX_SLOT_STRIDE = 64 i32 part 1 sat at addr mod 256 = 128 and
+        # Synapse refused the section.
+        Sp = 8 // 2
         base = chain.bufs["ix_rec"][0]
-        chain.launch(2, {f"ix_slots.p{p}": base + 128 * p for p in range(2)})
+        chain.launch(2, {f"ix_slots.p{p}": base + 4 * L.IX_SLOT_STRIDE * Sp * p for p in range(2)})
         chain.sync()
         tile = chain.download("ix_score", (T, ixrows), np.float32)
         merge = np.zeros((T, run + ixrows), np.float32)

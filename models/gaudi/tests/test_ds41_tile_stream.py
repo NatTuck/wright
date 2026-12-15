@@ -285,7 +285,12 @@ def test_tile_stream_vs_official(device, recipes):
     print(f"  DBG ar_pre[0,:8]={_ar_pre[0,:8].tolist()} ar_pre[1,:8]={_ar_pre[1,:8].tolist()} ar_pre[128,:8]={_ar_pre[128,:8].tolist()}")
     chain.launch(1)  # gslot
     base = chain.bufs["ix_rec"][0]
-    chain.launch(2, {f"ix_slots.p{p}": base + 128 * p for p in range(2)})  # score
+    # PART p'S SLOT TABLE IS `Sp` COLUMNS OF `IX_SLOT_STRIDE` i32 = 4*IX_SLOT_STRIDE*Sp BYTES APART (Sp = 4:
+    # 1024 B), and each section's address must be 256-byte aligned. `base + 128 * p` was the pre-cf37108
+    # stride (8 i32 per record); with IX_SLOT_STRIDE = 64 i32 part 1 sat at addr mod 256 = 128 and Synapse
+    # refused the section ("Sections' validation failure", status 30).
+    Sp = 8 // 2
+    chain.launch(2, {f"ix_slots.p{p}": base + 4 * L.IX_SLOT_STRIDE * Sp * p for p in range(2)})  # score
     chain.sync()
     tile = chain.download("ix_score", (T, ixrows), np.float32)
     merge = np.zeros((T, run + ixrows), np.float32)

@@ -104,14 +104,21 @@ def _case(seed: int, T: int):
         ww = rng.random(K).astype(np.float64)
         wts[:K, i] = RSCALE * ww / ww.sum()
 
+    # THE UPLOAD CONVENTION: `Run` hands a numpy array over as raw bytes, and a recipe tensor is
+    # DIM-0-CONTIGUOUS (flat index i + rows*t for a (rows, T) tensor), so a (H, T) or (64, T) tensor takes a
+    # (T, H) / (T, 64) numpy array -- the TRANSPOSE of the tensor's (row, col) view. `Run` returns persistent
+    # tensors shape-reversed for the same reason (hence `.T` on the downloads). Passing the untransposed
+    # arrays scrambled every input: exact norms, cos ~0, rel sqrt(2) -- and the page-size gate's scramble
+    # changes with T, which is why PS64 vs PS128 differed by a permutation too.
     dev = {
         "meta": np.array([0, T, 0, 0], np.int32),
-        "cp4_xq": xq, "cp4_xs": xs.reshape(1, T), "cp4_ids": ids, "cp4_wts": wts,
-        "cp4_moe_acc": np.zeros((H, T), np.uint16),  # bf16: the combine writes bf16 (bf16 reduce-scatter)
-        "cp4_zero_b": np.zeros((H, T), np.uint16), "cp4_zero": np.zeros((1, T), np.float32),
+        "cp4_xq": np.ascontiguousarray(xq.T), "cp4_xs": xs.reshape(1, T),
+        "cp4_ids": np.ascontiguousarray(ids.T), "cp4_wts": np.ascontiguousarray(wts.T),
+        "cp4_moe_acc": np.zeros((T, H), np.uint16),  # bf16: the combine writes bf16 (bf16 reduce-scatter)
+        "cp4_zero_b": np.zeros((T, H), np.uint16), "cp4_zero": np.zeros((1, T), np.float32),
         "x13": c13.reshape(E, -1), "x13.s": s13.reshape(E, -1), "x13.k": k13, "x13.c": x13c,
         "x2": c2, "x2.s": s2, "x2.k": k2, "x2.c": x2c,
-        "cp4_dbg_gidx": np.zeros(1, np.int32), "cp4_dbg_bm": np.zeros((64, T), np.int32),
+        "cp4_dbg_gidx": np.zeros(1, np.int32), "cp4_dbg_bm": np.zeros((T, 64), np.int32),
         "cp4_dbg_cntm": np.zeros((E, 24), np.int32), "cp4_dbg_po": np.zeros(E, np.int32),
         "cp4_dbg_pe": np.zeros(1, np.int32),
         # NO `cp4_dbg_hq` / `cp4_dbg_hsl`: those two are `capture=True` keeps, and `cp4_routed_graph` is built
@@ -208,16 +215,14 @@ def test_cp4_routed_page_size_does_not_change_the_result(device, recipes, seed):
 
     big_dev = {k: v for k, v in dev.items()}
     big_dev["meta"] = np.array([0, 4096, 0, 0], np.int32)
-    for name in ("cp4_xq", "cp4_moe_acc"):
-        a = np.zeros((H, 4096), big_dev[name].dtype)
-        a[:, :2048] = dev[name]
+    # the (T, ...) inputs grow along dim 0 (the token axis, which is the numpy row axis under the convention
+    # above); the (1, T) scalars grow along dim 1
+    for name in ("cp4_xq", "cp4_ids", "cp4_wts", "cp4_moe_acc", "cp4_zero_b", "cp4_dbg_bm"):
+        a = np.zeros((4096,) + dev[name].shape[1:], dev[name].dtype)
+        a[:2048] = dev[name]
         big_dev[name] = a
     for name in ("cp4_xs", "cp4_zero"):
-        a = np.zeros((1, 4096), big_dev[name].dtype)
-        a[:, :2048] = dev[name]
-        big_dev[name] = a
-    for name in ("cp4_ids", "cp4_wts", "cp4_zero_b", "cp4_dbg_bm"):
-        a = np.zeros((64, 4096), big_dev[name].dtype) if name != "cp4_zero_b" else np.zeros((H, 4096), big_dev[name].dtype)
+        a = np.zeros((1, 4096), dev[name].dtype)
         a[:, :2048] = dev[name]
         big_dev[name] = a
     from resin_models_gaudi.glm5_3_flash.layers import paged_shape

@@ -102,15 +102,23 @@ def test_cp4_combine_row_orders(device, recipes):
     dims = L.Dims(hidden=H, heads=64, head_dim=512, q_lora=1536, o_lora=1024, groups=8, expert=576,
                   experts=E, top=6, vocab=16160, eps=1e-20, hc_iters=20, hc_eps=1e-6, limit=10.0,
                   route_scale=1.5, ranks=4, gather_tokens=0)
+    # THE UPLOAD CONVENTION, and it is the same one the (T, 64) tables above already follow: `Run` hands a
+    # numpy array over as raw bytes, and a recipe tensor is DIM-0-CONTIGUOUS (flat index i + rows*t for a
+    # (rows, T) tensor). So a (H, T) tensor takes a (T, H) numpy array -- the TRANSPOSE of the tensor's own
+    # (row, col) view. Passing (H, T) scrambled every input: a permutation of a random matrix has exact norms
+    # and cos ~0, i.e. the rel sqrt(2) / cos 0.00 every arm was showing (and the page-size gate too, whose
+    # scramble changes with T). `got` comes back (T, H) from `Run` for the same reason, hence `got.T`.
     recv16 = (recv.view(np.uint32) >> 16).astype(np.uint16)
-    inputs = {"cp4_moe_recv": recv16, "cp4_sh": (sh_raw.view(np.uint32) >> 16).astype(np.uint16),
+    sh16 = (sh_raw.view(np.uint32) >> 16).astype(np.uint16)
+    inputs = {"cp4_moe_recv": np.ascontiguousarray(recv16.T),
+              "cp4_sh": np.ascontiguousarray(sh16.T),
               "cp4_sh_s": shs, "cp4_one_c": c, "cp4_one_s": one_s, "cp4_identity": ident,
               "cp4_one_w": one_w}
     want = (recv_nat + bf16_round(sh_raw[iv]) * shs).astype(np.float64)
 
     # THE TWO TERMS ALONE, to name which one the kernel mishandles
-    zero_sh = dict(inputs, cp4_sh=np.zeros((H, T), np.uint16))
-    zero_y = dict(inputs, cp4_moe_recv=np.zeros((H, T), np.uint16))
+    zero_sh = dict(inputs, cp4_sh=np.zeros((T, H), np.uint16))
+    zero_y = dict(inputs, cp4_moe_recv=np.zeros((T, H), np.uint16))
     out = {}
     for name, graph in (("natural", _natural_arm(device, dims, T)),
                         ("sigma", L.cp4_moe_add_graph(device, dims, T)),
@@ -121,14 +129,15 @@ def test_cp4_combine_row_orders(device, recipes):
         ins = inputs
         if name == "natural":
             # the same routed product in NATURAL order: what the widening cannot read
-            ins = dict(inputs, cp4_moe_recv=(recv_nat.view(np.uint32) >> 16).astype(np.uint16))
+            ins = dict(inputs, cp4_moe_recv=np.ascontiguousarray(
+                (recv_nat.view(np.uint32) >> 16).astype(np.uint16).T))
         elif name.endswith("routed_only"):
             ins = zero_sh
         elif name.endswith("shared_only"):
             ins = zero_y
         elif name.endswith("ones"):
-            ins = dict(inputs, cp4_moe_recv=np.full((H, T), 0x3F80, np.uint16),
-                       cp4_sh=np.zeros((H, T), np.uint16))
+            ins = dict(inputs, cp4_moe_recv=np.full((T, H), 0x3F80, np.uint16),
+                       cp4_sh=np.zeros((T, H), np.uint16))
         outs = [n for n in ("p_out", "X_out", "c_out") if n in run.recipe.persistent]
         got = run({k: v for k, v in ins.items() if k in run.recipe.persistent}, outs)["p_out"]
         # `Run` returns persistent tensors shape-reversed: p_out comes back (T, H)
