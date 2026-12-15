@@ -3123,6 +3123,80 @@ def test_the_round_program_re_lists_its_ops_and_fills_the_rounds_fields():
     assert r1["win_copy"][(0, 1)].base == "win_lin"
 
 
+def test_the_program_template_is_built_at_load_and_the_first_round_re_lists_it():
+    """THE 535-547 ms TEMPLATE BUILD IS PAID AT LOAD, NOT ON THE PREFILL'S CRITICAL PATH.
+
+    `_cp4_program_template` is geometry-independent and used to be built inside the FIRST round's
+    `_cp4_program`, i.e. after the prompt arrived. `_cp4_warm_template` builds it at the end of `_cp4_attach`
+    and parks it in the SAME cache under the SAME key, so the first round RE-LISTS it: the op list the round
+    runs is the object the load built, and no geometry builds a second template.
+    """
+    import inspect as _inspect
+
+    from resin_models_gaudi.deepseek_v41 import model as _m
+
+    m = _prog_model()
+    built = []
+    real = m._cp4_program_template
+
+    def counting(tp, owner=None):
+        built.append((tp, owner))
+        return real(tp, owner)
+
+    m._cp4_program_template = counting
+    m._cp4_warm_template()
+    assert built == [(1024, None)], f"the warm build did not run once for (tp, None): {built}"
+    assert list(m._cp4_templates) == [(1024, None)], "the warm build did not park under the round's key"
+    tmpl = m._cp4_templates[(1024, None)]
+    p1 = m._cp4_program(cp4.Round(1024, 0, 4096))
+    p2 = m._cp4_program(cp4.Round(1024, 4096, 3840))
+    assert built == [(1024, None)], "a round rebuilt the template the load already built"
+    assert len(m._cp4_templates) == 1
+    assert p1["attn"][(0, 0)][0] is tmpl["attn"][(0, 0)][0], "the round did not run the warmed op list"
+    assert p2["attn"][(0, 0)][0] is tmpl["attn"][(0, 0)][0]
+    m._cp4_warm_template()
+    assert built == [(1024, None)], "a second warm rebuilt the template"
+    # and the warm runs at LOAD, after the buffers it reads exist: `_cp4_attach` allocates them and only then
+    # warms, so no address in the template can be a stale or absent buffer
+    src = _inspect.getsource(_m.DeepSeekV41Gaudi._cp4_attach)
+    assert "self._cp4_warm_template()" in src, "`_cp4_attach` does not warm the template at load"
+    assert src.rindex("self._cp4_buffers()") < src.rindex("self._cp4_warm_template()"), (
+        "the template was warmed before the CP4 buffers it reads were allocated"
+    )
+    assert src.rindex("self._cp4_replicate()") < src.rindex("self._cp4_warm_template()")
+
+
+def test_a_capture_build_is_not_pre_warmed():
+    """The capture key is the round's OWNER, a property of the prompt: a prebuild under `None` would be paid
+    for and never hit, so capture mode warms nothing and builds on its first round as it always did."""
+    m = _prog_model()
+    m._cp4_capture = True
+    # the capture probes read `cp4.buf_size.get(name, 0)` for the load's own capture buffers; the stub's
+    # `defaultdict` answers 0 to `.get`, so give it a view that reports them as allocated (the real
+    # `_cp4_buffers` sizes every one of them)
+    class _Big(dict):
+        def get(self, name, default=0):
+            return 1 << 30
+
+    m.cp4.buf_size = _Big()
+    built = []
+    real = m._cp4_program_template
+
+    def counting(tp, owner=None):
+        built.append((tp, owner))
+        return real(tp, owner)
+
+    m._cp4_program_template = counting
+    m._cp4_warm_template()
+    assert built == [], "capture mode pre-warmed a template no round can key"
+    assert getattr(m, "_cp4_templates", {}) == {}
+    rnd = cp4.Round(1024, 0, 4096)
+    p = m._cp4_program(rnd)
+    assert built == [(1024, rnd.owner)], "the capture key is not the round's owner"
+    assert list(m._cp4_templates) == [(1024, rnd.owner)]
+    assert [pl[3] for _, pl in p["head_bcast"]] == [rnd.owner.rank] * 3
+
+
 # ------------------------------------------------------------------ the bounded stream (route (b))
 def test_the_stream_tables_name_the_staging_pages_and_each_column_s_visible_count():
     """`cp4.stream_tables` is what binds the bounded stream's window gather to a round's LINEAR STAGING.
