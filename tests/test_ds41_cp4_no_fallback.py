@@ -9,13 +9,15 @@ worse than a crash, because nothing downstream can tell.
 
 The policy this file pins, which is NOT "raise on everything":
 
-  * a prefill row of at least ``CP4_MIN_TOKENS + 1`` (8,193) real tokens that is not a sub-176-token tail is
-    served by CP4, always;
-  * a row at or below ``CP4_MIN_TOKENS`` (8,192) takes the ordinary path -- SELECTION, not a fallback. The
-    threshold is a POLICY number (which implementation is faster), distinct from ``TMAX`` (2048), the
-    ordinary path's CAPABILITY width;
-  * a row shorter than the round's window ring at the end of a long prompt takes the ordinary path --
-    an ALLOWED TAIL, not a fallback (it cannot be padded, and a 176-token round is ~95% padding);
+  * a prefill row of at least ``CP4_MIN_ROUND_TOKENS`` (2,560) real tokens whose prompt ends above
+    ``CP4_MIN_TOKENS`` (2,048) is served by CP4, always;
+  * a row whose prompt ends at or below ``CP4_MIN_TOKENS`` (2,048) takes the ordinary path -- SELECTION, not
+    a fallback. The threshold is a POLICY number (which implementation is faster), distinct from ``TMAX``
+    (2048), the ordinary path's CAPABILITY width;
+  * a row shorter than ``CP4_MIN_ROUND_TOKENS`` (2,560) at the end of a long prompt takes the ordinary path --
+    an ALLOWED TAIL, not a fallback: a padded round is a full 4,096-token round in SHAPE (~0.9 s) while the
+    ordinary path serves a 256-token prefix-cache tail in ~0.1 s. Below the round's window ring (176) a row
+    cannot be padded at all;
   * a row that SHOULD have been a round and was not is an immediate raise. That is the only thing this
     file refuses.
 
@@ -45,7 +47,7 @@ TP = 1024
 RANKS = 4
 ROUND = TP * RANKS  # 4096: one round's global tokens
 # a start position above the policy threshold, so a row there is CP4's business and not selection
-DEEP = C4.CP4_MIN_TOKENS  # 8192: a multiple of the round and of the ordinary path's bucket width
+DEEP = 8192  # a multiple of the round and of the ordinary path's bucket width, and above CP4_MIN_TOKENS
 
 
 def _no_fallback(*_args, **_kwargs):
@@ -136,13 +138,13 @@ def test_a_prompt_at_or_below_the_policy_threshold_takes_the_ordinary_path():
     """`<= CP4_MIN_TOKENS` is SELECTION, not a fallback: the ordinary path is the cheaper one there, and the
     policy keeps it. A raise here would be a crash on a perfectly ordinary prompt.
 
-    Both sides of the boundary are asserted, because an off-by-one here silently moves 8,192 tokens of
-    traffic onto the slower arm -- or leaves 8,193 on it.
+    Both sides of the boundary are asserted, because an off-by-one here silently moves 2,048 tokens of
+    traffic onto the slower arm -- or leaves 2,049 on it.
     """
-    assert C4.CP4_MIN_TOKENS == 8192, "the policy threshold moved; this test's boundary is now wrong"
-    assert not C4.selected("1", TP, 8192, RANKS, TMAX), "8,192 must take the ordinary path"
-    assert C4.selected("1", TP, 8193, RANKS, TMAX), "8,193 must take CP4"
-    for length in (1, 512, TMAX, 8192):
+    assert C4.CP4_MIN_TOKENS == 2048, "the policy threshold moved; this test's boundary is now wrong"
+    assert not C4.selected("1", TP, 2048, RANKS, TMAX), "2,048 must take the ordinary path"
+    assert C4.selected("1", TP, 2049, RANKS, TMAX), "2,049 must take CP4"
+    for length in (1, 512, 1024, TMAX):
         assert not C4.selected("1", TP, length, RANKS, TMAX), length
         stub = runner(ordinary=True)
         rnd, reason = C4.plan_route(TP, RANKS, TMAX, 1, [0], [length])
@@ -160,6 +162,7 @@ def test_a_tail_shorter_than_the_ring_takes_the_ordinary_path():
     176-token round would be ~95% padding. The ordinary path serves it, reading the KV and the Engram
     Context the round before it wrote -- which is what the round's 176-row window-ring publication is for.
     """
+    # the GEOMETRIC tail: shorter than the round's window ring, so it cannot be padded at all
     tail = C4.MIN_ROUND_TOKENS - 1
     assert C4.plan_round(TP, DEEP, DEEP + tail, RANKS) is None
     # the prompt END is above the policy threshold, so this is a tail and not selection
@@ -169,11 +172,37 @@ def test_a_tail_shorter_than_the_ring_takes_the_ordinary_path():
     stub = runner(ordinary=True)
     assert Runner._forward_cp4(stub, plan(1, [DEEP], [tail])) == "ordinary"
     assert stub.called == ["ordinary"]
-    # and the same row BELOW the threshold is selection, not a tail: both land on the ordinary path, and
-    # the distinction matters because only the tail reads the round's published state
-    rnd, reason = C4.plan_route(TP, RANKS, TMAX, 1, [ROUND], [tail])
+    # and the same row at position 0 (its prompt ends BELOW the threshold) is selection, not a tail: both
+    # land on the ordinary path, and the distinction matters because only the tail reads the round's
+    # published state
+    rnd, reason = C4.plan_route(TP, RANKS, TMAX, 1, [0], [tail])
     assert rnd is None and reason is None
-    assert not C4.selected("1", TP, ROUND + tail, RANKS, TMAX)
+    assert not C4.selected("1", TP, tail, RANKS, TMAX)
+
+
+def test_a_tail_below_the_policy_floor_takes_the_ordinary_path():
+    """The POLICY tail: a row shorter than ``CP4_MIN_ROUND_TOKENS`` (2,560) whose prompt ends above the
+    threshold. The measured case is the prefix-cache tail: every aligned split of a long prompt ends in a
+    256-token row (``replay_suffix_tokens``), which as a padded round cost 1.607 s -- a padded round is a
+    full 4,096-token round in SHAPE -- against ~0.1 s as an ordinary row.
+
+    It is still expressible as a round (`plan_round` is the geometric question), so this is the ROUTE's
+    decision and the boundary is asserted on both sides of the floor.
+    """
+    floor = C4.CP4_MIN_ROUND_TOKENS
+    assert floor == 2560 and C4.MIN_ROUND_TOKENS == 176
+    # the 256-token tail of a 20,480-token prompt: above the threshold, below the floor
+    assert C4.selected("1", TP, 20480, RANKS, TMAX)
+    assert C4.plan_round(TP, 20480 - 256, 20480, RANKS).n_real == 256
+    assert C4.plan_route(TP, RANKS, TMAX, 1, [20480 - 256], [256]) == (None, None)
+    stub = runner(ordinary=True)
+    assert Runner._forward_cp4(stub, plan(1, [20480 - 256], [256])) == "ordinary"
+    assert stub.called == ["ordinary"]
+    # the floor itself: a row of `floor` tokens IS a round (a padded one unless it fills the round)
+    rnd, reason = C4.plan_route(TP, RANKS, TMAX, 1, [20480 - floor], [floor])
+    assert reason is None and rnd is not None and rnd.n_real == floor
+    rnd, reason = C4.plan_route(TP, RANKS, TMAX, 1, [20480 - (floor - 1)], [floor - 1])
+    assert rnd is None and reason is None
 
 
 def test_the_refusal_is_never_a_short_row():
@@ -196,6 +225,10 @@ def test_the_refusal_is_never_a_short_row():
             # otherwise the row is selection (at or below the threshold), an allowed tail, or a round --
             # and none of those may raise. This is the whole point: the refusal never fires on a short row.
             assert reason is None, (start, length, reason)
+            if planned is not None and length < C4.CP4_MIN_ROUND_TOKENS:
+                # an allowed tail BY POLICY: expressible as a padded round, not worth running as one
+                assert rnd is None, (start, length)
+                continue
             assert rnd == planned, (start, length)
             # `rnd is None` here means selection (the prompt ends at or below the threshold, so even a row
             # longer than a round is the ordinary path's business -- the chunker splits it) or an allowed
@@ -308,7 +341,7 @@ def test_plan_route_agrees_with_the_planner():
     """`plan_route` must not restate `selected`/`plan_round`: it calls them and returns `plan_round`'s own
     Round. This pins the agreement over the interesting lengths, so a future change to either predicate
     cannot leave the runner's decision disagreeing with the planner's."""
-    for length in (1, 175, 176, 2048, 4096):
+    for length in (1, 175, 176, 2048, 2560, 4096):
         for start in (0, 4096, DEEP):
             rnd, reason = C4.plan_route(TP, RANKS, TMAX, 1, [start], [length])
             assert reason is None, (length, start, reason)
@@ -317,6 +350,10 @@ def test_plan_route_agrees_with_the_planner():
                 if C4.selected("1", TP, start + length, RANKS, TMAX)
                 else None
             )
+            # `plan_round` is the geometric question; the ROUTE adds the policy floor on a row's length
+            if planned is not None and length < C4.CP4_MIN_ROUND_TOKENS:
+                assert rnd is None, (length, start)
+                continue
             assert rnd == planned, (length, start)
 
 
@@ -374,17 +411,17 @@ def _guarded(reached):
 
 
 def test_cp4_off_refuses_a_prefill_above_the_threshold_before_execution(monkeypatch):
-    """The forbidden case, in the arm where CP4 is off: 8,193 tokens of prefill is CP4's business, so the
+    """The forbidden case, in the arm where CP4 is off: 2,049 tokens of prefill is CP4's business, so the
     ordinary path must NOT run it -- and the refusal comes before the executor is called, not after."""
     _cp4_off(monkeypatch)
-    assert C4.CP4_MIN_TOKENS == 8192, "the policy threshold moved; this test's boundary is now wrong"
+    assert C4.CP4_MIN_TOKENS == 2048, "the policy threshold moved; this test's boundary is now wrong"
     reached = []
     guarded = _guarded(reached)
     with pytest.raises(RuntimeError) as caught:
         guarded(plan(1, [0], [C4.CP4_MIN_TOKENS + 1]))
     message = str(caught.value)
     assert "CP4 prefill is OFF" in message and C4.SWITCH_ENV in message
-    assert "lengths [8193]" in message and "above 8192 tokens" in message
+    assert "lengths [2049]" in message and "above 2048 tokens" in message
     assert "ENABLE_DEBUG_ONLY_CONFIGS" in message
     assert reached == [], "the ordinary path ran a prefill it must refuse"
     # THE TOTAL IS REFUSED TOO, not only a single row: three 4,096-token rows in one step is 12,288 tokens
@@ -403,7 +440,7 @@ def test_cp4_off_serves_the_ordinary_path_at_or_below_the_threshold(monkeypatch)
     assert guarded(plan(1, [0], [C4.CP4_MIN_TOKENS])) == "ordinary"
     assert guarded(plan(1, [0], [TMAX])) == "ordinary"
     # two rows whose TOTAL is exactly the threshold: also at it
-    assert guarded(plan(2, [0, 0], [ROUND, ROUND])) == "ordinary"
+    assert guarded(plan(2, [0, 0], [1024, 1024])) == "ordinary"
     assert len(reached) == 3
     # decode is not a prefill and is untouched, at any length
     assert guarded(plan(1, [0], [1], phase=BatchPhase.DECODE)) == "ordinary"

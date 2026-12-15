@@ -824,8 +824,9 @@ def _teacher_forced(engine, names, prompts, reference, k: int, n_predict: int, m
             want = _reference_ids(reference, name)[j]
             out.setdefault(name, {"positions": []})
             # WHAT DECIDED THIS POSITION. Forcing a token makes the prompt 20,480 + j tokens, and the last row
-            # of that prompt is a TAIL (shorter than MIN_ROUND_TOKENS) unless j is large enough to fill a row --
-            # so at j=1..3 the deciding row is an ordinary tail reading the CP4 rounds' KV, not a CP4 round. A
+            # of that prompt is a TAIL (shorter than CP4_MIN_ROUND_TOKENS) unless j is large enough to fill a
+            # row -- so at j=1..3 the deciding row is an ordinary tail reading the CP4 rounds' KV, not a CP4
+            # round. A
             # report that called all four positions "CP4" would be wrong about three of them, so the route is
             # recorded per position from the model's own router.
             route = _row_split(model, live[name]) if model is not None else None

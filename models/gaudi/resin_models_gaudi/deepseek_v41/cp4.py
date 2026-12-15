@@ -115,9 +115,12 @@ still takes ``tp`` as a PARAMETER -- the tests exercise 2,048 and 4,096 to check
 has exactly one value, and it is this one.
 """
 MIN_ROUND_TOKENS = WIN_RING
-"""the reference refuses a padded round shorter than its window ring (``run_prefill_cp4_round``)"""
+"""the GEOMETRIC floor: the reference refuses a padded round shorter than its window ring
+(``run_prefill_cp4_round``), because a padded round shorter than the ring would have its round-ending ring
+reach before the round. This is a fact about the design, not a policy -- see ``CP4_MIN_ROUND_TOKENS`` for
+the policy one."""
 
-CP4_MIN_TOKENS = 8192
+CP4_MIN_TOKENS = 2048
 """The POLICY threshold: the prompt length above which CP4 is cheaper than the ordinary full-layer path.
 
 NOT the same quantity as ``TMAX`` (2048, ``model.py``), and the two must not be conflated:
@@ -127,28 +130,44 @@ NOT the same quantity as ``TMAX`` (2048, ``model.py``), and the two must not be 
 * ``CP4_MIN_TOKENS`` is a POLICY choice -- which of two working implementations is faster at this length.
   ``min_prompt``/``selected``/``plan_route`` use this one.
 
-WHY 8,192. Two measured points put the ordinary path at 307 us/token at 2 K rising to 479 at 14 K, and CP4
-at roughly 407 flat -- so the crossover is somewhere near 9,000-10,000 tokens. 8,192 sits conservatively
-below it, is a multiple of the ordinary path's 2,048 bucket width (so an 8,192-token prompt is exactly four
-clean rows), and leaves the ordinary path serving the band where it is measurably faster.
+WHY 2,048 (IT WAS 8,192). The old value was derived from a 1.63 s round against ~400 us/token ordinary,
+i.e. a crossover near 9,000-10,000 tokens. BOTH SIDES MOVED: a round is now 0.82-0.96 s (batches 1 and 2 of
+the round pipeline: no dead window attention, coalesced window copies, no head or sampler on an unsampled
+round, asynchronous table uploads, one geometry-independent op list), which is ~210 us/token, while the
+ordinary path measured 408 us/token at 4 K and 526 at 8 K on four cards. The crossover is therefore near
+2,048-2,560 tokens, and 2,048 is ``TMAX``: the ordinary path's own widest bucket, so a prompt at or below it
+is one ordinary row and a prompt above it is CP4's business.
 
-THIS IS AN ESTIMATE FROM TWO MEASURED POINTS, NOT A MEASURED CROSSOVER. The exact crossing is unmeasured
-and is expected between 8,000 and 11,000. It is a KNOWN OPTIMISATION POINT worth up to ~40 % throughput
-across the 2 K-9 K band if it is wrong. Measuring it is 4 K / 6 K / 8 K / 10 K / 12 K on both arms -- six
-boots -- and belongs on the list for when throughput matters again, not now. Consistency first: one prefill
-implementation above the threshold is what makes a correctness measurement mean anything.
+ROUTING IS PER ROW ON THE ROW'S END, and a row is ``4 * Tp`` = 4,096 tokens wide, so this threshold decides
+which CHUNKS of a longer prompt are rounds. A 20,480-token prompt with the prefix cache on splits
+``[4096, 4096, 4096, 4096, 3840, 256]`` (``crates/resin-core/tests/cp4_chunking.rs``), i.e. rows ending
+4096 / 8192 / 12288 / 16384 / 20224 / 20480; at 8,192 the first two were ordinary and those two chunks cost
+3.83 s of a measured 8.13 s prompt, while at 2,048 the first five are rounds and the 256-token last row is
+an ALLOWED TAIL (``CP4_MIN_ROUND_TOKENS``).
 
-THE SECOND HALF OF THE SAME NOTE, AND IT IS MEASURED, NOT ASSUMED: CP4's rate is a SAWTOOTH, because a
-round is always ``4 * Tp`` tokens and a row that does not fill one pays for the padding. The chunker does
-NOT split a prompt evenly -- ``crates/resin-core/tests/cp4_chunking.rs`` pins what it does, and at this
-geometry (chunk 4096, alignment 256, replay 256) a 14,336-token prompt becomes
-``[4096, 4096, 4096, 1792, 256]``: five rounds = 20,480 round-token slots for 14,336 real tokens, i.e.
-**42.9 % of the round budget is padding at that length**. (The observation that 14,336 split as
-``4 x 3,584`` could not be reproduced from this chunker; it produces the ragged-tail split above.)
+THE SAWTOOTH IS STILL REAL: a round is always ``4 * Tp`` tokens and a row that does not fill one pays for
+the padding, and the chunker does NOT split a prompt evenly -- a 14,336-token prompt becomes
+``[4096, 4096, 4096, 1792, 256]``, 20,480 round-token slots for 14,336 real tokens (42.9 % overhead). What
+the tail floor changed is who pays it: the 1,792- and 256-token rows of that split are now ordinary rows, so
+only the full rows are rounds. Making the planner prefer even rows across the rounds a prompt needs is still
+the bigger lever for a prompt that does not divide the round.
+"""
 
-So the sawtooth is NOT handled, and for a prompt that does not divide the round, CHUNKER ALIGNMENT IS THE
-BIGGER LEVER -- the threshold is the small one. That is a named optimisation point next to the crossover
-above: make the planner prefer even rows across the rounds a prompt needs.
+CP4_MIN_ROUND_TOKENS = 2560
+"""The POLICY floor on a ROUND's row: a row shorter than this is an ALLOWED TAIL, served by the ordinary path.
+
+``MIN_ROUND_TOKENS`` (176) is the geometric floor and stays; this is the other question -- which
+implementation is FASTER for a short row. A padded round is a full ``4 * Tp``-token round in SHAPE, so it
+costs ~0.82-0.96 s whatever its real length, while the ordinary path costs ~0.45 ms a token. The measured
+case is the prefix-cache tail: ``replay_suffix_tokens = 256`` leaves every aligned split with a 256-token
+last row, which as a padded round cost **1.607 s** (submit 839 ms + sample 667 ms -- the tail is the prompt's
+END, so it is the row that samples) for 1.25 % of a 20k prompt's tokens, against ~0.10-0.26 s as an ordinary
+row. The break-even is ~2,048-2,560 tokens (a padded round ~0.9 s against ~0.45 ms/token), and 2,560 is also
+the length the ordinary path takes in two rows.
+
+Applied in ``plan_route`` (a row's route), NOT in ``plan_round``: ``plan_round`` is the geometric question
+"can this row be a round at all", and a padded 256-token round is perfectly expressible -- it is simply not
+worth running.
 """
 
 BF16_NEG_INF = 0xFF80
@@ -1998,6 +2017,10 @@ def min_prompt(cfg, tp: int, ranks: int = RANKS, ordinary_max: int | None = None
     value of ``ordinary_max`` no longer sets the floor -- it is the CAPABILITY fact (the ordinary path
     exists), and ``CP4_MIN_TOKENS`` is the POLICY one. Two quantities, two names.
 
+    This is the PROMPT-level floor. A ROW of such a prompt is a round only if it is at least
+    ``CP4_MIN_ROUND_TOKENS`` long; a shorter row is an allowed tail (``plan_route``), so a prompt between
+    ``CP4_MIN_TOKENS + 1`` and ``CP4_MIN_ROUND_TOKENS - 1`` is routed to the ordinary path as a tail.
+
     Without ``ordinary_max`` the ordinary path is not an option at all and the shortest prompt is one whole
     round (used by the harness and by tests that exercise the round in isolation).
     """
@@ -2036,17 +2059,18 @@ def plan_route(
     ``(round, None)``   serve this round.
     ``(None, None)``    the ordinary full-layer path. Two cases, and BOTH are correct rather than a
                         fallback: SELECTION (the row's prompt ends at or below ``CP4_MIN_TOKENS``, so
-                        the ordinary path is the cheaper one) and an ALLOWED TAIL (a row shorter than the
-                        round's window ring, which cannot be padded -- the round-ending ring would
-                        reach before the round -- and which would be ~95% padding inside a round).
+                        the ordinary path is the cheaper one) and an ALLOWED TAIL (a row shorter than
+                        ``CP4_MIN_ROUND_TOKENS``, where a padded round -- always a full round in shape --
+                        costs more than the ordinary path, or shorter than the round's window ring, which
+                        cannot be padded at all).
     ``(None, reason)``  refuse. This is the one case that was a silent delegation: a row that SHOULD
                         have been served by CP4 and was not.
 
-    The invariant, stated so it can be falsified: **a prefill row of at least ``min_prompt`` real tokens
-    that is not a sub-``MIN_ROUND_TOKENS`` tail is served by CP4; if CP4 cannot serve it, the engine
-    raises.** A row is "served by CP4" exactly when ``plan_round`` returns a round for it with
-    ``n_real == its length`` -- so the refusal condition is ``n_real >= MIN_ROUND_TOKENS and not
-    served``, never "this row is short".
+    The invariant, stated so it can be falsified: **a prefill row of at least
+    ``max(MIN_ROUND_TOKENS, CP4_MIN_ROUND_TOKENS)`` real tokens whose prompt ends above
+    ``CP4_MIN_TOKENS`` is served by CP4; if CP4 cannot serve it, the engine raises.** A row is "served by
+    CP4" exactly when ``plan_round`` returns a round for it with ``n_real == its length`` -- so the refusal
+    condition is ``length >= CP4_MIN_ROUND_TOKENS and not served``, never "this row is short".
 
     One derivation, shared with the planner: this calls ``selected`` and ``plan_round`` and returns
     ``plan_round``'s own ``Round``, so the caller does not re-derive it.
@@ -2066,6 +2090,13 @@ def plan_route(
             # SELECTION: at or below the ordinary path's own width.
             rounds.append(None)
             continue
+        if length < CP4_MIN_ROUND_TOKENS:
+            # AN ALLOWED TAIL BY POLICY: `selected` said this row's prompt is above the ordinary path's
+            # width, but a row this short is cheaper on the ordinary path than in a padded round, which is
+            # a whole round in shape whatever its real length (`CP4_MIN_ROUND_TOKENS`). The ordinary path
+            # serves it with the KV and the Engram Context the rounds before it wrote.
+            rounds.append(None)
+            continue
         rnd = plan_round(tp, start, end, ranks)
         if rnd is not None and rnd.n_real != length:
             return None, (
@@ -2074,9 +2105,9 @@ def plan_route(
                 f"than one round is more than a round, and the Engine caps a prefill row at the round's "
                 f"span (prefill_chunk_size). This is a chunking bug, not a short row."
             )
-        # `rnd is None` here means `end - start < MIN_ROUND_TOKENS`: an ALLOWED TAIL. `selected` already
-        # said this row's prompt is above the ordinary path's width, so it is the tail of a long prompt,
-        # and the ordinary path serves it with the KV and the Context the rounds before it wrote.
+        # `rnd is None` here means `end - start < MIN_ROUND_TOKENS`: an ALLOWED TAIL by the GEOMETRY (the
+        # row is shorter than the window ring, so it cannot be padded). The policy floor above already took
+        # every row shorter than CP4_MIN_ROUND_TOKENS.
         rounds.append(rnd)
     carriers = [i for i, rnd in enumerate(rounds) if rnd is not None]
     if not carriers:

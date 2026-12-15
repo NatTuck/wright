@@ -168,9 +168,10 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
             # THE PROMPT'S IDS AND ROW SPLIT, written from the SAME process as the run -- so the dump cannot
             # be a re-render that differs from what was executed, and it costs no extra boot. The row split is
             # what says whether a run actually reached CP4: rows are `prefill_chunk_size` tokens (4096 in a CP4
-            # build) and routing is per row on the row's END (`end >= CP4_MIN_TOKENS + 1`), so a 9216-token
-            # prompt is rows ending 4096 / 8192 / 9216 and only the LAST is a CP4 round. That is how the path
-            # stayed dead for two days: every run sat below the threshold and never took a round at all.
+            # build) and routing is per row on the row's END (`end > CP4_MIN_TOKENS`) and its LENGTH
+            # (`>= CP4_MIN_ROUND_TOKENS`), so a 9216-token prompt is rows ending 4096 / 8192 / 9216, of which
+            # the first two are rounds and the last is an allowed tail. That is how the path stayed dead for
+            # two days: every run sat below the old 8,192 threshold and never took a round at all.
             dump_ids = os.environ.get("RESIN_NEEDLE_DUMP_IDS")
             if dump_ids:
                 from resin_models_gaudi.deepseek_v41 import cp4 as _C4
@@ -182,12 +183,15 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
                 while cursor < len(tokens):
                     length = min(chunk, len(tokens) - cursor)
                     end = cursor + length
+                    # the model's own router, as `_forward_cp4` asks it: a row is a round only if its END is
+                    # above `CP4_MIN_TOKENS` AND its length is at least `CP4_MIN_ROUND_TOKENS` (else a tail)
+                    rnd, _reason = _C4.plan_route(1024, 4, _TMAX, 1, [cursor], [length])
                     rows.append(
                         {
                             "start": cursor,
                             "length": length,
                             "end": end,
-                            "cp4": bool(_C4.selected("1", 1024, end, 4, _TMAX)),
+                            "cp4": rnd is not None,
                         }
                     )
                     cursor = end

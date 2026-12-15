@@ -181,7 +181,7 @@ def _ordinary_prefill_guard(inner, rank):
     pipeline the product does not ship.
 
     THE RULE IS THE DESIGN'S OWN, not a new policy: ``cp4.selected`` says a prompt at or below
-    ``CP4_MIN_TOKENS`` (8,192) takes the ordinary path BY POLICY because it is faster there. Above it, the
+    ``CP4_MIN_TOKENS`` (2,048) takes the ordinary path BY POLICY because it is faster there. Above it, the
     ordinary path is not the product's prefill at all, so a CP4-off process must refuse rather than answer.
 
     ``ENABLE_DEBUG_ONLY_CONFIGS`` keeps the debug arm runnable -- the ordinary path is precisely what an A/B
@@ -397,11 +397,12 @@ class DeepSeekV41GaudiRunner:
         # TWO OF ITS THREE OUTCOMES ARE THE ORDINARY PATH AND NEITHER IS A FALLBACK:
         #   * SELECTION -- the row's prompt ends at or below `min_prompt` (2049 at TMAX=2048), so the
         #     ordinary path is the cheaper one. That is a choice, and it is the whole of the <= 2048 rule.
-        #   * AN ALLOWED TAIL -- a row shorter than the round's window ring (176) at the end of a long
-        #     prompt. It cannot be padded (the round-ending ring would reach before the round), and a
-        #     176-token round is ~95% padding, so the ordinary path is the right answer, not a workaround.
-        #     It reads the KV and the Engram Context the rounds before it wrote; the round publishes its
-        #     176 real rows into every rank's window ring for exactly that.
+        #   * AN ALLOWED TAIL -- a row shorter than `CP4_MIN_ROUND_TOKENS` (2,560) at the end of a long
+        #     prompt. A padded round is a full round in SHAPE, so it costs ~0.9 s whatever the row's length,
+        #     while the ordinary path serves the prefix-cache tail (256 tokens) in ~0.1 s. Below the
+        #     round's window ring (176) a row cannot be padded at all. It reads the KV and the Engram
+        #     Context the rounds before it wrote; the round publishes its 176 real rows into every rank's
+        #     window ring for exactly that.
         # The third outcome is the one this whole change is about: a row that SHOULD have been a round and
         # was not. That was a silent delegation to a different implementation, and it raises.
         rnd, reason = C4.plan_route(m.cp4_tp, m.nranks, TMAX, rows, starts, lengths)

@@ -783,14 +783,16 @@ def test_cp4_is_selected_only_by_its_switch_and_only_above_one_ordinary_row():
     assert cp4.selected("1", 1024, 4097)
     with pytest.raises(cp4.Cp4GeometryError, match="not a switch"):
         cp4.selected("2", 1024, 100000)
-    # with it, the floor is the POLICY threshold CP4_MIN_TOKENS (8192), not the ordinary path's capability
-    # width (TMAX = 2048): two quantities, two names. Both sides of the boundary are asserted.
-    assert cp4.CP4_MIN_TOKENS == 8192
+    # with it, the floor is the POLICY threshold CP4_MIN_TOKENS (2,048), not the ordinary path's capability
+    # width (TMAX = 2048): two quantities, two names -- they coincide in value now, which is a fact about
+    # the measurement, not about the derivation. Both sides of the boundary are asserted.
+    assert cp4.CP4_MIN_TOKENS == 2048
+    assert not cp4.selected("1", 1024, 2047, 4, 2048)
     assert not cp4.selected("1", 1024, 2048, 4, 2048)
-    assert not cp4.selected("1", 1024, 4095, 4, 2048)
-    assert not cp4.selected("1", 1024, 8192, 4, 2048)
-    assert cp4.selected("1", 1024, 8193, 4, 2048)
-    assert cp4.min_prompt(None, 1024, 4, 2048) == 8193
+    assert cp4.selected("1", 1024, 2049, 4, 2048)
+    assert cp4.selected("1", 1024, 4095, 4, 2048)
+    assert cp4.selected("1", 1024, 8192, 4, 2048)
+    assert cp4.min_prompt(None, 1024, 4, 2048) == 2049
     # a round is ranks * tp tokens, which is also the write span the cache layout must declare
     assert cp4.row_tokens(1024, 4) == 4096
     assert cp4.row_tokens(2048, 4) == 8192
@@ -901,15 +903,50 @@ def test_a_4096_token_prompt_is_one_plan_row_with_the_round_s_write_span():
     # the same prompt with the round's span: ONE row of 4096, which is exactly one round
     cp4_rows = _planner_rows(128 + cp4.row_tokens(1024) - 1, 4096)
     assert cp4_rows == [([0], [4096])]
-    # A 4096-TOKEN PROMPT IS ONE PLAN ROW AND ONE ROUND -- but since CP4_MIN_TOKENS it is SELECTED to the
-    # ordinary path (4096 <= 8192), so "one row" is the chunker's fact and the routing is the policy's. The
-    # two are separate questions and this test now pins both, so a change to either cannot silently move the
-    # other: the row is one round, and the routing says the ordinary path.
-    assert not cp4.selected("1", 1024, 4096, 4, 2048), "4096 is below the policy threshold"
+    # A 4096-TOKEN PROMPT IS ONE PLAN ROW AND ONE ROUND -- and since the policy threshold moved to 2,048 it is
+    # also ROUTED to CP4 (4096 > 2048, and 4096 >= CP4_MIN_ROUND_TOKENS), so the row is one round on both
+    # counts: the chunker's fact and the policy's agree here, and the two are asserted separately so a change
+    # to either cannot silently move the other.
+    assert cp4.selected("1", 1024, 4096, 4, 2048), "4096 is above the policy threshold"
+    rnd, reason = cp4.plan_route(1024, 4, 2048, 1, [0], [4096])
+    assert reason is None and rnd is not None and rnd.n_real == 4096
     assert cp4.plan_round(1024, 0, 4096).n_real == 4096
     # a prompt above the threshold is a round, and the routing says so
     assert cp4.selected("1", 1024, 8192 + 4096, 4, 2048)
     assert cp4.plan_round(1024, 8192, 8192 + 4096).n_real == 4096
+
+
+def test_a_row_below_the_policy_floor_is_an_allowed_tail_not_a_padded_round():
+    """TWO FLOORS, TWO QUANTITIES: the geometric ring (176) and the policy floor on a round's row (2,560).
+
+    A padded round is a full ``4 * Tp``-token round in SHAPE, so it costs ~0.9 s whatever its real length,
+    while the ordinary path costs ~0.45 ms a token. The measured case is the prefix-cache tail: every aligned
+    split ends in a 256-token row, which as a padded round cost 1.607 s (submit 839 + sample 667) for 1.25 %
+    of a 20k prompt's tokens, and ~0.1 s as an ordinary row.
+
+    What is pinned: the floor lives in `plan_route` (a row's ROUTE) and not in `plan_round` (the geometric
+    question "can this row be a round at all"), so a padded 256-token round is still expressible and simply
+    not chosen; the boundary is exact on both sides; and the geometric ring floor is untouched below it.
+    """
+    assert cp4.CP4_MIN_ROUND_TOKENS == 2560 and cp4.MIN_ROUND_TOKENS == cp4.WIN_RING == 176
+    # the geometric question: a padded 256-token round is expressible (and a 175-token one is not)
+    assert cp4.plan_round(1024, 20224, 20480).n_real == 256
+    assert cp4.plan_round(1024, 20480 - 175, 20480) is None
+    # the policy question, exact on both sides of the floor
+    floor = cp4.CP4_MIN_ROUND_TOKENS
+    assert cp4.plan_route(1024, 4, 2048, 1, [4096], [floor - 1]) == (None, None), "below the floor is a tail"
+    rnd, reason = cp4.plan_route(1024, 4, 2048, 1, [4096], [floor])
+    assert reason is None and rnd is not None and rnd.n_real == floor and rnd.is_padded
+    # the cases this floor exists for: a prefix-cache 256-token tail of a 20k prompt, and a prompt between the
+    # two thresholds -- both ordinary, neither a refusal
+    assert cp4.plan_route(1024, 4, 2048, 1, [20224], [256]) == (None, None)
+    assert cp4.plan_route(1024, 4, 2048, 1, [0], [2048]) == (None, None)
+    # and a 2560-token prompt is a round
+    rnd, reason = cp4.plan_route(1024, 4, 2048, 1, [0], [2560])
+    assert reason is None and rnd is not None and rnd.n_real == 2560
+    # a row LONGER than a round is still the one refusal (a chunking bug), floor or no floor
+    _, reason = cp4.plan_route(1024, 4, 2048, 1, [0], [4096 + 1])
+    assert reason is not None and "chunking bug" in reason
 
 
 def test_a_prefix_cached_prompt_s_tail_rows_are_still_rounds():

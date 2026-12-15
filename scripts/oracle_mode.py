@@ -234,12 +234,13 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
                 f"({extra['prompt_token_count']} tokens)",
                 flush=True,
             )
-        # WHICH ARM WILL SERVE IT. The prompt is one Engine *step* only if it fits `prefill_chunk_size`, and in
-        # a CP4 build that is `4 * Tp` (4096). So a prompt of N tokens is served as rows of 4096 and the
-        # routing is per ROW, on the row's END: `selected(end)` is `end >= CP4_MIN_TOKENS + 1`. A 9216-token
-        # prompt is therefore rows ending at 4096, 8192 and 9216 -- the first two take the ORDINARY path and
-        # only the last is a CP4 round. Reporting the count alone would let an oracle comparison assume the
-        # whole prompt ran on CP4, which it did not.
+        # WHICH ARM WILL SERVE IT, from the model's own router. The prompt is one Engine *step* only if it
+        # fits `prefill_chunk_size`, and in a CP4 build that is `4 * Tp` (4096). So a prompt of N tokens is
+        # served as rows of 4096, and `C4.plan_route` -- the same call `_forward_cp4` makes -- says which
+        # rows are rounds: a row is a round when its END is above `CP4_MIN_TOKENS` (2,048) AND its length is
+        # at least `CP4_MIN_ROUND_TOKENS` (2,560); a shorter row is an allowed tail on the ordinary path.
+        # Reporting the count alone would let an oracle comparison assume the whole prompt ran on CP4, which
+        # at a short prompt or with a short tail it did not.
         import json as _json
 
         from resin_models_gaudi.deepseek_v41 import cp4 as _C4
@@ -251,17 +252,21 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
         while cursor < len(payload["prompt_tokens"]):
             length = min(chunk, len(payload["prompt_tokens"]) - cursor)
             end = cursor + length
-            rows.append(
-                {"start": cursor, "length": length, "end": end, "cp4": bool(_C4.selected("1", 1024, end, 4, _TMAX))}
-            )
+            rnd, reason = _C4.plan_route(1024, 4, _TMAX, 1, [cursor], [length])
+            row = {"start": cursor, "length": length, "end": end, "cp4": rnd is not None}
+            if reason is not None:
+                # a refusal is not a route: the runner would raise here, not serve the ordinary path
+                row["refusal"] = reason
+            rows.append(row)
             cursor = end
         payload["rows"] = rows
         payload["cp4_rows"] = sum(1 for r in rows if r["cp4"])
+        payload["refusals"] = [r["refusal"] for r in rows if "refusal" in r]
         Path(needle_out).write_text(_json.dumps(payload, indent=1) + "\n")
         print(
             f"[oracle] rows: {len(rows)}, of which CP4 {payload['cp4_rows']} "
-            f"(chunk {chunk}, threshold {_C4.CP4_MIN_TOKENS}) -- the first row whose END exceeds the "
-            f"threshold is the first CP4 round",
+            f"(chunk {chunk}, threshold {_C4.CP4_MIN_TOKENS}, round floor {_C4.CP4_MIN_ROUND_TOKENS}) "
+            f"from the model's own `plan_route`",
             flush=True,
         )
         if os.environ.get("RESIN_ORACLE_DUMP_ONLY") not in (None, "", "0"):

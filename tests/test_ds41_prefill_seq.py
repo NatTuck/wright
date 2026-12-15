@@ -175,9 +175,11 @@ def test_reference_divergence_is_classified_by_its_margin_and_by_where_it_lands(
 def test_the_route_at_217k_comes_from_the_router_not_from_a_docstring(monkeypatch):
     """217,000 tokens: 53 ROWS is arithmetic; how many are CP4 ROUNDS is the router's answer, and only its.
 
-    The first rows of a long prompt end at or below `min_prompt` (8,192) and take the ORDINARY path by selection,
-    so "53 rounds" -- which an earlier draft of the docstring claimed -- is wrong. This pins the real split and
-    fails if either the chunking or the threshold moves.
+    Whether a row is a round is the router's answer: a row is one when its end is above `CP4_MIN_TOKENS`
+    (2,048) and its length is at least `CP4_MIN_ROUND_TOKENS` (2,560). At 217,000 tokens every one of the 53
+    rows qualifies -- the 4,008-token tail included -- so here the count and the rounds coincide; at the old
+    8,192 threshold the first two rows were ordinary, which is what "53 rows is not 53 rounds" was about. This
+    pins the real split and fails if either the chunking or the thresholds move.
     """
     from resin_models_gaudi.deepseek_v41 import model as _model
 
@@ -193,12 +195,13 @@ def test_the_route_at_217k_comes_from_the_router_not_from_a_docstring(monkeypatc
     assert [r["end"] for r in split["rows"][:3]] == [4096, 8192, 12288]
     assert split["rows"][-1]["end"] == 217000
     assert split["rows"][-1]["length"] == 4008
-    # the first two rows are ordinary by selection; every later row is a round
-    assert split["rows"][0]["cp4"] is False
-    assert split["rows"][1]["cp4"] is False
-    assert split["cp4_rows"] == 51, split["cp4_rows"]
+    # EVERY row is a round: each ends above `min_prompt` (2,049) and each is at least
+    # `CP4_MIN_ROUND_TOKENS` (2,560) long -- the 4,008-token tail included. At the old 8,192 threshold the
+    # first two rows were ordinary by selection.
+    assert split["rows"][0]["cp4"] is True
+    assert split["rows"][1]["cp4"] is True
+    assert split["cp4_rows"] == 53, split["cp4_rows"]
     assert split["refusals"] == []
-    # the 4,008-token tail is above MIN_ROUND_TOKENS (176), so it is a legal round and does NOT fall back
     assert split["rows"][-1]["cp4"] is True
 
 

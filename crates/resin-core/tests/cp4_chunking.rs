@@ -14,9 +14,15 @@
 //! divide the round. `cp4.CP4_MIN_TOKENS`'s note records this.
 //!
 //! The tail is 256 (or 256 + r) whenever the prefix cache is on, because the checkpoint rounding stops at
-//! `prefill_length - replay_suffix_tokens`; it is never below `MIN_ROUND_TOKENS`. With the prefix cache OFF
-//! there is no alignment and no replay suffix, so a tail is the raw remainder and can be tiny -- which is
-//! where CP4's allowed-tail path is reachable at all.
+//! `prefill_length - replay_suffix_tokens`; it is never below `MIN_ROUND_TOKENS` (the 176-row window ring).
+//! It IS below `cp4.CP4_MIN_ROUND_TOKENS` (2,560), the POLICY floor on a round's row, so that tail is an
+//! allowed tail: the ordinary path serves it (~0.1 s) rather than a padded 4,096-token round (~1.6 s, and the
+//! tail is the prompt's end so it is the row that samples). With the prefix cache OFF there is no alignment
+//! and no replay suffix, so a tail is the raw remainder and can be below the ring as well.
+//!
+//! The split itself is the CHUNKER's and these tests pin it; which arm serves each row is `cp4.plan_route`'s
+//! (a row is a round when its end is above `CP4_MIN_TOKENS` and its length is at least
+//! `CP4_MIN_ROUND_TOKENS`). At this geometry that makes rows 1792 and 256 of the 14,336 split ordinary.
 
 use std::num::NonZeroU32;
 
@@ -106,9 +112,10 @@ fn the_sawtooth_is_real_and_chunker_alignment_is_the_lever() {
 
 #[test]
 fn every_row_a_cp4_prompt_splits_into_clears_the_window_ring() {
-    // The allowed-tail path is only reachable with the prefix cache OFF: with it on, the checkpoint rounding
-    // stops the last row at `prefill_length - replay_suffix_tokens` = 256 tokens of real work, and 256 >=
-    // MIN_ROUND_TOKENS (176). So no row of an aligned split is ever a tail CP4 refuses.
+    // GEOMETRICALLY every row clears the ring: with the prefix cache on, the checkpoint rounding stops the
+    // last row at `prefill_length - replay_suffix_tokens` = 256 tokens of real work, and 256 >=
+    // MIN_ROUND_TOKENS (176), so no row of an aligned split is a row CP4 cannot pad. (That 256-token tail is
+    // still an allowed tail -- by the POLICY floor `CP4_MIN_ROUND_TOKENS` = 2,560, not by the ring.)
     for len in [8193u32, 12288, 14336, 32768] {
         for row in split(len, 4096, Some(256)) {
             assert!(
