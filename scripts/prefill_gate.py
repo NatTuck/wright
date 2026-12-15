@@ -243,8 +243,20 @@ def _clear(engine) -> None:
     its own `cached_tokens` so a hit is visible rather than assumed away.
     """
     clear = getattr(engine, "clear_prefix_cache", None)
-    if clear is not None:
-        clear()
+    if clear is None:
+        # `DistributedEngine` (the multi-card harness's engine) does not forward this call; the cache lives in
+        # the driver's own `Engine`, which it exposes as `local`. Without this the clear was a SILENT no-op and
+        # every arm after the first ran as a 16,384-token cache hit (its own `cached_tokens` said so) instead of
+        # the fresh prefill its name claims -- and `A_solo` (cold) was compared against `A_solo2` (a hit).
+        clear = getattr(getattr(engine, "local", None), "clear_prefix_cache", None)
+    if clear is None:
+        print(
+            "[pgate] WARNING: this engine exposes no clear_prefix_cache, so the prefix cache is NOT cleared "
+            "between arms: an arm after the first may be a cache hit (see its cached_tokens)",
+            flush=True,
+        )
+        return
+    clear()
 
 
 def _row_split(model, tokens: list[int]) -> dict:
@@ -581,6 +593,11 @@ def _verdicts(compare: dict, repeats: dict, oracle: dict | None, reference: dict
             continue
         for arm_name in ("solo", "batch"):
             res = entry.get(arm_name) or {}
+            if "invalid" in res:
+                verdicts.append(
+                    f"INVALID: {name} {arm_name} cannot be compared with the reference -- {res['invalid']}"
+                )
+                continue
             if "error" in res:
                 verdicts.append(f"UNCLASSIFIED: {name} {arm_name} -- {res['error']}")
                 continue
@@ -742,14 +759,24 @@ def run_prefill_gate(engine, raw, spec, checkpoint, options) -> int:
                 print(f"[pgate] {name}: NO reference ids", flush=True)
                 continue
             got = arms[f"{name}_solo"]["generated"]
-            oracle[name] = {
-                "solo": _classify(got, want, name, reference, threshold),
-                "batch": _classify(arms[f"{name}_batch"]["generated"], want, name, reference, threshold),
-                "reference_ids": want,
-            }
+            oracle[name] = {"reference_ids": want}
+            for arm_name in ("solo", "batch"):
+                arm = arms[f"{name}_{arm_name}"]
+                why = _invalid(arm)
+                # A CUT-OFF ARM HAS NOT DIVERGED FROM ANYTHING: it never produced the token at the index where
+                # its list ends, so classifying it against the reference's margin THERE invented a DEFECT at
+                # index 18 out of a step-budget cut-off (the reference's 8.6-nat decision was about a token
+                # the arm never emitted).
+                oracle[name][arm_name] = (
+                    {"invalid": why}
+                    if why is not None
+                    else _classify(arm["generated"], want, name, reference, threshold)
+                )
             for arm_name, res in (("solo", oracle[name]["solo"]), ("batch", oracle[name]["batch"])):
                 detail = (
-                    "MATCH on ids"
+                    f"NOT COMPARABLE -- {res['invalid']}"
+                    if "invalid" in res
+                    else "MATCH on ids"
                     if res["ok"]
                     else f"diverge at {res['first_divergence']} -- {res['verdict']}"
                 )

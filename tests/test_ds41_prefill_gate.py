@@ -407,3 +407,62 @@ def test_a_missing_arm_does_not_crash_the_comparator():
     result = compare(report, reference, 2.0)
     assert "error" in result["oracle"]["p20k_up"]["batch"]
     assert any("no arm p20k_up_batch" in v for v in result["verdicts"]), result["verdicts"]
+
+
+def test_a_cut_off_arm_is_invalid_against_the_reference_not_a_defect_at_the_cut():
+    """A step-budget truncation is NOT a divergence at the index where the arm ran out.
+
+    The 20k gate's batch arm ran out of its 42-step budget at token 18 of 24 and the reference's margin at
+    index 18 (8.61 nats) was reported as a DEFECT: the arm never produced a token 18, so there was nothing
+    there to compare. An invalid arm is INVALID, the same as it is in the solo-vs-batch pair.
+    """
+    want = REFERENCE["results"][0]["generated_tokens"]
+    cut_off = {"invalid": "the arm stopped after 2 of 4 tokens with no finished event: a cut-off arm is not a "
+                          "short answer"}
+    entry = {"p20k_up": {"solo": _classify(want, want, "p20k_up", REFERENCE, 2.0), "batch": cut_off}}
+    verdicts = _verdicts(_compare(want, want), _stable(), entry, REFERENCE, 2.0)
+    assert any(v.startswith("INVALID") and "batch" in v for v in verdicts), verdicts
+    assert not any(v.startswith("DEFECT") for v in verdicts), verdicts
+
+
+def test_the_offline_comparator_does_not_read_a_cut_off_arm_as_a_divergence():
+    """The comparator that re-judges a saved report must apply the same guard, or an old report's false
+    DEFECT survives the re-judgement."""
+    from scripts.prefill_gate_compare import compare
+
+    report = {
+        "margin_threshold_nats": 2.0,
+        "paths": {"p20k_up": {"rows": []}},
+        "arms": {
+            "p20k_up_solo": _arm([50010, 50011]),
+            "p20k_up_batch": {**_arm([50010]), "n": 1, "terminal": False, "complete": False},
+        },
+        "compare": {},
+    }
+    result = compare(report, REFERENCE, 2.0)
+    assert "invalid" in result["oracle"]["p20k_up"]["batch"]
+    assert not any(v.startswith("DEFECT") for v in result["verdicts"]), result["verdicts"]
+
+
+def test_clear_prefix_cache_reaches_a_distributed_engines_local_engine():
+    """`DistributedEngine` has no `clear_prefix_cache`, so `_clear` was a SILENT no-op on the 4-card harness:
+    every arm after the first ran as a 16,384-token cache hit while the gate claimed a fresh prefill."""
+    from scripts.prefill_gate import _clear
+
+    class Inner:
+        calls = 0
+
+        def clear_prefix_cache(self):
+            Inner.calls += 1
+
+    class Wrapper:
+        def __init__(self):
+            self.local = Inner()
+
+    _clear(Wrapper())
+    assert Inner.calls == 1
+
+    class Bare:
+        pass
+
+    _clear(Bare())  # no clear anywhere: warn, do not raise, and do not claim the cache was cleared

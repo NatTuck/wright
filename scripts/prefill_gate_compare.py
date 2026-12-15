@@ -18,7 +18,7 @@ import argparse
 import json
 from pathlib import Path
 
-from scripts.prefill_gate import _classify, _reference_ids, _reference_margin, _verdicts
+from scripts.prefill_gate import _classify, _invalid, _reference_ids, _reference_margin, _verdicts
 
 
 def compare(report: dict, reference: dict, threshold: float) -> dict:
@@ -38,6 +38,13 @@ def compare(report: dict, reference: dict, threshold: float) -> dict:
                 # `_verdicts` turns an "error" entry into UNCLASSIFIED and keeps going: a missing arm is a
                 # harness gap, and it must not be able to crash the comparator that is supposed to report it
                 entry[arm_name] = {"error": f"the report has no arm {name}_{arm_name}"}
+                continue
+            why = _invalid(arm)
+            if why is not None:
+                # A CUT-OFF ARM HAS NOT DIVERGED FROM ANYTHING: it never produced the token at the index
+                # where its list ends, so classifying it against the reference's margin THERE invented a
+                # DEFECT at the cut-off index out of a step-budget truncation.
+                entry[arm_name] = {"invalid": why}
                 continue
             entry[arm_name] = _classify(list(arm.get("generated") or []), want, name, reference, threshold)
         # how many of the compared decisions the reference actually held by the threshold: a count without its
@@ -110,6 +117,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         for arm_name in ("solo", "batch"):
             res = entry.get(arm_name) or {}
+            if "invalid" in res:
+                print(f"[pgate-cmp]   {arm_name}: NOT COMPARABLE -- {res['invalid']}")
+                continue
             if "error" in res:
                 print(f"[pgate-cmp]   {arm_name}: {res['error']}")
                 continue
