@@ -14,11 +14,11 @@
 //
 // LAYOUT. codes (64, M) u8 packed low nibble first, scales (4, M) u8 e8m0, ktab (M,) i32 = the per-key
 // tensor scale k (the gather writes ids as the identity c + C * s, so no ids tensor is needed), out (128, M)
-// fp8. Four keys' codes are 256 contiguous bytes (one load; SW_UNPACK|SW_UNPCK_4_TO_8 gives v1 = keys
-// m, m+1 and v2 = keys m+2, m+3 in natural order), and a key's 128 output bytes are rows 0..127 of its
-// column. A member handles 4 keys: one code load, then per pair (lanes 0..127 = key A, 128..255 = key B)
-// one table build with the pair's two k's and scale bytes selected per lane, and two 128-byte stores
-// (v_u8_st_tnsr_partial from lanes 0 and 128).
+// fp8. A key's codes are 64 contiguous bytes; the 256-byte load at {0, key} with SW_UNPACK|SW_UNPCK_4_TO_8
+// gives 256 natural-order nibbles in v1 (lanes 0..127 = this key's 128 codes). A member handles 4 keys: per
+// key one load, one per-lane table (the key's k and its 4 e8m0 scale bytes) and one 128-byte store
+// (v_u8_st_tnsr_partial lanes 0..127). NOTE the unpack gives ONE 256-nibble vector per 128 code bytes (v2 is
+// not populated), so keys m+1..m+3 load at their own {0, key} rather than slicing v1/v2.
 //
 // tensors: 0 codes (64, M) u8  1 scales (4, M) u8  2 ktab (M,) i32 | 3 out (128, M) fp8
 // params: none. index space: [ceil(M / 4)]
@@ -35,7 +35,6 @@
 // one key's decoded 128 bytes in lanes 0..127 (a key is 4 blocks of 32: lanes 0..31 = block 0, ...).
 // The arithmetic is mx4_dec.c's: base = (0xE0 | (bf & 0x1F)) + offi; vv = sat(base + sat(scale - bsv));
 // tb = shuffle(T0, vv) / shuffle_vb(T1, vv, tb, isf) & mask; out = shuffle(tb, codes | sel0).
-#define SWAP_HALVES8(x) v_u8_mov_dual_group_all_b((x), 0xFFFFFFFF, 2, 3, 0, 1, WR_ALL, (x))
 #define KEY_DECODE(kk, pk, ctl_in, oc_in)                                                        \
     {                                                                                            \
         const uchar256 base_ = KEY_BASE(kk);                                                     \
@@ -79,11 +78,6 @@ void main(tensor codes, tensor scales, tensor ktab, tensor out)
         const int m = j * 4;
         if (m + 3 >= M)
             break;  // M = C * S is a multiple of 4 for every index shape (C = 2048)
-        // one 256-byte load = the 4 keys' 64 code bytes each; natural-order nibbles: v1 = keys m, m+1
-        // (lanes 0..127 = m, 128..255 = m+1), v2 = keys m+2, m+3
-        int5 cc = {0, m, 0, 0, 0};
-        const uchar512 u = v_convert_u4_to_u8_all_b(
-            v_u8_ld_tnsr_b(cc, codes, SW_UNPACK | SW_UNPCK_4_TO_8));
         int5 kc = {m, 0, 0, 0, 0};
         int5 sc = {0, m, 0, 0, 0};
         const int k0 = s_i32_ld_g(gen_addr(kc, ktab));
@@ -100,11 +94,21 @@ void main(tensor codes, tensor scales, tensor ktab, tensor out)
         sc[1] = m + 3;
         const int k3 = s_i32_ld_g(gen_addr(kc, ktab));
         const int p3 = s_i32_ld_g(gen_addr(sc, scales));
-        const uchar256 v1b = SWAP_HALVES8(u.v1);  // lanes 0..127 = key m+1's codes
-        const uchar256 v2b = SWAP_HALVES8(u.v2);  // lanes 0..127 = key m+3's codes
-        KEY_DECODE(k0, p0, u.v1, m)
-        KEY_DECODE(k1, p1, v1b, m + 1)
-        KEY_DECODE(k2, p2, u.v2, m + 2)
-        KEY_DECODE(k3, p3, v2b, m + 3)
+        int5 c0 = {0, m, 0, 0, 0};
+        const uchar256 ctl0 = v_convert_u4_to_u8_all_b(
+            v_u8_ld_tnsr_b(c0, codes, SW_UNPACK | SW_UNPCK_4_TO_8)).v1;
+        c0[1] = m + 1;
+        const uchar256 ctl1 = v_convert_u4_to_u8_all_b(
+            v_u8_ld_tnsr_b(c0, codes, SW_UNPACK | SW_UNPCK_4_TO_8)).v1;
+        c0[1] = m + 2;
+        const uchar256 ctl2 = v_convert_u4_to_u8_all_b(
+            v_u8_ld_tnsr_b(c0, codes, SW_UNPACK | SW_UNPCK_4_TO_8)).v1;
+        c0[1] = m + 3;
+        const uchar256 ctl3 = v_convert_u4_to_u8_all_b(
+            v_u8_ld_tnsr_b(c0, codes, SW_UNPACK | SW_UNPCK_4_TO_8)).v1;
+        KEY_DECODE(k0, p0, ctl0, m)
+        KEY_DECODE(k1, p1, ctl1, m + 1)
+        KEY_DECODE(k2, p2, ctl2, m + 2)
+        KEY_DECODE(k3, p3, ctl3, m + 3)
     }
 }
