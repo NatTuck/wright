@@ -1105,6 +1105,39 @@ def test_the_short_round_s_program_has_one_slice_and_the_short_geometry_s_bindin
     assert p2["seam"][2]["collectives"][0][1].dst_page == 2048 // 2 // 128
 
 
+def test_the_logit_dump_column_is_the_sampled_column_on_both_arms():
+    """`_logit_column` reads the full vocabulary of the SAMPLED column out of `logits_all`'s rank-major
+    `(V_r, cols, ranks)` layout: column 0 for the ordinary compact prefill head (every column it computes is
+    the row's last real column) and for a CP4 round's head (`cols=1`, the owner's column alone). The dump is
+    off unless `RESIN_DS41_LOGIT_DUMP` names a path."""
+    import os
+
+    from resin_models_gaudi.deepseek_v41.runner import _logit_column, _logit_dump_path
+
+    R, V, C = 4, 5, 3
+    la = np.zeros((R, C, V), np.float32)
+    for r in range(R):
+        for c in range(C):
+            la[r, c, :] = 100 * r + 10 * c + np.arange(V)
+    full = _logit_column(la.reshape(-1), R, C, V)
+    assert full.shape == (R * V,)
+    # column 0, rank-major: global id r*V + v -> 100*r + v
+    assert full.tolist() == [100 * r + v for r in range(R) for v in range(V)]
+    # cols=1 (the CP4 round's head) is the same column with one column a rank
+    assert _logit_column(la[:, :1, :].reshape(-1), R, 1, V).tolist() == full.tolist()
+    saved = os.environ.pop("RESIN_DS41_LOGIT_DUMP", None)
+    try:
+        assert _logit_dump_path() is None
+        os.environ["RESIN_DS41_LOGIT_DUMP"] = "/tmp/x"
+        assert _logit_dump_path() == "/tmp/x"
+        os.environ["RESIN_DS41_LOGIT_DUMP"] = "0"
+        assert _logit_dump_path() is None
+    finally:
+        os.environ.pop("RESIN_DS41_LOGIT_DUMP", None)
+        if saved is not None:
+            os.environ["RESIN_DS41_LOGIT_DUMP"] = saved
+
+
 def test_the_short_round_has_its_own_graphs_and_they_are_built_for_every_geometry():
     """HOST PIN on the device build: `_cp4_graphs` builds a `cp4/add` and a `cp4/routed` graph for EVERY round
     geometry in `cp4_round_tps` (the routed MoE over 4 * tp tokens, at PS = 128), `_cp4_buffers` sizes the

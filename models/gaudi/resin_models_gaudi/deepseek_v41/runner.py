@@ -37,6 +37,7 @@ from resin_models_gaudi.deepseek_v41.model import (
     COEF_LANES,
     CP4_WRITE,
     DSPARK_ROWS,
+    HEAD_COLS,
     MAX_T,
     TMAX,
     DeepSeekV41Gaudi,
@@ -118,6 +119,28 @@ def _cp4_refuse(plan, reason: str, rank):
         f"| plan: {rows} row(s), starts {starts}, lengths {lengths}, "
         f"phase {plan.phase}"
     )
+
+
+def _logit_column(logits_all, ranks: int, cols: int, vocab: int) -> np.ndarray:
+    """The full-vocabulary logits of a step's SAMPLED column, out of the all-gathered ``logits_all``.
+
+    ``logits_all`` is rank-major ``(V_r, cols, ranks)`` with dim0 (the vocabulary index) contiguous: rank r's
+    block is ``cols * V_r`` floats at ``r * cols * V_r``, and within it column c is the contiguous ``V_r`` run
+    at ``c * V_r``. The global vocabulary is the ranks' shards in rank order (``r * V_r + v``).
+
+    ``cols`` is ``HEAD_COLS`` for the ordinary compact prefill head -- every column it computes is the row's
+    last real column (``ds41/mod.rs`` writes ``n_real - 1`` into all of them) -- and 1 for a CP4 round's head,
+    which runs on the round's owner column alone. So column 0 is the sampled column on both arms, and the two
+    can be compared logit for logit at the same prompt end.
+    """
+    la = np.asarray(logits_all, np.float32).reshape(int(ranks), int(cols), int(vocab))
+    return np.ascontiguousarray(la[:, 0, :]).reshape(-1)
+
+
+def _logit_dump_path() -> str | None:
+    """``RESIN_DS41_LOGIT_DUMP``'s path prefix, or None when the dump is off (the default: no transfer)."""
+    path = os.environ.get("RESIN_DS41_LOGIT_DUMP")
+    return path if path and path != "0" else None
 
 
 _ORDINARY_PREFILL_ENV = "ENABLE_DEBUG_ONLY_CONFIGS"
@@ -496,6 +519,17 @@ class DeepSeekV41GaudiRunner:
         self._cp4_engram_prefetch(rnd, plan)
         self.executor.cp4_pass(program, upload, sections, "cp4 round", registers)
         _mark("submit")
+        if any_sampled:
+            # DEBUG (`RESIN_DS41_LOGIT_DUMP`): this round's head logits at the owner's column, a shard a rank.
+            # Read only when the head ran (an unsampled round leaves `logits_all` holding the PREVIOUS round's
+            # logits, which would look like a comparison against the wrong prompt).
+            _ld = _logit_dump_path()
+            if _ld:
+                _la = m.device.d2h(m.logits_all, (m.d.vocab * m.nranks,), np.float32)
+                np.save(
+                    f"{_ld}.rank{self.rank}.npy",
+                    _logit_column(_la, m.nranks, 1, m.d.vocab),
+                )
         self._cp4_print_probe()
         if any_sampled and os.environ.get("RESIN_DS41_CP4_DEBUG"):
             # the dump reads the compact logits the head gathered, so with the head skipped it would print the
@@ -861,8 +895,8 @@ class DeepSeekV41GaudiRunner:
         # the combine's route lane in the KERNEL's order: lane 0's row for column t at t*4 bytes, and the
         # weight, cross-checked against moe_recv's band for the same column
         for name, count, dtype in (
-            ("moe_identity", 64 * m.cp4.tp, np.int32),
-            ("moe_one_w", 64 * m.cp4.tp, np.float32),
+            ("moe_identity", 64 * rnd.tp, np.int32),
+            ("moe_one_w", 64 * rnd.tp, np.float32),
         ):
             flat = np.asarray(dev.d2h(b[name], (count,), dtype))
             lane0 = flat[0::64][:8]
@@ -873,15 +907,15 @@ class DeepSeekV41GaudiRunner:
         # the COMBINE's own tables: if these are wrong the combine writes garbage from sane inputs
         for name, count, dtype in (
             ("moe_one_c", 5120 * m.cfg.num_routed_experts, np.float32),
-            ("moe_one_s", m.cp4.tp, np.float32),
-            ("moe_identity", 64 * m.cp4.tp, np.int32),
-            ("moe_one_w", 64 * m.cp4.tp, np.float32),
+            ("moe_one_s", rnd.tp, np.float32),
+            ("moe_identity", 64 * rnd.tp, np.int32),
+            ("moe_one_w", 64 * rnd.tp, np.float32),
         ):
             values = np.asarray(dev.d2h(b[name], (count,), dtype))
             if dtype is np.int32:
                 print(
                     f"[cp4tab] rank {self.rank} {name}: nonzero {int((values != 0).sum())}/{count} "
-                    f"head {values[:8].tolist()} row1 {values[m.cp4.tp : m.cp4.tp + 4].tolist()}",
+                    f"head {values[:8].tolist()} row1 {values[rnd.tp : rnd.tp + 4].tolist()}",
                     flush=True,
                 )
             else:
@@ -895,11 +929,11 @@ class DeepSeekV41GaudiRunner:
         # WHOLE-BUFFER scans: a column probe cannot tell "this column is bad" from "the path is dead", and
         # these are the buffers the compressed layers write, so the first non-finite index localizes the fault
         for name, count, dtype in (
-            ("cp4_xq", m.cp4.tp * m.d.hidden, np.uint8),
-            ("cp4_xs", m.cp4.tp, np.float32),
-            ("p_attn0", 5120 * m.cp4.tp, np.float32),
-            ("p_ffn0", 5120 * m.cp4.tp, np.float32),
-            ("p_ffn1", 5120 * m.cp4.tp, np.float32),
+            ("cp4_xq", rnd.tp * m.d.hidden, np.uint8),
+            ("cp4_xs", rnd.tp, np.float32),
+            ("p_attn0", 5120 * rnd.tp, np.float32),
+            ("p_ffn0", 5120 * rnd.tp, np.float32),
+            ("p_ffn1", 5120 * rnd.tp, np.float32),
         ):
             values = np.asarray(dev.d2h(b[name], (count,), dtype))
             if dtype is np.float32:
@@ -918,13 +952,13 @@ class DeepSeekV41GaudiRunner:
         # the partials and the shared expert, WHOLE buffers: if these are zero everywhere, no column is special
         # and the graph that writes them is dead
         for name, count, dtype in (
-            ("p_attn0", 5120 * m.cp4.tp, np.float32),
-            ("p_ffn0", 5120 * m.cp4.tp, np.float32),
-            ("p_ffn1", 5120 * m.cp4.tp, np.float32),
-            ("q_all", m.d.heads * m.d.head_dim * m.cp4.tp, np.uint16),
-            ("sh", 5120 * m.cp4.tp, np.uint16),
-            ("moe_recv", 5120 * m.cp4.tp, np.uint16),  # bf16 since the reduce-scatter is bf16
-            ("sh_s", m.cp4.tp, np.float32),
+            ("p_attn0", 5120 * rnd.tp, np.float32),
+            ("p_ffn0", 5120 * rnd.tp, np.float32),
+            ("p_ffn1", 5120 * rnd.tp, np.float32),
+            ("q_all", m.d.heads * m.d.head_dim * rnd.tp, np.uint16),
+            ("sh", 5120 * rnd.tp, np.uint16),
+            ("moe_recv", 5120 * rnd.tp, np.uint16),  # bf16 since the reduce-scatter is bf16
+            ("sh_s", rnd.tp, np.float32),
         ):
             raw = np.asarray(dev.d2h(b[name], (count,), dtype))
             values = (raw.astype(np.uint32) << 16).view(np.float32) if dtype is np.uint16 else raw
@@ -1512,12 +1546,12 @@ class DeepSeekV41GaudiRunner:
         # the same columns for the partials, and the staging's SCALE row (page 1's row 128, one f32 a token):
         # an e8m0-style byte or a NaN here is what makes every key's logit NaN
         for name, rows in (("p_attn0", H), ("q_all", m.d.heads * m.d.head_dim)):
-            count = rows * m.cp4.tp
+            count = rows * rnd.tp
             raw = np.asarray(dev.d2h(b[name], (count,), np.uint16 if name == "q_all" else np.float32))
             vals = (raw.astype(np.uint32) << 16).view(np.float32) if name == "q_all" else raw
             cols = np.unique(np.flatnonzero(~np.isfinite(vals)) // rows)
             print(
-                f"[cp4buf] rank {self.rank} {name}: badcols {cols.size}/{m.cp4.tp} "
+                f"[cp4buf] rank {self.rank} {name}: badcols {cols.size}/{rnd.tp} "
                 f"first {cols[:8].tolist()}",
                 file=__import__("sys").stderr,
                 flush=True,
@@ -2569,6 +2603,10 @@ class DeepSeekV41GaudiRunner:
             # ordinary path with no round, no log and no error. (Unreachable today only because CP4 admission
             # refuses media by name; a silent discard one line from a refusal is not a design.)
             self.forward = self._forward_media(self.forward)
+        if _logit_dump_path() and not self.model.cp4_requested:
+            # the ORDINARY arm's logit dump (a CP4 round dumps its own inside `_forward_cp4`): only when CP4 is
+            # off, because a CP4 process's ordinary forward is a selection/tail step and never the comparison's
+            self.forward = self._forward_logit_dump(self.forward)
         if __import__("os").environ.get("RESIN_DS41_RANKCAP"):
             # EVERY RANK's copy of a per-layer capture: `dump_step` runs on rank 0 alone (the bench's followers
             # do not reach it), so the ordinary arm's ranks 1..3 have never been readable -- and a TP4 shard's
@@ -3055,6 +3093,32 @@ class DeepSeekV41GaudiRunner:
             return inner(plan, *args, **kwargs)
 
         return poisoned
+
+    def _forward_logit_dump(self, inner):
+        """``inner`` (the ordinary full-layer forward) with a per-prefill-step logit dump.
+
+        DEBUG (`RESIN_DS41_LOGIT_DUMP=<path>`): after every PREFILL step, write this rank's vocabulary shard of
+        the step's sampled column to ``<path>.rank<r>.npy``, the same file a CP4 round writes, so the two arms'
+        logits at the same prompt end can be compared (``_logit_column``). The compact prefill head computes the
+        row's last real column in all ``HEAD_COLS`` columns, so column 0 IS the sampled column. Off by default:
+        the wrapper adds one env lookup and nothing else.
+        """
+
+        def dump_forward(plan, *args, **kwargs):
+            out = inner(plan, *args, **kwargs)
+            path = _logit_dump_path()
+            if path and getattr(plan, "phase", None) == BatchPhase.PREFILL:
+                m = self.model
+                la = m.device.d2h(
+                    m.logits_all, (m.d.vocab * HEAD_COLS * m.nranks,), np.float32
+                )
+                np.save(
+                    f"{path}.rank{self.rank}.npy",
+                    _logit_column(la, m.nranks, HEAD_COLS, m.d.vocab),
+                )
+            return out
+
+        return dump_forward
 
     def _cp4_enqueue(self, enqueue):
         """``enqueue`` that refuses the one prefill it must not serve. Decode passes through untouched: CP4 is
