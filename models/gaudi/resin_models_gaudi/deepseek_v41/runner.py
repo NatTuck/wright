@@ -434,10 +434,12 @@ class DeepSeekV41GaudiRunner:
         # 20k prompt keep the 4,096-token round.
         #
         # TWO OF ITS THREE OUTCOMES ARE THE ORDINARY PATH AND NEITHER IS A FALLBACK:
-        #   * SELECTION -- the row's prompt ends at or below `min_prompt` (2049 at TMAX=2048), so the
-        #     ordinary path is the cheaper one. That is a choice, and it is the whole of the <= 2048 rule.
-        #   * AN ALLOWED TAIL -- a row shorter than `CP4_MIN_ROUND_TOKENS` (2,560) at the end of a long
-        #     prompt. A padded round is a full round in SHAPE, so it costs ~0.9 s whatever the row's length;
+        #   * SELECTION -- the row's prompt ends below `min_prompt` (2,048: `CP4_MIN_TOKENS` is the policy
+        #     threshold), so the ordinary path is the cheaper one. That is a choice, and it is the whole of
+        #     the < 2,048 rule (a prompt AT 2,048 is CP4's, as one unpadded tp=512 round).
+        #   * AN ALLOWED TAIL -- a row shorter than `CP4_MIN_ROUND_TOKENS` (2,048) at the end of a long
+        #     prompt. A round is a full round in SHAPE, so it costs what its geometry costs whatever the row's
+        #     length (~0.9 s for a 4,096-token round, ~0.45 s for a 2,048-token one);
         #     the ordinary path serves the prefix-cache tail (256 tokens) in ~1.1 s of step wall (it has its
         #     own ~0.9 s fixed cost), so the tail floor is worth ~0.5 s a request. Below the round's window
         #     ring (176) a row cannot be padded at all. It reads the KV and the Engram Context the rounds
@@ -2284,11 +2286,14 @@ class DeepSeekV41GaudiRunner:
         The round's host work is serialised with its device work (the walk inside `cp4_pass` blocks ~1.0-1.3 s
         at 20k-200k) and the Engram gather is its largest host term (`[cp4step]` ~100 ms a round at 20k, ~54 ms
         of it exposed after the index tables).  The next round's tokens are not a guess: a chunked prefill's
-        next chunk is the prompt's next `4 * Tp` tokens (`plan.prefill_prompt` carries the whole prompt -- the
-        same fact `_cp4_engram_begin` uses for the hash window's head), so the rows are gathered into the NEXT
-        pinned set's buffers now and `_cp4_engram_begin` takes them directly when that round arrives.  It
+        next chunk is the prompt's next widest-round tokens (`plan.prefill_prompt` carries the whole prompt --
+        the same fact `_cp4_engram_begin` uses for the hash window's head), so the rows are gathered into the
+        NEXT pinned set's buffers now and `_cp4_engram_begin` takes them directly when that round arrives.  It
         accepts the prefetch only when the sequence, start position, real count and tokens all match, and
-        joins and discards it otherwise.  `RESIN_DS41_CP4_EG_PREFETCH=0` turns it off.
+        joins and discards it otherwise -- THAT (start, n_real, tokens) KEY CHECK IS THE CORRECTNESS GATE: the
+        `min(widest round, remaining)` + `route_tp` guess above is only an optimisation, and a planner that
+        checkpoint-rounds a chunk differently (a different row width, a tail) makes the check fail and the
+        round gather for itself.  `RESIN_DS41_CP4_EG_PREFETCH=0` turns it off.
         """
         from resin_models_gaudi.deepseek_v41 import cp4 as C4
 

@@ -252,7 +252,9 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
         while cursor < len(payload["prompt_tokens"]):
             length = min(chunk, len(payload["prompt_tokens"]) - cursor)
             end = cursor + length
-            rnd, reason = _C4.plan_route(_C4.ROUND_TPS, 4, _TMAX, 1, [cursor], [length])
+            rnd, reason = _C4.plan_route(
+                _C4.round_tps(raw.model), raw.model.nranks, _TMAX, 1, [cursor], [length]
+            )
             row = {"start": cursor, "length": length, "end": end, "cp4": rnd is not None}
             if reason is not None:
                 # a refusal is not a route: the runner would raise here, not serve the ordinary path

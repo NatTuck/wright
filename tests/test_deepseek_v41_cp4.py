@@ -1153,6 +1153,14 @@ def test_the_short_round_has_its_own_graphs_and_they_are_built_for_every_geometr
     assert "min_ps=128" in inspect.getsource(M.DeepSeekV41Gaudi._cp4_buffers)
     assert "self._cp4_moe_meta[tp]" in inspect.getsource(M.DeepSeekV41Gaudi._cp4_program_template)
     assert M.CP4_ROUND_TPS == (512, 1024)
+    # THE WIDEST-BUFFER INVARIANT, BY NUMBERS: the debug/routed buffers are sized at the widest geometry's
+    # `paged_shape` and a short round binds them, so the short round's pages and rows must not exceed it.
+    from resin_models_gaudi.glm5_3_flash.layers import paged_shape
+
+    short = paged_shape(2048, 6, 384, min_ps=128)
+    wide = paged_shape(4096, 6, 384, min_ps=128)
+    assert short[0] == wide[0] == 7 and 1 << short[0] == 128, (short, wide)
+    assert short[1] <= wide[1] and short[2] <= wide[2], (short, wide)
 
 
 def test_a_prefix_cached_prompt_s_last_row_carries_the_whole_remainder():
