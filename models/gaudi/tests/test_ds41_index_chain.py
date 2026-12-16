@@ -195,7 +195,7 @@ def test_chain_arms_at_384k(device, recipes, kind):
     }
     for i in range(B):
         shapes[f"ix_gb{i}"] = ((1,), I32)
-        shapes[f"ix_s{i}.p0"] = ((8, S), I32)
+        shapes[f"ix_s{i}.p0"] = ((L.IX_SLOT_STRIDE, S), I32)
         shapes[f"ix_gbb{i}"] = ((1,), I32)
     vis = _malloc_upload(device, np.full(T, K_VIS, np.int32))
     rec = recipes.compile(g)
