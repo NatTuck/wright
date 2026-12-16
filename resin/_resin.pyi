@@ -654,7 +654,7 @@ class Ds41Executor:
     @property
     def timings(self, /) -> dict[str, int]:
         """
-        Host nanoseconds so far: fill, submit, image_wait, output_wait.
+        Host nanoseconds so far: fill, submit, image_wait, output_wait, gate, announce, draft_wait.
         """
 
 @final

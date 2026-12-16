@@ -986,29 +986,70 @@ impl Ds41Executor {
         blocks: &Blocks,
         site: &'static str,
     ) -> PyResult<Vec<i64>> {
+        let mut out = self.befores(py, &[(sequence, pos0, blocks)], site)?;
+        Ok(out.pop().expect("one row"))
+    }
+
+    /// `before` for several rows under ONE borrow of the Engram context: the rows of a batched speculative step
+    /// are independent, and borrowing the context once per row serialized them behind the Python borrow and the
+    /// trace check. Returns each row's tokens, in the input order.
+    fn befores(
+        &self,
+        py: Python<'_>,
+        rows: &[(u64, i64, &Blocks)],
+        site: &'static str,
+    ) -> PyResult<Vec<Vec<i64>>> {
         let mut context = self.context.borrow_mut(py);
-        let out = context
-            .context
-            .before(sequence, pos0, blocks.first, &blocks.ids);
-        let answer = context.context.answer();
+        let mut out = Vec::with_capacity(rows.len());
+        let mut answers = Vec::with_capacity(rows.len());
+        for &(sequence, pos0, blocks) in rows {
+            let result = context
+                .context
+                .before(sequence, pos0, blocks.first, &blocks.ids);
+            answers.push((
+                sequence,
+                pos0,
+                blocks,
+                context.context.answer(),
+                result.is_ok(),
+            ));
+            out.push(result);
+        }
         drop(context);
         if trace_on() {
-            trace(format_args!(
-                "before site={site} seq={sequence} pos0={pos0} from={} rec_start={} rec_end={} \
-                 served={} after_start={} after_end={} n={} first={} blocks={} ok={}",
-                answer.from,
-                opt(answer.start),
-                opt(answer.end),
-                if answer.restored { "restore" } else { "record" },
-                opt(answer.after.map(|(start, _)| start)),
-                opt(answer.after.map(|(_, end)| end)),
-                self.engram_n,
-                blocks.first,
-                blocks.ids.len(),
-                out.is_ok(),
-            ));
+            for (sequence, pos0, blocks, answer, ok) in answers {
+                self.trace_before(site, sequence, pos0, blocks, answer, ok);
+            }
         }
-        out.map_err(PyRuntimeError::new_err)
+        out.into_iter()
+            .map(|result| result.map_err(PyRuntimeError::new_err))
+            .collect()
+    }
+
+    /// One `before` line of the Engram trace (`RESIN_DS41_ENGRAM_LOG`), when the trace is on.
+    fn trace_before(
+        &self,
+        site: &'static str,
+        sequence: u64,
+        pos0: i64,
+        blocks: &Blocks,
+        answer: ds41::context::Answer,
+        ok: bool,
+    ) {
+        trace(format_args!(
+            "before site={site} seq={sequence} pos0={pos0} from={} rec_start={} rec_end={} \
+             served={} after_start={} after_end={} n={} first={} blocks={} ok={}",
+            answer.from,
+            opt(answer.start),
+            opt(answer.end),
+            if answer.restored { "restore" } else { "record" },
+            opt(answer.after.map(|(start, _)| start)),
+            opt(answer.after.map(|(_, end)| end)),
+            self.engram_n,
+            blocks.first,
+            blocks.ids.len(),
+            ok,
+        ));
     }
 
     /// Record a step's committed tokens. The record's own invariant holds what may be recorded (a token the
@@ -1279,8 +1320,9 @@ impl Ds41Executor {
         }))
     }
 
-    /// The next host copy of the table image, once its last upload is done.
-    fn take_image(&mut self, py: Python<'_>) -> PyResult<usize> {
+    /// The next host copy of the table image, once its last upload is done. `draft`: the wait belongs to a
+    /// speculative step's draft cycle and is counted in `draft_wait` rather than `image_wait`.
+    fn take_image_in(&mut self, py: Python<'_>, draft: bool) -> PyResult<usize> {
         let k = self.image.next;
         self.image.next ^= 1;
         if self.image.used[k] {
@@ -1297,9 +1339,19 @@ impl Ds41Executor {
                 "table image upload",
                 self.native_steps,
             )?;
-            self.timings.image_wait += since(start);
+            let waited = since(start);
+            if draft {
+                self.timings.draft_wait += waited;
+            } else {
+                self.timings.image_wait += waited;
+            }
         }
         Ok(k)
+    }
+
+    /// The next host copy of the table image, once its last upload is done.
+    fn take_image(&mut self, py: Python<'_>) -> PyResult<usize> {
+        self.take_image_in(py, false)
     }
 
     /// Spawn the worker writing the next prefill chunk's position-only tables (zero, meta, rope) into
@@ -1752,6 +1804,8 @@ impl Ds41Executor {
         Ok(k)
     }
 
+    /// Wait for a staging set's sample event. This is the sample/stage drain and counts in `output_wait`;
+    /// a speculative step's draft cycle's waits count in `draft_wait` (`take_image_in`, the draft D2H).
     fn wait_stage(&mut self, py: Python<'_>, k: usize) -> PyResult<()> {
         let glue = self.glue.get();
         let (event, spin) = (self.stage_events + k as i32, self.spin_ns);
@@ -2085,10 +2139,63 @@ impl Ds41Executor {
         self.step_started.map_or_else(Instant::now, |(at, _)| at)
     }
 
+    /// The drafting and verify rows of one speculative step: every row's cache blocks, its Engram `before`
+    /// (under one context borrow, `befores`), then both `StepRows` pushes. `starts` is each row's anchor
+    /// position. A verification continuation must call this AFTER its `settle` (whose `seen` commits the
+    /// accepted drafts `before` reads); a fresh plan's or a plain continuation's rows may run BEFORE the wait
+    /// for the previous step's samples, since `before` reads tokens the context already holds -- so the host
+    /// scan overlaps that wait instead of following it.
+    fn speculate_rows(
+        &self,
+        py: Python<'_>,
+        plan: &BatchPlan,
+        starts: &[i64],
+        width: usize,
+    ) -> PyResult<(StepRows, StepRows)> {
+        let b = plan.sequence_ids.len();
+        let blocks: Vec<Blocks> = (0..b)
+            .map(|r| self.blocks(plan, r))
+            .collect::<PyResult<_>>()?;
+        let rows: Vec<(u64, i64, &Blocks)> = plan
+            .sequence_ids
+            .iter()
+            .enumerate()
+            .map(|(r, &sequence)| (sequence, starts[r], &blocks[r]))
+            .collect();
+        let befores = self.befores(py, &rows, "speculate")?;
+        let (mut drafting, mut verify) = (StepRows::new(), StepRows::new());
+        for r in 0..b {
+            let blocks = &blocks[r];
+            for (rows, column, real) in [
+                (&mut drafting, 0, 1),
+                (&mut verify, (r * width) as i64, width as i64),
+            ] {
+                rows.push(
+                    column,
+                    starts[r],
+                    real,
+                    blocks.first,
+                    &blocks.window,
+                    &blocks.ids,
+                    &blocks.history,
+                    &befores[r],
+                );
+            }
+        }
+        Ok((drafting, verify))
+    }
+
     #[allow(clippy::needless_range_loop)] // rows index several parallel tables
     /// `_speculate`: one speculative decode step. DSpark drafts from each row's anchor (at position `starts`, not
     /// yet processed); the target step's position tables are written while the device drafts; then one target
     /// step over [anchor, drafts] at starts .. starts + K, every column sampled.
+    ///
+    /// THE ORDER, AND WHY IT IS THIS ONE. The draft's anchors come from the previous verification's samples
+    /// (when this step continues one), so the draft cannot be submitted before `settle`; its `before` must also
+    /// follow the settle, whose `seen` commits the accepted drafts the next Engram window hashes. The VERIFY
+    /// step's position tables depend on nothing the draft produces, so they are filled and their host copy
+    /// taken BEFORE the draft is submitted: the draft's device work then runs under that fill and the verify
+    /// upload, and the draft D2H lands on a device that has been busy longer.
     fn speculate(
         &mut self,
         py: Python<'_>,
@@ -2096,9 +2203,10 @@ impl Ds41Executor {
         plan: &BatchPlan,
         starts: Vec<i64>,
         anchors: Vec<i64>,
+        rows: (StepRows, StepRows),
     ) -> PyResult<Py<Ds41Verification>> {
         let b = plan.sequence_ids.len();
-        let k_drafts = self.draft_tokens as usize;
+        let k_drafts = self.draft_tokens.max(0) as usize;
         let width = k_drafts + 1;
         let block = self
             .draft
@@ -2118,26 +2226,7 @@ impl Ds41Executor {
         // is an argument to every fill, not a field that the last pass leaves set.) The drafting
         // fill takes no media at all - `ds41::fill_draft` has no mask - which is recorded, not
         // fixed: it is the one fill that still does not know about images.
-        let (mut drafting, mut verify) = (StepRows::new(), StepRows::new());
-        for r in 0..b {
-            let blocks = self.blocks(plan, r)?;
-            let before = self.before(py, plan.sequence_ids[r], starts[r], &blocks, "speculate")?;
-            for (rows, column, real) in [
-                (&mut drafting, 0, 1),
-                (&mut verify, (r * width) as i64, width as i64),
-            ] {
-                rows.push(
-                    column,
-                    starts[r],
-                    real,
-                    blocks.first,
-                    &blocks.window,
-                    &blocks.ids,
-                    &blocks.history,
-                    &before,
-                );
-            }
-        }
+        let (drafting, verify) = rows;
         let positions: Vec<i64> = starts
             .iter()
             .flat_map(|&p| (0..width as i64).map(move |j| p + j))
@@ -2150,16 +2239,23 @@ impl Ds41Executor {
             let rows: Vec<usize> = (0..b).collect();
             self.check_sampled(&flat, &which, &rows, &starts)?;
         }
+        // THE TARGET STEP'S POSITION TABLES FIRST: they depend on nothing the draft produces (the positions
+        // and the cache blocks), so filling them and taking their host copy ahead of the draft submit gives
+        // the device the draft to run while the host fills and uploads them. The draft's own fill and submit
+        // follow; the verify tokens and the verify pass still wait for the drafts.
+        let tv = self.bucket(b * width, false)?;
+        let k2 = self.take_image_in(py, true)?;
+        let counts = self.fill_with(py, k2, (tv, false), &verify, &positions, None, false, false, None)?;
         // the drafts
         let td = self.bucket(b * block, false)?;
-        let k = self.take_image(py)?;
+        let k = self.take_image_in(py, true)?;
         {
             let draft = self.draft.as_ref().expect("checked above");
             let tables = &self.tables[&(td, false)];
             let cs0 = self.cs[0].bind(py).readonly();
             let cs1 = self.cs[1].bind(py).readonly();
             let cs_all = [cs0.as_slice()?, cs1.as_slice()?];
-            // SAFETY: host copy k's last upload is done (take_image), and no device copy reads it until this step's.
+            // SAFETY: host copy k's last upload is done (take_image_in), and no device copy reads it until this step's.
             let host = unsafe {
                 self.image
                     .host
@@ -2187,10 +2283,6 @@ impl Ds41Executor {
         ];
         self.image.used[k] = true;
         self.submit(py, &steps, "draft")?;
-        // the target step's position tables while the device drafts: only its tokens wait for the drafts
-        let tv = self.bucket(b * width, false)?;
-        let k2 = self.take_image(py)?;
-        let counts = self.fill_with(py, k2, (tv, false), &verify, &positions, None, false, false, None)?;
         let drafts = {
             let draft = self.draft.as_ref().expect("checked above");
             let glue = self.glue.get();
@@ -2204,7 +2296,7 @@ impl Ds41Executor {
                 "draft block",
                 self.native_steps,
             )?;
-            self.timings.output_wait += since(start);
+            self.timings.draft_wait += since(start);
             // (block, rows): the rows' drafts interleaved
             let out: Vec<i32> = draft.host.words(0, block * b);
             (0..b)
@@ -3055,20 +3147,25 @@ impl Ds41Executor {
         self.native_steps
     }
 
-    /// Host nanoseconds so far: fill, submit, image_wait, output_wait.
+    /// Host nanoseconds so far: fill, submit, image_wait, output_wait (the sample/stage drain), gate,
+    /// announce, and draft_wait (a speculative step's table-image waits and draft D2H). Returned in that
+    /// order with the new key last, so the TIMINGS line's existing key order is unchanged.
     #[getter]
-    fn timings(&self) -> std::collections::BTreeMap<&'static str, u64> {
+    fn timings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let t = self.timings;
-        [
+        let out = PyDict::new(py);
+        for (name, value) in [
             ("fill", t.fill),
             ("submit", t.submit),
             ("image_wait", t.image_wait),
             ("output_wait", t.output_wait),
             ("gate", t.gate),
             ("announce", t.announce),
-        ]
-        .into_iter()
-        .collect()
+            ("draft_wait", t.draft_wait),
+        ] {
+            out.set_item(name, value)?;
+        }
+        Ok(out)
     }
 
     /// The last verify step's rows, anchors and the drafts each row verified. The measurement
@@ -3090,7 +3187,7 @@ impl Ds41Executor {
     /// The host time since the last verify step read its samples, per counter (ns). Every verify step
     /// reads its samples at one point (`Ds41Verification::settle`), so two consecutive reads bracket
     /// exactly one step's fills, submits and waits -- the terms a step's elapsed does not separate.
-    fn host_delta(&mut self) -> [(&'static str, u64); 6] {
+    fn host_delta(&mut self) -> [(&'static str, u64); 7] {
         let now = self.timings;
         let prev = std::mem::replace(&mut self.last_timings, now);
         [
@@ -3100,6 +3197,7 @@ impl Ds41Executor {
             ("output_wait", now.output_wait.saturating_sub(prev.output_wait)),
             ("gate", now.gate.saturating_sub(prev.gate)),
             ("announce", now.announce.saturating_sub(prev.announce)),
+            ("draft_wait", now.draft_wait.saturating_sub(prev.draft_wait)),
         ]
     }
 
@@ -3845,9 +3943,11 @@ impl Ds41Executor {
             this.gated(py, checked)?;
             this.harvest(py, 0)?;
             this.start_step(p);
-            let starts = p.context_lengths.iter().map(|&c| i64::from(c)).collect();
+            let starts: Vec<i64> = p.context_lengths.iter().map(|&c| i64::from(c)).collect();
             let anchors = p.token_ids.iter().map(|&t| i64::from(t)).collect();
-            let verification = this.speculate(py, &slf.clone().unbind(), p, starts, anchors)?;
+            let width = this.draft_tokens.max(0) as usize + 1;
+            let rows = this.speculate_rows(py, p, &starts, width)?;
+            let verification = this.speculate(py, &slf.clone().unbind(), p, starts, anchors, rows)?;
             drop(this);
             return Ok(Ds41Verification::result(verification.bind(py).clone(), py)?.into_any());
         }
@@ -3895,13 +3995,32 @@ impl Ds41Executor {
             let mut this = slf.borrow_mut();
             let checked = this.check_cache(p);
             this.gated(py, checked)?;
-            this.harvest(py, 0)?;
             let rows = p.sequence_ids.len();
-            let (starts, anchors) = match &previous {
+            let width = this.draft_tokens.max(0) as usize + 1;
+            // THE PER-ROW HOST WORK OF A FRESH STEP, BEFORE THE HARVEST. A `Previous::None` step's starts
+            // and anchors come from the plan itself, and its `before` reads tokens the context already holds
+            // (the plan's own token at pos0 is not one of them); `harvest(0)` here settles only an unrelated
+            // open completion (and the previous verification, which `decide` already settled), so the scan
+            // cannot depend on it and overlaps whatever wait it does. A `Previous::Plain` step waits here for
+            // the feeding completion's samples and records its `seen`, so its rows are built AFTER that wait:
+            // a completion that fails `check_sampled` or whose rows were released must fail before this
+            // step's `before` inserts its window record. A `Previous::Verify` continuation's rows must follow
+            // its settle, whose `seen` commits the accepted drafts the next Engram window hashes.
+            let early_starts: Option<Vec<i64>> = match &previous {
+                Previous::None => Some(p.context_lengths.iter().map(|&c| i64::from(c)).collect()),
+                Previous::Plain(_, _) | Previous::Verify(_) => None,
+            };
+            let early_rows = match &early_starts {
+                Some(starts) => Some(this.speculate_rows(py, p, starts, width)?),
+                None => None,
+            };
+            this.harvest(py, 0)?;
+            let (starts, anchors, rows) = match &previous {
                 Previous::Verify(verification) => {
                     let done = Ds41Verification::settle(verification.bind(py), py, &mut this)?;
                     this.continuations += 1;
-                    (done.positions, done.anchors)
+                    let rows = this.speculate_rows(py, p, &done.positions, width)?;
+                    (done.positions, done.anchors, rows)
                 }
                 Previous::Plain(positions, completion) => {
                     let (positions, completion) = (positions.clone(), completion.clone_ref(py));
@@ -3922,15 +4041,18 @@ impl Ds41Executor {
                         )));
                     }
                     this.continuations += 1;
-                    (positions, anchors)
+                    let rows = this.speculate_rows(py, p, &positions, width)?;
+                    (positions, anchors, rows)
                 }
-                Previous::None => (
-                    p.context_lengths.iter().map(|&c| i64::from(c)).collect(),
-                    p.token_ids.iter().map(|&t| i64::from(t)).collect(),
-                ),
+                Previous::None => {
+                    let starts = early_starts.expect("a fresh step's starts come from the plan");
+                    let rows = early_rows.expect("a fresh step's rows were computed early");
+                    let anchors = p.token_ids.iter().map(|&t| i64::from(t)).collect();
+                    (starts, anchors, rows)
+                }
             };
             this.start_step(p);
-            let verification = this.speculate(py, &slf.clone().unbind(), p, starts, anchors)?;
+            let verification = this.speculate(py, &slf.clone().unbind(), p, starts, anchors, rows)?;
             return Ok(verification.into_any());
         }
         // A verify step the engine has not read continues into this one, and the draft policy chose a

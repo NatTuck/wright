@@ -26,7 +26,9 @@ The model is the native executor's own sequence of calls (`crates/resin-py/src/g
     for a prefill chunk or a decode step;
   * `enqueue`, speculating: `harvest(0)`, settle the previous verification, `before(starts[r])`, and on
     settle `seen(starts[r], [anchor] + accepted)` -- a verify step presents `width = drafts + 1`
-    columns and commits `1 + accepted` of them;
+    columns and commits `1 + accepted` of them. A fresh plan's `before` runs before the harvest (its
+    anchors come from the plan); a plain continuation's and a verify continuation's after their
+    completion's result / the verification's settle;
   * `enqueue`, plain: `harvest(keep)` (`0` with host Engram, `1` with card Engram), `before(positions[r])`,
     `seen(positions[r], [token])` when the plan carries host tokens, and the completion's
     `seen(positions[r] + 1, [sample])` when its result is read.
@@ -305,19 +307,28 @@ class Runner:
         )
         if speculating:
             self.steps["verify"] += 1
-            self.harvest(0)
             if isinstance(feedback, Verification):
                 feedback.result()
                 starts, anchors = feedback.positions, feedback.anchors_out
             elif isinstance(feedback, Feedback):
-                out = feedback.completion.result()
-                anchors = [int(t) for t in out.token_ids]
-                starts = feedback.positions
+                starts, anchors = feedback.positions, None
             else:
                 starts = [int(c) for c in batch.context_lengths]
                 anchors = [int(t) for t in batch.token_ids]
-            for r in range(batch.num_sequences):
-                self.before(cache, r, starts[r])
+            # The executor runs a fresh step's `before` before the harvest (its anchors come from the plan,
+            # and the harvest settles an unrelated completion), and a plain continuation's or a
+            # verification's after the settle/result it waits for.
+            early = not isinstance(feedback, (Verification, Feedback))
+            if early:
+                for r in range(batch.num_sequences):
+                    self.before(cache, r, starts[r])
+            self.harvest(0)
+            if isinstance(feedback, Feedback):
+                out = feedback.completion.result()
+                anchors = [int(t) for t in out.token_ids]
+            if not early:
+                for r in range(batch.num_sequences):
+                    self.before(cache, r, starts[r])
             self.verification = self.verification_step(sequences, starts, anchors)
             return self.verification
         # a plain step

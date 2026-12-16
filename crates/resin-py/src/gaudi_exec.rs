@@ -150,12 +150,17 @@ impl Images {
 
 /// Host nanoseconds of the native steps, cumulative: filling the tables (`fill`), submitting the programs'
 /// calls (`submit`), waiting for a host image to be free (`image_wait`) and for the outputs (`output_wait`).
+/// `output_wait` is the sample/stage drain (`wait_stage`); `draft_wait` is the waits of a speculative step's
+/// draft cycle (its two table-image waits and the draft block's D2H), split out so a verify call's
+/// `output_wait` names the previous verify pass's drain and `draft_wait` the draft's.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Timings {
     pub(crate) fill: u64,
     pub(crate) submit: u64,
     pub(crate) image_wait: u64,
     pub(crate) output_wait: u64,
+    /// the speculative draft cycle's waits: the table-image waits and the draft D2H
+    pub(crate) draft_wait: u64,
     /// at the gates: waiting until every rank is ready
     pub(crate) gate: u64,
     /// the driver sending each call to the followers
