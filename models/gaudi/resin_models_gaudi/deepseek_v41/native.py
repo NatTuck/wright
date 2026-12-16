@@ -56,6 +56,56 @@ def _device_zero(io, E, m, s) -> None:
             io.memset((m.table + a, E.R_BYTES, 0), 0, (b - a) // 4)
 
 
+def _upload_sections(io, E, m, s, host: int, stride: int, host_events: int) -> None:
+    """The io program's three upload sections of shape ``s``: ``upload`` (the whole host-written image),
+    ``upload_pre`` and ``upload_eg`` (the same bytes split at the token tables, for a host-Engram decode
+    continuation: ``DeepSeekV41Gaudi._step_program``'s ``decode_head``/``tail``). ``host`` is the pinned copy's
+    address and ``stride`` the copy's pitch (``R_IMAGE`` selects the copy). Built as one function so a host
+    test builds exactly what the executor builds (``tests/test_ds41_io_program.py``): a bare ``end()`` in a
+    section with no open select took a four-card boot down at attach (be8faf9) while every source-order gate
+    stayed green."""
+    io.section("upload")
+    # ONE COPY PER HOST-WRITTEN RANGE. The image is one contiguous pinned host copy, and copying all of it
+    # every step shipped the device-written tables too (see `_Tables.host_written` in `model.py`, which
+    # names each excluded family and the writer that owns it). MEASURED on the checkpoint-free fixture's
+    # geometry at decode T=1, and arithmetically at the shipped capacity (kmax 516,096, pages 4,032):
+    # 1,692,672 B of image, 114,432 B written by the host -- 6.8 %, a 14.8x cut. The device trace put the
+    # whole image at ~2.02 ms of PDMA H2D per step (4,349 intervals, ~470 B each), ~10 % of a 19.9 ms
+    # decode step.
+    for _lo, _hi in m.tables[s].host_written:
+        io.upload(m.table + _lo, (host + _lo, E.R_IMAGE, stride), _hi - _lo)
+    # The fill no longer zeroes the host copy: the byte ranges it does not write whole are cleared here,
+    # on the device, after the upload (so the upload cannot overwrite them) and before the step's sections.
+    # A host zeroing pass was 40-49 ms of every prefill chunk, with the device idle (FILL_PROF `prep`).
+    _device_zero(io, E, m, s)
+    _image_event(io, E, host_events)
+    # A DECODE CONTINUATION WITH THE HOST ENGRAM splits its upload at the step's tokens: the
+    # position-only tables go up (`upload_pre`) and the step's head runs before the host has the
+    # feeding step's samples; then the token tables (`tok`, the gathered `eg.{layer}` rows:
+    # `_Tables.late`) go up (`upload_eg`), on the same stream and so ordered before the first layer
+    # that reads them. The SECOND records host copy `R_IMAGE`'s event (it is the last upload of the
+    # image), so reusing the copy waits for it. A section with no select has no `end()`.
+    io.section("upload_pre")
+    for _lo, _hi in m.tables[s].host_written_pre:
+        io.upload(m.table + _lo, (host + _lo, E.R_IMAGE, stride), _hi - _lo)
+    io.section("upload_eg")
+    for _lo, _hi in m.tables[s].late:
+        io.upload(m.table + _lo, (host + _lo, E.R_IMAGE, stride), _hi - _lo)
+    # the device clears (`_device_zero`) come after the LAST upload of the image, as in `upload`
+    _device_zero(io, E, m, s)
+    _image_event(io, E, host_events)
+
+
+def _image_event(io, E, host_events: int) -> None:
+    """Host copy ``R_IMAGE``'s event, recorded on the arm of whichever copy the upload used: ``take_image``
+    waits for it before the copy is written again."""
+    io.select([(E.R_IMAGE, 2)], [0, 1])
+    for k in range(2):
+        io.arm()
+        io.record(host_events + k)
+    io.end()
+
+
 def _round(nbytes: int, unit: int = 4096) -> int:
     return -(-nbytes // unit) * unit
 
@@ -105,45 +155,7 @@ def build_executor(runner):
         prog = m._program(s)
         step = m._step_program(s, prog)
         io = GaudiProgram(E.REGISTERS)
-        io.section("upload")
-        # ONE COPY PER HOST-WRITTEN RANGE. The image is one contiguous pinned host copy, and copying all of it
-        # every step shipped the device-written tables too (see `_Tables.host_written` in `model.py`, which
-        # names each excluded family and the writer that owns it). MEASURED on the checkpoint-free fixture's
-        # geometry at decode T=1, and arithmetically at the shipped capacity (kmax 516,096, pages 4,032):
-        # 1,692,672 B of image, 114,432 B written by the host -- 6.8 %, a 14.8x cut. The device trace put the
-        # whole image at ~2.02 ms of PDMA H2D per step (4,349 intervals, ~470 B each), ~10 % of a 19.9 ms
-        # decode step.
-        for _lo, _hi in m.tables[s].host_written:
-            io.upload(m.table + _lo, (host.ctypes.data + _lo, E.R_IMAGE, stride), _hi - _lo)
-        # The fill no longer zeroes the host copy: the byte ranges it does not write whole are cleared here,
-        # on the device, after the upload (so the upload cannot overwrite them) and before the step's sections.
-        # A host zeroing pass was 40-49 ms of every prefill chunk, with the device idle (FILL_PROF `prep`).
-        _device_zero(io, E, m, s)
-        io.select([(E.R_IMAGE, 2)], [0, 1])
-        for k in range(2):
-            io.arm()
-            io.record(host_events + k)
-        io.end()
-        # A DECODE CONTINUATION WITH THE HOST ENGRAM splits its upload at the step's tokens: the
-        # position-only tables go up (`upload_pre`) and the step's head runs before the host has the
-        # feeding step's samples; then the token tables (`tok`, the gathered `eg.{layer}` rows:
-        # `_Tables.late`) go up (`upload_eg`), on the same stream and so ordered before the first layer
-        # that reads them. Both sections record host copy `R_IMAGE`'s event, so reusing the copy waits for
-        # whichever landed last. Prefill shapes have no split (their tokens are known before the fill).
-        io.section("upload_pre")
-        for _lo, _hi in m.tables[s].host_written_pre:
-            io.upload(m.table + _lo, (host.ctypes.data + _lo, E.R_IMAGE, stride), _hi - _lo)
-        io.end()
-        io.section("upload_eg")
-        for _lo, _hi in m.tables[s].late:
-            io.upload(m.table + _lo, (host.ctypes.data + _lo, E.R_IMAGE, stride), _hi - _lo)
-        # the device clears (`_device_zero`) come after the LAST upload of the image, as in `upload`
-        _device_zero(io, E, m, s)
-        io.select([(E.R_IMAGE, 2)], [0, 1])
-        for k in range(2):
-            io.arm()
-            io.record(host_events + k)
-        io.end()
+        _upload_sections(io, E, m, s, host.ctypes.data, stride, host_events)
         io.section("tokens")
         io.copy(
             m.table + m.tables[s].off["tok"], m.sampled["tok_out"], (0, E.R_TOKBYTES, 1)
