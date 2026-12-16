@@ -395,7 +395,12 @@ def test_every_copy_and_drain_goes_through_the_block_deadline():
     assert "BLOCK_DEFAULT_NS = int64_t(5) * 1'000'000'000" in wait_h
     assert "block_deadline_ns_from_env" in wait_h
     assert "RESIN_BLOCK_WAIT_S" in wait_h
-    assert "RESIN_BLOCK_WAIT_S" in code
+    # THE OVERRIDE'S NAME, against the RAW file: `_runtime_code` blanks string literals, and both of
+    # runtime.cpp's occurrences of the name ARE string literals (`getenv("RESIN_BLOCK_WAIT_S")` and a
+    # diagnostic format string), so this assertion against `code` could never pass. The helper exists to
+    # gate the WAIT CALLS, not the environment variable's spelling.
+    raw = (NATIVE / "runtime.cpp").read_text()
+    assert "RESIN_BLOCK_WAIT_S" in raw
 
     # NO STATE, AND NO PER-WAIT MEASUREMENT: the diagnostics must not cost anything on the path they observe.
     assert "g_block_max_ns" not in code and "g_block_count" not in code, (
