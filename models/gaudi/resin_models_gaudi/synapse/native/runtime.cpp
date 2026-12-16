@@ -1868,6 +1868,53 @@ RG_API int rg_ccl_tail() {
 }
 
 // Destroy every communicator of the process.
+// A P2P exchange's two shapes, for the all-reduce latency probe (`bench/hccl_allreduce_latency.py`): a
+// 4-rank all-to-all and a grouped send/recv ring. Both are HCCL calls on the context's stream like the
+// collectives above; they exist to measure whether an exchange is cheaper than `hcclAllReduce` at the decode
+// step's 20 KB partial (measured: all-reduce is a 25 us fixed-cost barrier at 5-80 KB).
+RG_API int rg_ccl_alltoall(uint64_t send, uint64_t recv, uint64_t count, int dtype) {
+    CTX(c);
+    hcclComm_t comm = comm_of(c);
+    if (!comm) return -1;
+    hcclResult_t r = hcclAlltoAll((const void*)send, (void*)recv, count, dtype ? hcclBfloat16 : hcclFloat32,
+                                  comm, c->stream);
+    if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclAlltoAll failed: %d", int(r)); return -1; }
+    g_ccl_count.fetch_add(1, std::memory_order_relaxed);
+    g_last_ccl_kind.store("all_to_all", std::memory_order_relaxed);
+    ccl_arrival();
+    return 0;
+}
+
+RG_API int rg_ccl_send(uint64_t send, uint64_t count, int dtype, int peer) {
+    CTX(c);
+    hcclComm_t comm = comm_of(c);
+    if (!comm) return -1;
+    hcclResult_t r = hcclSend((const void*)send, count, dtype ? hcclBfloat16 : hcclFloat32, peer, comm, c->stream);
+    if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclSend failed: %d", int(r)); return -1; }
+    return 0;
+}
+
+RG_API int rg_ccl_recv(uint64_t recv, uint64_t count, int dtype, int peer) {
+    CTX(c);
+    hcclComm_t comm = comm_of(c);
+    if (!comm) return -1;
+    hcclResult_t r = hcclRecv((void*)recv, count, dtype ? hcclBfloat16 : hcclFloat32, peer, comm, c->stream);
+    if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclRecv failed: %d", int(r)); return -1; }
+    return 0;
+}
+
+RG_API int rg_ccl_group_start() {
+    hcclResult_t r = hcclGroupStart();
+    if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclGroupStart failed: %d", int(r)); return -1; }
+    return 0;
+}
+
+RG_API int rg_ccl_group_end() {
+    hcclResult_t r = hcclGroupEnd();
+    if (r != hcclSuccess) { snprintf(g_err, sizeof(g_err), "hcclGroupEnd failed: %d", int(r)); return -1; }
+    return 0;
+}
+
 RG_API int rg_ccl_destroy() {
     for (auto& slot : g_contexts)
         if (Context* c = slot.load(); c && c->comm) { hcclCommDestroy(c->comm); c->comm = nullptr; }

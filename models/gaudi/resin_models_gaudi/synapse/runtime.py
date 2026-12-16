@@ -135,6 +135,12 @@ _SIGNATURES: dict[str, tuple[object, list[object]]] = {
     "rg_ccl_allgather": (C.c_int, [C.c_uint64, C.c_uint64, C.c_uint64, C.c_int]),
     "rg_ccl_reduce_scatter": (C.c_int, [C.c_uint64, C.c_uint64, C.c_uint64, C.c_int]),
     "rg_ccl_broadcast": (C.c_int, [C.c_uint64, C.c_uint64, C.c_uint64, C.c_int, C.c_int]),
+    # a P2P exchange's two shapes (bench/hccl_allreduce_latency.py): all-to-all and grouped send/recv
+    "rg_ccl_alltoall": (C.c_int, [C.c_uint64, C.c_uint64, C.c_uint64, C.c_int]),
+    "rg_ccl_send": (C.c_int, [C.c_uint64, C.c_uint64, C.c_int, C.c_int]),
+    "rg_ccl_recv": (C.c_int, [C.c_uint64, C.c_uint64, C.c_int, C.c_int]),
+    "rg_ccl_group_start": (C.c_int, []),
+    "rg_ccl_group_end": (C.c_int, []),
     "rg_ccl_destroy": (C.c_int, []),
     "rg_ccl_count": (C.c_int64, []),
     "rg_wait_context": (C.c_int, [C.c_char_p, C.c_int64]),
@@ -519,6 +525,23 @@ class Device:
         self.check(
             self.lib.rg_ccl_broadcast(send, recv, count, int(bf16), root), "broadcast"
         )
+
+    def alltoall(self, send: int, recv: int, count: int, *, bf16: bool = False) -> None:
+        """``recv`` <- every rank's ``count`` values for this rank; ``count`` is per peer (the send buffer is
+        ``nranks * count`` values, rank-major)."""
+        self.check(self.lib.rg_ccl_alltoall(send, recv, count, int(bf16)), "alltoall")
+
+    def send(self, send: int, count: int, peer: int, *, bf16: bool = False) -> None:
+        self.check(self.lib.rg_ccl_send(send, count, int(bf16), peer), "send")
+
+    def recv(self, recv: int, count: int, peer: int, *, bf16: bool = False) -> None:
+        self.check(self.lib.rg_ccl_recv(recv, count, int(bf16), peer), "recv")
+
+    def group_start(self) -> None:
+        self.check(self.lib.rg_ccl_group_start(), "group_start")
+
+    def group_end(self) -> None:
+        self.check(self.lib.rg_ccl_group_end(), "group_end")
 
     def close(self) -> None:
         global _DEVICE

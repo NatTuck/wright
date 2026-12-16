@@ -24,14 +24,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 def _stub_worker(rank: int, port: int, reps: int, out: str) -> None:
     """The real worker's shape with no device: per size, a device time that is byte-proportional plus a
-    fixed 40 us, and a host issue time -- so the report's ratio and verdict are exercised on known numbers."""
+    fixed 40 us, and a host issue time -- so the report's ratio and verdict are exercised on known numbers.
+    The P2P arm is 12 us flat (below the 15 us falsifier) for alltoall and 18 us for sendrecv."""
     from bench.hccl_allreduce_latency import SIZES_KB
 
     results = [
         {"kb": kb, "device_us": 40.0 + kb * 0.5 + rank * 0.1, "host_issue_us": 30.0 + rank, "check": 1.0}
         for kb in SIZES_KB
     ]
-    Path(out).with_suffix(f".{rank}.json").write_text(json.dumps(results))
+    p2p = [
+        {"kb": kb,
+         "alltoall": {"device_us": 12.0 + rank * 0.1, "host_issue_us": 10.0, "check": 10.0},
+         "sendrecv": {"device_us": 18.0, "host_issue_us": 14.0, "check": 9.0}}
+        for kb in SIZES_KB
+    ]
+    Path(out).with_suffix(f".{rank}.json").write_text(json.dumps({"allreduce": results, "p2p": p2p}))
 
 
 @pytest.fixture
@@ -67,9 +74,11 @@ def test_launch_spawns_four_ranks_through_the_real_call(pinned):
     from bench.hccl_allreduce_latency import launch
 
     launch(4, _port(), 3, str(pinned), _stub_worker, device="cpu")
-    ranks = [json.loads(pinned.with_suffix(f".{r}.json").read_text()) for r in range(4)]
-    assert [len(r) for r in ranks] == [5, 5, 5, 5]
-    assert ranks[3][0]["host_issue_us"] == 33.0, "the stub's rank reaches its own record"
+    recs = [json.loads(pinned.with_suffix(f".{r}.json").read_text()) for r in range(4)]
+    assert [len(r["allreduce"]) for r in recs] == [5, 5, 5, 5]
+    assert [len(r["p2p"]) for r in recs] == [5, 5, 5, 5]
+    assert recs[3]["allreduce"][0]["host_issue_us"] == 33.0, "the stub's rank reaches its own record"
+    assert recs[3]["p2p"][0]["alltoall"]["device_us"] == 12.3, "the stub's P2P arm reaches its own record"
 
 
 def test_report_reads_the_max_over_ranks_and_decides(pinned):
@@ -84,8 +93,12 @@ def test_report_reads_the_max_over_ranks_and_decides(pinned):
     assert t[20]["host_issue_us"] == 33.0
     assert verdict["ratio_20_10"] == pytest.approx(50.3 / 45.3)
     assert verdict["verdict"].startswith("barrier-bound"), "the stub's 20/10 ratio is 1.11: the falsifier's"
+    assert verdict["p2p_verdict"].startswith("P2P exchange 12.3 us at 20 KB < 15 us"), verdict["p2p_verdict"]
+    assert verdict["p2p"][20]["alltoall"]["device_us"] == pytest.approx(12.3)
+    assert verdict["p2p"][20]["sendrecv"]["device_us"] == pytest.approx(18.0)
     saved = json.loads(pinned.read_text())
     assert saved["reps"] == 3 and len(saved["ranks"]) == 4 and saved["verdict"] == verdict["verdict"]
+    assert saved["p2p_verdict"] == verdict["p2p_verdict"]
 
 
 def test_a_byte_proportional_table_is_called_byte_bound(monkeypatch, tmp_path):
@@ -97,6 +110,25 @@ def test_a_byte_proportional_table_is_called_byte_bound(monkeypatch, tmp_path):
     verdict = report(tmp_path / "y.json", 1)
     assert verdict["ratio_20_10"] == pytest.approx(2.0)
     assert verdict["verdict"].startswith("byte-bound")
+    assert verdict["p2p_verdict"] is None, "an older record with no P2P arm reports none"
+
+
+def test_a_slow_p2p_exchange_is_not_worth_building(monkeypatch, tmp_path):
+    """The falsifier's other side: a P2P exchange at or above ~15 us at 20 KB must say NOT worth building."""
+    from bench.hccl_allreduce_latency import report
+
+    for r in range(4):
+        rec = {
+            "allreduce": [{"kb": kb, "device_us": 25.0, "host_issue_us": 25.0} for kb in (5, 10, 20, 40, 80)],
+            "p2p": [{"kb": kb,
+                     "alltoall": {"device_us": 16.0, "host_issue_us": 15.0, "check": 0.0},
+                     "sendrecv": {"device_us": 22.0, "host_issue_us": 20.0, "check": 0.0}}
+                    for kb in (5, 10, 20, 40, 80)],
+        }
+        tmp_path.joinpath(f"z.{r}.json").write_text(json.dumps(rec))
+    verdict = report(tmp_path / "z.json", 1)
+    assert verdict["p2p_verdict"].startswith("P2P exchange 16.0 us at 20 KB NOT below ~15 us")
+    assert "NOT worth building" in verdict["p2p_verdict"]
 
 
 def test_the_real_worker_pins_by_module_not_accel_index():
