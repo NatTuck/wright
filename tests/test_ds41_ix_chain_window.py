@@ -1,0 +1,147 @@
+"""The index chain's staging window (``index_chain_graph(..., window=K)``): K tiles' scoring in flight.
+
+WHY. A decode step's index chain is one launch per 8 tiles (``IX_CHAIN_G``), and inside the launch every tile
+waits for the previous tile's merge only so the staging tensors can be reused. Measured at T=1: ~32 us a tile
+for ~11 tiny nodes, the gather the only big one -- node dispatch latency, serialised 8 times. With a window of
+K the control edges land on tile i-K's merges instead of tile i-1's, so K tiles' gather -> dequant -> GEMM ->
+acc chains are independent (the compiler may overlap them, and with the sequential merge chains), while the
+running top-512 stays in tile order through its DATA edges (``rprev``/``pprev`` into the assemble), so the
+listing is bit-exact. The workspace pays K staging sets; ``model.ix_chain_window`` bounds K by a byte budget.
+
+WHAT THIS PINS, host-only (a stub device builds the real graph, no card, no compile):
+  * the control edges' count and endpoints for window 1, K and tiles (none);
+  * the serial order is preserved by DATA edges (tile i's assemble reads tile i-1's running set);
+  * window 1 is the original serial structure (one staging set);
+  * the model's window: decode T=1 -> all 8 tiles, prefill -> 1 (its staging is the 256 MB score slab), and
+    window x per-tile staging stays inside the budget.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(ROOT), str(ROOT / "models/gaudi"), str(ROOT / "tests")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from test_ds41_graph_reads import StubDevice  # noqa: E402
+
+from resin_models_gaudi.deepseek_v41 import layers as L  # noqa: E402
+from resin_models_gaudi.deepseek_v41 import model as M  # noqa: E402
+from resin_models_gaudi.synapse.graph import Graph  # noqa: E402
+
+DIMS = L.Dims(hidden=256, heads=2, head_dim=512, q_lora=64, o_lora=64, groups=1, expert=64,
+              experts=4, top=2, vocab=1024, eps=1e-20, hc_iters=2, hc_eps=1e-6, limit=10.0,
+              route_scale=1.5, ranks=1)  # fmt: skip
+
+
+def _build(kind: str, window: int, tiles: int = M.IX_CHAIN_G, T: int = 1, S: int = 1, qb: int = 1):
+    """Build the real chain graph on a stub device. Returns (nodes, deps): nodes is [(handle, guid, inputs,
+    outputs)] in creation order and deps is [(blocking handle, blocked handle)]."""
+    nodes: list[tuple[int, str, list, list]] = []
+    deps: list[tuple[int, int]] = []
+    node_orig, dep_orig = Graph.node, Graph.dep
+
+    def node(self, guid, inputs, outputs, params=b"", name=None):
+        handle = node_orig(self, guid, inputs, outputs, params, name)
+        nodes.append((handle, guid, [None if t is None else t.name for t in inputs],
+                      [t.name for t in outputs]))
+        return handle
+
+    def dep(self, blocking, blocked):
+        deps.append((blocking, blocked))
+        return dep_orig(self, blocking, blocked)
+
+    Graph.node, Graph.dep = node, dep
+    try:
+        L.index_chain_graph(StubDevice(), DIMS, T, S, M.INDEX_KEYS, 16, L.INDEX_RUN, tiles,
+                            query_block=qb, parts=1, cpages=16, kind=kind, window=window)
+    finally:
+        Graph.node, Graph.dep = node_orig, dep_orig
+    return nodes, deps
+
+
+FIRST = ("rg_ix_slot_q8_f32", "rg_ds_ix_gather_f4_f32")
+
+
+@pytest.mark.parametrize("kind,per_tile", [("plain", 2), ("mask", 2), ("bmax", 4)])
+def test_the_control_edges_count_scales_with_the_window(kind, per_tile):
+    tiles = M.IX_CHAIN_G
+    for window in (1, 4, tiles):
+        _, deps = _build(kind, window)
+        expected = max(0, tiles - window) * per_tile
+        assert len(deps) == expected, (kind, window, len(deps), expected)
+    # window 1 is the serial structure: every tile waits for its predecessor
+    _, serial = _build(kind, 1)
+    assert len(serial) == (tiles - 1) * per_tile
+    # a window of all tiles: no control edge at all (independent scoring)
+    _, free = _build(kind, tiles)
+    assert free == []
+
+
+def test_the_control_edges_block_the_next_tiles_first_nodes():
+    """Window 1: each dep blocks tile i's gather/q8 nodes on tile i-1's merge (the last node of its chain)."""
+    nodes, deps = _build("plain", 1)
+    by_handle = {h: guid for h, guid, _, _ in nodes}
+    tiles = M.IX_CHAIN_G
+    # tile i's two first nodes (q8, gather) appear in node order; deps are emitted in tile order
+    for k, (blocking, blocked) in enumerate(deps):
+        assert by_handle[blocked] in FIRST, by_handle[blocked]
+        assert by_handle[blocking] in ("rg_ds_ix_merge_f32", "rg_ds_ix_emit_f32"), by_handle[blocking]
+        # two deps a transition: both first nodes of tile k//2 + 1 wait for the same merge node
+        if k % 2 == 1:
+            assert deps[k - 1][0] == blocking
+    assert len(deps) == (tiles - 1) * 2
+
+
+def test_a_partial_window_lands_on_tile_i_minus_k():
+    """window 4 over 8 tiles: tiles 4..7 wait for tiles 0..3's merges, tiles 0..3 have no control edge."""
+    nodes, deps = _build("plain", 4)
+    first_handles = [h for h, guid, _, _ in nodes if guid in FIRST]
+    blocked = {b for _, b in deps}
+    assert blocked == set(first_handles[4 * 2:]), "only tiles 4..7's first nodes are blocked"
+    assert len(deps) == 4 * 2
+
+
+def test_the_running_set_stays_sequential_through_data_edges():
+    """Whatever the window, tile i's assemble reads tile i-1's running set (rnext/pnext) -- the listing's
+    tile order is a data dependency, not a control edge, so the overlap cannot reorder the merge."""
+    for window in (1, M.IX_CHAIN_G):
+        nodes, _ = _build("plain", window)
+        assembles = [ins for _, guid, ins, _ in nodes if guid == "rg_ds_ix_assemble_f32"]
+        merges = [outs for _, guid, _, outs in nodes if guid == "rg_ds_ix_merge_f32"]
+        assert len(assembles) == len(merges) == M.IX_CHAIN_G
+        for i in range(1, M.IX_CHAIN_G):
+            prev_outs = set(merges[i - 1])
+            assert prev_outs & set(assembles[i]), (window, i, merges[i - 1], assembles[i])
+
+
+def test_window_one_reproduces_the_serial_chain():
+    """The original structure: bmax has 4 deps a transition (score merge + block merge), plain 2."""
+    _, deps = _build("bmax", 1)
+    assert len(deps) == (M.IX_CHAIN_G - 1) * 4
+    assert len({b for _, b in deps}) == (M.IX_CHAIN_G - 1) * 2
+
+
+def test_the_model_window_is_bounded_by_the_staging_budget():
+    """Decode T=1: all 8 tiles (0.7 MB a tile); T=4: 3; T=8: 1 (5.5 MB a tile); prefill: 1 (256 MB a tile)."""
+    class S:
+        def __init__(self, T, prefill=False, qb=1):
+            self.T, self.prefill, self.qb = T, prefill, qb
+            self.blocks = T // qb
+
+    assert M.DeepSeekV41Gaudi.ix_chain_window(None, S(1)) == M.IX_CHAIN_G
+    assert M.DeepSeekV41Gaudi.ix_chain_window(None, S(2)) >= 4
+    assert M.DeepSeekV41Gaudi.ix_chain_window(None, S(4)) == 3
+    assert M.DeepSeekV41Gaudi.ix_chain_window(None, S(8)) == 1
+    assert M.DeepSeekV41Gaudi.ix_chain_window(None, S(2048, prefill=True, qb=128)) == 1
+    for T in (1, 2, 4, 8):
+        s = S(T)
+        w = M.DeepSeekV41Gaudi.ix_chain_window(None, s)
+        sp, c, m = s.blocks, M.INDEX_KEYS, L.INDEX_HEADS * s.qb
+        per = sp * (c * 412 + 4 * c * m + 128 * m + 4 * m) + T * 40960
+        assert w * per <= M.IX_CHAIN_WINDOW, (T, w, per)

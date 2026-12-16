@@ -175,6 +175,10 @@ def ix_slab_cols_for(kmax: int) -> int:
 
 SPARSE_BATCH = 64  # columns per sparse query-block batch: the compact (kc, batch) staging bounds the OOM term
 IX_CHAIN_G = 8  # tiles per bucketed index-chain recipe: ceil(tiles/G) launches carry one device-resident top-512
+# The staging budget for tiles whose SCORING is in flight at once inside one chain recipe (`ix_chain_window`):
+# `index_chain_graph`'s window. At window 1 the tiles serialise on one staging set; a window of K lets K tiles'
+# gather -> dequant -> GEMM -> acc overlap the sequential merge chains, at K staging sets of workspace.
+IX_CHAIN_WINDOW = 16 << 20
 PREFILL_IX_SLOTS = 16
 PREFILL_IX_PARTS = 4  # a prefill index launch's slots in parts (index_score_graph)
 # a prefill step whose every column sees more than PREFILTER_MIN entries picks each column's top 512 from the
@@ -3317,6 +3321,23 @@ class DeepSeekV41Gaudi:
         nt = self.ix_chunks(ratio)
         return [(k, min(IX_CHAIN_G, nt - k * IX_CHAIN_G)) for k in range(-(-nt // IX_CHAIN_G))]
 
+    def ix_chain_window(self, shape: Shape) -> int:
+        """Tiles of one chain recipe whose scoring may run concurrently (``index_chain_graph``'s ``window``),
+        bounded by the staging workspace (``IX_CHAIN_WINDOW``). A prefill tile's staging is the (C, M, Sp) bf16
+        score slab -- 256 MB at T=2048 -- so prefill stays serial (window 1); a decode tile's is ~0.7 MB at T=1
+        (the fp8 keys, the decode fp32 score slab and the per-key tables) and scales with the chain's slots
+        (one a query block), so the recipe's window is 8 at T=1, 7 at T=2, 3 at T=4 and 1 at T=8."""
+        if shape.prefill:
+            return 1
+        sp = shape.blocks  # the chain's slots: one per query block (the recipe's S = s.blocks, P = 1)
+        c, m = INDEX_KEYS, L.INDEX_HEADS * shape.qb
+        # per tile: qs, sq, codes, scales, sk, ktab, ids, the four reshaped copies, dec/ks2, sc; plus the
+        # per-column (T) merge buffers (tile, m, rnext, pnext, the block-merge pair, the small control ones)
+        per_tile = sp * (
+            c * (64 + 4 + 4 + 4 + 4 + 64 + 4 + 4 + 4 + 128 + 128) + 4 * c * m + 128 * m + 4 * m
+        ) + shape.T * 40960
+        return max(1, min(IX_CHAIN_G, IX_CHAIN_WINDOW // per_tile))
+
     def ix_chain_recipes(self, ratio: int) -> int:
         """G-tile bucketed chain recipes a full-context step takes: ceil(tiles / IX_CHAIN_G). Each recipe is one
         launch carrying the device-resident running top-512, so the plain/candidate arms are O(tiles/G) launches
@@ -4243,6 +4264,7 @@ class DeepSeekV41Gaudi:
                         graphs["ixchain", s, kind, carry] = L.index_chain_graph(
                             dev, d, T, s.blocks, INDEX_KEYS, nb, L.INDEX_RUN, IX_CHAIN_G,
                             query_block=qb, parts=1, cpages=self.pages, carry=carry, kind=kind,
+                            window=self.ix_chain_window(s),
                         )  # fmt: skip
                 # (the old index_merge / index_blocks / index_mask / index_block_select graphs were dead — built
                 # and compiled but never launched; the bucketed chain above publishes the candidate blocks and

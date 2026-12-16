@@ -1562,15 +1562,23 @@ def index_chain_graph(
     carry: bool = False,
     kind: str = "plain",
     stop: str = "merge",
+    window: int = 1,
 ) -> Graph:
     """The unrolled tiled index chain: ``tiles`` tiles of gather + dequant + score GEMM + acc + assemble + merge
     in ONE recipe, the running top-``run`` carried device-resident in double-buffered buffers. Each tile's acc
     writes its scores to a graph-local tile; ``ds_ix_assemble`` places the previous running set (rows 0 .. run)
     and the tile (rows run ..) into the tile's merge buffer — a single-producer device replacement for the host
-    copy_multi — and the merge folds it into the next running set. No (kmax, T) score array. The staging tensors
-    are reused across tiles (a control dependency serializes the tiles), so the workspace is one tile's,
-    constant in the context. ``ix_gb{i}`` is tile i's first key and ``ix_s{i}.p{p}`` its part p's slot records
-    (ds_ix_gslot builds them on the device).
+    copy_multi — and the merge folds it into the next running set. No (kmax, T) score array. ``ix_gb{i}`` is
+    tile i's first key and ``ix_s{i}.p{p}`` its part p's slot records (ds_ix_gslot builds them on the device).
+
+    ``window`` is how many tiles' SCORING may be in flight at once. Tile i's first nodes wait for the merges of
+    tile ``i - window`` (and, for a ``bmax`` recipe, of its block merges), not tile i-1's: the running-set
+    order is a DATA edge (``rprev``/``pprev`` into the assemble), so the control edge exists only to bound the
+    staging tensors' lifetimes. ``window = 1`` is the original serial order (one staging set, one tile's
+    workspace, constant in the context). ``window = K`` lets K tiles' gather -> dequant -> GEMM -> acc chains
+    run concurrently (the compiler overlaps them and the merge chains; the merge chains stay sequential in
+    tile order through their data edges, so the listing is bit-exact), at K staging sets of workspace. The
+    caller bounds K by the workspace it can afford (``model.ix_chain_window``).
 
     ``carry`` marks a continuation recipe of a G-tile bucketed walk: its tile 0 folds the incoming running set
     (``ix_rinit``/``ix_pinit``, the previous recipe's ``ix_rout``/``ix_pout``) instead of starting fresh, so
@@ -1617,6 +1625,10 @@ def index_chain_graph(
         bprev = -1
     prev = -1
     rprev, pprev = rinit, pinit
+    # the last node of each tile's running-set merge chain and (kind == "bmax") of its block-merge chain: the
+    # window's control edges land on these (see `window` above)
+    merges: list[int] = []
+    bmerges: list[int] = []
     for i in range(tiles):
         base = lg.input(f"ix_gb{i}", (1,), I32)
         tile = lg.tensor((rows, T), F32)
@@ -1728,12 +1740,15 @@ def index_chain_graph(
                     )
         if stop in ("gemm", "acc"):  # diagnostic: skip the assemble + merge prep + merge
             continue
-        if prev >= 0:  # tile i starts only after tile i-1's merge (the running set it reads)
+        # THE STAGING WINDOW: tile i's first nodes wait for tile i - window's merges (its block merges too for
+        # a bmax recipe), so at most `window` tiles' staging is live at once. window = 1 reproduces the serial
+        # order (one staging set); window = K lets K tiles' score chains run concurrently. The running-set
+        # order is a DATA edge (rprev/pprev into the assemble below), never this control edge.
+        if i >= window:
             for n in first_nodes:
-                lg.g.dep(prev, n)
-        if kind == "bmax" and bprev >= 0:  # also after tile i-1's BLOCK merge (its running block set)
-            for n in first_nodes:
-                lg.g.dep(bprev, n)
+                lg.g.dep(merges[i - window], n)
+                if kind == "bmax":
+                    lg.g.dep(bmerges[i - window], n)
         scored = tile
         tile_bmax = None
         if kind == "bmax":  # the candidate source's tile block maxima feed the running top-INDEX_BLOCKS below
@@ -1771,13 +1786,14 @@ def index_chain_graph(
         rn, pn = (rout, pout) if i == tiles - 1 else (rnext, pnext)
         if IX_SPLIT_MERGE:
             lanes = lg.tensor((run, T), I32)
-            prev = lg.g.node(
+            lg.g.node(
                 "rg_ds_ix_lanes_f32",
                 [m, vis, thr, cnt, gsum, exact, pprev, base],
                 [lo, lanes],
                 struct.pack("iiii", max(1, 48 // T), run, heads, run),
             )
-            lg.g.node(
+            # the LAST node of the chain is the emit: the window's control edge lands on it
+            prev = lg.g.node(
                 "rg_ds_ix_emit_f32", [m, vis, gsum, pprev, base, lanes], [li, rn, pn],
                 struct.pack("iii", max(1, 48 // T), run, run),
             )
@@ -1788,6 +1804,7 @@ def index_chain_graph(
                 [lo, li, rn, pn],
                 struct.pack("iiii", max(1, 48 // T), run, heads, run),
             )
+        merges.append(prev)
         rprev, pprev = rn, pn
         if kind == "bmax":
             # running top-INDEX_BLOCKS BLOCK merge: fold this tile's rows//8 block maxima into the device-resident
@@ -1809,13 +1826,13 @@ def index_chain_graph(
             brn, bpn = (brout, bpout) if i == tiles - 1 else (lg.tensor((INDEX_BLOCKS, T), F32), lg.tensor((INDEX_BLOCKS, T), I32))
             if IX_SPLIT_MERGE:
                 blanes = lg.tensor((INDEX_BLOCKS, T), I32)
-                bprev = lg.g.node(
+                lg.g.node(
                     "rg_ds_ix_lanes_f32",
                     [bm, bvis, bthr, bcnt, bgsum, bexact, bpprev, bbase],
                     [blo, blanes],
                     struct.pack("iiii", max(1, 48 // T), INDEX_BLOCKS, 0, INDEX_BLOCKS),
                 )
-                lg.g.node(
+                bprev = lg.g.node(
                     "rg_ds_ix_emit_f32",
                     [bm, bvis, bgsum, bpprev, bbase, blanes],
                     [bli, brn, bpn],
@@ -1828,6 +1845,7 @@ def index_chain_graph(
                     [blo, bli, brn, bpn],
                     struct.pack("iiii", max(1, 48 // T), INDEX_BLOCKS, 0, INDEX_BLOCKS),
                 )
+            bmerges.append(bprev)
             brprev, bpprev = brn, bpn
     return lg.g
 
