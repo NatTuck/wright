@@ -239,11 +239,38 @@ WORKSPACE_RESERVE = 7 << 30
 VISION_MAX_IMAGE_TOKENS = 1024
 # The CP4 prefill (deepseek_v41/cp4.py): a chunk-parallel prefill where rank r owns a contiguous slice of a
 # round's 4 * Tp global tokens, attention runs the full 64 heads locally with no collective, and the routed
-# MoE runs once per layer over the whole round. Unset: the ordinary full-layer TP4 path serves every prompt.
+# MoE runs once per layer over the whole round. It is the DEFAULT prefill of the shipping four-rank shape,
+# so there is no positive environment variable to set: `DEBUG_DISABLE_RESIN_DS41_CP4` (see `_cp4_enabled`)
+# is the debug-only A/B escape hatch that runs the ordinary full-layer path instead.
 # The round's tokens per rank is a FIXED SHIPPED NUMBER (`cp4.TP`, 1,024), not an environment knob: the round's
 # span is the Engine's prefill row and every collective's shape, so an override is a way to boot a geometry
-# nothing was measured on. `CP4` alone decides WHETHER this process runs the CP4 prefill.
-CP4 = os.environ.get("RESIN_DS41_CP4")
+# nothing was measured on.
+def _cp4_enabled(nranks: int) -> bool:
+    """Whether this process runs the CP4 prefill: it is the DEFAULT on a four-rank DSv4.1 process (the shipping
+    shape) and `DEBUG_DISABLE_RESIN_DS41_CP4` is the debug-only A/B escape hatch that turns it off.
+
+    The environment is read here, at the moment of the question, rather than at import: a launcher that sets the
+    debug switch has no line to forget, and nothing depends on the order of two imports for the answer. The
+    legacy `RESIN_DS41_CP4` is still consulted, and its off spellings RAISE -- see `cp4.check_legacy_switch`.
+    """
+    return C4.enabled(
+        nranks,
+        os.environ.get(C4.DISABLE_ENV),
+        os.environ.get("RESIN_DS41_CP4"),
+    )
+
+
+def _cp4_write(nranks: int) -> int:
+    """The Engine's prefill-row span: a whole CP4 round on a four-rank DSv4.1 process, else the ordinary bucket.
+
+    A round is `ranks * Tp` tokens and the Engine caps a row at the cache layout's window-group
+    ``max_write_tokens``, so the CP4 build declares the widest round's whole span -- otherwise the planner splits
+    every round into two 2,048-token rows that are not rounds. Off (or not four ranks), it stays the largest
+    ordinary prefill bucket.
+    """
+    return C4.row_tokens(CP4_TP) if _cp4_enabled(nranks) else TMAX
+
+
 CP4_TP = C4.TP
 # The round geometries this process BUILDS: the shipped round (4 * 1,024 = 4,096 tokens) and the short round
 # (4 * 512 = 2,048 tokens). `plan_route` picks per ROW the smallest one whose round holds it, so a 2,048-token
@@ -253,9 +280,9 @@ CP4_TP = C4.TP
 CP4_ROUND_TPS = tuple(t for t in C4.ROUND_TPS if t <= CP4_TP)
 # The tokens one Engine prefill row may write: a CP4 round is ranks * Tp tokens and the Engine caps a row at
 # the cache layout's window-group max_write_tokens, so a CP4 build declares the widest round's whole span
-# (otherwise the planner splits every round into 2048-token rows that are not rounds). Off, it stays the
-# largest ordinary prefill bucket.
-CP4_WRITE = C4.row_tokens(CP4_TP) if C4.requested(CP4) else TMAX
+# (otherwise the planner splits every round into 2048-token rows that are not rounds). Off -- the debug
+# switch, or a process that is not the four-rank shipping shape -- it stays the largest ordinary bucket.
+CP4_WRITE = C4.row_tokens(CP4_TP)
 # RESIN_DS41_CP4_VERIFY=0 skips the startup byte-for-byte gate on the replicated arena (it reads every
 # replicated shard back and compares it with the TP4 weight it came from, ~2.8 GiB of device reads a rank)
 CP4_VERIFY = os.environ.get("RESIN_DS41_CP4_VERIFY", "1") != "0"
@@ -799,7 +826,7 @@ class DeepSeekV41Gaudi:
         )
         self.block = cfg.dspark_block_size
         self.geo = CacheGeometry.from_config(
-            cfg, layers=self.n_layers, max_write=CP4_WRITE, draft_layers=self.stages
+            cfg, layers=self.n_layers, max_write=_cp4_write(self.nranks), draft_layers=self.stages
         )
         # narrow decode steps all-gather the ranks' partials and sum them in the next graph
         # DIAGNOSTIC: RESIN_DS41_NO_ROUTED_DEBUG=1 zeroes the router's scaling factor, so every route weight is zero
@@ -984,8 +1011,8 @@ class DeepSeekV41Gaudi:
     # ------------------------------------------------------------------ CP4 prefill
     @property
     def cp4_requested(self) -> bool:
-        """Whether this process asked for the CP4 prefill at all (the switch, not the prompt)."""
-        return C4.requested(CP4)
+        """Whether this process runs the CP4 prefill: the DEFAULT on four ranks, off under the debug switch."""
+        return _cp4_enabled(getattr(self, "nranks", 0))
 
     @property
     def cp4_round_tps(self) -> tuple[int, ...]:
@@ -1004,7 +1031,7 @@ class DeepSeekV41Gaudi:
         than either path can carry. The round's GEOMETRY is `C4.route_tp`'s: the smallest round that holds the
         row, so a 2,048-token prompt is one unpadded `tp = 512` round.
         """
-        if not C4.selected(CP4, self.cp4_tp, prompt_tokens, self.nranks, TMAX):
+        if not C4.selected(self.cp4_requested, self.cp4_tp, prompt_tokens, self.nranks, TMAX):
             return None
         tp = C4.route_tp(prompt_tokens - start_pos, self.cp4_round_tps, self.nranks)
         return C4.plan_round(tp, start_pos, prompt_tokens, self.nranks)
@@ -4680,7 +4707,7 @@ class DeepSeekV41Gaudi:
         _df = None
         if _os.environ.get("RESIN_DS41_DUMP_FILE"):
             _df = open(_os.environ["RESIN_DS41_DUMP_FILE"], "a")
-        _cp4_ran = CP4 not in (None, "", "0") and getattr(self, "_cp4_last", None) is not None
+        _cp4_ran = self.cp4_requested and getattr(self, "_cp4_last", None) is not None
         for s, prog in self._programs.items():
             # a CP4 round's row (4*Tp) is wider than every prefill bucket, so the width is clamped here: the
             # round's own block below prints that arm's series and the ordinary programs did not run

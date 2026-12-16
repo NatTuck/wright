@@ -432,7 +432,7 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
     m = runner.model
     if CP4_UNBUILT and not allow_partial:
         raise NotImplementedError(
-            "the CP4 prefill cannot run yet: " + CP4_UNBUILT + " (RESIN_DS41_CP4 stays off)"
+            "the CP4 prefill cannot run yet: " + CP4_UNBUILT + " (unset the debug switch for the CP4 path)"
         )
     if no_ccl():
         _announce_no_ccl(m.rank)

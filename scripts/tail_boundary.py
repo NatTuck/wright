@@ -1,8 +1,8 @@
 """The CP4 tail boundary, as a mode of the bench harness: one prompt, one arm, one dump.
 
 WHY A MODE. The gate (`tests/test_ds41_cp4_tail_boundary.py`) compares a prompt served as *one round plus a
-short tail* against the same prompt served *wholly ordinarily*. Those are two processes -- `RESIN_DS41_CP4` is
-a process-level switch -- and each is a four-rank boot, so the harness that already owns the ranks, the model
+short tail* against the same prompt served *wholly ordinarily*. Those are two processes -- `DEBUG_DISABLE_RESIN_DS41_CP4` is
+a process-level switch (CP4 is the default on four ranks) -- and each is a four-rank boot, so the harness that already owns the ranks, the model
 load and the card claim is the only sane place to run them. This is the same shape as `needle_mode.py` and for
 the same reason.
 
@@ -14,8 +14,9 @@ WHAT IT WRITES. `<RESIN_TAIL_BOUNDARY_OUT>/<arm>.json`:
      "tokens": [int],        # the greedy generated ids
      "last_logprobs": [float]}  # the logprobs of the last generated position, top-k
 
-THE ARM IS THE SWITCH, NOT AN ARGUMENT. `cp4` means `RESIN_DS41_CP4=1` in the environment; `ordinary` means it
-is unset. The mode asserts that, so a run whose environment disagrees with its arm name fails instead of
+THE ARM IS THE SWITCH, NOT AN ARGUMENT. `cp4` means CP4 is on (the default on four ranks, i.e.
+`DEBUG_DISABLE_RESIN_DS41_CP4` is unset or `0`); `ordinary` means it is set to `1`. The mode asserts that, so a
+run whose environment disagrees with its arm name fails instead of
 writing a dump that compares the same path to itself -- which is the mistake the needle gate made and recorded
 in `af10931`.
 
@@ -62,12 +63,13 @@ def _tokens_to_length(recipe, tokens: list[int], target: int) -> list[int]:
 def run_tail_boundary(engine, raw, spec, checkpoint, options, arm: str) -> int:
     """One greedy generation on one arm; writes the dump the gate compares."""
     from deploy.models import create_recipe
+    from resin_models_gaudi.deepseek_v41 import cp4 as C4
 
-    switch = os.environ.get("RESIN_DS41_CP4")
-    cp4_on = switch not in (None, "", "0")
+    switch = os.environ.get(C4.DISABLE_ENV)
+    cp4_on = not C4.debug_disabled(switch)
     if (arm == "cp4") != cp4_on:
         raise SystemExit(
-            f"arm {arm!r} but RESIN_DS41_CP4={switch!r}: the arm is the switch, and a dump from the wrong "
+            f"arm {arm!r} but {C4.DISABLE_ENV}={switch!r}: the arm is the switch, and a dump from the wrong "
             f"switch compares a path to itself"
         )
 

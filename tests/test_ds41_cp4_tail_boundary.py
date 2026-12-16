@@ -9,8 +9,8 @@ tail mechanism is unsound -- which is a bigger finding than the fallback this ch
 
 WHAT IT COMPARES. One prompt of ``one round + tail`` tokens, served two ways:
 
-  arm CP4     ``RESIN_DS41_CP4=1``: the round, then the tail as an ordinary row.
-  arm ordinary ``RESIN_DS41_CP4`` unset: the whole prompt, one ordinary row at a time.
+  arm CP4     CP4 on (the default on four ranks; `DEBUG_DISABLE_RESIN_DS41_CP4` unset): the round, then the tail as an ordinary row.
+  arm ordinary `DEBUG_DISABLE_RESIN_DS41_CP4=1`: the whole prompt, one ordinary row at a time.
 
 The oracle is the second arm. It is the *older, more exercised* implementation, so a disagreement is
 evidence about the round's published state, not about the ordinary path. Greedy, temperature 0, so the
@@ -47,7 +47,7 @@ def _load(arm: str):
             f"{path} is missing: run the two arms, one process each, through the bench harness "
             f"(scripts/bench.py) -- it owns the ranks and the model load. Set "
             f"RESIN_TAIL_BOUNDARY_ARM={arm} and RESIN_TAIL_BOUNDARY_OUT={DUMP}, and for the cp4 arm also "
-            f"RESIN_DS41_CP4=1. The mode refuses an arm whose switch disagrees with "
+            f"DEBUG_DISABLE_RESIN_DS41_CP4=1. The mode refuses an arm whose switch disagrees with "
             f"its name, so a mis-set environment fails instead of comparing a path to itself."
         )
     return json.loads(path.read_text())

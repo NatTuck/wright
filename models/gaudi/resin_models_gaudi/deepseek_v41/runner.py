@@ -30,12 +30,12 @@ from resin.backend.speculative import SpeculativeStats
 from resin.backend.topology import ParallelismCapabilities
 from resin.models.deepseek_v41 import DeepSeekV41Config
 from resin_models_gaudi import ranks
+from resin_models_gaudi.deepseek_v41 import cp4 as C4
 from resin_models_gaudi.deepseek_v41.cache import (
     CacheGeometry,
 )
 from resin_models_gaudi.deepseek_v41.model import (
     COEF_LANES,
-    CP4_WRITE,
     DSPARK_ROWS,
     HEAD_COLS,
     MAX_T,
@@ -45,9 +45,10 @@ from resin_models_gaudi.deepseek_v41.model import (
 from resin_models_gaudi.deepseek_v41.native import build_executor
 from resin_models_gaudi.loading.progress import info
 
-# one Engine prefill row: the largest ordinary prefill bucket, or a whole CP4 round when CP4 is on (the Engine
-# caps a row at the cache layout's window-group max_write_tokens, which the geometry below declares)
-PREFILL_CHUNK_SIZE = CP4_WRITE
+# one Engine prefill row: a whole CP4 round (the shipping width, `ranks * tp` = 4,096) on a four-rank DSv4.1
+# process -- CP4 is the DEFAULT prefill there; the ordinary path is the debug escape hatch. The Engine caps a
+# row at the cache layout's window-group max_write_tokens, which the geometry below declares.
+PREFILL_CHUNK_SIZE = C4.row_tokens(C4.TP)
 MAX_BATCH = 64
 # decode continuations cross cache blocks; a chain ends every this many tokens of a row so that the prefix cache
 # can publish (it publishes between chains)
@@ -216,12 +217,16 @@ def _timed_calls(runner, inner, kind):
 def _ordinary_prefill_guard(inner, rank):
     """``inner`` with the CP4-OFF prefill rule enforced: no prefill at or above ``CP4_MIN_TOKENS`` runs ordinarily.
 
+    CP4 IS THE DEFAULT PREFILL ON FOUR RANKS; there is no positive switch. ``DEBUG_DISABLE_RESIN_DS41_CP4=1`` is
+    the debug-only A/B escape hatch that runs the ordinary full-layer path instead, and when it is set this guard
+    is installed on both prefill entry points (``forward`` and ``enqueue``).
+
     WHY A RUNNER GUARD AND NOT ONLY THE PRODUCTION GATE. The gate refuses a CP4-off DSv4.1 *configuration* before
     a card is claimed, but a gate is only as good as its callers, and a prefill reaches the device through this
     object: the Engine, the bench harness, a serving entry and a direct API all call ``forward``/``enqueue``
-    here. With ``RESIN_DS41_CP4`` unset, ``cp4.selected`` returns False for every prompt and each prefill ran the
-    ordinary full-layer path silently -- which is exactly how a 512k "production" smoke came to measure a
-    pipeline the product does not ship.
+    here. With CP4 off, ``cp4.selected`` returns False for every prompt and each prefill would run the ordinary
+    full-layer path silently -- which is exactly how a 512k "production" smoke came to measure a pipeline the
+    product does not ship.
 
     THE RULE IS THE DESIGN'S OWN, not a new policy: ``cp4.selected`` says a prompt below
     ``CP4_MIN_TOKENS`` (2,048) takes the ordinary path BY POLICY because it is faster there. At or above it,
@@ -246,10 +251,10 @@ def _ordinary_prefill_guard(inner, rank):
             span = max(lengths) if lengths else 0
             if total >= C4.CP4_MIN_TOKENS or span >= C4.CP4_MIN_TOKENS:
                 raise RuntimeError(
-                    f"CP4 prefill is OFF on rank {rank} ({C4.SWITCH_ENV} is unset) and this prefill is at or above "
+                    f"CP4 prefill is OFF on rank {rank} ({C4.DISABLE_ENV} is set) and this prefill is at or above "
                     f"{C4.CP4_MIN_TOKENS} tokens, where the ordinary full-layer path is not the production "
                     f"prefill: {rows} row(s), starts {starts}, lengths {lengths} (total {total}, largest row "
-                    f"{span}), phase {plan.phase}. Set {C4.SWITCH_ENV}=1 for the production prefill, or "
+                    f"{span}), phase {plan.phase}. Unset {C4.DISABLE_ENV} for the production CP4 prefill, or "
                     f"{_ORDINARY_PREFILL_ENV}=1 to run the ordinary path deliberately."
                 )
         return inner(plan, *args, **kwargs)
@@ -366,7 +371,7 @@ class DeepSeekV41GaudiRunner:
         geometry = CacheGeometry.from_config(
             cfg,
             layers=num_layers,
-            max_write=CP4_WRITE,
+            max_write=C4.row_tokens(C4.TP) if C4.enabled(nranks) else TMAX,
             draft_layers=cfg.num_nextn_predict_layers if speculative else 0,
         )
 

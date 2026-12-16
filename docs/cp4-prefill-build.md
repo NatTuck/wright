@@ -143,7 +143,7 @@ These three are **written but device-gated**: a graph needs an acquired card to 
 (`rg_graph_new` returns -1 without one), so nothing about them is host-verified beyond the module
 importing.
 
-**F. The oracle path and the selection — built.** `RESIN_DS41_CP4` (unset: off; the round's width is the
+**F. The oracle path and the selection — built.** CP4 is the default on 4 ranks (debug-off: `DEBUG_DISABLE_RESIN_DS41_CP4=1`; the round's width is the
 shipped constant `cp4.TP` = 1,024 tokens a rank, with no environment override), and
 `cp4.selected` / `cp4.plan_round`: CP4 serves a prompt of at least `4 * Tp` tokens, a continuation shorter
 than a round is padded, and a tail shorter than the window ring goes back to the ordinary path. The
@@ -207,12 +207,12 @@ three `test_wright_cli.py` layout tests pass 62/62 when that file runs by itself
 Nothing below runs until the three named gaps are closed (the compressor seam graph, the staging tables and
 the ring publication, and the memory funding). Then, in this order, each step gated on the previous:
 
-1. **Replication, alone.** Boot with `RESIN_DS41_CP4=1 RESIN_DS41_CP4_VERIFY=1` and a prompt below `4 * Tp`
+1. **Replication, alone.** Boot with CP4 on (default on 4 ranks; `DEBUG_DISABLE_RESIN_DS41_CP4` unset) and `RESIN_DS41_CP4_VERIFY=1` with a prompt below `4 * Tp`
    so no round runs: the only CP4 work is the arena and its 600 gathers. Gate: the byte-for-byte gate
    passes on all four ranks, the four ledger readings are printed, and the ordinary path's output for the
    same prompt is unchanged (it must be, byte for byte).
 2. **One round vs the oracle.** A prompt of exactly `4 * Tp` (4096 tokens at Tp=1024) with CP4, and the
-   same prompt with `RESIN_DS41_CP4` unset. Gate: the final logit column and the sampled token agree; then
+   same prompt with CP4 off (`DEBUG_DISABLE_RESIN_DS41_CP4=1`, and `ENABLE_DEBUG_ONLY_CONFIGS=1` if the gate needs it). Gate: the final logit column and the sampled token agree; then
    every layer's residual at the owner's last column within a paired-differential band, then the whole
    residual stream. Any divergence localizes to the first layer that differs.
 3. **The seam matrix.** Prompts of `4*Tp - 1`, `4*Tp`, `4*Tp + 1`, `8*Tp`, `8*Tp + 1`, and a tail that

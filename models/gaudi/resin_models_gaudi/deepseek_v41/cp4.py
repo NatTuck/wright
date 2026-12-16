@@ -109,8 +109,16 @@ NEEDS_DIRECT_UPLOAD = True
 RANKS = 4
 TP_CHOICES = (512, 1024, 2048, 4096)
 MAX_TP = TP_CHOICES[-1]
-SWITCH_ENV = "RESIN_DS41_CP4"
-"""The switch's environment name, in one place: the runner's CP4-off guard and every refusal message quote it."""
+DISABLE_ENV = "DEBUG_DISABLE_RESIN_DS41_CP4"
+"""The DEBUG switch that turns CP4 OFF. CP4 is the default prefill of a four-rank DSv4.1 process (the shipping
+shape), so there is no positive environment variable to set and the launch line needs no CP4 line at all.
+
+THE NAME SAYS WHAT IT IS: a debug-only A/B escape hatch. A process with four ranks and this unset (or empty, or
+`0`) runs the production CP4 prefill; `1`/`on`/`yes`/`true` runs the ordinary full-layer path instead, which is
+what an A/B run measures. Nothing else about the shape changes the default.
+
+ONE NAME, IN ONE PLACE: the runner's CP4-off guard, every refusal message and `deploy.production` quote this
+constant, so a reader of a message and a reader of a gate cannot disagree about what the environment says."""
 TP = 1024
 """THE SHIPPED ROUND WIDTH: the tokens one rank owns of a round, so a round is ``RANKS * TP`` = 4,096 tokens.
 
@@ -1696,8 +1704,8 @@ class Admission:
             f"({self.weights / gib:.2f} replicated weights + {self.activations / gib:.2f} activations + "
             f"{self.slice_state / gib:.2f} slice state + {self.vision_over / gib:.2f} vision workspace + "
             f"{self.pool / gib:.2f} compressed pools + {self.margin / gib:.2f} margin) and {self.available / gib:.2f} GiB is available "
-            f"({self.free / gib:.2f} free + {self.reclaimed / gib:.2f} reclaimed). Unset RESIN_DS41_CP4, "
-            "or fund the difference (the bounded index slab and the selected-column head are the two "
+            f"({self.free / gib:.2f} free + {self.reclaimed / gib:.2f} reclaimed). Set {DISABLE_ENV}=1 for the "
+            "ordinary path, or fund the difference (the bounded index slab and the selected-column head are the two "
             "reclaims this design names); the KV pool, the context and the batch are not reduced."
         )
 
@@ -2235,19 +2243,76 @@ def section_collectives(sections: list[Section]) -> list[str]:
 
 
 # ------------------------------------------------------------------ the CP4 selection
-def requested(env: str | None) -> bool:
-    """Whether this process asked for the CP4 prefill at all (the switch, not the prompt).
+def debug_disabled(env: str | None) -> bool:
+    """Whether the DEBUG switch turns the CP4 prefill OFF for this process.
 
-    ``RESIN_DS41_CP4`` is the switch: unset, empty or ``0`` is off (the ordinary full-layer TP4 path);
-    ``1``/``on``/``yes``/``true`` is on; any other value is refused rather than guessed at.
+    ``DEBUG_DISABLE_RESIN_DS41_CP4`` is the only switch: unset, empty or ``0`` runs the production CP4 prefill (a
+    four-rank DSv4.1 process, the shipping shape); ``1``/``on``/``yes``/``true`` runs the ordinary full-layer TP4
+    path instead, for an A/B; any other value is refused rather than guessed at.
+
+    A STRICT SWITCH, same style as the positive one it replaces: an unreadable value is an error, never a silent
+    default, because the failure mode of guessing here is a measurement of the wrong implementation labelled as
+    the product's.
     """
     if env in (None, "", "0"):
         return False
     if env not in ("1", "on", "yes", "true"):
         raise Cp4GeometryError(
-            f"{SWITCH_ENV}={env!r} is not a switch: unset it for the ordinary path, or set 1 for CP4"
+            f"{DISABLE_ENV}={env!r} is not a switch: unset it (or set 0) for the production CP4 prefill, "
+            "or set 1 to run the ordinary path deliberately"
         )
     return True
+
+
+def check_legacy_switch(value: str | None) -> None:
+    """Refuse the RETIRED positive switch ``RESIN_DS41_CP4`` when it asks for the ordinary path.
+
+    CP4 is the default on four ranks now, so ``RESIN_DS41_CP4`` is not a switch any more. Its OFF spellings are
+    the dangerous ones: a launcher or environment that sets ``RESIN_DS41_CP4=0`` believes it turned CP4 off, and
+    since CP4 is on by default, silently accepting that would run the prefill the caller meant to avoid. That is
+    the exact shape of the trap this project hit (an arm whose enabling variable was unset by a later line
+    reported the other arm's result as its own), so the off spellings raise with the replacement named.
+
+    An ON spelling is a harmless no-op: it asks for what the process already does, so a stale script that sets it
+    keeps working. Anything else is not a value this check can classify, so it is left to the caller's own
+    reading of ``DEBUG_DISABLE_RESIN_DS41_CP4``.
+    """
+    if not value:
+        return
+    lowered = value.strip().lower()
+    if lowered in ("0", "off", "no", "false"):
+        raise Cp4GeometryError(
+            f"RESIN_DS41_CP4={value!r} asks for the ordinary full-layer path, but CP4 is the default prefill on "
+            f"{RANKS} ranks (the switch was retired). Set {DISABLE_ENV}=1 to run the ordinary path deliberately, "
+            "or unset RESIN_DS41_CP4 for the production prefill"
+        )
+
+
+def enabled(
+    nranks: int,
+    env: str | None = None,
+    legacy: str | None = None,
+    *,
+    env_of=None,
+) -> bool:
+    """Whether this process runs the CP4 prefill: it is the DEFAULT on a four-rank DSv4.1 process, and the
+    debug switch turns it off.
+
+    ``env`` is ``DEBUG_DISABLE_RESIN_DS41_CP4``'s value and ``legacy`` is the retired ``RESIN_DS41_CP4``'s; when
+    either is None the caller's ``env_of`` (default: ``os.environ.get``) is asked for it, so a caller can hand
+    over a mapping and a test can hand over nothing. A process that is not the four-rank shipping shape never
+    runs CP4 -- the design is four ranks and the ordinary path is what every other shape does.
+    """
+    if env_of is None:
+        import os as _os
+
+        env_of = _os.environ.get
+    if env is None:
+        env = env_of(DISABLE_ENV)
+    if legacy is None:
+        legacy = env_of("RESIN_DS41_CP4")
+    check_legacy_switch(legacy)
+    return nranks == RANKS and not debug_disabled(env)
 
 
 def row_tokens(tp: int, ranks: int = RANKS) -> int:
@@ -2311,16 +2376,18 @@ def min_prompt(cfg, tp: int, ranks: int = RANKS, ordinary_max: int | None = None
 
 
 def selected(
-    env: str | None,
+    enabled: bool,
     tp: int,
     prompt_tokens: int,
     ranks: int = RANKS,
     ordinary_max: int | None = None,
 ) -> bool:
-    """Whether a prefill of ``prompt_tokens`` takes CP4. ``RESIN_DS41_CP4`` is the switch (unset: off, the
-    ordinary full-layer TP4 path); a prompt shorter than ``CP4_MIN_TOKENS`` takes the ordinary path (policy:
-    it is faster there), and so does a value the design does not implement."""
-    if not requested(env):
+    """Whether a prefill of ``prompt_tokens`` takes CP4, given whether CP4 is on for this process.
+
+    The first argument is the boolean ``cp4_enabled`` (see ``enabled``), not an environment string: CP4 is the
+    DEFAULT prefill on four ranks, and a prompt shorter than ``CP4_MIN_TOKENS`` takes the ordinary path (policy:
+    it is faster there)."""
+    if not enabled:
         return False
     if tp not in TP_CHOICES:
         raise Cp4GeometryError(f"the CP4 round's tokens per rank is {tp}, not one of {TP_CHOICES}")
@@ -2376,7 +2443,7 @@ def plan_route(
     rounds = []
     for start, length in zip(starts, lengths):
         end = start + length
-        if not selected("1", max(tps), end, ranks, ordinary_max):
+        if not selected(True, max(tps), end, ranks, ordinary_max):
             # SELECTION: below the policy threshold (the ordinary path's own width).
             rounds.append(None)
             continue

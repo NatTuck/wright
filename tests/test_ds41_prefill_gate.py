@@ -290,7 +290,7 @@ def test_the_row_split_asks_the_models_own_router_and_does_not_reimplement_its_t
     `runner.py:290` calls.
 
     `CP4_WRITE` is patched to 4096 because that is what it IS in a CP4 boot -- `row_tokens(1024)` -- while
-    without `RESIN_DS41_CP4` in the environment it evaluates to `TMAX` (2048) at import. A constant that
+    without CP4 on (a non-4-rank process, or with `DEBUG_DISABLE_RESIN_DS41_CP4=1`) it is `TMAX` (2048). A constant that
     depends on the environment is how a 4096-token chunk was read as 2048 in this very session.
     """
     from resin_models_gaudi.deepseek_v41 import model as _model

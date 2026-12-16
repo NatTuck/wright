@@ -646,7 +646,7 @@ def test_the_admission_refuses_by_name_and_never_shrinks_the_pool():
     assert not a.fits
     text = a.refusal()
     assert "refused by name" in text
-    assert "RESIN_DS41_CP4" in text
+    assert "DEBUG_DISABLE_RESIN_DS41_CP4" in text
     # the refusal names the KV pool, the context and the batch as things it does not touch
     assert "not reduced" in text
     # enough free memory and it passes
@@ -777,23 +777,23 @@ def test_the_collective_count_of_a_round_is_the_designs():
 
 # ------------------------------------------------------------------ selection
 def test_cp4_is_selected_only_by_its_switch_and_only_above_one_ordinary_row():
-    assert not cp4.selected(None, 1024, 100000)
-    assert not cp4.selected("0", 1024, 100000)
+    assert not cp4.selected(False, 1024, 100000)
     # without the ordinary path's width the rule is one whole round
-    assert cp4.selected("1", 1024, 4096)
-    assert not cp4.selected("1", 1024, 4095)
-    assert cp4.selected("1", 1024, 4097)
+    assert cp4.selected(True, 1024, 4096)
+    assert not cp4.selected(True, 1024, 4095)
+    assert cp4.selected(True, 1024, 4097)
+    # the strict switch lives on `debug_disabled`: anything that is not a spelling raises
     with pytest.raises(cp4.Cp4GeometryError, match="not a switch"):
-        cp4.selected("2", 1024, 100000)
+        cp4.debug_disabled("2")
     # with it, the floor is the POLICY threshold CP4_MIN_TOKENS (2,048), not the ordinary path's capability
     # width (TMAX = 2048): two quantities, two names -- they coincide in value now, which is a fact about
     # the measurement, not about the derivation. Both sides of the boundary are asserted.
     assert cp4.CP4_MIN_TOKENS == 2048
-    assert not cp4.selected("1", 1024, 2047, 4, 2048)
-    assert cp4.selected("1", 1024, 2048, 4, 2048), "2,048 is CP4's (a padded round at start 0 is ~0.34 s)"
-    assert cp4.selected("1", 1024, 2049, 4, 2048)
-    assert cp4.selected("1", 1024, 4095, 4, 2048)
-    assert cp4.selected("1", 1024, 8192, 4, 2048)
+    assert not cp4.selected(True, 1024, 2047, 4, 2048)
+    assert cp4.selected(True, 1024, 2048, 4, 2048), "2,048 is CP4's (a padded round at start 0 is ~0.34 s)"
+    assert cp4.selected(True, 1024, 2049, 4, 2048)
+    assert cp4.selected(True, 1024, 4095, 4, 2048)
+    assert cp4.selected(True, 1024, 8192, 4, 2048)
     assert cp4.min_prompt(None, 1024, 4, 2048) == 2048
     # a round is ranks * tp tokens, which is also the write span the cache layout must declare
     assert cp4.row_tokens(1024, 4) == 4096
@@ -929,12 +929,12 @@ def test_a_4096_token_prompt_is_one_plan_row_with_the_round_s_write_span():
     # also ROUTED to CP4 (4096 > 2048, and 4096 >= CP4_MIN_ROUND_TOKENS), so the row is one round on both
     # counts: the chunker's fact and the policy's agree here, and the two are asserted separately so a change
     # to either cannot silently move the other.
-    assert cp4.selected("1", 1024, 4096, 4, 2048), "4096 is above the policy threshold"
+    assert cp4.selected(True, 1024, 4096, 4, 2048), "4096 is above the policy threshold"
     rnd, reason = cp4.plan_route(1024, 4, 2048, 1, [0], [4096])
     assert reason is None and rnd is not None and rnd.n_real == 4096
     assert cp4.plan_round(1024, 0, 4096).n_real == 4096
     # a prompt above the threshold is a round, and the routing says so
-    assert cp4.selected("1", 1024, 8192 + 4096, 4, 2048)
+    assert cp4.selected(True, 1024, 8192 + 4096, 4, 2048)
     assert cp4.plan_round(1024, 8192, 8192 + 4096).n_real == 4096
 
 
@@ -2138,7 +2138,7 @@ def test_every_slot_table_has_an_upload_address_and_the_dead_tables_are_gone():
 # ------------------------------------------------------------------ the ledger at the serving config
 def _serving_admission(media: bool):
     """THE MEASURED BOOT'S OWN INPUTS, not a planning baseline. Every term is what the production boot at
-    HEAD (media=True tp4 preset, RESIN_DS41_CP4=1, 512k) actually passed to `cp4.admission`:
+    HEAD (media=True tp4 preset, CP4 on by default, 512k) actually passed to `cp4.admission`:
 
     * `free` = `memory_info()[0]` read at `_cp4_attach`, i.e. AFTER the KV pool, the state and the ordinary
       recipes' workspace are allocated -- the ledger's `cp4 weights: free 2.77 GiB` line, plus the CP4
@@ -2276,7 +2276,7 @@ def test_the_admission_ledger_counts_the_compressed_pools_and_grows_with_kmax():
 
 def test_cp4_admits_media_on_by_the_measured_boot():
     """THE MEASURED BOOT, not a hand-fed hypothetical. The production boot at HEAD (media=True tp4 preset,
-    RESIN_DS41_CP4=1, 512k) printed on all four ranks:
+    CP4 on by default, 512k) printed on all four ranks:
 
         CP4 admission: available 10.29 GiB, needed 9.99 GiB -> fits
 

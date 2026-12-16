@@ -45,7 +45,7 @@ def test_the_context_capacity_is_stated_on_its_own_without_prefilling_it(monkeyp
     this, the only way to reach 512k of capacity was a 511,956-token prompt, i.e. exactly the long run nobody
     wants for a correctness check."""
     monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
-    monkeypatch.setenv("RESIN_DS41_CP4", "1")
+    monkeypatch.delenv("DEBUG_DISABLE_RESIN_DS41_CP4", raising=False)
     spec, cases, _, options = bench._configuration(
         bench.argument_parser().parse_args(
             [
@@ -76,7 +76,7 @@ def test_a_stated_capacity_below_512k_is_refused_without_the_env(monkeypatch):
     prompt needs only ~20k). 100,000 is above what the prompts need and below 512,000, so the ONLY thing wrong
     with the configuration is the capacity -- which is exactly what the gate must catch."""
     monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
-    monkeypatch.setenv("RESIN_DS41_CP4", "1")
+    monkeypatch.delenv("DEBUG_DISABLE_RESIN_DS41_CP4", raising=False)
     with pytest.raises(ValueError, match="context_capacity=100000 < 512000"):
         bench._configuration(
             bench.argument_parser().parse_args(
@@ -137,7 +137,7 @@ def test_a_stated_capacity_reaches_the_gate_and_the_spawn_with_short_prompts(mon
     monkeypatch.setattr(bench.resin.process, "spawn", lambda *a, **k: calls.append("spawn"))
     monkeypatch.setattr(bench, "create_runner", lambda *a, **k: calls.append("runner"))
     monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
-    monkeypatch.setenv("RESIN_DS41_CP4", "1")
+    monkeypatch.delenv("DEBUG_DISABLE_RESIN_DS41_CP4", raising=False)
     cases = [
         dict(phase="decode", context_length=3000, batch_size=1),
         dict(phase="decode", context_length=20000, batch_size=1),

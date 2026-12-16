@@ -30,6 +30,17 @@ CP4_TP = 1024
 CP4_ROUND = 4 * CP4_TP
 
 
+def _ds41_prefill_unit(spec: "ModelSpec") -> int:
+    """The DSv4.1 prefill row width this preset is built for, in tokens.
+
+    On the FOUR-card shipping shape CP4 is the DEFAULT prefill and a round is `4 * tp` = 4,096 tokens, so the
+    chunk must be a multiple of 4,096. Every other shape (the eight-card preset, or a 1-card diagnostic) serves
+    the ordinary full-layer path and its row is the largest ordinary bucket, 2,048. Mirrors the runner's own
+    `PREFILL_CHUNK_SIZE`/`CP4_WRITE` decision, which is made from the rank count.
+    """
+    return CP4_ROUND if spec.world_size == 4 else 2048
+
+
 @dataclass(frozen=True, kw_only=True)
 class Checkpoint:
     repo_id: str
@@ -353,7 +364,7 @@ MODEL_SPECS = {
         # never existed, and `test_a_draft_step_is_media_INDEPENDENT` is the guard that keeps it from coming back.
         draft_tokens=3,
         # A MULTIPLE OF A CP4 ROUND (`PREFILL_CHUNK_SIZE = CP4_WRITE` = 4096 at TP=1024). 2048 satisfied that
-        # invariant only while CP4 was OFF: with `RESIN_DS41_CP4=1` the runner refuses it with "prefills in
+        # invariant only while CP4 was OFF: with CP4 on the runner refuses it with "prefills in
         # multiples of 4096-token chunks", so the production preset could not boot the path it exists to serve.
         prefill_chunk_size=4096,
         media=True,
@@ -843,13 +854,13 @@ def _create_gaudi_runner(
         )
     if spec.family == "deepseek_v41":
         from resin_models_gaudi.deepseek_v41.runner import (
-            PREFILL_CHUNK_SIZE,
             DeepSeekV41GaudiRunner,
         )
 
-        if prefill_chunk_size <= 0 or prefill_chunk_size % PREFILL_CHUNK_SIZE != 0:
+        unit = _ds41_prefill_unit(spec)
+        if prefill_chunk_size <= 0 or prefill_chunk_size % unit != 0:
             raise ValueError(
-                f"{spec.name} prefills in multiples of {PREFILL_CHUNK_SIZE}-token chunks"
+                f"{spec.name} prefills in multiples of {unit}-token chunks"
             )
         return DeepSeekV41GaudiRunner(
             str(checkpoint),
@@ -1088,9 +1099,9 @@ def validate_gaudi_options(
         if assistant is not None:  # up to the drafts the drafter's block makes
             drafts = range(default_draft_tokens(spec, assistant) + 1)
     elif spec.family == "deepseek_v41":
-        from resin_models_gaudi.deepseek_v41.runner import MAX_BATCH, PREFILL_CHUNK_SIZE
+        from resin_models_gaudi.deepseek_v41.runner import MAX_BATCH
 
-        drafts, chunks = range(6), (PREFILL_CHUNK_SIZE,)  # DSpark drafts blocks of 5
+        drafts, chunks = range(6), (_ds41_prefill_unit(spec),)  # DSpark drafts blocks of 5
     elif spec.family == "mistral_large4":
         from resin_models_gaudi.mistral_large4.dspark import DEPTH
         from resin_models_gaudi.mistral_large4.runner import MAX_BATCH

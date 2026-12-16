@@ -388,7 +388,7 @@ def test_multi_card_qwen_checks_its_step_transport(monkeypatch):
     """
     from deploy.models import get_model
 
-    monkeypatch.setenv("RESIN_DS41_CP4", "1")
+    monkeypatch.delenv("DEBUG_DISABLE_RESIN_DS41_CP4", raising=False)
     parser = serving.argument_parser()
 
     def error(message):
