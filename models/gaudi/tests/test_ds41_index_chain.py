@@ -741,7 +741,7 @@ def test_chain_padded_stride_small_decode(device, recipes, T):
     addr["blk"] = _malloc_upload(device, blk)
     addr["dep"] = _malloc_upload(device, np.zeros(64, np.float32))
     addr["ix_sink"] = addr["ix_sink.p0"] = _malloc_upload(device, np.zeros((1, 64), np.int32))
-    rec = _malloc_upload(device, np.zeros((B * stride, 8), np.int32))
+    rec = _malloc_upload(device, np.zeros((B * stride, L.IX_SLOT_STRIDE), np.int32))
     gb = _malloc_upload(device, np.zeros((B, 64), np.int32))
     rinit = _malloc_upload(device, np.zeros((T, run), np.float32))
     pinit = _malloc_upload(device, np.zeros((T, run), np.int32))
@@ -1327,6 +1327,7 @@ def _time_source(device, recipes, d, T, K, B, KB, score, vis, bits):
         "cand_slots": _malloc_upload(device, np.zeros((T, 8), np.int32)),
         "ix_list": _malloc_upload(device, np.zeros((T, L.INDEX_TOP), np.int32)),
         "ix_lslots": _malloc_upload(device, np.zeros((T, 8), np.int32)),
+        "ix_cbase": _malloc_upload(device, np.zeros((L.IX_SLOT_STRIDE, 1), np.int32)),
     }
     rec = recipes.compile(g)
     for n in rec.persistent:
@@ -1384,7 +1385,8 @@ def test_index_select_production_width(device, recipes, mode, K, R):
                     "ix_visb": _malloc_upload(device, np.full(T, K // 8, np.int32)),
                     "ix_visc": _malloc_upload(device, np.full(T, KC, np.int32)),
                     "ix_list": _malloc_upload(device, np.zeros((T, L.INDEX_TOP), np.int32)),
-                    "ix_lslots": _malloc_upload(device, np.zeros((T, 8), np.int32))}
+                    "ix_lslots": _malloc_upload(device, np.zeros((T, 8), np.int32)),
+                    "ix_cbase": _malloc_upload(device, np.zeros((L.IX_SLOT_STRIDE, 1), np.int32))}
             rec = recipes.compile(g)
             for n in rec.persistent:
                 rec.bind(n, bind[n])
@@ -1447,6 +1449,7 @@ def test_index_select_production_width(device, recipes, mode, K, R):
         "ix_vis": _malloc_upload(device, vis),
         "ix_list": _malloc_upload(device, np.zeros((T, L.INDEX_TOP), np.int32)),
         "ix_lslots": _malloc_upload(device, np.zeros((T, 8), np.int32)),
+        "ix_cbase": _malloc_upload(device, np.zeros((L.IX_SLOT_STRIDE, 1), np.int32)),
     }
     if mode == "radix":
         bind["ix_none"] = _malloc_upload(device, np.zeros((T, 64), np.int32))

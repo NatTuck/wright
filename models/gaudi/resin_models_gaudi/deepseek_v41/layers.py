@@ -1495,8 +1495,11 @@ IX_SPLIT_MERGE = bool(int(os.environ.get("RESIN_IX_SPLIT_MERGE", "0")))
 # THE FUSED TILE MERGE: one `ds_ix_tile_stats` node (gvis + thr + bcnt over the virtual merge buffer) and one
 # `ds_ix_tile_merge` node reading the running set and the tile directly, in place of the chain's five per-tile
 # merge nodes (assemble, gvis, thr, bcnt, merge) and the (K, T) merge buffer. Measured after the staging window:
-# the merge chain was ~40 us a tile at ~6-7 us a node. RESIN_IX_FUSED_MERGE=0 restores the five-node path.
-IX_FUSED_MERGE = os.environ.get("RESIN_IX_FUSED_MERGE", "1") != "0"
+# the merge chain was ~40 us a tile at ~6-7 us a node. UNCONDITIONAL: the A/B against the five-node chain was
+# gated (tests/test_ds41_index_chain.py bit-exact at T=1/4/16/2048, plain/bmax/mask/carry) and the temporary
+# RESIN_IX_FUSED_MERGE knob was removed -- there is no flag to skip the fused path. The five-node chain remains
+# only as the partial-graph arms' structure (`stop` != "merge", the RESIN_IX_STOP breakdown instrument) and as
+# the split-merge instrument's base (IX_SPLIT_MERGE, off by default).
 INDEX_BLOCKS = 2048  # candidate blocks of 8 entries (candidate_topk_blocks)
 BLOCK_TILE = INDEX_TILE // 8  # blocks of 8 entries in a tile
 
@@ -1643,7 +1646,7 @@ def index_chain_graph(
         tile = lg.tensor((rows, T), F32)
         # the fused tile merge never materialises the (K, T) merge buffer, so don't declare it either: an
         # unused graph-local tensor still occupies its section (20 MiB a tile at T=2048)
-        fused = IX_FUSED_MERGE and not IX_SPLIT_MERGE and stop == "merge"
+        fused = stop == "merge" and not IX_SPLIT_MERGE
         m = None if fused else lg.tensor((K, T), F32)
         rnext = lg.tensor((run, T), F32)
         pnext = lg.tensor((run, T), I32)
@@ -2127,7 +2130,10 @@ def index_block_select_graph(
     thr = lg.input("cand_thr", (64, T), I32)
     lg.node("rg_ix_thr_f32", [bmax, visb], [thr], struct.pack("i", top))
     if listed:
-        cnt, gsum = lg.tensor((blocks // 64, T), I32), lg.tensor((-(-blocks // 4096), T), I32)
+        # ix_bcnt writes a 64-lane vector per group of 64 blocks (`geom_elem64`'s index space is
+        # (cnt.dim0 + 63) / 64 groups), so cnt must be a whole 64-row multiple of the group count: at
+        # blocks=1024 (blocks // 64 = 16 rows) the store ran 48 rows past the section.
+        cnt, gsum = lg.tensor((64 * -(-blocks // 4096), T), I32), lg.tensor((-(-blocks // 4096), T), I32)
         lg.node("rg_ix_bcnt_f32", [bmax, visb, thr], [cnt, gsum])
         lg.node(
             "rg_ix_list_f32",
