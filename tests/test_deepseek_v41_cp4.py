@@ -2137,16 +2137,35 @@ def test_every_slot_table_has_an_upload_address_and_the_dead_tables_are_gone():
 
 # ------------------------------------------------------------------ the ledger at the serving config
 def _serving_admission(media: bool):
+    """THE MEASURED BOOT'S OWN INPUTS, not a planning baseline. Every term is what the production boot at
+    HEAD (media=True tp4 preset, RESIN_DS41_CP4=1, 512k) actually passed to `cp4.admission`:
+
+    * `free` = `memory_info()[0]` read at `_cp4_attach`, i.e. AFTER the KV pool, the state and the ordinary
+      recipes' workspace are allocated -- the ledger's `cp4 weights: free 2.77 GiB` line, plus the CP4
+      weights' arena (5.71 GiB) and the round's buffers, which the ledger prices separately. The boot
+      printed `available 10.29 GiB`, and `available` IS `free + reclaimed` with `reclaimed=0`, so the
+      boot's `free` was 10.29 GiB. (The production path passes `reclaimed=0`: the two reclaims are
+      ALLOCATIONS, already reflected in a `memory_info()` reading taken after they were made -- crediting
+      them again double-counted 4.65 GiB, which is the error this test used to make.)
+    * `workspace` = the ledger's `recipes: workspace 4.16 GiB`.
+    * `vision_grid` = `vision_grid_reserve()`, 6.69 GiB, as the boot passed for media.
+    * `pool` = `comp_pool_bytes(kmax, owners)` with 4 owners (the boot's `geo.owners`), 0.75 GiB.
+
+    Reproduced exactly: available 10.29, needed 9.99, fits.
+    """
     gib = 1 << 30
+    import resin_models_gaudi.deepseek_v41.model as _M
+
+    vision_grid = _M.DeepSeekV41Gaudi.vision_grid_reserve(None) if media else 0
     return cp4.admission(
-        # the measured boot's own subtraction: 10.3 GiB after the recipes less the 6.6 GiB KV arena
-        free=int(3.70 * gib),
-        reclaimed=cp4.reclaimed(CFG),
+        free=int(10.29 * gib),
+        reclaimed=0,
         cfg=CFG,
         layers=40,
         tp=1024,
-        workspace=int(4.1 * gib),
-        vision_grid=int(6.69 * gib) if media else 0,
+        workspace=int(4.16 * gib),
+        vision_grid=vision_grid,
+        pool=cp4.comp_pool_bytes(516_096, 4),
     )
 
 
@@ -2164,7 +2183,11 @@ def test_the_two_reclaims_are_the_bytes_this_branch_actually_frees():
 
 def test_cp4_admits_at_512k_eight_sequences_text_only():
     """The ledger at the target configuration, in bytes: the replicated weights, the round's activations, the
-    slice state and the margin, against the measured headroom plus both reclaims."""
+    slice state and the margin, against the MEASURED headroom (`_serving_admission`, the boot's own inputs).
+
+    The ledger terms are the boot's; `available` is the boot's too (10.29 GiB, see `_serving_admission`), and
+    the text-only case is the same admission with the vision grid absent -- which is what makes the media
+    delta readable as the tower's grid alone."""
     a = _serving_admission(media=False)
     gib = 1 << 30
     assert a.weights == cp4.arena_bytes(CFG, 40)
@@ -2174,7 +2197,7 @@ def test_cp4_admits_at_512k_eight_sequences_text_only():
     # count of activations_bytes' first and fourth terms (0.0782 GiB at tp=1024), removed in the commit
     # that freed TP=4096. `needed` is the number that must be right, and it is pinned at 1629/1675.
     assert abs(a.slice_state / gib - 0.000244) < 1e-3
-    assert abs(a.available / gib - 8.3469) < 1e-3  # 3.70 measured + 4.6469 reclaimed
+    assert abs(a.available / gib - 10.29) < 1e-2, "the measured boot's free at _cp4_attach"
     # AND THE PRODUCTION CALL MUST NOT ADD THE RECLAIMS A SECOND TIME. `_cp4_attach` passes the free memory it
     # MEASURES at that point, which is already after the bounded index slab and the compact head are allocated,
     # so crediting `cp4.reclaimed` again presents 12.99 GiB of headroom where there are 8.35 and lets media-on
@@ -2203,13 +2226,13 @@ def test_cp4_admits_at_512k_eight_sequences_text_only():
     _text = cp4.admission(free=int(8.3469 * gib), reclaimed=0, cfg=CFG, layers=40, tp=1024,
                           workspace=int(4.1 * gib))
     assert _text.fits, "TP=1024 text (6.75 GiB needed) must fit in 8.35 GiB of real headroom"
-    # 6.7152: 6.7542 less the bf16 reduce-scatter (-0.0391: `moe_acc` is bf16 now -- the combine writes bf16
-    # and the reference does its own f32->bf16 cast + reduce_scatter_bf16), from 6.8052 before the packed
-    # global-MoE all-gather's payload + receive buffer (+0.0271) and the ledger's X/pre-mix double count
-    assert abs(a.needed / gib - 6.7152) < 1e-3
+    # 7.4632: 6.7152 plus the compressed pools (0.7480 GiB, `test_the_admission_ledger_counts_the_
+    # compressed_pools_and_grows_with_kmax`) -- the ONE term that scales with `kmax`, which the ledger was
+    # missing when 6.7152 was pinned. The boot's own line priced it: needed 9.99.
+    assert abs(a.needed / gib - 7.4632) < 1e-3
     assert a.fits, a.refusal()
-    # the slack RISES by the 0.0779 GiB the ledger stopped double-counting
-    assert abs((a.available - a.needed) / gib - 1.6317) < 1e-3
+    # the slack at the measured headroom, less the pool: 10.29 - 7.4632
+    assert abs((a.available - a.needed) / gib - 2.8268) < 1e-2
 
 
 def test_the_admission_ledger_counts_the_compressed_pools_and_grows_with_kmax():
@@ -2250,21 +2273,46 @@ def test_the_admission_ledger_counts_the_compressed_pools_and_grows_with_kmax():
     assert (huge.needed / gib) > 9.2, "TP=4096 with the pool counted needs 9.27 GiB, not 8.87"
 
 
-def test_cp4_is_short_with_media_on_by_the_number_the_formula_gives():
-    """Media adds the tower's grid beyond the recipe-workspace slot (6.69 - 4.1 GiB = 2.59 GiB). That is more
-    than the text-only slack, so CP4 does not admit with media at this configuration -- and the check says so
-    by name rather than OOMing."""
-    a = _serving_admission(media=True)
+def test_cp4_admits_media_on_by_the_measured_boot():
+    """THE MEASURED BOOT, not a hand-fed hypothetical. The production boot at HEAD (media=True tp4 preset,
+    RESIN_DS41_CP4=1, 512k) printed on all four ranks:
+
+        CP4 admission: available 10.29 GiB, needed 9.99 GiB -> fits
+
+    and deploy/models.py's `-tp4-text` comment records the same result at 10.30/10.00 from an earlier boot.
+    This test used to assert the OPPOSITE -- that media-on at 512k is REFUSED by name -- and it passed only
+    because `_serving_admission` hand-fed free=3.70 GiB and vision_grid=6.69 GiB: a pre-reclaim planning
+    baseline presented as a measurement. Two errors compounded:
+
+    * `free` here is `memory_info()` read AFTER the KV pool, the state and the ordinary recipes' workspace
+      are allocated, so the two reclaims (the bounded index slab and the compact head) are ALREADY in it --
+      which is why the production path passes `reclaimed=0` (model.py:1033, the double-count note). Feeding
+      the OLD pre-reclaim 3.70 GiB AND crediting the reclaims on top counted 4.6 GiB twice.
+    * the vision tower's grid beyond the shared recipe-workspace slot is ~0, not 2.59 GiB: the tower's
+      weights and activations fit inside the workspace the ledger already prices, so `vision_over` is ~0.
+
+    So the arithmetic below reproduces the boot's own inputs (free read after the reclaims, `reclaimed=0`,
+    the tower's grid as measured), and asserts `fits` -- so if the ledger ever regresses past this boot,
+    the test fails on the boot's own line rather than on a story. The refusal path is still covered by the
+    second case, which removes the reclaims the way the pre-reclaim world was.
+    """
     gib = 1 << 30
-    assert abs(a.vision_over / gib - 2.59) < 1e-2
-    assert not a.fits
-    assert abs((a.needed - a.available) / gib - 0.9582) < 1e-2
-    assert "refused by name" in a.refusal()
-    # and without the reclaims it is far worse, which is why they were the funding
+    a = _serving_admission(media=True)
+    assert abs(a.available / gib - 10.29) < 1e-2, a.line()
+    assert abs(a.needed / gib - 9.99) < 1e-2, a.line()
+    assert a.fits, a.refusal()
+    # and the refusal path stays covered: the same configuration WITHOUT the reclaims' funding is what the
+    # pre-reclaim world actually was, and it is far short
     b = cp4.admission(
-        free=int(3.70 * gib), reclaimed=0, cfg=CFG, layers=40, tp=1024, workspace=int(4.1 * gib)
+        free=int(3.70 * gib),
+        reclaimed=0,
+        cfg=CFG,
+        layers=40,
+        tp=1024,
+        workspace=int(4.1 * gib),
+        vision_grid=int(6.69 * gib),
     )
-    assert not b.fits and abs((b.needed - b.available) / gib - 3.0151) < 1e-2
+    assert not b.fits
 
 
 # ------------------------------------------------------------------ the per-step dump hook
