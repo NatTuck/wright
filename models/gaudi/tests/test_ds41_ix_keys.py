@@ -95,8 +95,9 @@ def _run_pair(device, recipes, C, S, key0, klen, live_pages, shared=0):
     scales = g1.tensor((4, C, S), U8)
     sk_r = g1.input("sk_ref", (C, S), F32)
     ktab = g1.tensor((C, S), I32)
+    ids = g1.tensor((C, S), I32)  # the gather still writes its identity row map (unread by ds_ix_decs)
     g1.node("rg_ds_ix_gather_f4_f32", [arena_i, pages_i, slots_i, dep_i, loff_i],
-            [codes, scales, sk_r, ktab], struct.pack("ii", PAGE_ROWS, shared))
+            [codes, scales, sk_r, ktab, ids], struct.pack("ii", PAGE_ROWS, shared))
     codes2 = g1.tensor((64, C * S), U8)
     scales2 = g1.tensor((4, C * S), U8)
     ktab2 = g1.tensor((C * S,), I32)
