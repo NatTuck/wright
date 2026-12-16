@@ -655,9 +655,9 @@ def test_the_moe_reduce_scatter_is_bf16_and_its_buffers_are_half():
     msrc = inspect.getsource(M.DeepSeekV41Gaudi._cp4_buffers)
     assert 'b["moe_acc"] = buf(2 * G * H)' in msrc, "moe_acc is not the bf16 size (G * H bf16 = 2 * G * H B)"
     assert 'b["moe_recv"] = buf(2 * tp * H)' in msrc, "moe_recv is not the bf16 size"
-    # THE SLICE STRIDE IS 2 BYTES A VALUE: `sl(name, slice_, lanes)` defaults to width 4 (f32), so the bf16
-    # `moe_recv` band needs the explicit width or slice 1 reads half-way into slice 0
+    # THE SLICE STRIDE IS 2 BYTES A VALUE: `sl(name, off, lanes)` defaults to width 4 (f32), so the bf16
+    # `moe_recv` needs the explicit width. Since 82c69e8 ONE cp4/add launch covers both slices (offset 0).
     tsrc = inspect.getsource(M.DeepSeekV41Gaudi._cp4_program_template)
-    assert 'sl("moe_recv", slice_, cfg.hidden_size, 2)' in tsrc, (
-        "the cp4/add binding's moe_recv slice stride is not the bf16 one (2 bytes a value)"
+    assert 'sl("moe_recv", 0, cfg.hidden_size, 2)' in tsrc, (
+        "the cp4/add binding's moe_recv stride is not the bf16 one (2 bytes a value)"
     )
