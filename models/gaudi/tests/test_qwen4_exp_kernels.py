@@ -419,12 +419,15 @@ def test_moe_paged_prefill_path(device, recipes):
     g.node("rg_moe_cnt_f32", [i["ids"], meta], [cntm], struct.pack("ii", LO, K))
     po, pe = g.tensor((E,), I32), g.tensor((PG,), I32)
     tot = g.tensor((E,), I32)
-    g.node("rg_moe_pages_f32", [cntm], [po, pe, tot], struct.pack("i", PSH))
+    g.node("rg_moe_pages_scan_f32", [cntm], [tot])
+    g.node("rg_moe_pages_f32", [tot], [po, pe], struct.pack("i", PSH))
     gidx, bm = g.tensor((PS * PG,), I32), g.tensor((64, T), I32)
+    cur = g.tensor((E, 24), I32)
+    g.node("rg_moe_asg_scan_f32", [cntm], [cur])
     g.node(
         "rg_moe_asg_f32",
-        [i["ids"], meta, cntm, po, pe, tot],
-        [gidx, bm, g.tensor((E, 24), I32)],
+        [i["ids"], meta, po, pe, tot, cur],
+        [gidx, bm],
         struct.pack("iii", LO, K, PSH),
     )
     wb12, wb3 = g.tensor((2 * F, H, PG), BF16), g.tensor((H, F, PG), BF16)

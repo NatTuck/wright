@@ -124,12 +124,15 @@ def run_case(device, recipes, *, T, K, E, P, PS, ids, n_real):
         g.input("pe", (P,), I32),
         g.input("tot", (E,), I32),
     )
-    g.node("rg_moe_pages_f32", [cntm], [po, pe, tot], struct.pack("i", psh))
+    g.node("rg_moe_pages_scan_f32", [cntm], [tot])
+    g.node("rg_moe_pages_f32", [tot], [po, pe], struct.pack("i", psh))
     gidx, bm = g.input("gidx", (S,), I32), g.input("bm", (64, T), I32)
+    cur = g.tensor((E, NW), I32)
+    g.node("rg_moe_asg_scan_f32", [cntm], [cur])
     g.node(
         "rg_moe_asg_f32",
-        [ids_t, meta_t, cntm, po, pe, tot],
-        [gidx, bm, g.tensor((E, NW), I32)],
+        [ids_t, meta_t, po, pe, tot, cur],
+        [gidx, bm],
         struct.pack("iii", 0, K, psh),
     )
     recipe = recipes.compile(g)

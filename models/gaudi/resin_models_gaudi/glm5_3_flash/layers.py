@@ -1011,11 +1011,13 @@ def _paged_experts(lg, h32, ids, wts, sh, shs, W13, C13, W2, C2) -> None:
     cntm = lg.tensor((E, 24), I32)
     lg.node("rg_moe_cnt_f32", [ids, meta], [cntm], struct.pack("ii", 0, K))
     po, pe = lg.tensor((E,), I32), lg.tensor((P,), I32)
-    tot = lg.tensor((E,), I32)  # each expert's pair count, from rg_moe_pages to rg_moe_asg
-    lg.node("rg_moe_pages_f32", [cntm], [po, pe, tot], struct.pack("i", psh))
+    tot = lg.tensor((E,), I32)  # each expert's pair count, from rg_moe_pages_scan to pages/asg
+    lg.node("rg_moe_pages_scan_f32", [cntm], [tot])
+    lg.node("rg_moe_pages_f32", [tot], [po, pe], struct.pack("i", psh))
     gidx, bm = lg.tensor((S,), I32), lg.tensor((64, T), I32)
-    cur = lg.tensor((E, 24), I32)  # rg_moe_asg's vectorised prefix scratch: member j's column
-    lg.node("rg_moe_asg_f32", [ids, meta, cntm, po, pe, tot], [gidx, bm, cur], struct.pack("iii", 0, K, psh))
+    cur = lg.tensor((E, 24), I32)  # rg_moe_asg_scan: member j's prefix over blocks < j, column j
+    lg.node("rg_moe_asg_scan_f32", [cntm], [cur])
+    lg.node("rg_moe_asg_f32", [ids, meta, po, pe, tot, cur], [gidx, bm], struct.pack("iii", 0, K, psh))
     xq, sxr = lg.tensor((H, S), F8), lg.tensor((1, S), F32)
     lg.node("rg_ds_xqg_f32", [h32, gidx], [xq, sxr])
     xv = lg.view(xq, (H, PS, P))

@@ -716,14 +716,16 @@ def _paged_experts(
     cntm = lg.tensor((E, 24), I32)
     lg.node("rg_moe_cnt_f32", [ids, meta], [cntm], struct.pack("ii", 0, K))
     po, pe = lg.tensor((E,), I32), lg.tensor((P,), I32)
-    tot = lg.tensor((E,), I32)  # each expert's pair count, from rg_moe_pages to rg_moe_asg
-    lg.node("rg_moe_pages_f32", [cntm], [po, pe, tot], struct.pack("i", psh))
+    tot = lg.tensor((E,), I32)  # each expert's pair count, from rg_moe_pages_scan to pages/asg
+    lg.node("rg_moe_pages_scan_f32", [cntm], [tot])
+    lg.node("rg_moe_pages_f32", [tot], [po, pe], struct.pack("i", psh))
     gidx, bm = lg.tensor((S,), I32), lg.tensor((64, T), I32)
-    cur = lg.tensor((E, 24), I32)  # rg_moe_asg's vectorised prefix scratch: member j's column
+    cur = lg.tensor((E, 24), I32)  # rg_moe_asg_scan: member j's prefix over blocks < j, column j
+    lg.node("rg_moe_asg_scan_f32", [cntm], [cur])
     lg.node(
         "rg_moe_asg_f32",
-        [ids, meta, cntm, po, pe, tot],
-        [gidx, bm, cur],
+        [ids, meta, po, pe, tot, cur],
+        [gidx, bm],
         struct.pack("iii", 0, K, psh),
     )
     # each token quantized once, then its FP8 row copied to its pooled rows
@@ -2823,17 +2825,19 @@ def cp4_routed_graph(
     cntm = lg.input("cp4_dbg_cntm", (E, 24), I32)
     lg.node("rg_moe_cnt_f32", [ids, lg.meta()], [cntm], struct.pack("ii", 0, K))
     po, pe = lg.input("cp4_dbg_po", (E,), I32), lg.input("cp4_dbg_pe", (P,), I32)
-    tot = lg.tensor((E,), I32)  # each expert's pair count, from rg_moe_pages to rg_moe_asg
-    lg.node("rg_moe_pages_f32", [cntm], [po, pe, tot], struct.pack("i", psh))
+    tot = lg.tensor((E,), I32)  # each expert's pair count, from rg_moe_pages_scan to pages/asg
+    lg.node("rg_moe_pages_scan_f32", [cntm], [tot])
+    lg.node("rg_moe_pages_f32", [tot], [po, pe], struct.pack("i", psh))
     # PERSISTENT, not graph-local: these two are the only record of which page row each (token, route) got,
     # and a graph-local tensor cannot be read back -- which is why this sub-layer's assignment has never been
     # inspected. Bound as outputs, the executor can dump them.
     gidx, bm = lg.input("cp4_dbg_gidx", (S,), I32), lg.input("cp4_dbg_bm", (64, T), I32)
-    cur = lg.tensor((E, 24), I32)  # rg_moe_asg's vectorised prefix scratch: member j's column
+    cur = lg.tensor((E, 24), I32)  # rg_moe_asg_scan: member j's prefix over blocks < j, column j
+    lg.node("rg_moe_asg_scan_f32", [cntm], [cur])
     lg.node(
         "rg_moe_asg_f32",
-        [ids, lg.meta(), cntm, po, pe, tot],
-        [gidx, bm, cur],
+        [ids, lg.meta(), po, pe, tot, cur],
+        [gidx, bm],
         struct.pack("iii", 0, K, psh),
     )
     # each page's rows, gathered from the round's global token quantization
