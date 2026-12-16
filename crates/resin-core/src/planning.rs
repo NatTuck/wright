@@ -11,6 +11,13 @@ pub struct PlanningConfig {
     /// The cache layout's `replay_suffix_tokens`: a prefix hit leaves at
     /// least this many final prefill tokens to compute.
     pub replay_suffix_tokens: u32,
+    /// Keep a prompt that fits ONE chunk at its whole length instead of rounding
+    /// the row down to a checkpoint. The DeepSeek-V4.1 CP4 runner sets it: a
+    /// round's row is the prompt end (a 2048-token prompt at start 0 is one
+    /// padded round), and rounding it down to 1792 would leave a 256-token tail
+    /// row. Default false: the ordinary path keeps the rounding so a repeat can
+    /// hit the single-row prompt's checkpoint.
+    pub unrounded_single_chunk: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -113,9 +120,15 @@ pub fn schedule_ready_prefix(
             // of a short prompt a full miss. After a previous row the merge only coarsens the hit to the
             // previous row's end (a chunk, which on the CP4 build is one round at ~0.9 s against the ~1.1 s
             // ordinary tail row it replaces).
+            //
+            // `unrounded_single_chunk` (the CP4 runner's setting) drops that single-chunk rounding: a
+            // 2048-token prompt becomes ONE padded round instead of a 1792-token round plus a 256-token tail
+            // row, at the cost of the exact repeat's checkpoint (a repeat of the same prompt misses; a longer
+            // prompt sharing the 2048-token prefix still hits the 2048 checkpoint).
             if checkpoint_end > request.logical_context
                 && checkpoint_end < proposed_end
-                && (proposed_end < request.prefill_length || request.logical_context == 0)
+                && (proposed_end < request.prefill_length
+                    || (request.logical_context == 0 && !config.unrounded_single_chunk))
             {
                 count = checkpoint_end - request.logical_context;
             }
@@ -187,6 +200,7 @@ mod tests {
                 prefill_chunk_size: NonZeroU32::new(2).unwrap(),
                 checkpoint_alignment: None,
                 replay_suffix_tokens: 0,
+                unrounded_single_chunk: false,
             },
         )
         .unwrap();
@@ -206,6 +220,7 @@ mod tests {
                 prefill_chunk_size: NonZeroU32::new(8).unwrap(),
                 checkpoint_alignment: None,
                 replay_suffix_tokens: 0,
+                unrounded_single_chunk: false,
             },
         )
         .unwrap();
@@ -223,6 +238,7 @@ mod tests {
                 prefill_chunk_size: NonZeroU32::new(50).unwrap(),
                 checkpoint_alignment: None,
                 replay_suffix_tokens: 0,
+                unrounded_single_chunk: false,
             },
         )
         .unwrap();
@@ -240,6 +256,7 @@ mod tests {
                 prefill_chunk_size: NonZeroU32::new(32).unwrap(),
                 checkpoint_alignment: NonZeroU32::new(4),
                 replay_suffix_tokens: 0,
+                unrounded_single_chunk: false,
             },
         )
         .unwrap();
@@ -253,6 +270,7 @@ mod tests {
                 prefill_chunk_size: NonZeroU32::new(32).unwrap(),
                 checkpoint_alignment: NonZeroU32::new(4),
                 replay_suffix_tokens: 0,
+                unrounded_single_chunk: false,
             },
         )
         .unwrap();
@@ -266,6 +284,7 @@ mod tests {
                 prefill_chunk_size: NonZeroU32::new(32).unwrap(),
                 checkpoint_alignment: NonZeroU32::new(4),
                 replay_suffix_tokens: 0,
+                unrounded_single_chunk: false,
             },
         )
         .unwrap();
@@ -282,6 +301,7 @@ mod tests {
             prefill_chunk_size: NonZeroU32::new(8).unwrap(),
             checkpoint_alignment: NonZeroU32::new(4),
             replay_suffix_tokens: 0,
+                unrounded_single_chunk: false,
         };
         let first = schedule_ready_prefix(&[prefill(16, 0)], config).unwrap();
         assert_eq!(first[0].token_end(), Some(8));
@@ -302,6 +322,7 @@ mod tests {
             prefill_chunk_size: NonZeroU32::new(2048).unwrap(),
             checkpoint_alignment: NonZeroU32::new(256),
             replay_suffix_tokens: 256,
+                unrounded_single_chunk: false,
         };
         // A hit on 1051 tokens ends at or before 795: the chunk stops at 768, not 1024. (One chunk, so the
         // first-row checkpoint is kept -- see `a_finishing_row_after_a_previous_row_takes_the_whole_remainder`.)
@@ -332,6 +353,7 @@ mod tests {
             prefill_chunk_size: NonZeroU32::new(4096).unwrap(),
             checkpoint_alignment: NonZeroU32::new(64),
             replay_suffix_tokens: 0,
+                unrounded_single_chunk: false,
         };
         // one chunk: the checkpoint rounds the row to 256, which is INSIDE the span, so the span moves the
         // row's end to the span's own end (280) -- never to the alignment boundary
@@ -365,6 +387,7 @@ mod tests {
                 prefill_chunk_size: NonZeroU32::new(8).unwrap(),
                 checkpoint_alignment: None,
                 replay_suffix_tokens: 0,
+                unrounded_single_chunk: false,
             },
         )
         .unwrap();
@@ -389,9 +412,46 @@ mod tests {
                     prefill_chunk_size: NonZeroU32::new(4).unwrap(),
                     checkpoint_alignment: None,
                     replay_suffix_tokens: 0,
+                unrounded_single_chunk: false,
                 },
             ),
             Err(PlanningError::MixedPhases)
         );
+    }
+
+    #[test]
+    fn a_single_chunk_prompt_is_not_rounded_when_the_round_rule_asks() {
+        // `unrounded_single_chunk` (the CP4 runner's setting): a prompt that fits ONE chunk keeps its whole
+        // length as the row. 2048 at the CP4 geometry (chunk 4096, alignment 256, replay suffix 256) is ONE
+        // padded round instead of [1792, 256]; 4096 is one full round instead of [3840, 256].  A prompt that
+        // spans more than one chunk keeps the rounding on its first chunks (the flag only drops the
+        // single-chunk arm).
+        let round = PlanningConfig {
+            max_batch_tokens: None,
+            prefill_chunk_size: NonZeroU32::new(4096).unwrap(),
+            checkpoint_alignment: NonZeroU32::new(256),
+            replay_suffix_tokens: 256,
+            unrounded_single_chunk: true,
+        };
+        for (len, want) in [(2048, 2048), (2049, 2049), (4096, 4096), (1536, 1536)] {
+            let first = schedule_ready_prefix(&[prefill(len, 0)], round).unwrap();
+            assert_eq!(first[0].token_end(), Some(want), "L={len}");
+            assert!(first[0].sample, "L={len}: a single row samples at the prompt end");
+        }
+        // multi-chunk prompts are unchanged: 8192 is [4096, 4096] and 14336's first row is 4096
+        let first = schedule_ready_prefix(&[prefill(8192, 0)], round).unwrap();
+        assert_eq!(first[0].token_end(), Some(4096));
+        assert!(!first[0].sample);
+        let second = schedule_ready_prefix(&[prefill(8192, 4096)], round).unwrap();
+        assert_eq!(second[0].token_end(), Some(8192));
+        assert!(second[0].sample);
+        // the default (ordinary path) keeps the single-chunk rounding
+        let ordinary = PlanningConfig {
+            unrounded_single_chunk: false,
+            ..round
+        };
+        let first = schedule_ready_prefix(&[prefill(2048, 0)], ordinary).unwrap();
+        assert_eq!(first[0].token_end(), Some(1792));
+        assert!(!first[0].sample);
     }
 }

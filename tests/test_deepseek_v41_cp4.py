@@ -790,11 +790,11 @@ def test_cp4_is_selected_only_by_its_switch_and_only_above_one_ordinary_row():
     # the measurement, not about the derivation. Both sides of the boundary are asserted.
     assert cp4.CP4_MIN_TOKENS == 2048
     assert not cp4.selected("1", 1024, 2047, 4, 2048)
-    assert not cp4.selected("1", 1024, 2048, 4, 2048)
+    assert cp4.selected("1", 1024, 2048, 4, 2048), "2,048 is CP4's (a padded round at start 0 is ~0.34 s)"
     assert cp4.selected("1", 1024, 2049, 4, 2048)
     assert cp4.selected("1", 1024, 4095, 4, 2048)
     assert cp4.selected("1", 1024, 8192, 4, 2048)
-    assert cp4.min_prompt(None, 1024, 4, 2048) == 2049
+    assert cp4.min_prompt(None, 1024, 4, 2048) == 2048
     # a round is ranks * tp tokens, which is also the write span the cache layout must declare
     assert cp4.row_tokens(1024, 4) == 4096
     assert cp4.row_tokens(2048, 4) == 8192
@@ -824,7 +824,9 @@ def test_the_cp4_write_span_is_the_layout_s_window_group_max_write():
     assert -(-(plain.layout(64).groups[0].window_tokens) // plain.layout(64).groups[0].block_tokens) == 17
 
 
-def _planner_rows(window_tokens: int, prompt: int, *, chunk: int = 4096, alignment: int = 1):
+def _planner_rows(
+    window_tokens: int, prompt: int, *, chunk: int = 4096, alignment: int = 1, round_rule: bool = False
+):
     """The Engine's own plan rows for one prompt of ``prompt`` tokens, with a cache layout whose window group
     retains ``window_tokens``. The harness is ``tests/test_plan_metadata.py``'s: a runner that records plans."""
     from output_helpers import forward_output
@@ -859,6 +861,7 @@ def _planner_rows(window_tokens: int, prompt: int, *, chunk: int = 4096, alignme
             prefill_chunk_size=chunk,
             continuation_prefill=True,
             cache_layout=layout,
+            unrounded_single_chunk_prefill=round_rule,
         )
 
         def __init__(self):
@@ -896,6 +899,23 @@ def _planner_rows(window_tokens: int, prompt: int, *, chunk: int = 4096, alignme
     return rows
 
 
+def test_the_cp4_runner_takes_a_2048_token_prompt_as_one_plan_row():
+    """`unrounded_single_chunk_prefill` (what the CP4 runner sets): a prompt that fits ONE chunk keeps its
+    whole length, so a 2,048-token prompt is ONE padded round instead of [1792, 256] (a 1792-token round plus
+    a 256-token ordinary tail row), and a 4,096-token prompt is ONE full round instead of [3840, 256]. The
+    ordinary path keeps the rounding (a repeat's only hit)."""
+    ordinary = _planner_rows(128 + 2048 - 1, 2048, alignment=256)
+    assert ordinary == [([0], [1792]), ([1792], [256])]
+    assert _planner_rows(128 + 2048 - 1, 2048, alignment=256, round_rule=True) == [([0], [2048])]
+    assert _planner_rows(128 + 4096 - 1, 4096, alignment=256) == [([0], [3840]), ([3840], [256])]
+    assert _planner_rows(128 + 4096 - 1, 4096, alignment=256, round_rule=True) == [([0], [4096])]
+    # a prompt longer than one chunk is unchanged: the flag only drops the single-chunk rounding
+    assert _planner_rows(128 + 4096 - 1, 8192, alignment=256, round_rule=True) == [
+        ([0], [4096]),
+        ([4096], [4096]),
+    ]
+
+
 def test_a_4096_token_prompt_is_one_plan_row_with_the_round_s_write_span():
     """Gate 2's blocker, as a host test: with the ordinary write span the planner splits a 4096-token prompt
     into two 2048-token rows (so the CP4 arm ran a continuation round instead of the single round), and with
@@ -919,18 +939,20 @@ def test_a_4096_token_prompt_is_one_plan_row_with_the_round_s_write_span():
 
 
 def test_a_row_below_the_policy_floor_is_an_allowed_tail_not_a_padded_round():
-    """TWO FLOORS, TWO QUANTITIES: the geometric ring (176) and the policy floor on a round's row (2,560).
+    """TWO FLOORS, TWO QUANTITIES: the geometric ring (176) and the policy floor on a round's row (2,048).
 
-    A padded round is a full ``4 * Tp``-token round in SHAPE, so it costs ~0.9 s whatever its real length,
+    A padded round is a full ``4 * Tp``-token round in SHAPE, so it costs ~0.8-1.0 s whatever its real length,
     while the ordinary path costs ~0.45 ms a token. The measured case is the prefix-cache tail: every aligned
     split ends in a 256-token row, which as a padded round cost 1.607 s (submit 839 + sample 667) for 1.25 %
-    of a 20k prompt's tokens, and ~0.1 s as an ordinary row.
+    of a 20k prompt's tokens, and ~0.1 s as an ordinary row. A 2048-token prompt (or the 2048-token tail row
+    of a longer prompt) is the other side of the floor: a padded round at start 0 is ~0.34 s against the
+    ordinary path's ~1.0 s.
 
     What is pinned: the floor lives in `plan_route` (a row's ROUTE) and not in `plan_round` (the geometric
     question "can this row be a round at all"), so a padded 256-token round is still expressible and simply
     not chosen; the boundary is exact on both sides; and the geometric ring floor is untouched below it.
     """
-    assert cp4.CP4_MIN_ROUND_TOKENS == 2560 and cp4.MIN_ROUND_TOKENS == cp4.WIN_RING == 176
+    assert cp4.CP4_MIN_ROUND_TOKENS == 2048 and cp4.MIN_ROUND_TOKENS == cp4.WIN_RING == 176
     # the geometric question: a padded 256-token round is expressible (and a 175-token one is not)
     assert cp4.plan_round(1024, 20224, 20480).n_real == 256
     assert cp4.plan_round(1024, 20480 - 175, 20480) is None
@@ -939,10 +961,13 @@ def test_a_row_below_the_policy_floor_is_an_allowed_tail_not_a_padded_round():
     assert cp4.plan_route(1024, 4, 2048, 1, [4096], [floor - 1]) == (None, None), "below the floor is a tail"
     rnd, reason = cp4.plan_route(1024, 4, 2048, 1, [4096], [floor])
     assert reason is None and rnd is not None and rnd.n_real == floor and rnd.is_padded
-    # the cases this floor exists for: a prefix-cache 256-token tail of a 20k prompt, and a prompt between the
-    # two thresholds -- both ordinary, neither a refusal
+    # the case this floor exists for: a prefix-cache 256-token tail of a 20k prompt stays ordinary
     assert cp4.plan_route(1024, 4, 2048, 1, [20224], [256]) == (None, None)
-    assert cp4.plan_route(1024, 4, 2048, 1, [0], [2048]) == (None, None)
+    # a 2048-token prompt is one padded round (the policy threshold admits 2,048), and so is a 2048 tail row
+    rnd, reason = cp4.plan_route(1024, 4, 2048, 1, [0], [2048])
+    assert reason is None and rnd is not None and rnd.n_real == 2048 and rnd.is_padded
+    rnd, reason = cp4.plan_route(1024, 4, 2048, 1, [12288], [2048])
+    assert reason is None and rnd is not None and rnd.n_real == 2048 and rnd.is_padded
     # and a 2560-token prompt is a round
     rnd, reason = cp4.plan_route(1024, 4, 2048, 1, [0], [2560])
     assert reason is None and rnd is not None and rnd.n_real == 2560
@@ -1014,7 +1039,8 @@ def test_a_multi_row_plan_is_refused_not_delegated():
         token_ids=list(range(8192)),
     )
     # both rows are exactly one round at the same position, which is the case that used to run row 0 twice.
-    # The start is above CP4_MIN_TOKENS, so these rows are CP4's business and not selection.
+    # The start is at CP4_MIN_TOKENS (and the prompt end above it), so these rows are CP4's business and not
+    # selection.
     deep = cp4.CP4_MIN_TOKENS
     assert runner.model.cp4_round(deep + 4096, deep) == cp4.Round(1024, deep, 4096, 4)
     with pytest.raises(RuntimeError) as caught:
@@ -2988,7 +3014,8 @@ def _cp4_round_stub(sampled, *, sections=("embed", "layer 0 seam", "head"), star
     and the token record). NOT stubbed: the two decisions these tests are about -- which sections the round
     submits and whether the sampler runs -- because those are what the code under test decides.
 
-    The row is one full round at ``start``: above ``CP4_MIN_TOKENS``, so it is a round and not selection.
+    The row is one full round at ``start``: its prompt end is above ``CP4_MIN_TOKENS``, so it is a round and
+    not selection.
     """
     from resin import BatchPhase
     from resin_models_gaudi.deepseek_v41 import runner as R

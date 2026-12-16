@@ -237,8 +237,8 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
         # WHICH ARM WILL SERVE IT, from the model's own router. The prompt is one Engine *step* only if it
         # fits `prefill_chunk_size`, and in a CP4 build that is `4 * Tp` (4096). So a prompt of N tokens is
         # served as rows of 4096, and `C4.plan_route` -- the same call `_forward_cp4` makes -- says which
-        # rows are rounds: a row is a round when its END is above `CP4_MIN_TOKENS` (2,048) AND its length is
-        # at least `CP4_MIN_ROUND_TOKENS` (2,560); a shorter row is an allowed tail on the ordinary path.
+        # rows are rounds: a row is a round when its END is at or above `CP4_MIN_TOKENS` (2,048) AND its length
+        # is at least `CP4_MIN_ROUND_TOKENS` (2,048); a shorter row is an allowed tail on the ordinary path.
         # Reporting the count alone would let an oracle comparison assume the whole prompt ran on CP4, which
         # at a short prompt or with a short tail it did not.
         import json as _json

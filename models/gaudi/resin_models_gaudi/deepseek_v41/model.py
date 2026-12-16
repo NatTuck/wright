@@ -978,9 +978,9 @@ class DeepSeekV41Gaudi:
     def cp4_round(self, prompt_tokens: int, start_pos: int = 0) -> C4.Round | None:
         """The CP4 round this prefill takes, or None when the ordinary full-layer path serves it.
 
-        ``TMAX`` is the widest ordinary prefill row, so a prompt of up to ``TMAX`` tokens keeps the ordinary
-        path (it has a graph for it and CP4 would pad the round), and every longer prompt is a round -- which
-        is what keeps the Engine from planning a row wider than either path can carry.
+        The policy threshold ``CP4_MIN_TOKENS`` decides: a prompt of at least that many tokens is CP4's (a
+        padded round at 2,048 is cheaper than the ordinary path), and a shorter prompt keeps the ordinary
+        path -- which is what keeps the Engine from planning a row wider than either path can carry.
         """
         if not C4.selected(CP4, self.cp4_tp, prompt_tokens, self.nranks, TMAX):
             return None

@@ -30,6 +30,7 @@ pub(crate) struct RunnerConfig {
     pub(super) continuation_extension: Option<NonZeroU32>,
     pub(super) draft_tokens: u32,
     pub(super) prefill_rows_per_step: Option<NonZeroU32>,
+    pub(super) unrounded_single_chunk_prefill: bool,
 }
 
 impl RunnerConfig {
@@ -47,6 +48,7 @@ impl RunnerConfig {
             continuation_extension: self.continuation_extension,
             draft_tokens: self.draft_tokens,
             prefill_rows_per_step: self.prefill_rows_per_step,
+            unrounded_single_chunk_prefill: self.unrounded_single_chunk_prefill,
         }
     }
 }
@@ -64,7 +66,8 @@ impl RunnerConfig {
         max_speculative_rows = None,
         continuation_extension = None,
         draft_tokens = 0,
-        prefill_rows_per_step = None
+        prefill_rows_per_step = None,
+        unrounded_single_chunk_prefill = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -78,6 +81,7 @@ impl RunnerConfig {
         continuation_extension: Option<u32>,
         draft_tokens: u32,
         prefill_rows_per_step: Option<u32>,
+        unrounded_single_chunk_prefill: bool,
     ) -> PyResult<Self> {
         if cache_write_lookahead_tokens > 0 && cache_layout.is_none() {
             return Err(PyValueError::new_err(
@@ -94,6 +98,7 @@ impl RunnerConfig {
             continuation_extension: positive_u32("continuation_extension", continuation_extension)?,
             draft_tokens,
             prefill_rows_per_step: positive_u32("prefill_rows_per_step", prefill_rows_per_step)?,
+            unrounded_single_chunk_prefill,
         })
     }
 
@@ -142,6 +147,16 @@ impl RunnerConfig {
         self.prefill_rows_per_step.map(NonZeroU32::get)
     }
 
+    /// Keep a prompt that fits one chunk at its whole length instead of rounding the row down to a
+    /// checkpoint. The DeepSeek-V4.1 CP4 runner sets it: a round's row is the prompt end (a 2048-token
+    /// prompt at start 0 is one padded round), and rounding it down to 1792 would leave a 256-token tail
+    /// row. Default false: the ordinary path keeps the rounding so a repeat hits the single-row
+    /// prompt's checkpoint.
+    #[getter]
+    fn unrounded_single_chunk_prefill(&self) -> bool {
+        self.unrounded_single_chunk_prefill
+    }
+
     /// Decode continuations may cross cache blocks (pages leased in place); a
     /// chain still ends where a row reaches a multiple of this many tokens, so
     /// that prefixes can be published. None: continuations stay within a block.
@@ -159,7 +174,7 @@ impl RunnerConfig {
 
     fn __repr__(&self) -> String {
         format!(
-            "RunnerConfig(max_batch_tokens={:?}, prefill_chunk_size={:?}, continuation_prefill={}, cache_write_lookahead_tokens={}, cache={}, max_speculative_rows={:?}, continuation_extension={:?}, prefill_rows_per_step={:?})",
+            "RunnerConfig(max_batch_tokens={:?}, prefill_chunk_size={:?}, continuation_prefill={}, cache_write_lookahead_tokens={}, cache={}, max_speculative_rows={:?}, continuation_extension={:?}, prefill_rows_per_step={:?}, unrounded_single_chunk_prefill={})",
             self.max_batch_tokens(),
             self.prefill_chunk_size(),
             self.continuation_prefill,
@@ -168,6 +183,7 @@ impl RunnerConfig {
             self.max_speculative_rows,
             self.continuation_extension(),
             self.prefill_rows_per_step(),
+            self.unrounded_single_chunk_prefill,
         )
     }
 }

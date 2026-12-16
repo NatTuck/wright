@@ -168,7 +168,7 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
             # THE PROMPT'S IDS AND ROW SPLIT, written from the SAME process as the run -- so the dump cannot
             # be a re-render that differs from what was executed, and it costs no extra boot. The row split is
             # what says whether a run actually reached CP4: rows are `prefill_chunk_size` tokens (4096 in a CP4
-            # build) and routing is per row on the row's END (`end > CP4_MIN_TOKENS`) and its LENGTH
+            # build) and routing is per row on the row's END (`end >= CP4_MIN_TOKENS`) and its LENGTH
             # (`>= CP4_MIN_ROUND_TOKENS`), so a 9216-token prompt is rows ending 4096 / 8192 / 9216, of which
             # the first two are rounds and the last is an allowed tail. That is how the path stayed dead for
             # two days: every run sat below the old 8,192 threshold and never took a round at all.

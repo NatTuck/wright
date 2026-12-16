@@ -297,8 +297,8 @@ def test_the_row_split_asks_the_models_own_router_and_does_not_reimplement_its_t
     split = _row_split(_Model(), list(range(20480)))
     assert split["chunk"] == 4096
     assert [r["end"] for r in split["rows"]] == [4096, 8192, 12288, 16384, 20480]
-    # every row is a round: each ends above `min_prompt` (2,049) and each is at least
-    # `CP4_MIN_ROUND_TOKENS` (2,560) long. At the old 8,192 threshold the first two were ordinary.
+    # every row is a round: each ends at or above `min_prompt` (2,048) and each is at least
+    # `CP4_MIN_ROUND_TOKENS` (2,048) long. At the old 8,192 threshold the first two were ordinary.
     assert [r["cp4"] for r in split["rows"]] == [True, True, True, True, True]
     assert split["cp4_rows"] == 5
     assert split["refusals"] == []

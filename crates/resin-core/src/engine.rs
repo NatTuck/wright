@@ -192,6 +192,13 @@ pub struct RunnerConfig {
     /// is what cannot carry two rows; a launcher that forgot it would reintroduce
     /// the delegation.
     pub prefill_rows_per_step: Option<NonZeroU32>,
+    /// Keep a prompt that fits ONE chunk at its whole length instead of rounding
+    /// the row down to a checkpoint. The DeepSeek-V4.1 CP4 runner sets it: a
+    /// round's row is the prompt end (a 2048-token prompt at start 0 is one padded
+    /// round), and rounding it down to 1792 would leave a 256-token tail row.
+    /// Default false: the ordinary path keeps the rounding so a repeat hits the
+    /// single-row prompt's checkpoint.
+    pub unrounded_single_chunk_prefill: bool,
 }
 
 #[derive(
@@ -970,6 +977,7 @@ impl<P: Clone> EngineCore<P> {
                 .kv_resources
                 .as_ref()
                 .map_or(0, PagedKvResources::replay_suffix_tokens),
+            unrounded_single_chunk: self.runner_config.unrounded_single_chunk_prefill,
         }
     }
 
@@ -3201,6 +3209,7 @@ mod tests {
             prefill_chunk_size: config.prefill_chunk_size,
             checkpoint_alignment: None,
             replay_suffix_tokens: 0,
+            unrounded_single_chunk: false,
         }
     }
     #[test]

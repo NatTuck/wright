@@ -9,12 +9,12 @@ worse than a crash, because nothing downstream can tell.
 
 The policy this file pins, which is NOT "raise on everything":
 
-  * a prefill row of at least ``CP4_MIN_ROUND_TOKENS`` (2,560) real tokens whose prompt ends above
-    ``CP4_MIN_TOKENS`` (2,048) is served by CP4, always;
-  * a row whose prompt ends at or below ``CP4_MIN_TOKENS`` (2,048) takes the ordinary path -- SELECTION, not
+  * a prefill row of at least ``CP4_MIN_ROUND_TOKENS`` (2,048) real tokens whose prompt is at least
+    ``CP4_MIN_TOKENS`` (2,048) long is served by CP4, always;
+  * a row whose prompt is shorter than ``CP4_MIN_TOKENS`` (2,048) takes the ordinary path -- SELECTION, not
     a fallback. The threshold is a POLICY number (which implementation is faster), distinct from ``TMAX``
     (2048), the ordinary path's CAPABILITY width;
-  * a row shorter than ``CP4_MIN_ROUND_TOKENS`` (2,560) at the end of a long prompt takes the ordinary path --
+  * a row shorter than ``CP4_MIN_ROUND_TOKENS`` (2,048) at the end of a long prompt takes the ordinary path --
     an ALLOWED TAIL, not a fallback: a padded round is a full 4,096-token round in SHAPE (~0.9 s) while the
     ordinary path serves a 256-token prefix-cache tail in ~0.1 s. Below the round's window ring (176) a row
     cannot be padded at all;
@@ -142,9 +142,10 @@ def test_a_prompt_at_or_below_the_policy_threshold_takes_the_ordinary_path():
     traffic onto the slower arm -- or leaves 2,049 on it.
     """
     assert C4.CP4_MIN_TOKENS == 2048, "the policy threshold moved; this test's boundary is now wrong"
-    assert not C4.selected("1", TP, 2048, RANKS, TMAX), "2,048 must take the ordinary path"
+    assert not C4.selected("1", TP, 2047, RANKS, TMAX), "2,047 must take the ordinary path"
+    assert C4.selected("1", TP, 2048, RANKS, TMAX), "2,048 must take CP4 (a padded round at start 0)"
     assert C4.selected("1", TP, 2049, RANKS, TMAX), "2,049 must take CP4"
-    for length in (1, 512, 1024, TMAX):
+    for length in (1, 512, 1024, TMAX - 1):
         assert not C4.selected("1", TP, length, RANKS, TMAX), length
         stub = runner(ordinary=True)
         rnd, reason = C4.plan_route(TP, RANKS, TMAX, 1, [0], [length])
@@ -190,7 +191,7 @@ def test_a_tail_below_the_policy_floor_takes_the_ordinary_path():
     decision and the boundary is asserted on both sides of the floor.
     """
     floor = C4.CP4_MIN_ROUND_TOKENS
-    assert floor == 2560 and C4.MIN_ROUND_TOKENS == 176
+    assert floor == 2048 and C4.MIN_ROUND_TOKENS == 176
     # the 256-token tail of a 20,480-token prompt: above the threshold, below the floor
     assert C4.selected("1", TP, 20480, RANKS, TMAX)
     assert C4.plan_round(TP, 20480 - 256, 20480, RANKS).n_real == 256
@@ -421,7 +422,7 @@ def test_cp4_off_refuses_a_prefill_above_the_threshold_before_execution(monkeypa
         guarded(plan(1, [0], [C4.CP4_MIN_TOKENS + 1]))
     message = str(caught.value)
     assert "CP4 prefill is OFF" in message and C4.SWITCH_ENV in message
-    assert "lengths [2049]" in message and "above 2048 tokens" in message
+    assert "lengths [2049]" in message and "at or above 2048 tokens" in message
     assert "ENABLE_DEBUG_ONLY_CONFIGS" in message
     assert reached == [], "the ordinary path ran a prefill it must refuse"
     # THE TOTAL IS REFUSED TOO, not only a single row: three 4,096-token rows in one step is 12,288 tokens
@@ -430,21 +431,20 @@ def test_cp4_off_refuses_a_prefill_above_the_threshold_before_execution(monkeypa
     assert reached == []
 
 
-def test_cp4_off_serves_the_ordinary_path_at_or_below_the_threshold(monkeypatch):
-    """8,192 is the POLICY threshold, not a capability limit: at or below it the ordinary path IS the answer
+def test_cp4_off_serves_the_ordinary_path_below_the_threshold(monkeypatch):
+    """2,048 is the POLICY threshold, not a capability limit: below it the ordinary path IS the answer
     (`cp4.selected` says so), so a CP4-off process serves it and the executor is reached. A refusal here would
     break every short prompt."""
     _cp4_off(monkeypatch)
     reached = []
     guarded = _guarded(reached)
-    assert guarded(plan(1, [0], [C4.CP4_MIN_TOKENS])) == "ordinary"
-    assert guarded(plan(1, [0], [TMAX])) == "ordinary"
-    # two rows whose TOTAL is exactly the threshold: also at it
-    assert guarded(plan(2, [0, 0], [1024, 1024])) == "ordinary"
-    assert len(reached) == 3
+    assert guarded(plan(1, [0], [C4.CP4_MIN_TOKENS - 1])) == "ordinary"
+    # two rows whose TOTAL is below the threshold: also ordinary
+    assert guarded(plan(2, [0, 0], [1024, 1023])) == "ordinary"
+    assert len(reached) == 2
     # decode is not a prefill and is untouched, at any length
     assert guarded(plan(1, [0], [1], phase=BatchPhase.DECODE)) == "ordinary"
-    assert len(reached) == 4
+    assert len(reached) == 3
 
 
 def test_the_debug_env_keeps_the_ordinary_path_runnable(monkeypatch):

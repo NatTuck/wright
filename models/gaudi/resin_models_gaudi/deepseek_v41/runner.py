@@ -182,7 +182,7 @@ def _timed_calls(runner, inner, kind):
 
 
 def _ordinary_prefill_guard(inner, rank):
-    """``inner`` with the CP4-OFF prefill rule enforced: no prefill above ``CP4_MIN_TOKENS`` runs ordinarily.
+    """``inner`` with the CP4-OFF prefill rule enforced: no prefill at or above ``CP4_MIN_TOKENS`` runs ordinarily.
 
     WHY A RUNNER GUARD AND NOT ONLY THE PRODUCTION GATE. The gate refuses a CP4-off DSv4.1 *configuration* before
     a card is claimed, but a gate is only as good as its callers, and a prefill reaches the device through this
@@ -191,9 +191,9 @@ def _ordinary_prefill_guard(inner, rank):
     ordinary full-layer path silently -- which is exactly how a 512k "production" smoke came to measure a
     pipeline the product does not ship.
 
-    THE RULE IS THE DESIGN'S OWN, not a new policy: ``cp4.selected`` says a prompt at or below
-    ``CP4_MIN_TOKENS`` (2,048) takes the ordinary path BY POLICY because it is faster there. Above it, the
-    ordinary path is not the product's prefill at all, so a CP4-off process must refuse rather than answer.
+    THE RULE IS THE DESIGN'S OWN, not a new policy: ``cp4.selected`` says a prompt below
+    ``CP4_MIN_TOKENS`` (2,048) takes the ordinary path BY POLICY because it is faster there. At or above it,
+    the ordinary path is not the product's prefill at all, so a CP4-off process must refuse rather than answer.
 
     ``ENABLE_DEBUG_ONLY_CONFIGS`` keeps the debug arm runnable -- the ordinary path is precisely what an A/B
     measures -- so a run is either the production pipeline or explicitly labelled debug.
@@ -212,9 +212,9 @@ def _ordinary_prefill_guard(inner, rank):
             rows, starts, lengths = _cp4_plan(plan)
             total = sum(lengths)
             span = max(lengths) if lengths else 0
-            if total > C4.CP4_MIN_TOKENS or span > C4.CP4_MIN_TOKENS:
+            if total >= C4.CP4_MIN_TOKENS or span >= C4.CP4_MIN_TOKENS:
                 raise RuntimeError(
-                    f"CP4 prefill is OFF on rank {rank} ({C4.SWITCH_ENV} is unset) and this prefill is above "
+                    f"CP4 prefill is OFF on rank {rank} ({C4.SWITCH_ENV} is unset) and this prefill is at or above "
                     f"{C4.CP4_MIN_TOKENS} tokens, where the ordinary full-layer path is not the production "
                     f"prefill: {rows} row(s), starts {starts}, lengths {lengths} (total {total}, largest row "
                     f"{span}), phase {plan.phase}. Set {C4.SWITCH_ENV}=1 for the production prefill, or "
@@ -2491,6 +2491,12 @@ class DeepSeekV41GaudiRunner:
             # delegating to a different implementation. The cap lives on the runner because the runner is
             # what cannot carry two rows; a launcher that forgot it would reintroduce the delegation.
             prefill_rows_per_step=1 if self.model.cp4_requested else None,
+            # AND ONE ROW FOR A PROMPT THAT FITS ONE ROUND. A CP4 round's row is the prompt end, so the
+            # single-chunk checkpoint rounding (which keeps a repeat's hit) would split a 2048-token prompt
+            # into [1792, 256] -- a padded round plus a 256-token ordinary tail row. The ordinary path keeps
+            # the rounding; the CP4 round takes the whole prompt as one padded round (an exact repeat of the
+            # 2048-token prompt then misses its checkpoint; a longer prompt sharing the prefix still hits it).
+            unrounded_single_chunk_prefill=self.model.cp4_requested,
         )
         from resin._resin import Ds41Context
 

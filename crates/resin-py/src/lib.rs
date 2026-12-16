@@ -1716,6 +1716,7 @@ impl Engine {
                 continuation_extension: config.continuation_extension,
                 draft_tokens: config.draft_tokens,
                 prefill_rows_per_step: config.prefill_rows_per_step,
+                unrounded_single_chunk_prefill: config.unrounded_single_chunk_prefill,
             },
             max_running_requests,
             context_length,

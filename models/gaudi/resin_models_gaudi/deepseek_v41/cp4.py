@@ -121,7 +121,7 @@ reach before the round. This is a fact about the design, not a policy -- see ``C
 the policy one."""
 
 CP4_MIN_TOKENS = 2048
-"""The POLICY threshold: the prompt length above which CP4 is cheaper than the ordinary full-layer path.
+"""The POLICY threshold: the prompt length at or above which CP4 is cheaper than the ordinary full-layer path.
 
 NOT the same quantity as ``TMAX`` (2048, ``model.py``), and the two must not be conflated:
 
@@ -130,13 +130,16 @@ NOT the same quantity as ``TMAX`` (2048, ``model.py``), and the two must not be 
 * ``CP4_MIN_TOKENS`` is a POLICY choice -- which of two working implementations is faster at this length.
   ``min_prompt``/``selected``/``plan_route`` use this one.
 
+A PROMPT OF AT LEAST 2,048 TOKENS IS CP4's (it used to be 2,049: ``min_prompt`` added one so a prompt AT
+``TMAX`` stayed ordinary; a padded round at start 0 costs ~0.34 s for 2048 tokens against the ordinary
+path's ~1.0 s, so the boundary moved to include 2,048). A prompt shorter than it takes the ordinary path.
+
 WHY 2,048 (IT WAS 8,192). The old value was derived from a 1.63 s round against ~400 us/token ordinary,
 i.e. a crossover near 9,000-10,000 tokens. BOTH SIDES MOVED: a round is now 0.82-0.96 s (batches 1 and 2 of
 the round pipeline: no dead window attention, coalesced window copies, no head or sampler on an unsampled
 round, asynchronous table uploads, one geometry-independent op list), which is ~210 us/token, while the
 ordinary path measured 408 us/token at 4 K and 526 at 8 K on four cards. The crossover is therefore near
-2,048-2,560 tokens, and 2,048 is ``TMAX``: the ordinary path's own widest bucket, so a prompt at or below it
-is one ordinary row and a prompt above it is CP4's business.
+2,048-2,560 tokens, and 2,048 is ``TMAX``: the ordinary path's own widest bucket.
 
 ROUTING IS PER ROW ON THE ROW'S END, and a row is ``4 * Tp`` = 4,096 tokens wide, so this threshold decides
 which CHUNKS of a longer prompt are rounds. A 20,480-token prompt splits ``[4096 x 5]``
@@ -154,7 +157,7 @@ the 2,048 row is ordinary, so CP4 pads nothing there). Before the merge the same
 needs is still a lever for a prompt that does not divide the round.
 """
 
-CP4_MIN_ROUND_TOKENS = 2560
+CP4_MIN_ROUND_TOKENS = 2048
 """The POLICY floor on a ROUND's row: a row shorter than this is an ALLOWED TAIL, served by the ordinary path.
 
 ``MIN_ROUND_TOKENS`` (176) is the geometric floor and stays; this is the other question -- which
@@ -164,9 +167,12 @@ measured case is the prefix-cache tail: ``replay_suffix_tokens = 256`` leaves ev
 256-token last row, which as a padded round cost **1.607 s** (submit 839 ms + sample 667 ms -- the tail is
 the prompt's END, so it is the row that samples) for 1.25 % of a 20k prompt's tokens. As an ordinary row that
 step costs **1.088 s** of wall, not 0.15 s: the ordinary path carries its own ~0.9 s of fixed step cost, so
-the tail floor saves ~0.5 s a request and not the ~1.4 s a per-token estimate suggested. The break-even is
-~2,048-2,560 tokens (a padded round ~0.9 s against ~0.45 ms/token of row work), and 2,560 is also the length
-the ordinary path takes in two rows.
+the tail floor saves ~0.5 s a request and not the ~1.4 s a per-token estimate suggested.
+
+WHY 2,048 (IT WAS 2,560): a 2048-token prompt served as ONE padded round at start 0 costs ~0.34 s against
+the ordinary path's ~1.0 s for the same prompt, and the 2048-token tail row of a longer prompt (14,336 ->
+[4096 x 3, 2048]) is a padded round at depth (~0.78 s) against the ordinary 2048 row (~1.0 s). The 256-token
+prefix-cache tail of a long prompt is still far below the floor and stays an ordinary row.
 
 Applied in ``plan_route`` (a row's route), NOT in ``plan_round``: ``plan_round`` is the geometric question
 "can this row be a round at all", and a padded 256-token round is perfectly expressible -- it is simply not
@@ -2222,20 +2228,20 @@ def min_prompt(cfg, tp: int, ranks: int = RANKS, ordinary_max: int | None = None
     """The shortest prompt CP4 serves.
 
     With ``ordinary_max`` (i.e. the ordinary full-layer path is available at all) the floor is
-    ``CP4_MIN_TOKENS + 1``: the policy threshold, so a prompt at or below it keeps the ordinary path. The
-    value of ``ordinary_max`` no longer sets the floor -- it is the CAPABILITY fact (the ordinary path
-    exists), and ``CP4_MIN_TOKENS`` is the POLICY one. Two quantities, two names.
+    ``CP4_MIN_TOKENS``: the policy threshold, so a prompt at or above it takes CP4 and one below it keeps the
+    ordinary path. The value of ``ordinary_max`` no longer sets the floor -- it is the CAPABILITY fact (the
+    ordinary path exists), and ``CP4_MIN_TOKENS`` is the POLICY one. Two quantities, two names.
 
     This is the PROMPT-level floor. A ROW of such a prompt is a round only if it is at least
-    ``CP4_MIN_ROUND_TOKENS`` long; a shorter row is an allowed tail (``plan_route``), so a prompt between
-    ``CP4_MIN_TOKENS + 1`` and ``CP4_MIN_ROUND_TOKENS - 1`` is routed to the ordinary path as a tail.
+    ``CP4_MIN_ROUND_TOKENS`` long; a shorter row is an allowed tail (``plan_route``). At the current policy
+    values both floors are 2,048, so a prompt of exactly 2,048 tokens is one padded round.
 
     Without ``ordinary_max`` the ordinary path is not an option at all and the shortest prompt is one whole
     round (used by the harness and by tests that exercise the round in isolation).
     """
     if ordinary_max is None:
         return row_tokens(tp, ranks)
-    return max(CP4_MIN_TOKENS + 1, MIN_ROUND_TOKENS)
+    return max(CP4_MIN_TOKENS, MIN_ROUND_TOKENS)
 
 
 def selected(
@@ -2246,7 +2252,7 @@ def selected(
     ordinary_max: int | None = None,
 ) -> bool:
     """Whether a prefill of ``prompt_tokens`` takes CP4. ``RESIN_DS41_CP4`` is the switch (unset: off, the
-    ordinary full-layer TP4 path); a prompt at or below ``CP4_MIN_TOKENS`` takes the ordinary path (policy:
+    ordinary full-layer TP4 path); a prompt shorter than ``CP4_MIN_TOKENS`` takes the ordinary path (policy:
     it is faster there), and so does a value the design does not implement."""
     if not requested(env):
         return False
@@ -2267,7 +2273,7 @@ def plan_route(
 
     ``(round, None)``   serve this round.
     ``(None, None)``    the ordinary full-layer path. Two cases, and BOTH are correct rather than a
-                        fallback: SELECTION (the row's prompt ends at or below ``CP4_MIN_TOKENS``, so
+                        fallback: SELECTION (the row's prompt ends below ``CP4_MIN_TOKENS``, so
                         the ordinary path is the cheaper one) and an ALLOWED TAIL (a row shorter than
                         ``CP4_MIN_ROUND_TOKENS``, where a padded round -- always a full round in shape --
                         costs more than the ordinary path, or shorter than the round's window ring, which
@@ -2276,8 +2282,8 @@ def plan_route(
                         have been served by CP4 and was not.
 
     The invariant, stated so it can be falsified: **a prefill row of at least
-    ``max(MIN_ROUND_TOKENS, CP4_MIN_ROUND_TOKENS)`` real tokens whose prompt ends above
-    ``CP4_MIN_TOKENS`` is served by CP4; if CP4 cannot serve it, the engine raises.** A row is "served by
+    ``max(MIN_ROUND_TOKENS, CP4_MIN_ROUND_TOKENS)`` real tokens whose prompt is at least
+    ``CP4_MIN_TOKENS`` long is served by CP4; if CP4 cannot serve it, the engine raises.** A row is "served by
     CP4" exactly when ``plan_round`` returns a round for it with ``n_real == its length`` -- so the refusal
     condition is ``length >= CP4_MIN_ROUND_TOKENS and not served``, never "this row is short".
 
@@ -2296,7 +2302,7 @@ def plan_route(
     for start, length in zip(starts, lengths):
         end = start + length
         if not selected("1", tp, end, ranks, ordinary_max):
-            # SELECTION: at or below the ordinary path's own width.
+            # SELECTION: below the policy threshold (the ordinary path's own width).
             rounds.append(None)
             continue
         if length < CP4_MIN_ROUND_TOKENS:
