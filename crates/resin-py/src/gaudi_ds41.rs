@@ -88,7 +88,7 @@ pub(crate) const REGISTERS: usize = 22;
 pub(crate) const CP4_REGISTERS: usize = 64;
 
 /// The I/O program's sections.
-const IO_SECTIONS: [&str; 9] = [
+const IO_SECTIONS: [&str; 11] = [
     "upload",
     "tokens",
     "sample",
@@ -98,8 +98,16 @@ const IO_SECTIONS: [&str; 9] = [
     "sample_at",
     "scores",
     "gather_scores",
+    "upload_pre",
+    "upload_eg",
 ];
 const IO_UPLOAD: usize = 0;
+/// a decode continuation with the host Engram: the image's position-only tables (`_Tables.host_written_pre`),
+/// before the feeding step's samples are read, then the step's head; and the token tables (`_Tables.late`:
+/// `tok` and the gathered `eg.{layer}` rows) after them, on the same stream and so ordered before the first
+/// layer that reads them
+const IO_UPLOAD_PRE: usize = 9;
+const IO_UPLOAD_EG: usize = 10;
 const IO_TOKENS: usize = 1;
 const IO_SAMPLE: usize = 2;
 const IO_SAMPLE_LAST: usize = 3;
@@ -243,6 +251,67 @@ struct Blocks {
     window: Vec<i64>,
     ids: Vec<i64>,
     history: Vec<i64>,
+}
+
+/// A decode pass between its halves (`decode_head`): the host copy, the bucket, the rows and their tables,
+/// for `tail` to submit once the tokens are known.
+struct SplitDecode {
+    k: usize,
+    t: usize,
+    n: usize,
+    /// the first Engram layer when the head was submitted (`decode_head`'s `split`), None otherwise
+    split: Option<usize>,
+    rows: StepRows,
+}
+
+impl SplitDecode {
+    /// The second half of a decode pass (`decode_head`): with host `tokens`, their tables into copy `k`
+    /// (`fill_tokens_into`) and the rest of the step -- `[upload_eg]`, layers `first_eg ..`, inject, head --
+    /// then `after` (the sampler and its outputs for an enqueued step; nothing for a synchronous one), and
+    /// the tokens recorded in the context. With `split` None (no head submitted) the whole pass runs here
+    /// as one program, `upload` and `IO_TOKENS` included, exactly as `decode_pass` did.
+    #[allow(clippy::too_many_arguments)]
+    fn tail(
+        self,
+        this: &mut Ds41Executor,
+        py: Python<'_>,
+        plan: &BatchPlan,
+        tokens: Option<&[i64]>,
+        after: &[(Arc<step::Program>, usize)],
+    ) -> PyResult<()> {
+        let split = self.split;
+        let (k, t, n) = (self.k, self.t, self.n);
+        let device = usize::from(tokens.is_none() && split.is_none()) * n;
+        let (sections, upload) = match split {
+            // the head is already on the stream: the rest of the layers, from the first Engram layer
+            Some(first_eg) => {
+                this.fill_tokens_into(py, k, (t, false), &self.rows, n, tokens.expect("checked by the caller"), None)?;
+                (this.sections(first_eg, this.n_layers, Some(None), false), IO_UPLOAD_EG)
+            }
+            None => (this.sections(0, this.n_layers, Some(None), false), IO_UPLOAD),
+        };
+        let (step_program, nbytes) = {
+            let shaped = &this.shapes[&(t, false)];
+            (Arc::clone(&shaped.step), this.tables[&(t, false)].nbytes)
+        };
+        this.registers[R_IMAGE] = k as u64;
+        this.registers[R_BYTES] = nbytes as u64;
+        this.registers[R_TOKBYTES] = 4 * device as u64;
+        let mut steps = vec![this.io((t, false), upload)?];
+        if device > 0 {
+            steps.push(this.io((t, false), IO_TOKENS)?);
+        }
+        steps.extend(sections.iter().map(|&s| (Arc::clone(&step_program), s)));
+        steps.extend(after.iter().map(|(p, s)| (Arc::clone(p), *s)));
+        this.image.used[k] = true;
+        this.submit(py, &steps, if split.is_some() { "decode_tail" } else { "decode" })?;
+        if let Some(tokens) = tokens {
+            for r in 0..n {
+                this.seen(py, plan.sequence_ids[r], self.rows.pos0[r], &tokens[r..r + 1])?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A step's outputs read from a staging set: per column its token, logprob and top list.
@@ -647,6 +716,9 @@ pub(crate) struct Ds41Executor {
     drafting: ds41::Drafting,
     /// the Engram hash's tokens before a position (max n-gram - 1)
     engram_n: usize,
+    /// the model's first Engram layer (0 when it has none): where a host-Engram decode continuation splits
+    /// its step (`decode_head`) -- the layers before it read no token table, so they run before the samples
+    first_engram: usize,
     spin_ns: i64,
     registers: [u64; REGISTERS],
     /// enqueued steps whose samples are not yet recorded in the context, oldest first
@@ -1564,6 +1636,44 @@ impl Ds41Executor {
         }
         self.timings.fill += since(start);
         Ok(counts)
+    }
+
+    /// The token-dependent half of a fill into host copy `k` (`fill_tokens`): `tok` and the Engram rows.
+    /// Runs after `fill_with(.., with_tokens: false ..)` wrote the position-only tables into the same copy --
+    /// the two sum to `fill` byte for byte. This is the half a host-Engram decode continuation can write only
+    /// once the feeding step's samples are read, so it is what the split step defers (`enqueue_call`).
+    #[allow(clippy::too_many_arguments)]
+    fn fill_tokens_into(
+        &mut self,
+        py: Python<'_>,
+        k: usize,
+        shape: (usize, bool),
+        rows: &StepRows,
+        n: usize,
+        tokens: &[i64],
+        media_row: Option<usize>,
+    ) -> PyResult<()> {
+        let start = Instant::now();
+        let tables = self
+            .tables
+            .get(&shape)
+            .ok_or_else(|| PyValueError::new_err(format!("no tables of shape {shape:?}")))?;
+        // SAFETY: the copy's earlier upload (`upload_pre`) reads it asynchronously; the pinned image is the
+        // executor's and is not written again until this step's `upload_eg` is long done (`take_image`).
+        let host = unsafe {
+            self.image
+                .host
+                .bytes_mut(k * self.image.stride, tables.nbytes)
+        };
+        let model = &self.model;
+        let rows = rows.view();
+        let host_guards = engram_host_guards(py, &self.engram_host);
+        let host_tables = engram_host_slices(&host_guards)?;
+        let media = ds41::rebase_media(&self.media_spans, media_row);
+        py.detach(|| ds41::fill_tokens(model, tables, host, &rows, n, Some(tokens), &host_tables, &media))
+            .map_err(PyValueError::new_err)?;
+        self.timings.fill += since(start);
+        Ok(())
     }
 
     /// The step program's registers of a fill's counts (`_step_registers`), and the I/O registers.
@@ -2534,6 +2644,38 @@ impl Ds41Executor {
         positions: &[i64],
         tokens: Option<&[i64]>,
     ) -> PyResult<(usize, usize)> {
+        let split = self.decode_head(py, plan, positions, tokens, None)?;
+        let (k, t) = (split.k, split.t);
+        split.tail(self, py, plan, tokens.as_deref(), &[])?;
+        Ok((k, t))
+    }
+
+    /// The first half of a decode pass: the checks, the rows, host copy `k` and its fill. With `split` None
+    /// the fill is whole (`with_tokens` when the host has the tokens) and nothing is submitted -- the caller's
+    /// `tail` runs the one pass every decode path ran before, so the unsplit path is byte for byte what
+    /// `decode_pass` was. With `split = Some(first_eg)` the fill is POSITION-ONLY and the step's head is
+    /// submitted here: `[upload_pre, embed, layers 0 .. first_eg)`, the last launch being the layer before the
+    /// first one that reads the Engram rows. The token tables (`tok`, the `eg.{layer}` rows) are written into
+    /// copy `k` by `tail` once the tokens are known, and uploaded there (`upload_eg`) on the same stream --
+    /// a `synMemCopyAsync` on the context's one stream, ahead of the first launch that reads them.
+    ///
+    /// WHO USES THE SPLIT, AND WHY IT IS SAFE ACROSS RANKS. One caller: a decode continuation with the host
+    /// Engram (`enqueue_call`), whose fill needs the feeding step's sampled token and so waited for it before
+    /// any of the step was issued -- the device idle through the fill (0.9 ms at bs1) and the completion's
+    /// bookkeeping. The split point is a CONSTANT of the model (its first Engram layer), not a value the step
+    /// decides, so every rank of a tensor-parallel replica walks the same two programs and issues the same
+    /// collectives in the same order; the split adds one `tail_all_reduce` (the end-of-burst marker of the
+    /// first program, `step.rs`'s `walk_sequence`), which every rank issues alike. The gate (`gated`) still
+    /// precedes the first submit, so no rank enters the head's collectives before every rank is ready.
+    #[allow(clippy::needless_range_loop)] // rows index several parallel tables
+    fn decode_head(
+        &mut self,
+        py: Python<'_>,
+        plan: &BatchPlan,
+        positions: &[i64],
+        tokens: Option<&[i64]>,
+        split: Option<usize>,
+    ) -> PyResult<SplitDecode> {
         let n = plan.sequence_ids.len();
         if positions.iter().any(|&p| p + 1 > self.max_seq_len) {
             return Err(PyValueError::new_err(format!(
@@ -2569,22 +2711,44 @@ impl Ds41Executor {
             );
         }
         let k = self.take_image(py)?;
-        let counts = self.fill(py, k, (t, false), &rows, positions, tokens, None)?;
+        let counts = match split {
+            None => self.fill(py, k, (t, false), &rows, positions, tokens, None)?,
+            // position-only: the token tables are `tail`'s, once the tokens are known
+            Some(_) => self.fill_with(py, k, (t, false), &rows, positions, None, false, false, None)?,
+        };
         self.set_counts(&counts);
         self.registers[R_COLUMN] = 0;
         self.registers[R_MEDIA] = u64::from(self.media_splice);
-        let pass = Pass {
-            shape: (t, false),
-            sections: self.sections(0, self.n_layers, Some(None), false),
-        };
-        let device = if tokens.is_none() { n } else { 0 };
-        self.pass(py, k, &pass, device, &[], &[], "decode")?;
-        if let Some(tokens) = tokens {
-            for r in 0..n {
-                self.seen(py, plan.sequence_ids[r], positions[r], &tokens[r..r + 1])?;
-            }
+        if let Some(first_eg) = split {
+            // the step's head: the position-only upload, then the embedding and the layers before the first
+            // Engram layer (the one whose `eg` launch reads `eg.{layer}`). `sections(0, first_eg)` is the embed
+            // plus layers 0 .. first_eg - 1.
+            let (step_program, nbytes) = {
+                let shaped = &self.shapes[&(t, false)];
+                (Arc::clone(&shaped.step), self.tables[&(t, false)].nbytes)
+            };
+            self.registers[R_IMAGE] = k as u64;
+            self.registers[R_BYTES] = nbytes as u64;
+            let head = Pass {
+                shape: (t, false),
+                sections: self.sections(0, first_eg, None, false),
+            };
+            let mut steps = vec![self.io(head.shape, IO_UPLOAD_PRE)?];
+            steps.extend(
+                head.sections
+                    .iter()
+                    .map(|&s| (Arc::clone(&step_program), s)),
+            );
+            self.image.used[k] = true;
+            self.submit(py, &steps, "decode_head")?;
         }
-        Ok((k, t))
+        Ok(SplitDecode {
+            k,
+            t,
+            n,
+            split,
+            rows,
+        })
     }
 
     /// One prefill row in chunks of up to `tmax` tokens, every layer over every column; returns its last
@@ -3048,6 +3212,7 @@ impl Ds41Executor {
                 decided: None,
             },
             engram_n: item(&model, "engram_n")?,
+            first_engram: item(&model, "engram_first")?,
             spin_ns: item(&model, "spin_ns")?,
             registers: [0; REGISTERS],
             inflight: Vec::new(),
@@ -4086,7 +4251,7 @@ impl Ds41Executor {
         // host-Engram: the gather needs the newest token on the host, so a continuation harvests its feeding
         // step's REAL sample first (host decode is serial by design). The plan's one-position-stale bound token
         // must NEVER reach the host hash or the Engram context — it would poison every later Row.before.
-        let host_continuation = this.engram_host_mode && native_feedback.is_some();
+        let host_continuation = this.engram_host_mode && native_feedback.is_some() && settled.is_none();
         let feeding = if host_continuation {
             this.inflight.last().map(|c| {
                 let b = c.bind(py).borrow();
@@ -4095,32 +4260,23 @@ impl Ds41Executor {
         } else {
             None
         };
-        this.harvest(
-            py,
-            if host_continuation {
-                0
-            } else {
-                usize::from(native_feedback.is_some())
-            },
-        )?;
+        // A host-Engram continuation SPLITS its step around the wait (`decode_head`): the position-only
+        // tables and the step's head are submitted before the feeding step's samples are waited for, so the
+        // device runs them while the host reads the sample and the completion's bookkeeping runs. The wait
+        // is the completion's own (`Ds41Completion::finish` through `harvest(0)`, as before): it waits the
+        // feeding step's stage event, checks the boundary and records its tokens, and raises a plan error
+        // naming the rows BEFORE this step's tail is submitted if a sample is outside the vocabulary -- so a
+        // refused row's head ran (position-indexed KV, window slots and compressor slots the engine's re-run of
+        // the row overwrites at the same positions) and its tail did not. Every other path harvests first
+        // and submits whole, as it did.
+        if !host_continuation {
+            this.harvest(py, usize::from(native_feedback.is_some()))?;
+        }
         this.start_step(p);
         let (positions, tokens) = match (&native_feedback, &settled) {
             // the settled verification's rows: their next positions and the tokens they committed
             (_, Some(done)) => (done.positions.clone(), Some(done.anchors.clone())),
-            (Some(positions), None) if host_continuation => {
-                let (stage, rows) = feeding.ok_or_else(|| {
-                    PyValueError::new_err("a host-Engram continuation needs a feeding step's sample")
-                })?;
-                // the feeding step's actual samples (its staging event was waited by harvest), not the
-                // plan's stale bound token
-                let sampled: Vec<i64> = this
-                    .staged(stage, rows)
-                    .tokens
-                    .iter()
-                    .map(|&t| i64::from(t))
-                    .collect();
-                (positions.clone(), Some(sampled))
-            }
+            (Some(positions), None) if host_continuation => (positions.clone(), None),
             (Some(positions), None) => (positions.clone(), None),
             (None, None) => (
                 p.context_lengths
@@ -4136,15 +4292,41 @@ impl Ds41Executor {
             ),
         };
         let params = this.params_at(p, &positions, 1)?;
-        let (_, t) = this.decode_pass(py, p, &positions, tokens.as_deref())?;
-        let k = this.take_stage(py)?;
-        this.write_sample_table(&params, 0);
-        this.registers[R_STAGE] = k as u64;
-        let steps = [
-            this.io((t, false), IO_SAMPLE)?,
-            this.io((t, false), IO_OUT)?,
-        ];
-        this.submit(py, &steps, "sample")?;
+        let k;
+        if let Some(positions) = native_feedback.as_ref().filter(|_| host_continuation) {
+            // THE SPLIT (host Engram): the step's head goes on the stream before the feeding step's samples
+            // are waited for (`decode_head`). The sampler rides in the TAIL's program, so an enqueued step
+            // is two submits where it was two (decode, sample) -- not three.
+            // the feeding step's samples must exist before anything of this step is issued (the host drained
+            // the pipeline between the two calls: a control command, a metrics read is exempt but a release
+            // is not), or the head would be on the stream with no token to finish it
+            let (stage, rows) = feeding.ok_or_else(|| {
+                PyValueError::new_err("a host-Engram continuation needs a feeding step's sample")
+            })?;
+            let first_eg = this.first_engram;
+            let head = this.decode_head(py, p, positions, None, Some(first_eg))?;
+            this.harvest(py, 0)?; // waits the feeding step's stage event, checks its boundary, records it
+            // the feeding step's actual samples (not the plan's stale bound token), for the Engram rows
+            let sampled: Vec<i64> = this.staged(stage, rows).tokens.iter().map(|&t| i64::from(t)).collect();
+            k = this.take_stage(py)?;
+            this.write_sample_table(&params, 0);
+            this.registers[R_STAGE] = k as u64;
+            let steps = [
+                this.io((head.t, false), IO_SAMPLE)?,
+                this.io((head.t, false), IO_OUT)?,
+            ];
+            head.tail(&mut this, py, p, Some(&sampled), &steps)?;
+        } else {
+            let head = this.decode_head(py, p, &positions, tokens.as_deref(), None)?;
+            k = this.take_stage(py)?;
+            this.write_sample_table(&params, 0);
+            this.registers[R_STAGE] = k as u64;
+            let steps = [
+                this.io((head.t, false), IO_SAMPLE)?,
+                this.io((head.t, false), IO_OUT)?,
+            ];
+            head.tail(&mut this, py, p, tokens.as_deref(), &steps)?;
+        }
         let id = this.next_id;
         this.next_id += 1;
         this.stage_owner[k] = Some(id);

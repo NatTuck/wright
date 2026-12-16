@@ -124,6 +124,26 @@ def build_executor(runner):
             io.arm()
             io.record(host_events + k)
         io.end()
+        # A DECODE CONTINUATION WITH THE HOST ENGRAM splits its upload at the step's tokens: the
+        # position-only tables go up (`upload_pre`) and the step's head runs before the host has the
+        # feeding step's samples; then the token tables (`tok`, the gathered `eg.{layer}` rows:
+        # `_Tables.late`) go up (`upload_eg`), on the same stream and so ordered before the first layer
+        # that reads them. Both sections record host copy `R_IMAGE`'s event, so reusing the copy waits for
+        # whichever landed last. Prefill shapes have no split (their tokens are known before the fill).
+        io.section("upload_pre")
+        for _lo, _hi in m.tables[s].host_written_pre:
+            io.upload(m.table + _lo, (host.ctypes.data + _lo, E.R_IMAGE, stride), _hi - _lo)
+        io.end()
+        io.section("upload_eg")
+        for _lo, _hi in m.tables[s].late:
+            io.upload(m.table + _lo, (host.ctypes.data + _lo, E.R_IMAGE, stride), _hi - _lo)
+        # the device clears (`_device_zero`) come after the LAST upload of the image, as in `upload`
+        _device_zero(io, E, m, s)
+        io.select([(E.R_IMAGE, 2)], [0, 1])
+        for k in range(2):
+            io.arm()
+            io.record(host_events + k)
+        io.end()
         io.section("tokens")
         io.copy(
             m.table + m.tables[s].off["tok"], m.sampled["tok_out"], (0, E.R_TOKBYTES, 1)
@@ -249,6 +269,9 @@ def build_executor(runner):
             "draft_tokens": runner.speculative_tokens,
             "dspark_rows": DSPARK_ROWS,
             "engram_n": m.cfg.engram_max_ngram_size - 1,
+            # the first layer whose `eg` launch reads the gathered rows: a host-Engram decode continuation
+            # submits the layers before it while the host reads the feeding step's samples
+            "engram_first": min(m.engram_layers) if m.engram == "host" and m.engram_layers else 0,
             "engram_host": m.engram == "host",
             "spin_ns": int(runtime._SPIN_WAIT * 1e9),
         },

@@ -477,6 +477,22 @@ class Row:
         return self.window_ids[np.asarray(position) // PAGE_TOKENS - self.window_first]
 
 
+def subtract(ranges: list[tuple[int, int]], cut: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """``ranges`` less ``cut``: the pieces of each range outside every cut range, in order and disjoint."""
+    out: list[tuple[int, int]] = []
+    for lo, hi in ranges:
+        pieces = [(lo, hi)]
+        for clo, chi in cut:
+            pieces = [
+                piece
+                for a, b in pieces
+                for piece in ((a, min(b, clo)), (max(a, chi), b))
+                if piece[0] < piece[1]
+            ]
+        out.extend(pieces)
+    return out
+
+
 class _Tables:
     """Byte offsets of a step's tables (one shape) in the device table buffer, and views of each in the pinned
     host copies (``v[k]``; ``rows`` and ``lat`` stack every layer's table)."""
@@ -631,6 +647,20 @@ class _Tables:
             for i, name in enumerate(order)
         }
         self.device_written: list[tuple[int, int]] = []
+        # The TOKEN-DEPENDENT ranges: the tables ``fill_tokens`` writes -- ``tok`` (when the host gives the
+        # step its tokens) and, with the host Engram, every ``eg.{layer}`` (the gathered rows of the step's
+        # n-gram hashes). A decode continuation with the host Engram writes these only after the feeding
+        # step's samples are read, so the executor uploads the rest of the image first (``upload_pre``), runs
+        # the step's head, then uploads these (``upload_eg``) before the first layer that reads them.
+        late = ["tok"] + [
+            f"eg.{layer}"
+            for layer in model.engram_layers
+            if model.engram == "host" and f"eg.{layer}" in self.off
+        ]
+        self.late: list[tuple[int, int]] = [
+            (self.off[name], end_of[name])
+            for name in sorted(late, key=lambda n: self.off[n])
+        ]
         for name in sorted(device_written, key=lambda n: self.off.get(n, self.nbytes)):
             if name not in self.off:
                 continue
@@ -648,6 +678,8 @@ class _Tables:
             at = max(at, hi)
         if at < self.nbytes:
             self.host_written.append((at, self.nbytes))
+        # the upload before the step's tokens are known: `host_written` less the token-dependent ranges
+        self.host_written_pre = subtract(self.host_written, self.late)
 
     def bind(self, host: np.ndarray) -> None:
         """Add views of every table in ``host`` (a host copy, at least ``nbytes``)."""
