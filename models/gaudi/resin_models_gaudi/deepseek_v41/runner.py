@@ -143,6 +143,15 @@ def _logit_dump_path() -> str | None:
     return path if path and path != "0" else None
 
 
+def _cp4_program_key(rnd) -> tuple:
+    """The round program's cache key: its geometry, ``(tp, n_real, min(start_pos, 128), owner.rank)``.
+
+    One definition for the lookup (`_cp4_programs`) and the build (`_cp4_build_program`, and through it the
+    load-time warm).
+    """
+    return (rnd.tp, rnd.n_real, min(rnd.start_pos, 128), rnd.owner.rank)
+
+
 _ORDINARY_PREFILL_ENV = "ENABLE_DEBUG_ONLY_CONFIGS"
 
 
@@ -1746,11 +1755,12 @@ class DeepSeekV41GaudiRunner:
             # instead of skipping it. (A model with no compressed layers has nothing to scatter.)
             if getattr(getattr(m, "geo", None), "owners", ()):
                 raise RuntimeError(
-                    f"CP4 round on rank {self.rank}: the plan has no history block group "
-                    f"(cache_groups has {len(getattr(plan, 'cache_groups', ()))} group(s)), so the round "
-                    "cannot scatter its compressed pages into the arena's HISTORY blocks: a decode or an "
-                    "ordinary tail row after this round would read zeros. The cache layout must have the "
-                    f"history group (cache_groups[1]); the bind failed with: {error}"
+                    f"CP4 round on rank {self.rank}: the round's window/history bind failed "
+                    f"(the plan has {len(getattr(plan, 'cache_groups', ()))} cache group(s); a compressed "
+                    f"model's round needs the window group cache_groups[0] and the history group "
+                    f"cache_groups[1]), so the round cannot scatter its compressed pages into the arena's "
+                    "HISTORY blocks: a decode or an ordinary tail row after this round would read zeros. "
+                    f"The bind failed with: {error}"
                 ) from error
 
     def _cp4_seed_pool(self, rnd, plan, upload, registers) -> None:
@@ -1977,7 +1987,7 @@ class DeepSeekV41GaudiRunner:
         from resin_models_gaudi.deepseek_v41 import cp4 as C4
 
         m = self.model
-        key = (rnd.tp, rnd.n_real, min(rnd.start_pos, 128), rnd.owner.rank)
+        key = _cp4_program_key(rnd)
         if key not in self._cp4_upload_programs:
             if len(self._cp4_upload_programs) >= _CP4_PROGRAMS:
                 # a BOUND, not a leak: a 512k context is 128 rounds a request
@@ -1989,17 +1999,17 @@ class DeepSeekV41GaudiRunner:
         self._check_cp4_dyn(dyn, registers)
         return program, upload, registers
 
-    def _cp4_build_program(self, rnd):
+    def _cp4_build_program(self, rnd) -> None:
         """Build and cache the round's native program and upload program under its geometry key.
 
         The program build walks ~1,200 launches and 160 batched copies in Python (~30 ms a geometry); it is
-        cached by `(tp, n_real, min(start_pos, 128), owner.rank)` and warmed at load by `_cp4_warm`, so the
-        first round of a process does not pay it on the request's wall.
+        cached by `_cp4_program_key` and warmed at load by `_cp4_warm`, so the first round of a process does
+        not pay it on the request's wall.
         """
         from resin._resin import GaudiProgram
         from resin_models_gaudi.deepseek_v41 import native as N
 
-        key = (rnd.tp, rnd.n_real, min(rnd.start_pos, 128), rnd.owner.rank)
+        key = _cp4_program_key(rnd)
         try:
             program, dyn = N.cp4_program(self, rnd)
         finally:
@@ -2008,7 +2018,6 @@ class DeepSeekV41GaudiRunner:
         upload.section("cp4 tables")
         upload.finish()
         self._cp4_upload_programs[key] = (program, upload, dyn)
-        return key
 
     def _cp4_pin_inventory(self, rnd) -> dict[str, int]:
         """Every pinned host staging buffer a round of this geometry uploads: name -> bytes.
@@ -2071,7 +2080,8 @@ class DeepSeekV41GaudiRunner:
         out of the first request's wall (a single-round prompt like a 2k prefill has no later round to amortise
         it). The geometries are the process's `cp4_round_tps` at their FULL round length from start 0 -- the
         shape a full prompt takes (tp=512: n_real 2,048; tp=1024: n_real 4,096); a padded round keeps its own
-        geometry key and builds on demand.
+        geometry key and builds on demand. Host cost of the pinned warm: both sets for every geometry (the
+        Engram tables dominate: ~42 MB a set at tp=1024, ~21 MB at tp=512 -> ~168 MB of pinned host memory).
 
         The placeholders below (`win_pub_row`, `hist_block_rows`, `layer_rows`) are what `_cp4_geometry` reads
         to decide whether a round EMITS its publication and history-scatter copies: a real round binds them in

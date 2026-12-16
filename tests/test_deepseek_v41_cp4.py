@@ -2699,6 +2699,45 @@ def test_the_window_page_index_is_row_relative_not_global():
     assert publish0 == 1 * geo.slab_rows + 1 * geo.window_block_rows, publish0
 
 
+def test_a_round_of_a_compressed_model_refuses_a_plan_without_a_history_group():
+    """`_cp4_bind_window_page` REFUSES a round whose plan has no history block group when the model has
+    compressed layers: the round scatters its compressed pages into the arena's HISTORY blocks (and the
+    program is warmed at load with the scatter ops emitted), so running without the table would write the
+    pages over arena block 0 (the R_HIST_BASE registers left at zero) and a later decode or ordinary tail
+    row would read zeros. A model with NO compressed layers has nothing to scatter and binds nothing."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from resin_models_gaudi.deepseek_v41.runner import DeepSeekV41GaudiRunner as R
+
+    width = 34
+    group = SimpleNamespace(
+        block_indptr=np.array([0, width], np.uint32),
+        block_slab_ids=np.array([1] * width, np.uint32),
+        block_slotnums=np.arange(width, dtype=np.uint32),
+        block_table_start_indices=np.array([30], np.uint32),
+    )
+    geo = SimpleNamespace(
+        slab_rows=5248, window_block_rows=5248, history_block_rows=1024, owners=(2, 8, 14, 20)
+    )
+    model = SimpleNamespace(
+        cp4=cp4.Cp4(tp=1024, arena=0, layers=40, bytes=0, bindings=cp4.layer_layout(CFG)),
+        _layer_rows=[129 * i for i in range(40)],
+        geo=geo,
+    )
+    self = SimpleNamespace(model=model, geometry=geo, rank=0)
+    # the window group alone (no cache_groups[1]): the window pages bind, then the history lookup fails and
+    # the round REFUSES rather than running without the scatter
+    rnd = cp4.Round(1024, 4096, 4096, 4)  # its pages (31 .. 63) are inside the table's 30 .. 63
+    with pytest.raises(RuntimeError, match="history group"):
+        R._cp4_bind_window_page(self, rnd, SimpleNamespace(cache_groups=(group,)))
+    # a model with no compressed layers: no owners, nothing to scatter -> the same plan binds nothing
+    geo.owners = ()
+    R._cp4_bind_window_page(self, rnd, SimpleNamespace(cache_groups=()))
+    assert model.cp4.win_pub_row is None and model.cp4.hist_block_rows is None
+
+
 def test_a_window_page_outside_the_rows_table_is_an_error_not_a_none_row():
     """`page_row` must FAIL for a position outside the row's sliding table, and that failure must not be
     swallowed: the broad `except Exception` used to turn it into `win_prior_row = None` (leaving a stale
