@@ -462,6 +462,7 @@ static GeomFn geom_glm(const char* n) {
     if (is("mhc_mixp")) return geom_mixp;               // (prefix: before mhc_mix)
     if (is("mhc_mixc")) return geom_mixc;
     if (is("mhc_mix")) return geom_mhc_mix;
+    if (is("mhc_respre")) return geom_tok1;  // (prefix: before mhc_res) one member per token
     if (is("mhc_res")) return geom_mhc_res;
     // mhc_rt: mhc_post's rt side-output alone -- one member per token, [1, T] (the header's contract).
     // Without an entry the glue gives it the default geometry and the kernel sees a flattened 512-wide

@@ -539,7 +539,10 @@ def test_the_decode_attention_emits_the_critical_pole_first(read_write):
         assert guids.index("rg_ds_q8n_p2_f32") < guids.index("rg_ds_rope_f32"), key
         if key[0] == "attn":
             seen += 1
-            assert guids.index("rg_ds_gather_list_f4_f32") < guids.index("rg_mhc_pre8_p2_f32"), key
+            # the collapse node: mhc_respre8_p2 (the residual update + collapse in one kernel) at decode
+            # (T <= LONG_T), mhc_pre8_p2 in the wider arms
+            collapse = next(g_ for g_ in guids if g_.startswith("rg_mhc_pre8_p2") or g_.startswith("rg_mhc_respre8"))
+            assert guids.index("rg_ds_gather_list_f4_f32") < guids.index(collapse), key
     assert seen, "no fused decode attention graph inspected"
 
 
