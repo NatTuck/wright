@@ -1475,9 +1475,10 @@ def test_the_cp4_program_selects_the_prefilter_arm_by_the_round_register():
 def test_the_cp4_program_op_count_grows_only_by_the_prefilter_arms():
     """The program's emitted op list at the `_prog_model` geometry (kmax 66560 -> 5 ratio-1 and 3 ratio-2 score
     groups per chunk): 64 two-arm selects (4 chunks x 8 source layers x 2 slices), 400 index launches (272
-    score launches in the take groups + 128 selection arm launches) and 308 other attention launches -> 708.
-    Without the pruned arm the list is 644: the select adds exactly one launch per selection to the emitted
-    list, and the run-time launch count is unchanged (the round's register picks one arm)."""
+    score launches in the take groups + 128 selection arm launches) and 232 other attention launches -> 632
+    (one out_tile a slice at Q = R = 512).  Without the pruned arm the list is 568: the select adds exactly
+    one launch per selection to the emitted list, and the run-time launch count is unchanged (the round's
+    register picks one arm)."""
     m = _prog_model()
     prog = m._cp4_program(cp4.Round(1024, 0, 4096))
     selects = index_launches = other = 0
@@ -1495,8 +1496,8 @@ def test_the_cp4_program_op_count_grows_only_by_the_prefilter_arms():
                 other += 1
     assert selects == 64
     assert index_launches == 400
-    assert other == 308
-    assert index_launches + other == 708
+    assert other == 232  # one out_tile a slice (Q = R = 512), not two
+    assert index_launches + other == 632
 
 
 def test_the_bind_guard_sees_the_ordinary_buffers_too():
@@ -3569,8 +3570,8 @@ def test_the_stream_tables_name_the_staging_pages_and_each_column_s_visible_coun
 
 
 def test_the_round_program_launches_the_bounded_stream_for_a_compressed_layer():
-    """A compressed layer's `attn` section is `cp4/pre` + the index chain + TWO `cp4/out_tile` (Q=256 over
-    R=512) + ONE `cp4/out_wo` -- the ordinary prefill's own stream arm, not the fused `cp4/out` slot launch."""
+    """A compressed layer's `attn` section is `cp4/pre` + the index chain + ONE `cp4/out_tile` (Q = R = 512)
+    + ONE `cp4/out_wo` -- the ordinary prefill's own stream arm, not the fused `cp4/out` slot launch."""
     m = _prog_model()
     prog = m._cp4_program(cp4.Round(1024, 0, 4096, 4))
 
@@ -3588,7 +3589,7 @@ def test_the_round_program_launches_the_bounded_stream_for_a_compressed_layer():
         return out
 
     compressed = names(prog["attn"][(2, 0)])
-    assert sum("out_tile" in n for n in compressed) == 2, compressed
+    assert sum("out_tile" in n for n in compressed) == 1, compressed
     assert sum("out_wo" in n for n in compressed) == 1, compressed
     assert not any("'cp4/out'" in n for n in compressed), compressed
     # a ratio-0 layer keeps the single slot launch

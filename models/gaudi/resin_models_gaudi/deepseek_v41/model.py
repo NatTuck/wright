@@ -1985,7 +1985,10 @@ class DeepSeekV41Gaudi:
                     # each tile's column band, and `tile_off` is the tile's first step-column: the same
                     # constant table the step program binds (`self.attn_tile_off[Shape(R, True)]`, 256 bytes
                     # a tile).
-                    _qt = min(L.ATTN_TILE_Q, R)
+                    # ONE TILE A SLICE (Q = R = 512, not ATTN_TILE_Q = 256): the two tiles of a slice run
+                    # the same gather -> dequant -> QK -> softmax -> PV chain twice, so the tile count is
+                    # pure launch/recipe-boundary overhead (152 launches a round at Q=256, 76 at Q=512).
+                    _qt = R
                     _nhd = cfg.num_attention_heads * cfg.head_dim
                     for _tile in range(R // _qt):
                         _co = _tile * _qt
@@ -2812,7 +2815,7 @@ class DeepSeekV41Gaudi:
             # 182 ms a round against 314, workspace 472 -> 319 MiB.
             graphs["cp4/out_tile", layer] = L.attention_out_tile_graph(
                 dev, attn, R, stage_blocks, self.pages, win_slots=slots, win_keys=C4.WIN_STAGE_KEYS,
-                win_pages=self.pages, cmp_arena_blocks=_pool_blocks,
+                win_pages=self.pages, cmp_arena_blocks=_pool_blocks, tile_q=R,
             )  # fmt: skip
             # the same four-block wo_b product the ratio-0 layers take: a round's wo_b spans all eight groups
             # (K = 8192) and that ONE fp8 GEMM does not execute on the card
