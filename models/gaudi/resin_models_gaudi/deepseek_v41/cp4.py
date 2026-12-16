@@ -30,7 +30,6 @@ rows, and only the owner of the round's last real token produces logits and DSpa
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -927,6 +926,7 @@ def index_tables(
     kmax: int,
     pair_rows: int,
     out: dict[str, np.ndarray] | None = None,
+    visc_cap: int = 8 * 576,
 ) -> dict[str, np.ndarray]:
     """The round's own INDEX tables, flat per slice: the four the tiled chain reads by column.
 
@@ -987,6 +987,7 @@ def index_tables(
         vis_all = _buffer(f"ix_vis{ratio}", (nsl, R))
         blk_all = _buffer(f"blk{ratio}", (nsl, 2 * R))
         visb_all = _buffer(f"ix_visb{ratio}", (nsl, R))
+        visc_all = _buffer(f"ix_visc{ratio}", (nsl, R))
         blocks = _buffer(f"cmp_blocks{ratio}", (nsl, R, pages))
         for sl in range(nsl):
             pos0 = rnd.my_start(rank) + sl * R
@@ -1008,6 +1009,12 @@ def index_tables(
             visb_all[sl] = np.minimum(
                 ((vis.astype(np.int64) + 7) // 8 + 63) // 64 * 64, kmax // 8
             ).astype(np.int32)
+            # the packed-entry count the prefiltered selection scans: 8 a block, clamped to the column's own
+            # blocks and capped at 8 * PREFILTER_BLOCKS (the constant this replaced made every short column's
+            # threshold fall to the -3e38 padding, so its list was padding positions 0)
+            visc_all[sl] = np.minimum(
+                ((vis.astype(np.int64) + 7) // 8) * 8, visc_cap
+            ).astype(np.int32)
             # the same table, built per run of columns that see the same page count (at most 5 runs a slice)
             # instead of an int64 where() over the whole (R, pages) block: 37 ms -> ~3 ms at 512k, same values
             seen = -(-vis.astype(np.int64) // 128)
@@ -1022,6 +1029,7 @@ def index_tables(
         written[f"ix_vis{ratio}"] = vis_all.reshape(-1)
         written[f"blk{ratio}"] = blk_all.reshape(-1)
         written[f"ix_visb{ratio}"] = visb_all.reshape(-1)
+        written[f"ix_visc{ratio}"] = visc_all.reshape(-1)
         written[f"cmp_blocks{ratio}"] = blocks.reshape(-1)
     return written
 
@@ -1852,26 +1860,13 @@ def prefilter_flag(rnd: Round, ratio: int) -> int:
     """The round's prefilter select key at ``ratio``: 0 = plain one-pass selection, 1 = candidate-pruned.
 
     Automatic from the round's depth (``visible_tiles >= PFSEL_MIN_TILES``, the ordinary fill's ``Counts::pfsel``
-    gate: 16 tiles = 32768 keys). ``RESIN_DS41_CP4_PFSEL`` overrides it for the 200k A/B in one build: ``0``
-    forces plain, ``1`` forces pruned, unset/empty is automatic. Any other value is refused rather than silently
-    taking an arm. At 20480 tokens every round has ``real_end <= 20480`` -> ratio-1 tiles <= 10 and ratio-2
-    tiles <= 5 -> 0 on every round, so the 20k path is bit-identical to the plain selection.
+    gate: 16 tiles = 32768 keys). There is no env switch: turning the high-performance selection off is not a
+    workaround (AGENTS.md), and the arm is correct (the per-column packed-entry count `ix_visc` the selection
+    scans was the constant 8 * PREFILTER_BLOCKS and is now min(8 * ceil(vis/8), that cap) -- a short column's
+    threshold had fallen to the -3e38 padding and its list was padding positions 0). At 20480 tokens every
+    round has ``real_end <= 20480`` -> ratio-1 tiles <= 10 and ratio-2 tiles <= 5 -> 0 on every round.
     """
-    env = os.environ.get("RESIN_DS41_CP4_PFSEL", "")
-    if env not in ("", "0", "1"):
-        raise Cp4GeometryError(
-            f"RESIN_DS41_CP4_PFSEL={env!r} is not a valid prefilter arm: leave it unset for the default "
-            f"(plain), or set 0 (plain) / 1 (pruned)"
-        )
-    if env in ("0", "1"):
-        return int(env)
-    # THE AUTOMATIC GATE IS OFF: THE CANDIDATE-PRUNED ARM IS INCORRECT ON DEVICE. The forced A/B at 20k
-    # (`RESIN_DS41_CP4_PFSEL=1` on all four ranks, /tmp/intermediate-fowl/runs/prefilter-ab) produced wrong
-    # tokens -- every arm diverged from the reference at index 14 (down) / 18 (up), reference margin 8.0 nats,
-    # and the prefill's own first token matched while the KV it wrote did not -- while the plain arm matches
-    # the reference. The same arm would otherwise switch on automatically above 32,768 visible keys (200k and
-    # 400k), so it must not be taken until it is fixed; the env still forces it for the A/B.
-    return 0
+    return int(visible_tiles(rnd, ratio) >= PFSEL_MIN_TILES)
 
 
 def visible_groups(model, rnd: Round) -> tuple[int, int]:
@@ -1954,18 +1949,6 @@ def round_registers(m, rnd: Round, rank: int, ix_groups: tuple[int, int]) -> lis
     regs[R_IX1], regs[R_IX2] = ix_groups
     regs[R_PFSEL[1]] = prefilter_flag(rnd, 1)
     regs[R_PFSEL[2]] = prefilter_flag(rnd, 2)
-    # THE A/B's OWN PROOF LINE: `RESIN_DS41_CP4_PFSEL` is an env var the followers only inherit at spawn (the
-    # same trap the seed flag had), so with it set each rank prints the arm it RESOLVED -- a log with four
-    # ranks' lines at the expected value is the evidence that the forced arm ran, and a rank missing from it
-    # means the env did not reach it.
-    _pfsel_env = os.environ.get("RESIN_DS41_CP4_PFSEL", "")
-    if _pfsel_env:
-        print(
-            f"[cp4pf] rank {rank} start {rnd.start_pos} n_real {rnd.n_real} pfsel "
-            f"{regs[R_PFSEL[1]]}/{regs[R_PFSEL[2]]} env {_pfsel_env}",
-            file=__import__("sys").stderr,
-            flush=True,
-        )
     if cp4.pending_block is not None:
         for i, layer in enumerate(geo.pending_owners):
             regs[R_PENDING + i] = int(geo.state_row(cp4.pending_block, layer, rnd.real_end - 1))

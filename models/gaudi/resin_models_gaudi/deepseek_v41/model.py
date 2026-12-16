@@ -1429,6 +1429,7 @@ class DeepSeekV41Gaudi:
             b[f"cp4_ix_vis{r}"] = buf(4 * C4.R * nsl)
             b[f"cp4_blk{r}"] = buf(4 * 2 * C4.R * nsl)
             b[f"cp4_ix_visb{r}"] = buf(4 * C4.R * nsl)
+            b[f"cp4_ix_visc{r}"] = buf(4 * C4.R * nsl)
             b[f"cp4_cmp_blocks{r}"] = buf(4 * self.pages * C4.R * nsl)
             # the device builds these two from blk/ix_vis (the `ixg` launch): records and per-tile bases
             b[f"cp4_ix{r}_rec"] = buf(
@@ -1621,7 +1622,7 @@ class DeepSeekV41Gaudi:
             """The round's own index table ``name`` of slice ``sl`` (the fill's step tables are TMAX-wide)."""
             if name.startswith("ix_vis") and not name.startswith("ix_visb"):
                 per = 4 * C4.R
-            elif name.startswith("ix_visb"):
+            elif name.startswith("ix_visb") or name.startswith("ix_visc"):
                 per = 4 * C4.R
             elif name.startswith("blk"):
                 per = 4 * 2 * C4.R
@@ -3495,7 +3496,9 @@ class DeepSeekV41Gaudi:
                        "ix_cbase": T(f"ix{ratio}.rec") + 4 * L.IX_SLOT_STRIDE * b0}
                 plain_sel = self._op(RC(("ixr_sel", s, ratio)), layer, sel)
                 pf = {**sel, "ix_visb": T(self._visb(ratio)) + 4 * co,
-                      "ix_visc": self.ix_visc + 4 * co}
+                      # the per-column packed-entry count (min(8 * blocks_of, 8 * PREFILTER_BLOCKS)): the
+                      # fill writes it for the ordinary path, `cp4.index_tables` for the round
+                      "ix_visc": (tbl(f"ix_visc{ratio}") if tbl is not None else T("ix_visc")) + 4 * co}
                 pf_sel = self._op(RC(("ixr_selpf", s, ratio)), layer, pf)
                 chunks.append((scores, plain_sel, pf_sel))
             # the dense arm's mask inputs: tile 0's scores into ix_tile, their threshold into ix_thr. Only a

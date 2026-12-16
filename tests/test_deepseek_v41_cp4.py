@@ -1338,42 +1338,26 @@ def test_the_cp4_index_selection_is_a_two_arm_select_per_chunk():
         assert out == want, (ratio, out)
 
 
-def test_the_prefilter_register_is_zero_at_20k_and_one_from_30722(monkeypatch):
+def test_the_prefilter_register_is_zero_at_20k_and_one_from_30722():
     """The round's prefilter arm is the ordinary fill's `Counts::pfsel` gate on the round's own depth:
     visible tiles = ceil((real_end // ratio) / 2048) >= 16 -> 1 (the first tile count where the prefilter pays;
-    16 tiles = 32768 keys, so the first even real_end that turns ratio 1 on is 30722).
-
-    THE AUTOMATIC GATE IS DISABLED: the forced A/B at 20k showed the candidate-pruned arm produces wrong
-    tokens on device (every arm diverged from the reference at index 14/18, margin 8.0 nats, while the plain
-    arm matches), so `prefilter_flag` returns 0 unless `RESIN_DS41_CP4_PFSEL` forces an arm.
-    """
-    monkeypatch.delenv("RESIN_DS41_CP4_PFSEL", raising=False)
-    for real_end in (4096, 20480, 30722, 61442, 200000):
+    16 tiles = 32768 keys, so the first even real_end that turns ratio 1 on is 30722). Every round of a
+    20,480-token prompt has real_end <= 20480 -> ratio-1 tiles <= 10, ratio-2 tiles <= 5 -> 0 on every round,
+    so the 20k path is bit-identical to the plain selection. No env switch: the high-performance selection is
+    never turned off as a workaround."""
+    cases = [
+        (4096, 0, 0), (8192, 0, 0), (12288, 0, 0), (16384, 0, 0), (20480, 0, 0),
+        (30720, 0, 0), (30722, 1, 0), (61440, 1, 0), (61442, 1, 1), (200000, 1, 1),
+    ]
+    for real_end, want1, want2 in cases:
         rnd = cp4.Round(1024, real_end - 4096, 4096)
         assert rnd.real_end == real_end
-        assert (cp4.prefilter_flag(rnd, 1), cp4.prefilter_flag(rnd, 2)) == (0, 0), real_end
+        assert (cp4.prefilter_flag(rnd, 1), cp4.prefilter_flag(rnd, 2)) == (want1, want2), real_end
     # visible_tiles is the fill's `chunks`: (seen + INDEX_KEYS - 1) / INDEX_KEYS with seen = (pos0 + real) / ratio
     for real_end in (20480, 32768, 200000):
         for ratio in (1, 2):
             seen = real_end // ratio
             assert cp4.visible_tiles(cp4.Round(1024, real_end - 4096, 4096), ratio) == -(-seen // 2048)
-
-
-def test_the_prefilter_flag_env_override_forces_either_arm(monkeypatch):
-    """`RESIN_DS41_CP4_PFSEL` is the 200k A/B knob in one build: unset automatic, 0 plain, 1 pruned; any other
-    value is refused rather than silently taking an arm."""
-    shallow = cp4.Round(1024, 16384, 4096)  # real_end 20480 -> automatic 0
-    deep = cp4.Round(1024, 196608, 3392)  # real_end 200000 -> automatic 1
-    monkeypatch.delenv("RESIN_DS41_CP4_PFSEL", raising=False)
-    # automatic is OFF: the candidate-pruned arm is incorrect on device (see `prefilter_flag`)
-    assert (cp4.prefilter_flag(shallow, 1), cp4.prefilter_flag(deep, 1)) == (0, 0)
-    monkeypatch.setenv("RESIN_DS41_CP4_PFSEL", "0")
-    assert (cp4.prefilter_flag(shallow, 1), cp4.prefilter_flag(deep, 1)) == (0, 0)
-    monkeypatch.setenv("RESIN_DS41_CP4_PFSEL", "1")
-    assert (cp4.prefilter_flag(shallow, 1), cp4.prefilter_flag(deep, 1)) == (1, 1)
-    monkeypatch.setenv("RESIN_DS41_CP4_PFSEL", "yes")
-    with pytest.raises(cp4.Cp4GeometryError, match="RESIN_DS41_CP4_PFSEL"):
-        cp4.prefilter_flag(shallow, 1)
 
 
 def test_the_round_registers_carry_the_prefilter_arm_and_guard_the_layout(monkeypatch):
@@ -1385,21 +1369,13 @@ def test_the_round_registers_carry_the_prefilter_arm_and_guard_the_layout(monkey
         ),
         geo=SimpleNamespace(pending_owners=(2, 8, 14), ratios=(2, 2, 2, 1)),
     )
-    monkeypatch.delenv("RESIN_DS41_CP4_PFSEL", raising=False)
-    # the automatic gate is OFF (the candidate-pruned arm is incorrect on device), so every depth is plain
-    for real_end in (20480, 32768, 65536, 200000):
+    for real_end, want1, want2 in ((20480, 0, 0), (32768, 1, 0), (65536, 1, 1), (200000, 1, 1)):
         regs = cp4.round_registers(m, cp4.Round(1024, real_end - 4096, 4096), 0, (1, 1))
         assert len(regs) == cp4.CP4_REGISTERS
-        assert (regs[cp4.R_PFSEL[1]], regs[cp4.R_PFSEL[2]]) == (0, 0), real_end
-    monkeypatch.setenv("RESIN_DS41_CP4_PFSEL", "1")
-    regs = cp4.round_registers(m, cp4.Round(1024, 196608, 3392), 0, (1, 1))
-    assert (regs[cp4.R_PFSEL[1]], regs[cp4.R_PFSEL[2]]) == (1, 1)
+        assert (regs[cp4.R_PFSEL[1]], regs[cp4.R_PFSEL[2]]) == (want1, want2), real_end
     assert (cp4.R_PFSEL[1], cp4.R_PFSEL[2]) == (28, 29)
     # the 16-block history window must not run into the prefilter registers
     assert cp4.R_HIST_BASE + 16 <= min(cp4.R_PFSEL.values())
-    monkeypatch.setenv("RESIN_DS41_CP4_PFSEL", "0")
-    assert cp4.round_registers(m, cp4.Round(1024, 196608, 3392), 0, (1, 1))[cp4.R_PFSEL[1]] == 0
-    monkeypatch.delenv("RESIN_DS41_CP4_PFSEL", raising=False)
     monkeypatch.setattr(cp4, "R_PFSEL", {1: 27, 2: 28})
     with pytest.raises(cp4.Cp4GeometryError, match="register layout collides"):
         cp4.round_registers(m, cp4.Round(1024, 0, 4096), 0, (1, 1))
@@ -1761,6 +1737,7 @@ def test_the_vectorised_index_tables_are_the_scalar_arithmetic_and_are_not_a_rou
         out = {}
         for ratio in (1, 2):
             vis_all, blk_all, visb_all, blocks_all = [], [], [], []
+            visc_all = []
             for sl in range(rnd.n_slices):
                 pos0 = rnd.my_start(rank) + sl * cp4.R
                 real = min(max(0, rnd.n_real - (rank * rnd.tp + sl * cp4.R)), cp4.R)
@@ -1776,6 +1753,7 @@ def test_the_vectorised_index_tables_are_the_scalar_arithmetic_and_are_not_a_rou
                     )
                 blk_all.extend(blk)
                 visb_all.extend(min(((v + 7) // 8 + 63) // 64 * 64, kmax // 8) for v in vis)
+                visc_all.extend(min(((v + 7) // 8) * 8, 8 * 576) for v in vis)
                 for c in range(cp4.R):
                     pages_seen = -(-vis[c] // 128)
                     blocks_all.extend(
@@ -1784,6 +1762,7 @@ def test_the_vectorised_index_tables_are_the_scalar_arithmetic_and_are_not_a_rou
             out[f"ix_vis{ratio}"] = vis_all
             out[f"blk{ratio}"] = blk_all
             out[f"ix_visb{ratio}"] = visb_all
+            out[f"ix_visc{ratio}"] = visc_all
             out[f"cmp_blocks{ratio}"] = blocks_all
         return out
 
@@ -1820,6 +1799,7 @@ def test_the_vectorised_index_tables_are_the_scalar_arithmetic_and_are_not_a_rou
     sizes = {
         "ix_vis1": 4 * cp4.R * nsl, "ix_vis2": 4 * cp4.R * nsl,
         "ix_visb1": 4 * cp4.R * nsl, "ix_visb2": 4 * cp4.R * nsl,
+        "ix_visc1": 4 * cp4.R * nsl, "ix_visc2": 4 * cp4.R * nsl,
         "blk1": 4 * 2 * cp4.R * nsl, "blk2": 4 * 2 * cp4.R * nsl,
         "cmp_blocks1": 4 * 64 * cp4.R * nsl, "cmp_blocks2": 4 * 64 * cp4.R * nsl,
     }  # fmt: skip

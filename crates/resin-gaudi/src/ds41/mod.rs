@@ -1008,10 +1008,27 @@ fn fill_impl(
             counts.cand = model.candidate.is_some_and(|(_, topk)| most > topk * 8);
             counts.sparse =
                 tables.ixsc_batches > 0 && cols.iter().all(|&c| vis[c] > model.kc);
+            // THE PACKED-ENTRY COUNT THE PREFILTERED SELECTION SCANS, per column: 8 entries a kept block,
+            // clamped to the column's own blocks (`8 * ceil(vis / 8)`) and capped at 8 * prefilter_blocks.
+            // It used to be the constant 8 * prefilter_blocks for every column, so a column seeing fewer
+            // entries than INDEX_TOP had a threshold below the -3e38 padding and its list was filled with
+            // padding positions (0) -- wrong attention for every short column.  The sparse arm keeps `kc`
+            // (its compact staging has kc entries by construction).
+            for (c, &value) in vis.iter().enumerate() {
+                let packed = (8 * ((value + 7) / 8)).min(8 * model.prefilter_blocks);
+                w.set(
+                    tables.ix_visc,
+                    c,
+                    if !live(c) {
+                        0
+                    } else if counts.sparse {
+                        model.kc
+                    } else {
+                        packed
+                    },
+                );
+            }
             if counts.sparse {
-                for (c, _) in vis.iter().enumerate() {
-                    w.set(tables.ix_visc, c, if live(c) { model.kc } else { 0 });
-                }
                 // query-block batches: batch b scores its own columns (relative rc) into the bounded staging.
                 // Each batch's records are rc*chunks+chunk packed into ixc_per_batch launches of ix_slots; the
                 // step's native program runs batches*(per+1) ops (the per-batch selection follows its scores).

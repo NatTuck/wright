@@ -2156,6 +2156,8 @@ class DeepSeekV41GaudiRunner:
             "ix_vis2": 4 * C4.R * nsl,
             "ix_visb1": 4 * C4.R * nsl,
             "ix_visb2": 4 * C4.R * nsl,
+            "ix_visc1": 4 * C4.R * nsl,
+            "ix_visc2": 4 * C4.R * nsl,
             "blk1": 4 * 2 * C4.R * nsl,
             "blk2": 4 * 2 * C4.R * nsl,
             "cmp_blocks1": 4 * m.pages * C4.R * nsl,
