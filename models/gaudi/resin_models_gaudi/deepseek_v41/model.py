@@ -2323,14 +2323,18 @@ class DeepSeekV41Gaudi:
                         f"moe_recv {sl('moe_recv', slice_, cfg.hidden_size):#x}",
                         flush=True,
                     )
-                prog["combine"][(layer, slice_)] = self._op(
-                self.r["cp4/add", R], layer,
-                    {"cp4_moe_recv": sl("moe_recv", slice_, cfg.hidden_size, 2),
-                     "cp4_one_c": b["moe_one_c"], "cp4_one_s": b["moe_one_s"],
-                     "cp4_identity": b["moe_identity"], "cp4_one_w": b["moe_one_w"],
-                     "cp4_sh": sl("sh", slice_, cfg.hidden_size, 2), "cp4_sh_s": sl("sh_s", slice_, 1),
-                     "p_out": sl(f"p_ffn{(layer + 1) % 2}", slice_, cfg.hidden_size)},
-                )  # fmt: skip
+                if slice_ == 0:
+                    # ONE combine a layer over both slices' contiguous columns (T = tp): see `_cp4_graphs`
+                    prog["combine"][(layer, 0)] = self._op(
+                        self.r["cp4/add", tp], layer,
+                        {"cp4_moe_recv": sl("moe_recv", 0, cfg.hidden_size, 2),
+                         "cp4_one_c": b["moe_one_c"], "cp4_one_s": b["moe_one_s"],
+                         "cp4_identity": b["moe_identity"], "cp4_one_w": b["moe_one_w"],
+                         "cp4_sh": sl("sh", 0, cfg.hidden_size, 2), "cp4_sh_s": sl("sh_s", 0, 1),
+                         "p_out": sl(f"p_ffn{(layer + 1) % 2}", 0, cfg.hidden_size)},
+                    )  # fmt: skip
+                else:
+                    prog["combine"][(layer, slice_)] = None
         # 3. the head for the OWNER's last real column: the owner's column is broadcast to every rank into a
         # one-column buffer, the head runs on it, and its logits slice is all-gathered into the compact buffer
         # the sampler reads. The owner's column is a host-computed address: every rank knows which rank, which
@@ -2746,7 +2750,11 @@ class DeepSeekV41Gaudi:
                 graphs[("cp4/", *_key)] = _g
         # the owner's coefficient row, gathered (a (T, 24) table's lanes are strided)
         graphs["cp4/col"] = L.cp4_col_graph(dev, attn, R)
-        graphs["cp4/add", R] = L.cp4_moe_add_graph(dev, attn, R)
+        # ONE combine a layer over the whole per-rank width (both slices, T = tp): the two slice launches ran
+        # the same kernel twice on half the columns each (80 launches a round, 28 ms isolated at 20k); the
+        # slices are contiguous columns in every buffer it reads, and `moe_identity`/`moe_one_w`/`moe_one_s`
+        # are already sized `tp`
+        graphs["cp4/add", self.cp4_tp] = L.cp4_moe_add_graph(dev, attn, self.cp4_tp)
         graphs["cp4/routed", G] = L.cp4_routed_graph(dev, routed, G, capture=self._cp4_capture)
         stage_rows = C4.comp_seam(
             C4.Round(self.cp4_tp, 0, self.nranks * self.cp4_tp, self.nranks), 2, 1

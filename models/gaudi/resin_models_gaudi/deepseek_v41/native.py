@@ -645,7 +645,9 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
             name, payload = prog["moe_rs"][section.layer]
             collective(name, payload)
         elif kind == "combine":
-            launch(prog["combine"][(section.layer, section.slice)])
+            op = prog["combine"][(section.layer, section.slice)]
+            if op is not None:  # ONE combine a layer runs in slice 0's section (both slices' columns)
+                launch(op)
             if section.slice == rnd.last_slice:
                 # the per-layer captures that read what the ROUTE, the MoE and the COMBINE produced: those
                 # sections run after the last slice's attention, so a capture riding the attention section
