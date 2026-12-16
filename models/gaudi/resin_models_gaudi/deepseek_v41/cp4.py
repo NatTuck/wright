@@ -1860,12 +1860,18 @@ def prefilter_flag(rnd: Round, ratio: int) -> int:
     env = os.environ.get("RESIN_DS41_CP4_PFSEL", "")
     if env not in ("", "0", "1"):
         raise Cp4GeometryError(
-            f"RESIN_DS41_CP4_PFSEL={env!r} is not a valid prefilter arm: leave it unset for automatic "
-            f"(>= {PFSEL_MIN_TILES} visible tiles), or set 0 (plain) / 1 (pruned)"
+            f"RESIN_DS41_CP4_PFSEL={env!r} is not a valid prefilter arm: leave it unset for the default "
+            f"(plain), or set 0 (plain) / 1 (pruned)"
         )
     if env in ("0", "1"):
         return int(env)
-    return int(visible_tiles(rnd, ratio) >= PFSEL_MIN_TILES)
+    # THE AUTOMATIC GATE IS OFF: THE CANDIDATE-PRUNED ARM IS INCORRECT ON DEVICE. The forced A/B at 20k
+    # (`RESIN_DS41_CP4_PFSEL=1` on all four ranks, /tmp/intermediate-fowl/runs/prefilter-ab) produced wrong
+    # tokens -- every arm diverged from the reference at index 14 (down) / 18 (up), reference margin 8.0 nats,
+    # and the prefill's own first token matched while the KV it wrote did not -- while the plain arm matches
+    # the reference. The same arm would otherwise switch on automatically above 32,768 visible keys (200k and
+    # 400k), so it must not be taken until it is fixed; the env still forces it for the A/B.
+    return 0
 
 
 def visible_groups(model, rnd: Round) -> tuple[int, int]:
