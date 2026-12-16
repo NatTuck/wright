@@ -441,6 +441,76 @@ def test_the_media_arm_adds_exactly_its_own_graph(read_write, media_read_write):
     )
 
 
+# --------------------------------------------------------------------------- the decode attention chain
+def test_the_fused_decode_attention_graph_has_no_window_attention_of_its_own(read_write):
+    """`attention_graph` (the 30 compressed non-source layers) runs the listed fused path, which gathers the
+    window keys and computes the window scores itself (one gather and one score GEMM, shared with the pre
+    half by the compiler's CSE). The pre half's own window attention part -- the `rg_ds_slot_pw1_f32`
+    softmax, its PV GEMM and the `rg_ds_slot_ml*` merge, writing the persistent o1/m1/l1 nobody reads -- was
+    dead work (30 recipes x ~8 us at bs1, ~11 us at bs4) and is no longer built. The window STORE stays: its
+    marker is the persistent `win_stored` input the fused gather depends on."""
+    attn = {k: g for k, g in read_write.items() if isinstance(k, tuple) and k[0] == "attn"}
+    assert attn, "the sweep built no fused decode attention graph"
+    for key, g in attn.items():
+        guids = [guid for guid, _, _ in g._rw]
+        for dead in (
+            "rg_ds_slot_pw1_f32", "rg_ds_slot_pw_f32", "rg_ds_slot_ml1_f32", "rg_ds_slot_ml_f32",
+            "rg_ds_slot_ml8_f32", "rg_ds_slot_out_f32",
+        ):
+            assert dead not in guids, (key, dead)
+        # the fused listed path's own window half is there: ONE window gather, the combined softmax, the merge
+        assert guids.count("rg_mla_gather_f32") == 1, (key, guids.count("rg_mla_gather_f32"))
+        assert "rg_ds_slot_fused_f32" in guids and "rg_ds_attn_fused_f32" in guids, key
+        # the window store is emitted and its marker is the persistent win_stored input
+        store = [rw for rw in g._rw if rw[0] == "rg_mla_store_p2_f32"]
+        assert len(store) == 1 and store[0][2] == ["win_stored"], (key, store)
+        # and the dead o1/m1/l1 outputs are no longer declared
+        for gone in ("o1", "m1", "l1"):
+            assert gone not in g.tensors, (key, gone)
+
+
+def test_the_window_layers_keep_their_window_attention(read_write):
+    """The 2 ratio-0 layers (`attention_window_graph`) and the 8 pre+out layers are the window part's own
+    producers: `win` keeps slot_pw1 + slot_out; `pre` (window_attn=False) declares win_stored; `out` is the
+    fused listed path (one window gather + slot_fused)."""
+    win = [g for k, g in read_write.items() if isinstance(k, tuple) and k[0] == "win"]
+    assert win, "the sweep built no ratio-0 window graph"
+    for g in win:
+        guids = [guid for guid, _, _ in g._rw]
+        assert "rg_ds_slot_pw1_f32" in guids or "rg_ds_slot_pw_f32" in guids, guids[:8]
+        assert "rg_ds_slot_out_f32" in guids
+    pre = [g for k, g in read_write.items() if isinstance(k, tuple) and k[0] == "pre"]
+    assert pre, "the sweep built no pre graph"
+    for g in pre:
+        guids = [guid for guid, _, _ in g._rw]
+        assert "rg_ds_slot_pw1_f32" not in guids
+        assert "win_stored" in g.tensors
+    out = [g for k, g in read_write.items() if isinstance(k, tuple) and k[0] == "out" and len(k) == 2]
+    assert out, "the sweep built no decode out graph"
+    for g in out:
+        guids = [guid for guid, _, _ in g._rw]
+        assert guids.count("rg_mla_gather_f32") == 1
+        assert "rg_ds_slot_fused_f32" in guids and "rg_ds_attn_fused_f32" in guids
+
+
+def test_the_decode_attention_emits_the_critical_pole_first(read_write):
+    """Emit order is what the compiler schedules on (nodes start close to their emission order and only
+    adjacent independent ones overlap). Two orderings are pinned because they were measured: the listed
+    gather (which reads the previous launch's listing and the arena, nothing this sub-layer computes) is
+    emitted before the collapse, and the query quantization `ds_q8n` (which gates `wq_b`, the longer
+    downstream pole) before the kv rope and the window store (one core each, off the critical path)."""
+    seen = 0
+    for key, g in read_write.items():
+        if not (isinstance(key, tuple) and key[0] in ("attn", "pre")):
+            continue
+        guids = [guid for guid, _, _ in g._rw]
+        assert guids.index("rg_ds_q8n_p2_f32") < guids.index("rg_ds_rope_f32"), key
+        if key[0] == "attn":
+            seen += 1
+            assert guids.index("rg_ds_gather_list_f4_f32") < guids.index("rg_mhc_pre8_p2_f32"), key
+    assert seen, "no fused decode attention graph inspected"
+
+
 # --------------------------------------------------------------------------- the CP4 round's own family
 def test_no_cp4_graph_reads_an_anonymous_tensor_it_does_not_write(cp4_read_write):
     """The same predicate over the CP4 round's recipes: the family `_graphs()` never builds.

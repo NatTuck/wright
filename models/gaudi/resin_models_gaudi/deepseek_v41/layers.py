@@ -1050,15 +1050,25 @@ def attention_pre_graph(
     D, nh, H = d.head_dim, d.heads, d.hidden
     W, M = nh * T, nh * qb
     Mp = -(-M // 64) * 64
+    # THE LISTED GATHER IS EMITTED FIRST (`after_collapse`): it reads the PREVIOUS launch's listing and the
+    # arena, nothing this sub-layer computes, and the compiler schedules close to emission order -- emitted
+    # after the collapse it started at 7.4 us (after the mhc cluster and the w_a GEMM had claimed the TPC
+    # cores). First in the graph it runs while the mhc cluster and w_a do.
+    if after_collapse is not None:
+        after_collapse(lg)
     X = lg.residual() if residual else lg.input("X", (NS * H, T), F32)
     if capture:
         lg.node("rg_ds_smean_f32", [X], [lg.input("dsp_main", (H, T), F32)])
     h16, h32, h8, _ = lg.collapse8(X, lg.input("c", (T, 24), F32), "attn_norm")
     if T == 1:  # one token: the coefficients before the first GEMM
         lg.site(X, "hca")
-    if after_collapse is not None:  # nodes before the first GEMM
-        after_collapse(lg)
     qa, kva = lg.split0(lg.gemm8(h8, "w_a", d.q_lora + D), [d.q_lora, D])
+    # THE QUERY QUANTIZATION IS EMITTED FIRST, before the kv rope and store: it gates `wq_b` (the longer
+    # downstream pole: wq_b -> q rope -> listed attention -> out), while the kv rope (one core) and the window
+    # store (one core, after the rope) are off the critical path. The compiler schedules nodes close to their
+    # emission order and overlaps only adjacent independent nodes, so emitting rope/store first ran q8n 6.8 us
+    # after the w_a epilogue and held `wq_b` behind the rope and store.
+    qr8, sq = lg.q8p(qa, norm="q_norm")
     # the keys first
     cs = lg.input("cs", (128, T), F32)
     kn = lg.ds_rope(kva, cs, 1, norm="kv_norm")
@@ -1076,7 +1086,6 @@ def attention_pre_graph(
     )
     if store_out is not None:
         store_out(stored)
-    qr8, sq = lg.q8p(qa, norm="q_norm")
     q = lg.gemm8(qr8, "wq_b", nh * D)
     q16 = lg.ds_rope(
         lg.view(q, (D, W)), cs, nh, ts=sq, out=lg.input("q_all", (D, W), BF16)
@@ -2768,7 +2777,7 @@ def attention_graph(
 ) -> Graph:
     """A compressed layer that neither owns its KV nor sources its index (it reads the index list its source
     left) as one launch: ``attention_pre_graph`` then ``attention_out_graph``, the second part reading the
-    first's ``q_all``, ``o1``, ``m1``, ``l1`` (``dense``, ``scores``: see attention_out_graph)."""
+    first's ``q_all`` (and the listed/window fused path's own window gather: see ``window_attn`` below)."""
     T, qb = tokens, query_block or tokens
     early: list[
         Tensor
@@ -2789,10 +2798,16 @@ def attention_graph(
         if dense
         else (lambda g: early.append(_gather_listed(g, arena_blocks, blocks, cmpb if cmp_arena_blocks else 0)))
     )
+    # `window_attn=False`: THE OUT HALF IS THE FUSED LISTED PATH (`_listed_fused`/`_dense_fused`), which
+    # gathers the window keys and computes the window scores ITSELF (one gather and one score GEMM, shared with
+    # the pre half by the compiler's CSE). The pre half's own window attention part (`o1`/`m1`/`l1`: the
+    # `rg_ds_slot_pw1_f32` softmax, its PV GEMM and the `rg_ds_slot_ml*` merge) was therefore computed and
+    # never read: 30 recipes x ~8 us at bs1 (~11 us at bs4) of dead work. The window STORE stays -- its marker
+    # is the persistent `win_stored` input (as in the pre+out path), which the fused gather depends on.
     attention_pre_graph(
         device, dims, T, slots, keys, arena_blocks, ratio=ratio, owner=False, source=False,
         groups=T, residual=residual, query_block=query_block, into=lg, after_collapse=gather, capture=capture,
-        store_out=wstored.append,
+        store_out=wstored.append, window_attn=False,
     )  # fmt: skip
     attention_out_graph(
         device,
