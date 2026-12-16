@@ -2653,11 +2653,14 @@ impl Ds41Executor {
     /// The first half of a decode pass: the checks, the rows, host copy `k` and its fill. With `split` None
     /// the fill is whole (`with_tokens` when the host has the tokens) and nothing is submitted -- the caller's
     /// `tail` runs the one pass every decode path ran before, so the unsplit path is byte for byte what
-    /// `decode_pass` was. With `split = Some(first_eg)` the fill is POSITION-ONLY and the step's head is
-    /// submitted here: `[upload_pre, embed, layers 0 .. first_eg)`, the last launch being the layer before the
-    /// first one that reads the Engram rows. The token tables (`tok`, the `eg.{layer}` rows) are written into
-    /// copy `k` by `tail` once the tokens are known, and uploaded there (`upload_eg`) on the same stream --
-    /// a `synMemCopyAsync` on the context's one stream, ahead of the first launch that reads them.
+    /// `decode_pass` was. With `split = Some(first_eg)` (`first_eg > 0`) the fill is POSITION-ONLY and the
+    /// step's head is submitted here: `[upload_pre, IO_TOKENS, embed, layers 0 .. first_eg)`, the last launch
+    /// being the layer before the first one that reads the Engram rows. `IO_TOKENS` copies the device's own
+    /// sampled token (`tok_out`, written by the feeding step's sampler) into `tok` before the embed reads it,
+    /// because `tok` belongs to the tail's `upload_eg` in a host-token step. The token tables (`tok`, the
+    /// `eg.{layer}` rows) are written into copy `k` by `tail` once the tokens are known, and uploaded there
+    /// (`upload_eg`) on the same stream -- a `synMemCopyAsync` on the context's one stream, ahead of the first
+    /// launch that reads them (rewriting `tok` with the identical staged token).
     ///
     /// WHO USES THE SPLIT, AND WHY IT IS SAFE ACROSS RANKS. One caller: a decode continuation with the host
     /// Engram (`enqueue_call`), whose fill needs the feeding step's sampled token and so waited for it before
@@ -4311,8 +4314,10 @@ impl Ds41Executor {
             let (stage, rows) = feeding.ok_or_else(|| {
                 PyValueError::new_err("a host-Engram continuation needs a feeding step's sample")
             })?;
-            let first_eg = this.first_engram;
-            let head = this.decode_head(py, p, positions, None, Some(first_eg))?;
+            // a host-Engram model with ZERO Engram layers has no split point: split=None runs the whole pass
+            // once in `tail` rather than embedding in the head and embedding again in `tail`.
+            let first_eg = (this.first_engram > 0).then_some(this.first_engram);
+            let head = this.decode_head(py, p, positions, None, first_eg)?;
             this.harvest(py, 0)?; // waits the feeding step's stage event, checks its boundary, records it
             // the feeding step's actual samples (not the plan's stale bound token), for the Engram rows
             let sampled: Vec<i64> = this.staged(stage, rows).tokens.iter().map(|&t| i64::from(t)).collect();

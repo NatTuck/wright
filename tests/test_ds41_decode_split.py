@@ -38,7 +38,9 @@ def test_the_continuation_submits_the_head_before_the_harvest_and_the_tail_after
         "    fn enqueue_call(",
     )
     split = body.index("if let Some(positions) = native_feedback.as_ref().filter(|_| host_continuation)")
-    head = body.index("this.decode_head(py, p, positions, None, Some(first_eg))", split)
+    # a host-Engram model with zero Engram layers does not split (split=None runs the whole pass in `tail`)
+    assert "let first_eg = (this.first_engram > 0).then_some(this.first_engram);" in body
+    head = body.index("this.decode_head(py, p, positions, None, first_eg)?", split)
     harvest = body.index("this.harvest(py, 0)?", head)
     staged = body.index("this.staged(stage, rows)", harvest)
     tail = body.index("head.tail(&mut this, py, p, Some(&sampled), &steps)", staged)
@@ -59,6 +61,15 @@ def test_the_split_point_is_a_model_constant_and_the_tail_carries_the_sampler():
     head = _fn(RUST.read_text(), "    fn decode_head(")
     assert "self.sections(0, first_eg, None, false)" in head, "the head is embed + layers before the first Engram layer"
     assert "IO_UPLOAD_PRE" in head and "decode_head" in head
+    # 079a4ec's fix, pinned: the head copies the device's sampled token into `tok` BEFORE the embed, or a
+    # host-token step embeds the PREVIOUS step's token (`tok` is in `_Tables.late` / `upload_eg`).
+    tokbytes = head.index("self.registers[R_TOKBYTES] = (4 * n) as u64;")
+    pre = head.index("self.io(head.shape, IO_UPLOAD_PRE)?")
+    tokens = head.index("self.io(head.shape, IO_TOKENS)?")
+    embed = head.index("head.sections")
+    assert tokbytes < pre < tokens < embed, (
+        "the split head must set R_TOKBYTES = 4*n and push IO_TOKENS between IO_UPLOAD_PRE and the embed"
+    )
     tail = RUST.read_text()
     tail = tail[tail.index("    fn tail(") :]
     tail = tail[: tail.index("\n    }\n")]
