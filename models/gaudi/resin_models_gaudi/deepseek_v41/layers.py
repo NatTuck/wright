@@ -1410,7 +1410,11 @@ def index_select_graph(
         lg.node("rg_ix_bmax_f32", [score, vis], [bmax])
         lg.node("rg_ix_thr_f32", [bmax, visb], [cthr], struct.pack("i", cand_top))
         if sparse:
-            cnt, gsum = lg.tensor((KB // 64, T), I32), lg.tensor((KB // 4096, T), I32)
+            # ix_bcnt stores a 64-lane vector per group: cnt is a whole 64-row multiple of the group count
+            # (64 * ceil(KB / 4096)), and gsum's row count is the CEILING of KB / 4096, not the floor (which was
+            # 0 rows for KB < 4096)
+            _gb = -(-KB // 4096)
+            cnt, gsum = lg.tensor((64 * _gb, T), I32), lg.tensor((_gb, T), I32)
             lg.node("rg_ix_bcnt_f32", [bmax, visb, cthr], [cnt, gsum])
             lg.node(
                 "rg_ix_list_f32",
@@ -1531,7 +1535,7 @@ def index_merge_graph(
     pos = lg.input("ix_pos", (run, T), I32)
     thr = lg.input("ix_thr", (64, T), I32)
     lg.node("rg_ix_thr_f32", [score, vis], [thr], struct.pack("i", run))
-    cnt, gsum = lg.tensor((K // 64, T), I32), lg.tensor((-(-K // 4096), T), I32)
+    cnt, gsum = lg.tensor((64 * -(-K // 4096), T), I32), lg.tensor((-(-K // 4096), T), I32)
     lg.node("rg_ix_bcnt_f32", [score, vis, thr], [cnt, gsum])
     # The merge is TWO nodes: the ordering (ds_ix_lanes, one reduction and one store per entry) and the emit
     # (ds_ix_emit, all scalar). A partial store's source lane is a scalar and a vector cannot become one inside a
@@ -1788,7 +1792,7 @@ def index_chain_graph(
             # the five per-tile merge nodes become two and the (K, T) merge buffer is never materialised.
             vis, exact = lg.tensor((T,), I32), lg.tensor((T,), I32)
             thr = lg.tensor((64, T), I32)
-            cnt, gsum = lg.tensor((K // 64, T), I32), lg.tensor((-(-K // 4096), T), I32)
+            cnt, gsum = lg.tensor((64 * -(-K // 4096), T), I32), lg.tensor((-(-K // 4096), T), I32)
             lg.g.node(
                 "rg_ds_ix_tile_stats_f32", [rprev, scored, seen, base], [vis, exact, thr, cnt, gsum],
                 struct.pack("iii", run0, rows, run),
@@ -1807,7 +1811,7 @@ def index_chain_graph(
                 brun0 = INDEX_BLOCKS if carry else min(i * (rows // 8), INDEX_BLOCKS)
                 bvis, bexact = lg.tensor((T,), I32), lg.tensor((T,), I32)
                 bthr = cthr_out if i == tiles - 1 else lg.tensor((64, T), I32)
-                bcnt = lg.tensor((bK // 64, T), I32)
+                bcnt = lg.tensor((64 * -(-bK // 4096), T), I32)
                 bgsum = lg.tensor((-(-bK // 4096), T), I32)
                 lg.g.node(
                     "rg_ds_ix_tile_stats_f32", [brprev, tile_bmax, visb, bbase],
@@ -1830,7 +1834,7 @@ def index_chain_graph(
         prev = lg.g.node("rg_ds_ix_assemble_f32", [rprev, scored], [m], struct.pack("ii", run0, rows))
         vis, exact = lg.tensor((T,), I32), lg.tensor((T,), I32)
         thr = lg.tensor((64, T), I32)
-        cnt, gsum = lg.tensor((K // 64, T), I32), lg.tensor((-(-K // 4096), T), I32)
+        cnt, gsum = lg.tensor((64 * -(-K // 4096), T), I32), lg.tensor((-(-K // 4096), T), I32)
         if stop == "assemble":  # RESIN_IX_STOP diagnostic: stop after the merge-buffer assemble
             continue
         prev = lg.g.node(
@@ -1877,7 +1881,7 @@ def index_chain_graph(
             lg.node("rg_ds_ix_assemble_f32", [brprev, tile_bmax], [bm], struct.pack("ii", brun0, rows // 8))
             bvis, bexact = lg.tensor((T,), I32), lg.tensor((T,), I32)
             bthr = cthr_out if i == tiles - 1 else lg.tensor((64, T), I32)
-            bcnt = lg.tensor((bK // 64, T), I32)
+            bcnt = lg.tensor((64 * -(-bK // 4096), T), I32)
             bgsum = lg.tensor((-(-bK // 4096), T), I32)
             lg.node("rg_ix_gvis_f32", [visb, bbase], [bvis, bexact], struct.pack("iii", INDEX_BLOCKS, rows // 8, INDEX_BLOCKS))
             lg.node("rg_ix_thr_f32", [bm, bvis], [bthr], struct.pack("i", INDEX_BLOCKS))
@@ -2033,7 +2037,7 @@ def index_sparse_chain_graph(
         lg.node("rg_ds_ix_assemble_f32", [rprev, tile], [m], struct.pack("ii", 0 if i == 0 else run, rows))
         vis, exact = lg.tensor((T,), I32), lg.tensor((T,), I32)
         thr = lg.tensor((64, T), I32)
-        cnt, gsum = lg.tensor((K // 64, T), I32), lg.tensor((-(-K // 4096), T), I32)
+        cnt, gsum = lg.tensor((64 * -(-K // 4096), T), I32), lg.tensor((-(-K // 4096), T), I32)
         lg.node("rg_ix_gvis_f32", [seen, base], [vis, exact], struct.pack("iii", run, rows, run))
         lg.node("rg_ix_thr_f32", [m, vis], [thr], struct.pack("i", run))
         lg.node("rg_ix_bcnt_f32", [m, vis, thr], [cnt, gsum])

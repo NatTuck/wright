@@ -3,7 +3,8 @@
 // assembled (K, T) buffer -- `ds_ix_assemble` disappears with `ds_ix_tile_stats` (which fuses gvis, ix_thr and
 // ix_bcnt into one node, so a chain tile is 2 nodes instead of 5).
 //
-// The body is rg_ds_ix_merge_f32's: the threshold (thr), the counts (cnt, gsum), the exact count and the
+// It is the CHAIN's merge: the non-CPOS ds_ix_merge body (the sparse arm's position-keyed variant stays in
+// ds_ix_merge_cpos.c). The body is rg_ds_ix_merge_f32's: the threshold (thr), the counts (cnt, gsum), the exact count and the
 // visible row count (vis) come from the tile_stats node as the tensors they always were, so the arithmetic,
 // the strict-then-ties ascending-row order and the outputs are identical; only the score reads go through
 // m[r] = r < run ? run_scores[r] : tile_scores[r - run] and the params carry `rows` (the block loads are

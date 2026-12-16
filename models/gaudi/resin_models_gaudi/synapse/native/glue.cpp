@@ -285,7 +285,8 @@ static bool geom_columns(const HabanaKernelParams* p, uint64_t is[5], uint32_t* 
 // ds_ix_tile_stats: one member per column. NOT geom_columns: that reads output 0's dim 1, and this kernel's
 // outputs 0/1 (vis, exact) are (T,) vectors, whose dim 1 is 1 -- the index space collapsed to one column and
 // every column but the first kept a zero record (the B1-T16 chain gate listed col 0 only). Input 0 is the
-// (run, T) running set, whose dim 1 is the column count.
+// (run, T) running set (or the (INDEX_BLOCKS, T) block running set), whose dim 1 is the column count -- it must
+// keep that 2-D declaration even on a run0 = 0 first tile (the tensor is still declared (run, T), only unused).
 static bool geom_ix_stats(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = sz(p, false, 0, 1); *rank = 1; return true;
 }
