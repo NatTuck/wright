@@ -85,7 +85,7 @@ def _graph(kind: str, tiles: int = M.IX_CHAIN_G, T: int = 1, S: int = 1, qb: int
     return seen[-1]
 
 
-FIRST = ("rg_ix_slot_q8_f32", "rg_ds_ix_gather_f4_f32")
+FIRST = ("rg_ix_slot_q8_f32", "rg_ds_ix_gather_f4_f32", "rg_ds_ix_keys_f4_f32")
 # the last node of a tile's merge chain: the fused tile_merge, or the unfused merge / split-merge emit
 MERGES = ("rg_ds_ix_tile_merge_f32", "rg_ds_ix_merge_f32", "rg_ds_ix_emit_f32")
 # the node that takes the running set (rprev) and the tile: the fused tile_merge or the unfused assemble

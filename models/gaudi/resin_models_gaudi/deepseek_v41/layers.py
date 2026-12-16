@@ -1213,11 +1213,11 @@ def index_score_graph(
             lg.tensor((2 * INDEX_DIM, C // 2, Sp), F8),
             lg.tensor((C, Sp), F32),
         )  # two keys a row; sk = 2^k, the per-key tensor scale restored by qacc
-        codes = lg.tensor((INDEX_DIM // 2, C, Sp), U8)
-        scales = lg.tensor((INDEX_DIM // 32, C, Sp), U8)
-        ktab = lg.tensor((C, Sp), I32)  # per-key k = maxS-132 (mx4_decs row scale)
-        ids = lg.tensor((C, Sp), I32)  # identity row map (c + C*s) for mx4_decs R=0
         if cand_top:
+            codes = lg.tensor((INDEX_DIM // 2, C, Sp), U8)
+            scales = lg.tensor((INDEX_DIM // 32, C, Sp), U8)
+            ktab = lg.tensor((C, Sp), I32)  # per-key k = maxS-132 (the dequant's row scale)
+            ids = lg.tensor((C, Sp), I32)  # the candidate gather's identity row map (unread by ds_ix_decs)
             lg.node(
                 "rg_ix_cgather_f4_f32",
                 [lg.arena(blocks), lg.input("cand_list", (cand_top, T), I32), lg.input("cand_slots", (8, T), I32),
@@ -1225,9 +1225,23 @@ def index_score_graph(
                 [codes, scales, sk, ktab, ids, lg.input("ix_cpos", (scores, T), I32)],
                 struct.pack("ii", CMP_PAGE_ROWS, 0),  # shared=0
             )  # fmt: skip
+            # fp4 -> fp8 NORMALIZED by the per-key tensor scale k: the fp8 code is
+            # code*2^(S-127-k) (< 240), and qacc restores 2^k via sk.
+            codes2 = lg.tensor((INDEX_DIM // 2, C * Sp), U8)
+            scales2 = lg.tensor((INDEX_DIM // 32, C * Sp), U8)
+            ktab2 = lg.tensor((C * Sp,), I32)
+            dec = lg.tensor((INDEX_DIM, C * Sp), F8)
+            lg.node("reshape", [codes], [codes2])
+            lg.node("reshape", [scales], [scales2])
+            lg.node("reshape", [ktab], [ktab2])
+            lg.node("rg_ds_ix_decs_f32", [codes2, scales2, ktab2], [dec])
+            lg.node("reshape", [dec], [ks2])
         else:
+            # THE FUSED KEY PREP: page-vectorized fp4 gather + dequant in one kernel, writing the GEMM's own
+            # key operand (2 * INDEX_DIM, C / 2, Sp) (two keys a row) and sk directly -- no codes/scales/ktab
+            # staging, no reshapes, one launch instead of gather + ds_ix_decs.
             lg.node(
-                "rg_ds_ix_gather_f4_f32",
+                "rg_ds_ix_keys_f4_f32",
                 [
                     lg.arena(blocks),
                     lg.input("cmp_blocks", (cpages, T), I32),
@@ -1235,24 +1249,9 @@ def index_score_graph(
                     lg.dep(),
                     lg.input("cmp_loff", (64,), I32),
                 ],
-                [codes, scales, sk, ktab, ids],
+                [ks2, sk],
                 struct.pack("ii", CMP_PAGE_ROWS, 0),  # shared=0
             )
-        # fp4 -> fp8 NORMALIZED by the per-key tensor scale k (mx4_decs, per-row k from ktab): the fp8
-        # code is code*2^(S-127-k) (< 240), and qacc restores 2^k via sk.  k=0 would saturate large scales.
-        codes2 = lg.tensor((INDEX_DIM // 2, C * Sp), U8)
-        scales2 = lg.tensor((INDEX_DIM // 32, C * Sp), U8)
-        ktab2 = lg.tensor((C * Sp,), I32)
-        dec = lg.tensor((INDEX_DIM, C * Sp), F8)
-        lg.node("reshape", [codes], [codes2])
-        lg.node("reshape", [scales], [scales2])
-        lg.node("reshape", [ktab], [ktab2])
-        # THE INDEX DEQUANT IS ITS OWN KERNEL: mx4_dec.c's unit is 2048 elements along dim 0, and these rows
-        # are INDEX_DIM = 128, so rg_mx4_decs_f32 decoded 16x the data it stored (and read a 256-byte scale
-        # chunk per key for 4 bytes of scales). ds_ix_decs decodes the 128 rows of each key; ids is the
-        # identity here (the gather writes c + C * s), so it needs no row map.
-        lg.node("rg_ds_ix_decs_f32", [codes2, scales2, ktab2], [dec])
-        lg.node("reshape", [dec], [ks2])
         inputs.append((table, qs, sq, lg.view(ks2, (INDEX_DIM, C, Sp)), sk))
     scs = []
     for p, (
@@ -1345,31 +1344,20 @@ def index_score_g_graph(
         # the compiler aliases them -- one workspace, G tiles
         qs, sq = lg.tensor((INDEX_DIM, M, S), F8), lg.tensor((M, S), F32)
         ks2, sk = lg.tensor((2 * INDEX_DIM, C // 2, S), F8), lg.tensor((C, S), F32)
-        codes = lg.tensor((INDEX_DIM // 2, C, S), U8)
-        scales = lg.tensor((INDEX_DIM // 32, C, S), U8)
-        ktab, ids = lg.tensor((C, S), I32), lg.tensor((C, S), I32)
-        codes2 = lg.tensor((INDEX_DIM // 2, C * S), U8)
-        scales2 = lg.tensor((INDEX_DIM // 32, C * S), U8)
-        ktab2 = lg.tensor((C * S,), I32)
-        dec = lg.tensor((INDEX_DIM, C * S), F8)
         sc = lg.tensor((C, M, S), BF16 if prefill else F32)
         table = lg.input(f"ix_s{i}.p0", (IX_SLOT_STRIDE, S), I32)
         nq = lg.g.node("rg_ix_slot_q8_f32", [q8, qsc, table], [qs, sq])
+        # the fused key prep: the page-vectorized fp4 gather + dequant in one kernel, writing the GEMM's own
+        # key operand (two keys a row) and sk directly (no codes/scales/ktab staging, no reshapes)
         ng = lg.g.node(
-            "rg_ds_ix_gather_f4_f32",
+            "rg_ds_ix_keys_f4_f32",
             [arena, pages, table, lg.dep(), loff],
-            [codes, scales, sk, ktab, ids],
+            [ks2, sk],
             struct.pack("ii", CMP_PAGE_ROWS, 0),  # shared=0
         )
         if i >= window:  # tile i's key prep waits for tile i - window's place: the staging is reused
             lg.g.dep(lasts[i - window], nq)
             lg.g.dep(lasts[i - window], ng)
-        lg.node("reshape", [codes], [codes2])
-        lg.node("reshape", [scales], [scales2])
-        lg.node("reshape", [ktab], [ktab2])
-        # the index dequant: rows of INDEX_DIM = 128 (see index_score_graph)
-        lg.node("rg_ds_ix_decs_f32", [codes2, scales2, ktab2], [dec])
-        lg.node("reshape", [dec], [ks2])
         ksv = lg.view(ks2, (INDEX_DIM, C, S))
         lg.node("batch_gemm", [qs, ksv], [sc], GEMM_NT)
         # the tile's dense (C, T) score (the chain's own output shape), then placed into its row range of the
@@ -1773,19 +1761,15 @@ def index_chain_graph(
                 )
                 continue
             nq = lg.g.node("rg_ix_slot_q8_f32", [q8, qsc, table], [qs, sq])
+            # the fused key prep (see index_score_g_graph): gather + dequant in one kernel into the GEMM's
+            # own key operand
             ng = lg.g.node(
-                "rg_ds_ix_gather_f4_f32",
+                "rg_ds_ix_keys_f4_f32",
                 [lg.arena(blocks), pages, table, lg.dep(), loff],
-                [codes, scales, sk, ktab, ids],
+                [ks2, sk],
                 struct.pack("ii", CMP_PAGE_ROWS, 0),  # shared=0
             )
             first_nodes += [nq, ng]
-            lg.node("reshape", [codes], [codes2])
-            lg.node("reshape", [scales], [scales2])
-            lg.node("reshape", [ktab], [ktab2])
-            # the index dequant: rows of INDEX_DIM = 128 (see index_score_graph)
-            lg.node("rg_ds_ix_decs_f32", [codes2, scales2, ktab2], [dec])
-            lg.node("reshape", [dec], [ks2])
             ks = lg.view(ks2, (INDEX_DIM, C, Sp))
             lg.node("batch_gemm", [qs, ks], [sc], GEMM_NT)
             if stop != "gemm":  # RESIN_IX_STOP diagnostic: stop after the GEMM to time the score GEMM alone

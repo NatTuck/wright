@@ -241,6 +241,11 @@ static bool geom_ix_gather_f4(const HabanaKernelParams* p, uint64_t is[5], uint3
 static bool geom_ix_gather_tile(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     return geom_ix_gather_f4(p, is, rank);
 }
+// ds_ix_keys_f4: fused gather + dequant, 8 keys a member; output 0 is the (2 * INDEX_DIM, C / 2, S) key
+// operand, so its dim 1 is C / 2 and the member count along keys is C / 8 = dim 1 / 4
+static bool geom_ix_keys_f4(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = 1; is[1] = sz(p, true, 0, 1) / 4; is[2] = sz(p, true, 0, 2); *rank = 3; return true;
+}
 // ds_mk_add: 64 vocabulary entries of one rank's slice for one row per member
 static bool geom_mk_add(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = (sz(p, false, 0, 0) + 63) / 64; is[1] = sz(p, true, 0, 1); is[2] = sz(p, false, 0, 2); *rank = 3; return true;
@@ -541,6 +546,7 @@ static GeomFn geom_glm(const char* n) {
     if (is("ds_ix_bmax_nat")) return geom_k512;
     if (is("ds_ix_bmax")) return geom_k512;
     if (is("ds_ix_pin")) return geom_columns;
+    if (is("ds_ix_keys_f4")) return geom_ix_keys_f4;
     if (is("ds_ix_gather_tile")) return geom_ix_gather_tile;
     if (is("ds_ix_gather_f4")) return geom_ix_gather_f4;
     if (is("ds_ix_gather")) return geom_pairs16;
