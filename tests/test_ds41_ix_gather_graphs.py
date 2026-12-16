@@ -77,3 +77,16 @@ def test_the_chain_prefill_branch_keeps_the_gather_dequant_pair():
     assert guids.count("rg_ds_ix_gather_tile_f32") == 8, guids
     assert guids.count("rg_mx4_decs_f32") == 8, guids
     assert "rg_ds_ix_keys_f4_f32" not in guids
+
+
+def test_the_candidate_score_graph_uses_the_fused_candidate_kernel():
+    """index_score_graph(cand_top) (the sparse decode arm's score graph): rg_ds_ix_keys_cand_f4_f32 with the
+    key operand, sk and ix_cpos outputs, no rg_ix_cgather_f4 / ds_ix_decs / ids."""
+    seen = _nodes(lambda: L.index_score_graph(
+        StubDevice(), DIMS, 1, 8, 2048, 16, 2048, query_block=1, cand_top=2048, pages=64, cpages=64))
+    fused = [x for x in seen if x[0] == "rg_ds_ix_keys_cand_f4_f32"]
+    assert len(fused) == 1, [x[0] for x in seen]
+    assert len(fused[0][2]) == 3, fused[0][2]  # key operand, sk, ix_cpos
+    guids = [x[0] for x in seen]
+    assert "rg_ix_cgather_f4_f32" not in guids and "rg_ds_ix_decs_f32" not in guids, guids
+    assert not any("ids" in o for _, _, outs in seen for o in outs), guids
