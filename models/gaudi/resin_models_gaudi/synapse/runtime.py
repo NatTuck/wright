@@ -26,7 +26,7 @@ import numpy as np
 from resin_models_gaudi import features
 from resin_models_gaudi.loading.progress import progress
 from resin_models_gaudi.synapse.build import (
-    TESTED_SYNAPSE,
+    TESTED_SYNAPSE_BUILDS,
     NativeLibraries,
     build_native,
     default_cache_root,
