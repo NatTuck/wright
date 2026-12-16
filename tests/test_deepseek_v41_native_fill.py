@@ -192,6 +192,8 @@ def test_native_fill_mixed_batch_writes_the_per_column_prefilter_count():
     same_counts(want, got)
     # the step is in the non-sparse prefilter branch, and the short column's count is its OWN blocks
     assert want["pfsel", 1] == 1 and want["sparse"] is False
+    assert want["pfsel", 2] == 0  # ratio 2 sees half the keys: 10 tiles, below the gate
+    # the write is the candidate ratio's only (ratio 1), and it is ONE table for both ratios
     visc = np.frombuffer(m.host[0], np.int32, count=t, offset=tb.off["ix_visc"])
     assert visc.tolist() == [8 * PREFILTER_BLOCKS, 8 * ((101 + 7) // 8)]
 
