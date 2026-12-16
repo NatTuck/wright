@@ -119,6 +119,8 @@ def _stub_model(T: int, prefill: bool, cs: int = -1):
             return 0x1F000
     m.io = _IO(m.io)
     m.ix_slab = 0x20000
+    m.ix_cand_bmax = 0x24000
+    m.ix_cand_cbase = 0x25000
     m.ix_tile = 0x20000
     m.ix_visc = 0x4000
     m.w = {}

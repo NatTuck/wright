@@ -75,6 +75,8 @@ def _model():
     m.ix_czero = 0
     m.loff = defaultdict(int)
     m.ix_slab = m.ix_tile = 0
+    m.ix_cand_bmax = 0x24000
+    m.ix_cand_cbase = 0x25000
     m.kc = 16384
     m.kmax = 516096
     m.ix_slab_cols = 128

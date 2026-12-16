@@ -3725,8 +3725,8 @@ class DeepSeekV41Gaudi:
                             # the zeroed const table: the slab's first block is 0 and the listing's cbase
                             # record is all zeros (no column offset; the candidate arm's records need none)
                             "ix_none": zero_tbl,
-                            "ix_cbase": zero_tbl,
-                            "cand_bmax": self.io["cand_bmax"],
+                            "ix_cbase": self.ix_cand_cbase,
+                            "cand_bmax": self.ix_cand_bmax,
                             "cand_thr": self.io["cand_thr"],
                             "cand_list": self.io["cand_list"],
                             "cand_slots": self.io["cand_slots"],
@@ -4230,6 +4230,13 @@ class DeepSeekV41Gaudi:
         # `ix_cbase` for a launch that covers a WHOLE step (the tiled chain, the sparse arm): a slot record whose
         # lane 5 is 0, so the listing's columns are unchanged there
         self.ix_czero = buf(4 * L.IX_SLOT_STRIDE) if IX_ROWS else 0
+        # the rows arm's candidate-block maxima over the slab (index_cand_src_graph's ds_ix_bmax_nat output):
+        # one (kmax / 8, cols) block-max array, cols <= MAX_T (decode shapes only -- the candidate source's
+        # block publication for the sparse user layers), so 4 * kb * MAX_T bytes
+        self.ix_cand_bmax = buf(4 * self.kb * MAX_T) if IX_ROWS else 0
+        # its zeroed slot-record table for ix_list (ix_cbase): a SEPARATE section from the ix_none const --
+        # two sections at one address is a launch-time "Sections' validation failure" (status 30)
+        self.ix_cand_cbase = const(np.zeros((L.IX_SLOT_STRIDE, 1), np.int32)) if IX_ROWS else 0
         # the prefilter selection's packed-entry count per column (8*512 = 4096, constant): a const upload.
         # ix_visb (the block count per column) is the table's own, written by the fill for the bmax arm.
         self.ix_visc = buf(4 * TMAX) if IX_ROWS else 0
