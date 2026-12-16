@@ -546,6 +546,7 @@ static GeomFn geom_glm(const char* n) {
     if (is("ds_ix_bmax_nat")) return geom_k512;
     if (is("ds_ix_bmax")) return geom_k512;
     if (is("ds_ix_pin")) return geom_columns;
+    if (is("ds_ix_keys_cand_f4")) return geom_ix_keys_f4;  // same (2*DIM, C/2, S) key operand, C/8 members
     if (is("ds_ix_keys_f4")) return geom_ix_keys_f4;
     if (is("ds_ix_gather_tile")) return geom_ix_gather_tile;
     if (is("ds_ix_gather_f4")) return geom_ix_gather_f4;

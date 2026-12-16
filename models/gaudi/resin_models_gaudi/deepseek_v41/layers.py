@@ -1214,28 +1214,16 @@ def index_score_graph(
             lg.tensor((C, Sp), F32),
         )  # two keys a row; sk = 2^k, the per-key tensor scale restored by qacc
         if cand_top:
-            codes = lg.tensor((INDEX_DIM // 2, C, Sp), U8)
-            scales = lg.tensor((INDEX_DIM // 32, C, Sp), U8)
-            ktab = lg.tensor((C, Sp), I32)  # per-key k = maxS-132 (the dequant's row scale)
-            ids = lg.tensor((C, Sp), I32)  # the candidate gather's identity row map (unread by ds_ix_decs)
+            # THE FUSED CANDIDATE KEY PREP: page-vectorized gather + dequant of the candidate blocks in one
+            # kernel, writing the GEMM's own key operand (2 * INDEX_DIM, C / 2, Sp), sk and each compact
+            # entry's position ix_cpos directly (no codes/scales/ktab/ids staging, no ds_ix_decs)
             lg.node(
-                "rg_ix_cgather_f4_f32",
+                "rg_ds_ix_keys_cand_f4_f32",
                 [lg.arena(blocks), lg.input("cand_list", (cand_top, T), I32), lg.input("cand_slots", (8, T), I32),
                  lg.input("cmp_blocks", (pages, T), I32), lg.input("cmp_loff", (64,), I32), table, lg.dep()],
-                [codes, scales, sk, ktab, ids, lg.input("ix_cpos", (scores, T), I32)],
+                [ks2, sk, lg.input("ix_cpos", (scores, T), I32)],
                 struct.pack("ii", CMP_PAGE_ROWS, 0),  # shared=0
             )  # fmt: skip
-            # fp4 -> fp8 NORMALIZED by the per-key tensor scale k: the fp8 code is
-            # code*2^(S-127-k) (< 240), and qacc restores 2^k via sk.
-            codes2 = lg.tensor((INDEX_DIM // 2, C * Sp), U8)
-            scales2 = lg.tensor((INDEX_DIM // 32, C * Sp), U8)
-            ktab2 = lg.tensor((C * Sp,), I32)
-            dec = lg.tensor((INDEX_DIM, C * Sp), F8)
-            lg.node("reshape", [codes], [codes2])
-            lg.node("reshape", [scales], [scales2])
-            lg.node("reshape", [ktab], [ktab2])
-            lg.node("rg_ds_ix_decs_f32", [codes2, scales2, ktab2], [dec])
-            lg.node("reshape", [dec], [ks2])
         else:
             # THE FUSED KEY PREP: page-vectorized fp4 gather + dequant in one kernel, writing the GEMM's own
             # key operand (2 * INDEX_DIM, C / 2, Sp) (two keys a row) and sk directly -- no codes/scales/ktab
