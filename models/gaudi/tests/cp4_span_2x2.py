@@ -9,8 +9,9 @@ import os
 import sys
 import tempfile
 import time
+from pathlib import Path
 
-sys.path.insert(0, "/home/nat/DeepseekFlash/wright-cp4/models/gaudi/tests")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import numpy as np
 from test_ds41_kernels import (
@@ -22,6 +23,14 @@ from test_ds41_kernels import (
     pow2_scale,
 )
 
+from resin_models_gaudi.deepseek_v41.weights import (
+    EXACT_SPREAD,
+    even_odd_rows,
+    expert_k,
+    slot_rows,
+)
+from resin_models_gaudi.glm5_3_flash.layers import paged_shape
+
 H, E, K, W, LIM, RSCALE = 5120, 384, 6, 576, 10.0, 1.5
 
 
@@ -30,14 +39,6 @@ def log(m):
 
 
 def case(seed, T):
-    from resin_models_gaudi.deepseek_v41.weights import (
-        EXACT_SPREAD,
-        even_odd_rows,
-        expert_k,
-        slot_rows,
-    )
-    from resin_models_gaudi.glm5_3_flash.layers import paged_shape
-
     rng = np.random.default_rng(seed)
     w0 = W // 128 * 128
     t = W - w0
