@@ -44,26 +44,30 @@ read from `memory_info()` *after* the KV pool, the bounded index slab (`ix_slab_
 the compact selected head (`HEAD_COLS`, 0.9555 GiB) are allocated, so the headroom already reflects them.
 Passing `C4.reclaimed(...)` on top double-counted 4.6469 GiB. The planning table that credited them against
 the pre-reclaim 3.7000 GiB baseline (`available 8.3469 GiB`, `needed 6.8052 GiB` at `Tp=1024`) is kept in
-the history of this file; it also predates two ledger fixes in `cp4.py`:
+this file's git history; it also predates two ledger fixes in `cp4.py`:
 
 - `slice_state_bytes` no longer double-counts `X` (already the first term of `activations_bytes`), which
   overstated `needed` by 0.3125 GiB at `Tp=4096`;
-- `comp_pool_bytes(kmax, owners)` — the replicated compressed/index owner pools, 0.7598 GiB at the 512k
-  geometry (4 owners) — is counted on the `needed` side.
+- `comp_pool_bytes(kmax, owners)` — the replicated compressed/index owner pools, 0.7656 GiB at the serving
+  geometry (`kmax = 528,384`, 4 owners) — is counted on the `needed` side.
 
-**Measured production admission (512k capacity, media ON, `Tp=512`, `cp4.py` at `5666d88`):** every rank
+**Measured production admission (512k capacity, media ON, `Tp=1024`, `cp4.py` at `5666d88`):** every rank
 prints `CP4 admission: available 10.29 GiB, needed 9.99 GiB -> fits`, with ~0.30 GiB to spare:
 
 | term | GiB |
 |---|---:|
 | replicated weights (40 layers) | 5.7063 |
-| round activations at Tp=512 | 0.4604 |
-| slice state | 0.0001 |
-| compressed/index owner pools (512k, 4 owners) | 0.7598 |
-| vision grid beyond the shared recipe-workspace slot | ~2.8134 |
+| round activations at Tp=1024 | 0.7586 |
+| slice state | 0.0002 |
+| compressed/index owner pools (`kmax = 528,384`, 4 owners) | 0.7656 |
+| vision grid beyond the shared recipe-workspace slot | ~2.51 |
 | margin | 0.2500 |
 | **needed** | **9.99** |
 | **available** (`memory_info` free after arena + reclaims, `reclaimed=0`) | **10.29** |
+
+(The text-only terms sum to 7.4808 GiB; `9.99 - 7.4808` puts `vision_over` at ~2.51 GiB. Subtracting the
+rounded `recipes: workspace 4.16 GiB` log line from `vision_grid_reserve()`'s 6.69 GiB gives 2.53 GiB — the
+0.02 GiB difference is the rounding in the log line.)
 
 **Media-on ADMITS.** An earlier version of this section claimed media-on was 1.0483 GiB short and refused
 CP4 by name; the production boot disproved that (see `deploy/models.py`'s `deepseek_v41-gaudi2-tp4-text`
