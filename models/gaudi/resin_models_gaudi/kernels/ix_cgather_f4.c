@@ -4,7 +4,9 @@
 // fp4 index keys (packed e2m1 codes + e8m0 scales) into CONTIGUOUS staging for mx4_decs (fp4 -> fp8 with
 // a PER-KEY tensor scale k = maxS-132, sk = 2^k restored by qacc; k=0 would saturate fp8 for large
 // scales), and each slab entry's position.  Slot s is column c = slots[5, s], slab entries
-// key0 .. key0+2047 (key0 = slots[3, s]); block u of cand[u, c] holds positions 8b..8b+7.  An fp4 index
+// key0 .. key0+2047 (key0 = slots[3, s]); block u of cand[u, c] is the NATURAL block index b (the block
+// whose keys are positions 8b..8b+7 -- the order the bmax chain's ds_ix_bmax_nat publishes and ix_cmask_list
+// compares against; the old code transposed it for the pre-natural permuted ds_ix_bmax order).  An fp4 index
 // page (ds_store_f4.c): 64 B codes/key (8/row, rows 0..15), 4 B e8m0 scales/key (row 16).  Blocks past
 // the column's count read position 0; slots of group -1 are skipped.
 // tensors: 0 arena (512, PR, NB) u8  1 cand (KB, T) i32  2 cslots (8, T) i32  3 blocks (P, T) i32
@@ -49,7 +51,10 @@ void main(tensor arena, tensor cand, tensor cslots, tensor blocks, tensor loff, 
             for (int u = 0; u < 8; u++) {
                 int5 cc = {u0 + u, c, 0, 0, 0};
                 const int P = u0 + u < n ? s_i32_ld_g(gen_addr(cc, cand)) : 0;
-                p0[u] = 8 * ((P & ~63) + 8 * (P & 7) + ((P >> 3) & 7));
+                // NATURAL block index P -> the block's first key position 8 * P.  (The transpose
+                // (P & ~63) + 8 * (P & 7) + ((P >> 3) & 7) belonged to the old permuted ds_ix_bmax
+                // order; cand_list has been natural since ds_ix_bmax_nat.)
+                p0[u] = 8 * P;
             }
             #pragma unroll
             for (int u = 0; u < 8; u++) {

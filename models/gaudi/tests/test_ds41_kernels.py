@@ -1615,8 +1615,9 @@ def run_graph(device, recipes, g, arrays, outs):
 
 
 def test_candidate_gather(device, recipes):
-    """ix_cgather: the FP8 index keys and scales of each slot's candidate blocks (ix_bmax's block order in the
-    list) and their positions, for a full list and a short one."""
+    """ix_cgather: the FP8 index keys and scales of each slot's candidate blocks (NATURAL block indices in the
+    list, as the bmax chain's ds_ix_bmax_nat publishes them) and their positions, for a full list and a short
+    one."""
     from resin_models_gaudi.synapse.graph import Graph
     from resin_models_gaudi.synapse.runtime import F8, F32, I32, U8
 
@@ -1630,7 +1631,7 @@ def test_candidate_gather(device, recipes):
     cand = np.zeros((T, KB), np.int32)
     cslots = np.zeros((T, 8), np.int32)
     for c, b in enumerate(cand_b):
-        cand[c, : len(b)] = (b & ~63) + 8 * (b & 7) + ((b >> 3) & 7)
+        cand[c, : len(b)] = b  # NATURAL block indices (ds_ix_bmax_nat's order)
         cslots[c, 4] = len(b)
     loff = np.zeros(64, np.int32)
     loff[0] = ooff
