@@ -802,7 +802,7 @@ class DeepSeekV41Gaudi:
             cfg, layers=self.n_layers, max_write=CP4_WRITE, draft_layers=self.stages
         )
         # narrow decode steps all-gather the ranks' partials and sum them in the next graph
-        # DIAGNOSTIC: RESIN_DS41_NO_ROUTED=1 zeroes the router's scaling factor, so every route weight is zero
+        # DIAGNOSTIC: RESIN_DS41_NO_ROUTED_DEBUG=1 zeroes the router's scaling factor, so every route weight is zero
         # and the routed experts contribute nothing. It is SYMMETRIC -- `rg_moe_route_ssp_f32` takes
         # `route_scale` as a parameter on both arms -- so it disables the routed term identically on the
         # ordinary path and on a CP4 round while leaving the shared expert, the window attention and the
@@ -814,7 +814,7 @@ class DeepSeekV41Gaudi:
         self.d = replace(
             L.Dims.of(cfg, nranks, self.sl.vocab.stop - self.sl.vocab.start),
             gather_tokens=GATHER_T if nranks > 1 and gather else 0,
-            **({"route_scale": 0.0} if os.environ.get("RESIN_DS41_NO_ROUTED") else {}),
+            **({"route_scale": 0.0} if os.environ.get("RESIN_DS41_NO_ROUTED_DEBUG") else {}),
         )
         self.d_draft = replace(
             self.d,

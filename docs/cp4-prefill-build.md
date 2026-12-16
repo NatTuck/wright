@@ -35,28 +35,41 @@ report's split: qb_main 1.5674 GiB, attention 2.8169 GiB, shared expert 1.3221 G
 `cp4.activations_bytes(cfg, 1024)` is 0.771 GiB (the reference budgets 700 MiB; Wright's residual is f32
 rather than bf16, which the design starts on) and `cp4.slice_state_bytes` is 0.078 GiB.
 
-**The admission check refuses by name.** `cp4.Admission.refusal()` is the message; it names CP4, the four
-terms, and states that the KV pool, the context and the batch are not reduced. It is called from
+**The admission check refuses by name.** `cp4.Admission.refusal()` is the message; it names CP4, every
+ledger term, and states that the KV pool, the context and the batch are not reduced. It is called from
 `DeepSeekV41Gaudi._cp4_attach` against `memory_info` bytes, never rounded log lines.
 
-**Both reclaims are implemented in this branch**, and they are what funds CP4:
+**Both reclaims are implemented**, and production passes `reclaimed=0` on purpose: `left_after_arena` is
+read from `memory_info()` *after* the KV pool, the bounded index slab (`ix_slab_cols_for`, 3.6914 GiB) and
+the compact selected head (`HEAD_COLS`, 0.9555 GiB) are allocated, so the headroom already reflects them.
+Passing `C4.reclaimed(...)` on top double-counted 4.6469 GiB. The planning table that credited them against
+the pre-reclaim 3.7000 GiB baseline (`available 8.3469 GiB`, `needed 6.8052 GiB` at `Tp=1024`) is kept in
+the history of this file; it also predates two ledger fixes in `cp4.py`:
 
-| term | bytes | GiB |
-|---|---:|---:|
-| replicated weights (40 layers) | 6,127,133,440 | 5.7063 |
-| round activations at Tp=1024 | 827,393,024 | 0.7705 |
-| slice state | 84,213,760 | 0.0784 |
-| margin | 268,435,456 | 0.2500 |
-| **needed** | | **6.8052** |
-| measured headroom after the KV arena | 3,972,844,748 | 3.7000 |
-| index-slab bound (`ix_slab_cols_for`) | 3,963,617,280 | 3.6914 |
-| compact selected head (`HEAD_COLS`) | 1,025,966,080 | 0.9555 |
-| **available** | | **8.3469** |
+- `slice_state_bytes` no longer double-counts `X` (already the first term of `activations_bytes`), which
+  overstated `needed` by 0.3125 GiB at `Tp=4096`;
+- `comp_pool_bytes(kmax, owners)` — the replicated compressed/index owner pools, 0.7598 GiB at the 512k
+  geometry (4 owners) — is counted on the `needed` side.
 
-**Text only: CP4 ADMITS, with 1.5417 GiB to spare.** With media on, the tower's grid beyond the
-recipe-workspace slot is another 2.59 GiB (6.69 - 4.1), which is more than that slack: **media-on is 1.0483
-GiB short** and the check refuses CP4 by name, exactly as the design's admission formula says it should.
-Without the two reclaims the deficit would be 3.1052 GiB text-only.
+**Measured production admission (512k capacity, media ON, `Tp=512`, `cp4.py` at `5666d88`):** every rank
+prints `CP4 admission: available 10.29 GiB, needed 9.99 GiB -> fits`, with ~0.30 GiB to spare:
+
+| term | GiB |
+|---|---:|
+| replicated weights (40 layers) | 5.7063 |
+| round activations at Tp=512 | 0.4604 |
+| slice state | 0.0001 |
+| compressed/index owner pools (512k, 4 owners) | 0.7598 |
+| vision grid beyond the shared recipe-workspace slot | ~2.8134 |
+| margin | 0.2500 |
+| **needed** | **9.99** |
+| **available** (`memory_info` free after arena + reclaims, `reclaimed=0`) | **10.29** |
+
+**Media-on ADMITS.** An earlier version of this section claimed media-on was 1.0483 GiB short and refused
+CP4 by name; the production boot disproved that (see `deploy/models.py`'s `deepseek_v41-gaudi2-tp4-text`
+comment, which retracts the same claim). The tower and the largest recipe share one workspace slot, so only
+the excess over that slot is additional, and it fits inside the slack. Without the two reclaims the text-only
+planning deficit would have been 3.1052 GiB.
 
 ## 2. What is built (A-F)
 
