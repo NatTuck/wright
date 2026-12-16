@@ -1492,6 +1492,11 @@ INDEX_RUN = INDEX_TOP  # the rows of a tile group's running candidates (the top 
 # scalar load or store is hundreds of cycles and the entry loop is serial, a `RED` is six vector ops). The split
 # stays behind this switch as the instrument for the head-reduction work, and off by default.
 IX_SPLIT_MERGE = bool(int(os.environ.get("RESIN_IX_SPLIT_MERGE", "0")))
+# THE FUSED TILE MERGE: one `ds_ix_tile_stats` node (gvis + thr + bcnt over the virtual merge buffer) and one
+# `ds_ix_tile_merge` node reading the running set and the tile directly, in place of the chain's five per-tile
+# merge nodes (assemble, gvis, thr, bcnt, merge) and the (K, T) merge buffer. Measured after the staging window:
+# the merge chain was ~40 us a tile at ~6-7 us a node. RESIN_IX_FUSED_MERGE=0 restores the five-node path.
+IX_FUSED_MERGE = os.environ.get("RESIN_IX_FUSED_MERGE", "1") != "0"
 INDEX_BLOCKS = 2048  # candidate blocks of 8 entries (candidate_topk_blocks)
 BLOCK_TILE = INDEX_TILE // 8  # blocks of 8 entries in a tile
 
@@ -1767,6 +1772,55 @@ def index_chain_graph(
             scored = masked
         # tile 0 starts fresh unless this is a continuation recipe (carry) reading the incoming running set
         run0 = run if (i > 0 or carry) else 0
+        # only the last tile's list is the column's final one; earlier merges list into scratch. The last
+        # tile's running set lands in the persistent ix_rout/ix_pout so the next G-tile recipe can carry it.
+        lo, li = (lslots, ilist) if i == tiles - 1 else (lg.tensor((8, T), I32), lg.tensor((run, T), I32))
+        rn, pn = (rout, pout) if i == tiles - 1 else (rnext, pnext)
+        if IX_FUSED_MERGE and not IX_SPLIT_MERGE and stop == "merge":
+            # THE FUSED TILE MERGE: a stats node (gvis + thr + bcnt over the virtual merge buffer
+            # m[r] = r < run ? rprev[r] : scored[r - run]) and a merge node reading rprev/scored directly --
+            # the five per-tile merge nodes become two and the (K, T) merge buffer is never materialised.
+            vis, exact = lg.tensor((T,), I32), lg.tensor((T,), I32)
+            thr = lg.tensor((64, T), I32)
+            cnt, gsum = lg.tensor((K // 64, T), I32), lg.tensor((-(-K // 4096), T), I32)
+            lg.g.node(
+                "rg_ds_ix_tile_stats_f32", [rprev, scored, seen, base], [vis, exact, thr, cnt, gsum],
+                struct.pack("iii", run0, rows, run),
+            )
+            prev = lg.g.node(
+                "rg_ds_ix_tile_merge_f32",
+                [rprev, scored, vis, thr, cnt, gsum, exact, pprev, base],
+                [lo, li, rn, pn],
+                struct.pack("iiiii", max(1, 48 // T), run, heads, run0, rows),
+            )
+            merges.append(prev)
+            rprev, pprev = rn, pn
+            if kind == "bmax":
+                bbase = lg.input(f"ix_gbb{i}", (1,), I32)
+                bK = INDEX_BLOCKS + rows // 8
+                brun0 = INDEX_BLOCKS if carry else min(i * (rows // 8), INDEX_BLOCKS)
+                bvis, bexact = lg.tensor((T,), I32), lg.tensor((T,), I32)
+                bthr = cthr_out if i == tiles - 1 else lg.tensor((64, T), I32)
+                bcnt = lg.tensor((bK // 64, T), I32)
+                bgsum = lg.tensor((-(-bK // 4096), T), I32)
+                lg.g.node(
+                    "rg_ds_ix_tile_stats_f32", [brprev, tile_bmax, visb, bbase],
+                    [bvis, bexact, bthr, bcnt, bgsum],
+                    struct.pack("iii", brun0, rows // 8, INDEX_BLOCKS),
+                )
+                blo, bli = (cslots, clist) if i == tiles - 1 else (
+                    lg.tensor((8, T), I32), lg.tensor((INDEX_BLOCKS, T), I32))
+                brn, bpn = (brout, bpout) if i == tiles - 1 else (
+                    lg.tensor((INDEX_BLOCKS, T), F32), lg.tensor((INDEX_BLOCKS, T), I32))
+                bprev = lg.g.node(
+                    "rg_ds_ix_tile_merge_f32",
+                    [brprev, tile_bmax, bvis, bthr, bcnt, bgsum, bexact, bpprev, bbase],
+                    [blo, bli, brn, bpn],
+                    struct.pack("iiiii", max(1, 48 // T), INDEX_BLOCKS, 0, brun0, rows // 8),
+                )
+                bmerges.append(bprev)
+                brprev, bpprev = brn, bpn
+            continue
         prev = lg.g.node("rg_ds_ix_assemble_f32", [rprev, scored], [m], struct.pack("ii", run0, rows))
         vis, exact = lg.tensor((T,), I32), lg.tensor((T,), I32)
         thr = lg.tensor((64, T), I32)
@@ -1784,10 +1838,6 @@ def index_chain_graph(
         prev = lg.g.node("rg_ix_bcnt_f32", [m, vis, thr], [cnt, gsum])
         if stop == "bcnt":
             continue
-        # only the last tile's list is the column's final one; earlier merges list into scratch. The last
-        # tile's running set lands in the persistent ix_rout/ix_pout so the next G-tile recipe can carry it.
-        lo, li = (lslots, ilist) if i == tiles - 1 else (lg.tensor((8, T), I32), lg.tensor((run, T), I32))
-        rn, pn = (rout, pout) if i == tiles - 1 else (rnext, pnext)
         if IX_SPLIT_MERGE:
             lanes = lg.tensor((run, T), I32)
             lg.g.node(

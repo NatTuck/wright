@@ -518,6 +518,10 @@ static GeomFn geom_glm(const char* n) {
     if (is("ds_ix_emit")) return geom_ix_list;      // the split merge's node B: the merge's member shape
     if (is("ds_ix_lanes")) return geom_ix_list;     // node A
     if (is("ds_ix_merge")) return geom_ix_list;
+    // the fused tile merge: tile_stats is [T] (input 0 run_scores is (run, T), dim 1 = T); tile_merge has the
+    // merge's member shape (params[0] = NM, input 0 dim 1 = T)
+    if (is("ds_ix_tile_stats")) return geom_columns;
+    if (is("ds_ix_tile_merge")) return geom_ix_list;
     if (is("ds_ix_assemble")) return geom_elem64;
     if (is("ds_ix_bmax_nat")) return geom_k512;
     if (is("ds_ix_bmax")) return geom_k512;

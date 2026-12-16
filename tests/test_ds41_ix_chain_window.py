@@ -66,6 +66,10 @@ def _build(kind: str, window: int, tiles: int = M.IX_CHAIN_G, T: int = 1, S: int
 
 
 FIRST = ("rg_ix_slot_q8_f32", "rg_ds_ix_gather_f4_f32")
+# the last node of a tile's merge chain: the fused tile_merge, or the unfused merge / split-merge emit
+MERGES = ("rg_ds_ix_tile_merge_f32", "rg_ds_ix_merge_f32", "rg_ds_ix_emit_f32")
+# the node that takes the running set (rprev) and the tile: the fused tile_merge or the unfused assemble
+TAKERS = ("rg_ds_ix_tile_merge_f32", "rg_ds_ix_assemble_f32")
 
 
 @pytest.mark.parametrize("kind,per_tile", [("plain", 2), ("mask", 2), ("bmax", 4)])
@@ -91,7 +95,7 @@ def test_the_control_edges_block_the_next_tiles_first_nodes():
     # tile i's two first nodes (q8, gather) appear in node order; deps are emitted in tile order
     for k, (blocking, blocked) in enumerate(deps):
         assert by_handle[blocked] in FIRST, by_handle[blocked]
-        assert by_handle[blocking] in ("rg_ds_ix_merge_f32", "rg_ds_ix_emit_f32"), by_handle[blocking]
+        assert by_handle[blocking] in MERGES, by_handle[blocking]
         # two deps a transition: both first nodes of tile k//2 + 1 wait for the same merge node
         if k % 2 == 1:
             assert deps[k - 1][0] == blocking
@@ -112,8 +116,8 @@ def test_the_running_set_stays_sequential_through_data_edges():
     tile order is a data dependency, not a control edge, so the overlap cannot reorder the merge."""
     for window in (1, M.IX_CHAIN_G):
         nodes, _ = _build("plain", window)
-        assembles = [ins for _, guid, ins, _ in nodes if guid == "rg_ds_ix_assemble_f32"]
-        merges = [outs for _, guid, _, outs in nodes if guid == "rg_ds_ix_merge_f32"]
+        assembles = [ins for _, guid, ins, _ in nodes if guid in TAKERS]
+        merges = [outs for _, guid, _, outs in nodes if guid in MERGES]
         assert len(assembles) == len(merges) == M.IX_CHAIN_G
         for i in range(1, M.IX_CHAIN_G):
             prev_outs = set(merges[i - 1])
@@ -145,3 +149,39 @@ def test_the_model_window_is_bounded_by_the_staging_budget():
         sp, c, m = s.blocks, M.INDEX_KEYS, L.INDEX_HEADS * s.qb
         per = sp * (c * 412 + 4 * c * m + 128 * m + 4 * m) + T * 40960
         assert w * per <= M.IX_CHAIN_WINDOW, (T, w, per)
+
+
+def test_the_chain_tile_is_two_nodes_through_the_fused_merge():
+    """The fused tile merge: per tile one `ds_ix_tile_stats` (gvis + thr + bcnt) and one `ds_ix_tile_merge`
+    (the merge over the virtual buffer rprev/scored), and none of the five unfused nodes. bmax has a second
+    pair for its block chain."""
+    for kind, per_tile in (("plain", 1), ("mask", 1), ("bmax", 2)):
+        nodes, _ = _build(kind, M.IX_CHAIN_G)
+        guids = [guid for _, guid, _, _ in nodes]
+        tiles = M.IX_CHAIN_G
+        assert guids.count("rg_ds_ix_tile_stats_f32") == tiles * per_tile, (kind, guids.count("rg_ds_ix_tile_stats_f32"))
+        assert guids.count("rg_ds_ix_tile_merge_f32") == tiles * per_tile, (kind, guids.count("rg_ds_ix_tile_merge_f32"))
+        for gone in ("rg_ds_ix_assemble_f32", "rg_ix_gvis_f32", "rg_ix_thr_f32", "rg_ix_bcnt_f32", "rg_ds_ix_merge_f32"):
+            assert gone not in guids, (kind, gone)
+    # the stats node reads the running set, the tile, ix_vis and gbase; the merge reads those plus the stats
+    nodes, _ = _build("plain", M.IX_CHAIN_G)
+    stats = [n for n in nodes if n[1] == "rg_ds_ix_tile_stats_f32"]
+    merge = [n for n in nodes if n[1] == "rg_ds_ix_tile_merge_f32"]
+    assert len(stats) == len(merge) == M.IX_CHAIN_G
+    assert len(stats[0][2]) == 4 and len(stats[0][3]) == 5
+    assert len(merge[0][2]) == 9 and len(merge[0][3]) == 4
+    # the merge reads the stats outputs (vis, thr, cnt, gsum, exact)
+    assert set(stats[0][3]) <= set(merge[0][2])
+
+
+def test_the_unfused_path_is_still_reachable(monkeypatch):
+    """RESIN_IX_FUSED_MERGE=0 (the module constant) restores the five-node chain -- the A/B arm."""
+    from resin_models_gaudi.deepseek_v41 import layers as L
+
+    monkeypatch.setattr(L, "IX_FUSED_MERGE", False)
+    nodes, _ = _build("plain", M.IX_CHAIN_G)
+    guids = [guid for _, guid, _, _ in nodes]
+    assert guids.count("rg_ds_ix_assemble_f32") == M.IX_CHAIN_G
+    assert guids.count("rg_ix_gvis_f32") == M.IX_CHAIN_G
+    assert guids.count("rg_ds_ix_merge_f32") == M.IX_CHAIN_G
+    assert "rg_ds_ix_tile_merge_f32" not in guids
