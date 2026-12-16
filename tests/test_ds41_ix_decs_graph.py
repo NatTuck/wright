@@ -50,7 +50,7 @@ def _guids(fn) -> list[str]:
         ("index_chain", lambda: L.index_chain_graph(
             StubDevice(), DIMS, 1, 1, 2048, 16, 512, 8, query_block=1, parts=1, cpages=64), 8),
         ("index_score_g", lambda: L.index_score_g_graph(
-            StubDevice(), DIMS, 2048, 16, 2048, 16, 2, kvis=4096, tile0=0, query_block=128, cpages=64), 2),
+            StubDevice(), DIMS, 2048, 16, 2048, 16, 2, kvis=4096, query_block=128, cpages=64), 2),
         ("sparse_chain", lambda: L.index_sparse_chain_graph(
             StubDevice(), DIMS, 1, 2048, 8, 512, 2, 2048, 64), 2),
     ],
