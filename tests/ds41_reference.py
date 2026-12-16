@@ -31,6 +31,7 @@ from resin_models_gaudi.deepseek_v41.model import (
     HEAD_COLS,
     INDEX_KEYS,
     IX_CHAIN_G,
+    PREFILTER_BLOCKS,
     PREFILTER_MIN_CHUNKS,
     DeepSeekV41Gaudi,
     J,
@@ -559,6 +560,20 @@ class Reference(_Model):
                     and bool(np.all(vis[live] > self.kc))
                 )
                 counts["sparse"] = sparse
+                if not sparse:
+                    # THE PACKED-ENTRY COUNT THE PREFILTERED SELECTION SCANS, per column: 8 entries a kept
+                    # block, clamped to the column's own blocks and capped at 8 * PREFILTER_BLOCKS. The
+                    # sparse arm writes `kc` below; a dead column 0. A mixed-length batch at long context is
+                    # the case this branch exists for: the long row turns `pfsel` on for the step while the
+                    # short row is not sparse (sparse needs EVERY column past `kc`), so the selection reads
+                    # this table for the short column too. It used to be the constant 8 * PREFILTER_BLOCKS
+                    # for every column, and a column with fewer visible entries than INDEX_TOP then had its
+                    # threshold fall to the -3e38 padding (`c01edf0`).
+                    v["ix_visc"][:] = np.where(
+                        live,
+                        np.minimum(8 * ((vis + 7) // 8), 8 * PREFILTER_BLOCKS),
+                        0,
+                    )
                 if sparse:
                     v["ix_visc"][:] = np.where(live, self.kc, 0)
                     chunks = self.kc // INDEX_KEYS

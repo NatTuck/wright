@@ -150,6 +150,52 @@ def test_native_fill_matches_numpy(far):
                     same_counts(want, got)
 
 
+def test_native_fill_mixed_batch_writes_the_per_column_prefilter_count():
+    """The prefiltered selection scans `ix_visc` packed entries per column; that count is
+    min(8 * ceil(vis / 8), 8 * PREFILTER_BLOCKS) for a live column of the candidate ratio's step (0 for a dead
+    one, `kc` for the sparse arm). It used to be the constant 8 * PREFILTER_BLOCKS for every column, so a column
+    with fewer visible entries than INDEX_TOP had its threshold fall to the -3e38 padding and its list filled
+    with padding positions (the c01edf0 bug).
+
+    The production case is a MIXED-LENGTH batch at long context: one long row turns the step's `pfsel` on
+    (>= PREFILTER_MIN_CHUNKS tiles), while a short row keeps `sparse` false (sparse needs EVERY column past
+    `kc`). Nothing else reaches the non-sparse prefilter branch -- a single-row step past the gate is sparse --
+    which is why no other fill test covered it."""
+    from resin_models_gaudi.deepseek_v41.cache import HISTORY_TOKENS, PAGE_TOKENS
+    from resin_models_gaudi.deepseek_v41.model import PREFILTER_BLOCKS, Row, Shape
+
+    def row(column: int, pos0: int) -> Row:
+        last = pos0 // PAGE_TOKENS
+        first = max(0, last - 2)
+        blocks = last - first + 1
+        history = pos0 // HISTORY_TOKENS + 1
+        return Row(
+            column, pos0, 1,
+            rng.integers(0, 1 << 20, blocks) * 2 + 1, rng.integers(0, 1 << 16, blocks), first,
+            rng.integers(0, 1 << 22, history), rng.integers(0, m.cfg.vocab_size, 3),
+        )  # fmt: skip
+
+    m = model()
+    rng = np.random.default_rng(11)
+    t = 2
+    tb = m.tables[Shape(t, False)]
+    rows = [row(0, 40_000), row(1, 100)]
+    positions = np.array([40_000, 100], np.int64)
+    tokens = rng.integers(0, m.cfg.vocab_size, t)
+    noise = rng.integers(0, 256, m.host[0].size, dtype=np.uint8)
+    for h in m.host:
+        h[:] = noise
+    want = m._fill_positions(0, tb, positions, rows)
+    m._fill_tokens(0, tb, tokens, t, rows)
+    got = native_fill(m, 1, tb, tokens, positions, rows, True)
+    same(m, tb, "mixed batch")
+    same_counts(want, got)
+    # the step is in the non-sparse prefilter branch, and the short column's count is its OWN blocks
+    assert want["pfsel", 1] == 1 and want["sparse"] is False
+    visc = np.frombuffer(m.host[0], np.int32, count=t, offset=tb.off["ix_visc"])
+    assert visc.tolist() == [8 * PREFILTER_BLOCKS, 8 * ((101 + 7) // 8)]
+
+
 def native_fill(m, k: int, tb, tokens, positions, rows, with_tokens: bool) -> dict:
     """``Ds41Fill.fill`` of host copy ``k``, its counts as the reference fill returns them."""
     out = m._native.fill(
