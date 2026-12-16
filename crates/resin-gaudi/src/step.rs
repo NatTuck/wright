@@ -1251,9 +1251,9 @@ impl<S: Stream> Walk<'_, S> {
                 self.stream.copy(value(dst)?, value(src)?, value(bytes)?)?
             }
             Op::CopyMulti { src, bytes, dst } => {
-                let src: Result<Vec<u64>, String> = src.iter().map(|o| value(o)).collect();
-                let bytes: Result<Vec<u64>, String> = bytes.iter().map(|o| value(o)).collect();
-                let dst: Result<Vec<u64>, String> = dst.iter().map(|o| value(o)).collect();
+                let src: Result<Vec<u64>, String> = src.iter().map(&value).collect();
+                let bytes: Result<Vec<u64>, String> = bytes.iter().map(&value).collect();
+                let dst: Result<Vec<u64>, String> = dst.iter().map(&value).collect();
                 self.stream.copy_multi(&src?, &bytes?, &dst?)?
             }
             Op::Upload { dst, host, bytes } => {

@@ -1569,6 +1569,7 @@ impl Drafting {
 /// pos0 .. (their RoPE), each column's window slot over the stages' pages of the target's last positions before
 /// pos0 (the block's own keys are not stored), and the block keys' columns and slots. `anchors`: each row's
 /// anchor token (at its pos0).
+#[allow(clippy::too_many_arguments)]
 pub fn fill_draft(
     model: &Model,
     tables: &Tables,
