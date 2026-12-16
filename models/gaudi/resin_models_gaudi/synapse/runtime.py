@@ -617,8 +617,13 @@ def open_device(
     if progress.current() is None:
         progress.phase("kernels")
     libraries = libraries or build_native()
-    if not synapse_build().startswith(("synapse-", f"habanalabs-graph-{TESTED_SYNAPSE}")):
-        logger.warning(f"{synapse_build()} is not the tested Synapse {TESTED_SYNAPSE}")
+    if not synapse_build().startswith(
+        ("synapse-", *(f"habanalabs-graph-{v}" for v in TESTED_SYNAPSE_BUILDS))
+    ):
+        logger.warning(
+            f"{synapse_build()} is not a tested Synapse "
+            f"({' or '.join(TESTED_SYNAPSE_BUILDS)})"
+        )
     os.environ["GC_KERNEL_PATH"] = f"{libraries.kernels}:{STOCK_KERNELS}"
     os.environ.setdefault("ENABLE_CONSOLE", "false")
     os.environ.setdefault("LOG_LEVEL_ALL", "4")

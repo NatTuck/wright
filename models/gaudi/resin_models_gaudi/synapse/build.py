@@ -82,6 +82,10 @@ def _tool_version(tool: str) -> str:
 
 
 TESTED_SYNAPSE = "1.24.1"
+# Synapse builds this engine is tested against. The warning below fires for anything else, so a
+# driver that we have in fact validated must be added here rather than silenced at the call site.
+# 1.24.2-481 is the build the current box runs and every gate in notes/ was measured on.
+TESTED_SYNAPSE_BUILDS = ("1.24.1", "1.24.2")
 
 
 @cache
