@@ -3603,7 +3603,18 @@ class DeepSeekV41Gaudi:
                          "ixchunks": chunks}
             return ops
         ixp, ixpf = chain_ops("plain"), []
-        ops: dict = {"ixp": ixp, "ixpf": ixpf, "ixc2": chain_ops("mask" if cand == "user" else "bmax")}
+        ops: dict = {"ixp": ixp, "ixpf": ixpf}
+        if cand:
+            # the CANDIDATE arm belongs to the candidate source (kind "bmax": it publishes cand_list /
+            # cand_slots / cand_thr) and the consumer layers after it (kind "mask": they mask to the
+            # published blocks). A layer BEFORE the source (`cand == ""`, the ratio-2 sources) has no
+            # candidate to consume and nothing reads its block maxima -- the source's own bmax overwrites
+            # cand_list later in the same step. Running the bmax arm there paid the block-merge chain (6
+            # nodes a tile, a second sequential chain beside the score merge) for outputs that were
+            # thrown away. With no `ixc2` the step program's arm select falls back to the PLAIN arm (arm
+            # 0) for every register state (`_step_program`'s `index()`), so those layers run the plain
+            # chain: the same listing (the bmax arm's listing is its unmasked score merge), fewer nodes.
+            ops["ixc2"] = chain_ops("mask" if cand == "user" else "bmax")
         # the running block merge lists cand_list itself (last tile), so no separate ixbl selection tail.
         ops["ixc_tail"] = []
         if cand == "user" and self.ixc_launches(s):
