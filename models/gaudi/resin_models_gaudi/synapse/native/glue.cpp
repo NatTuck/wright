@@ -436,6 +436,12 @@ static bool geom_gather16(const HabanaKernelParams* p, uint64_t is[5], uint32_t*
 static bool geom_mx4(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = (sz(p, true, 0, 0) + 2047) / 2048; is[1] = sz(p, true, 0, 1); *rank = 2; return true;
 }
+// ds_ix_decs: the INDEX dequant -- rows of INDEX_DIM = 128 (4 blocks of 32), one per key; a member handles
+// 4 keys, so the grid is [ceil(M / 4)] from output 0's dim 1 (out (128, M)). NOT geom_mx4: that unit is
+// 2048 along dim 0 and would decode 16x the data on a 128-row tensor.
+static bool geom_ix_decs(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = (sz(p, true, 0, 1) + 3) / 4; *rank = 1; return true;
+}
 // ds_ldec_f4: one column (512 latent elements) of the staging slab per member
 static bool geom_ldec_f4(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = 1; is[1] = sz(p, true, 0, 1); *rank = 2; return true;
@@ -487,6 +493,7 @@ static GeomFn geom_glm(const char* n) {
     if (is("gx_gather")) return geom_mla_gather;
     if (is("gx_mask")) return geom_gx_mask;
     if (is("mx4_dec")) return geom_mx4;
+    if (is("ds_ix_decs")) return geom_ix_decs;
     if (is("ds_slot_pw1") || is("ds_slot_p1")) return geom_slot_p1;   // (prefix: before ds_slot_pw)
     if (is("ds_slot_fused_dense")) return geom_slot_p;
     if (is("ds_slot_fused")) return geom_slot_p1;
