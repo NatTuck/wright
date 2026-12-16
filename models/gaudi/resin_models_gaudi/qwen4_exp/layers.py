@@ -1101,12 +1101,14 @@ def _paged_experts(lg, m16, m32, ids, wts, sh, lgt, W12, S12, W3, S3, y, addsh) 
     cntm = lg.tensor((El, 24), I32)
     lg.node("rg_moe_cnt_f32", [ids, meta], [cntm], struct.pack("ii", d.expert_lo, K))
     po, pe = lg.tensor((El,), I32), lg.tensor((P,), I32)
-    lg.node("rg_moe_pages_f32", [cntm], [po, pe], struct.pack("i", psh))
+    tot = lg.tensor((El,), I32)  # each expert's pair count, from rg_moe_pages to rg_moe_asg
+    lg.node("rg_moe_pages_f32", [cntm], [po, pe, tot], struct.pack("i", psh))
     gidx, bm = lg.tensor((PS * P,), I32), lg.tensor((64, T), I32)
+    cur = lg.tensor((El, 24), I32)  # rg_moe_asg's vectorised prefix scratch: member j's column
     lg.node(
         "rg_moe_asg_f32",
-        [ids, meta, cntm, po, pe],
-        [gidx, bm],
+        [ids, meta, cntm, po, pe, tot],
+        [gidx, bm, cur],
         struct.pack("iii", d.expert_lo, K, psh),
     )
     wb12, wb3 = lg.tensor((2 * F, H, P), BF16), lg.tensor((H, F, P), BF16)
