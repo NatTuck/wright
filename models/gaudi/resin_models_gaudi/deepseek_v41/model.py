@@ -187,9 +187,11 @@ PREFILTER_BLOCKS = (
     576  # 512, the newest block (ix_bmax keeps it), in whole groups of 64
 )
 PREFILTER_MIN = 10240
-# the same gate in the fill's units: the prefilter pays only from PREFILTER_MIN_CHUNKS visible key tiles (16 x
-# INDEX_KEYS = 32768 keys) up -- `Counts::pfsel` (crates/resin-gaudi/src/ds41/mod.rs), which the step program's
-# `_R_PFSEL` register selects between the plain and the candidate-pruned selection on
+# the same gate in the fill's units: the prefilter pays only from PREFILTER_MIN_CHUNKS visible key tiles up --
+# `Counts::pfsel` (crates/resin-gaudi/src/ds41/mod.rs: `chunks >= PREFILTER_MIN_CHUNKS`, chunks = ceil(vis /
+# INDEX_KEYS), so the first trigger seen is vis >= 15 * INDEX_KEYS + 1 = 30721 keys).  The step program's
+# `_R_PFSEL` register selects with it: prefill between the plain and the candidate-pruned selection, decode
+# between the plain and the RADIX selection (`ixr_selr`, the same 512th-largest threshold across all cores).
 PREFILTER_MIN_CHUNKS = 16
 # a prefill step whose columns see at most DENSE_KEYS compressed entries attends over every visible entry of each
 # query block, with the lists as masks (attention_out_graph's dense part), instead of gathering each column's list
@@ -206,14 +208,18 @@ DENSE_KEYS = 2048
 DSPARK_ROWS = (
     8  # rows per speculative step: (block + 1) columns each fit the decode buckets
 )
-RADIX_MIN = 20480  # decode steps whose columns see more index keys pick their top 512 by radix passes (ix_thr counts up to 20480 keys)
+# VESTIGIAL (passed to the Rust engine's config and unused there since the radix selection's gate became
+# `Counts::pfsel` / `_R_PFSEL`, i.e. PREFILTER_MIN_CHUNKS visible key tiles): decode's radix selection is
+# chosen by that register, not by this number.
+RADIX_MIN = 20480
 J = 24  # Engram rows per column: (max n-gram - 1) x heads
 # the registers of a decode step's native program: sparse, cand, candidate launches, and per index ratio
-# (1, 2) the radix selection and the index launches
+# (1, 2) the second selection arm and the index launches
 _R_SPARSE, _R_CAND, _R_IXC = 0, 1, 2
 _R_PFSEL = {1: 3, 2: 4}  # was _R_RADIX: the fill never wrote it and the step program never read it. It now
-# carries the step's selection choice -- 0 plain one-pass, 1 candidate-pruned (prefilter) -- set by the fill
-# from the step's visible key tiles (Counts::pfsel, PREFILTER_MIN_CHUNKS = 16 tiles = 32768 keys).
+# carries the step's selection choice -- 0 plain one-pass, 1 the second arm -- set by the fill from the step's
+# visible key tiles (`Counts::pfsel`, chunks >= PREFILTER_MIN_CHUNKS): prefill's second arm is the
+# candidate-pruned prefilter, decode's is the radix threshold.
 _R_IX = {1: 5, 2: 6}
 _R_COLUMN = 7  # the column whose logits a one-column head gathers
 # 1 when the step's prompt carries an image span: the embed section launches the splicing graph.
@@ -6097,14 +6103,9 @@ class DeepSeekV41Gaudi:
                 # is the only score launch path: each chunk's scores as a take group over the visible-group
                 # register, then its selection. The chunks share ONE slab, so chunk c's selection must run
                 # before chunk c+1's first score launch. `ix_thr`'s whole-buffer writer (the dense arm) goes
-                # before the FIRST selection, or it would clobber that chunk's thresholds for good.
-                if ixd and ratio in _R_DENSE:
-                    native.select([(_R_DENSE[ratio], 2)], [0, 1])
-                    native.arm()
-                    for op in ixd:
-                        launch(op)
-                    native.arm()
-                    native.end()
+                # before the FIRST selection, or it would clobber that chunk's thresholds for good.  (It used
+                # to be launched twice -- once here before the loop and once at ci == 0; the ci == 0 copy is
+                # the one that stays, right before the first selection.)
                 for ci, (scores, psel, pfsel_) in enumerate(chunks):
                     native.take(_R_IX[ratio])
                     for op in scores:
