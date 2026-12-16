@@ -48,8 +48,9 @@ this file's git history; it also predates two ledger fixes in `cp4.py`:
 
 - `slice_state_bytes` no longer double-counts `X` (already the first term of `activations_bytes`), which
   overstated `needed` by 0.3125 GiB at `Tp=4096`;
-- `comp_pool_bytes(kmax, owners)` — the replicated compressed/index owner pools, 0.7656 GiB at the serving
-  geometry (`kmax = 528,384`, 4 owners) — is counted on the `needed` side.
+- `comp_pool_bytes(kmax, owners)` — the replicated compressed/index owner pools, 0.7480 GiB at the serving
+  geometry (`kmax = 516,096` = `ceil((512,000 + 2,048) / 4,096) * 4,096`, 4 owners) — is counted on the
+  `needed` side.
 
 **Measured production admission (512k capacity, media ON, `Tp=1024`, `cp4.py` at `5666d88`):** every rank
 prints `CP4 admission: available 10.29 GiB, needed 9.99 GiB -> fits`, with ~0.30 GiB to spare:
@@ -59,15 +60,15 @@ prints `CP4 admission: available 10.29 GiB, needed 9.99 GiB -> fits`, with ~0.30
 | replicated weights (40 layers) | 5.7063 |
 | round activations at Tp=1024 | 0.7586 |
 | slice state | 0.0002 |
-| compressed/index owner pools (`kmax = 528,384`, 4 owners) | 0.7656 |
-| vision grid beyond the shared recipe-workspace slot | ~2.51 |
+| compressed/index owner pools (`kmax = 516,096`, 4 owners) | 0.7480 |
+| vision grid beyond the shared recipe-workspace slot | ~2.53 |
 | margin | 0.2500 |
 | **needed** | **9.99** |
 | **available** (`memory_info` free after arena + reclaims, `reclaimed=0`) | **10.29** |
 
-(The text-only terms sum to 7.4808 GiB; `9.99 - 7.4808` puts `vision_over` at ~2.51 GiB. Subtracting the
+(The text-only terms sum to 7.4632 GiB; `9.99 - 7.4632` puts `vision_over` at ~2.527 GiB. Subtracting the
 rounded `recipes: workspace 4.16 GiB` log line from `vision_grid_reserve()`'s 6.69 GiB gives 2.53 GiB — the
-0.02 GiB difference is the rounding in the log line.)
+0.003 GiB difference is the rounding in the log line.)
 
 **Media-on ADMITS.** An earlier version of this section claimed media-on was 1.0483 GiB short and refused
 CP4 by name; the production boot disproved that (see `deploy/models.py`'s `deepseek_v41-gaudi2-tp4-text`

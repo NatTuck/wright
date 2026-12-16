@@ -2149,7 +2149,8 @@ def _serving_admission(media: bool):
       them again double-counted 4.65 GiB, which is the error this test used to make.)
     * `workspace` = the ledger's `recipes: workspace 4.16 GiB`.
     * `vision_grid` = `vision_grid_reserve()`, 6.69 GiB, as the boot passed for media.
-    * `pool` = `comp_pool_bytes(kmax, owners)` with 4 owners (the boot's `geo.owners`), 0.7656 GiB.
+    * `pool` = `comp_pool_bytes(kmax, owners)` with 4 owners (the boot's `geo.owners`), 0.7480 GiB at the
+      boot's `kmax = 516,096` (`ceil((512,000 + 2,048) / 4,096) * 4,096`).
 
     Reproduced exactly: available 10.29, needed 9.99, fits.
     """
@@ -2289,8 +2290,8 @@ def test_cp4_admits_media_on_by_the_measured_boot():
       which is why the production path passes `reclaimed=0` (model.py:1033, the double-count note). Feeding
       the OLD pre-reclaim 3.70 GiB AND crediting the reclaims on top counted 4.6 GiB twice.
     * the vision tower's grid beyond the shared recipe-workspace slot is NOT free: `vision_grid_reserve()`
-      is 6.69 GiB against a ~4.18 GiB workspace slot, so `vision_over` is ~2.51 GiB. The boot ADMITS because
-      `available` is 10.29 GiB (read after the reclaims) against 7.4808 GiB of text-side need + ~2.51 GiB of
+      is 6.69 GiB against a ~4.16 GiB workspace slot, so `vision_over` is ~2.53 GiB. The boot ADMITS because
+      `available` is 10.29 GiB (read after the reclaims) against 7.4632 GiB of text-side need + ~2.53 GiB of
       `vision_over` = 9.99 GiB.
 
     So the arithmetic below reproduces the boot's own inputs (free read after the reclaims, `reclaimed=0`,
