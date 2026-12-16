@@ -22,6 +22,7 @@ import logging
 from dataclasses import dataclass
 
 import pytest
+
 import resin_models_gaudi.synapse.runtime as runtime
 from resin_models_gaudi.synapse.build import TESTED_SYNAPSE_BUILDS
 from resin_models_gaudi.synapse.cards import Card
@@ -46,37 +47,50 @@ class _Libraries:
     runtime: str = "/nonexistent/runtime"
 
 
-@pytest.fixture
-def opened(monkeypatch):
-    """Drive the real `open_device` up to and past the version check, without a card."""
-    # `_DEVICE` is a module global that a previous test in the same process may have set; `open_device`
-    # returns it early if so, which would skip the check entirely.
-    monkeypatch.setattr(runtime, "_DEVICE", None)
-    monkeypatch.setattr(runtime, "build_native", lambda *a, **k: _Libraries())
-    monkeypatch.setattr(runtime, "visible_cards", lambda: list(CARDS))
-    monkeypatch.setattr(runtime, "_load", lambda path: _Lib())
-    monkeypatch.setattr(runtime, "Device", lambda lib, chosen, libraries: ("device", chosen))
-    monkeypatch.setattr(runtime, "atexit", _NoAtexit())
-    monkeypatch.setattr(runtime, "skipped_launch_validations", lambda: 0)
-    return runtime.open_device(10)
+@dataclass
+class _StubDevice:
+    """`open_device` registers the device's `close` and returns it; there is no real device here."""
 
+    card: int
+    libraries: object
 
-class _NoAtexit:
-    """`open_device` registers the device's close; there is no device to close here."""
-
-    def register(self, *args, **kwargs) -> None:
+    def close(self) -> None:
         pass
 
 
-def test_the_version_check_runs_and_accepts_a_tested_build(opened, monkeypatch, caplog):
+@pytest.fixture
+def reset_device(monkeypatch):
+    """Every call must reach the guard: `open_device` caches its device in the module global `_DEVICE` and
+    returns it early on a second call, which would skip the check entirely (and make the
+    "no warning" assertion pass for the wrong reason)."""
+
+    def call(card: int = 10):
+        monkeypatch.setattr(runtime, "_DEVICE", None)
+        return runtime.open_device(card)
+
+    return call
+
+
+@pytest.fixture
+def no_device(monkeypatch):
+    """Stub everything past the guard, so the guard's own body is what runs."""
+    monkeypatch.setattr(runtime, "build_native", lambda *a, **k: _Libraries())
+    monkeypatch.setattr(runtime, "visible_cards", lambda: list(CARDS))
+    monkeypatch.setattr(runtime, "_load", lambda path: _Lib())
+    monkeypatch.setattr(runtime, "Device", lambda lib, chosen, libraries: _StubDevice(chosen, libraries))
+    monkeypatch.setattr(runtime.atexit, "register", lambda *a, **k: None)
+    monkeypatch.setattr(runtime, "skipped_launch_validations", lambda: 0)
+
+
+def test_the_version_check_runs_and_accepts_a_tested_build(reset_device, no_device, monkeypatch, caplog):
     """A tested build passes the check with no warning -- and the check is REACHED (the NameError case)."""
     monkeypatch.setattr(runtime, "synapse_build", lambda: f"habanalabs-graph-{TESTED_SYNAPSE_BUILDS[0]}-1")
     with caplog.at_level(logging.WARNING):
-        runtime.open_device(10)
+        reset_device()
     assert not [r for r in caplog.records if "tested Synapse" in r.getMessage()], caplog.text
 
 
-def test_the_version_check_warns_on_an_untested_build(opened, monkeypatch, caplog):
+def test_the_version_check_warns_on_an_untested_build(reset_device, no_device, monkeypatch, caplog):
     """An untested build warns, and the warning NAMES every accepted build.
 
     The message is built from the same tuple, so a name that cannot be read is a NameError here rather than
@@ -84,7 +98,7 @@ def test_the_version_check_warns_on_an_untested_build(opened, monkeypatch, caplo
     """
     monkeypatch.setattr(runtime, "synapse_build", lambda: "habanalabs-graph-9.9.9-1")
     with caplog.at_level(logging.WARNING):
-        runtime.open_device(10)
+        reset_device()
     messages = [r.getMessage() for r in caplog.records if "tested Synapse" in r.getMessage()]
     assert messages, caplog.text
     for build in TESTED_SYNAPSE_BUILDS:
