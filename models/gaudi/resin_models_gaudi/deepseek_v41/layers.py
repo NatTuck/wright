@@ -2806,8 +2806,14 @@ def cp4_routed_graph(
     experts' TP4 split.
 
     ``capture`` (``RESIN_DS41_CP4_DEBUG``): keep the SwiGLU'd activation ``hq`` and its scales ``hsl`` in the
-    persistent ``cp4_dbg_hq``/``cp4_dbg_hsl`` buffers for the debug dump. Off by default: the two memcpys are
-    43 MB a layer (1.7 GB a round) that nothing reads.
+    persistent ``cp4_dbg_hq``/``cp4_dbg_hsl`` buffers for the debug dump, and bind the routing tables
+    (``cp4_dbg_cntm``/``cp4_dbg_po``/``cp4_dbg_pe``/``cp4_dbg_gidx``/``cp4_dbg_bm``) as persistent inputs so
+    the dump can read them back. Off by default: the two memcpys are 43 MB a layer (1.7 GB a round) that
+    nothing reads, and the routing tables are graph-local (compiler-placed). The persistent bindings were
+    measured to cost nothing in the trace (one card, T=2048 PS=64: ``moe_asg`` 405.3 us bound vs 404.4 us
+    graph-local, span 4.878 vs 4.870 ms), so the change is a cleanup; the earlier 405-vs-235 us gap to the
+    ordinary paged path was that path's concentrated bench routing (6 experts, 192 pages) against this
+    graph's uniform random routing (384 pages, scattered ``gidx`` writes), not the bindings.
     """
     from resin_models_gaudi.glm5_3_flash.layers import paged_shape
 
@@ -2820,18 +2826,20 @@ def cp4_routed_graph(
     wts = lg.input("cp4_wts", (64, T), F32)
     psh, P, S = paged_shape(T, K, E, min_ps=min_page)
     PS = 1 << psh
-    # PERSISTENT, so the page allocation can be read back: a route whose expert ran out of pages is dropped
-    # silently (`moe_asg`'s `bm[k,t] = -1`), and `po`/`pe`/`cntm` are the only record of why.
-    cntm = lg.input("cp4_dbg_cntm", (E, 24), I32)
+    # The routing tables are PERSISTENT only under `capture`: the debug dump reads them back (a route whose
+    # expert ran out of pages is dropped silently, `moe_asg`'s `bm[k,t] = -1`, and `po`/`pe`/`cntm`/`gidx`/
+    # `bm` are the only record of why). Off by default they are graph-local (compiler-placed); the trace is
+    # unchanged by that (moe_asg 404.4 vs 405.3 us, span 4.870 vs 4.878 ms at T=2048 PS=64).
+    def dbg(name: str, shape: tuple[int, ...]):
+        return lg.input(name, shape, I32) if capture else lg.tensor(shape, I32)
+
+    cntm = dbg("cp4_dbg_cntm", (E, 24))
     lg.node("rg_moe_cnt_f32", [ids, lg.meta()], [cntm], struct.pack("ii", 0, K))
-    po, pe = lg.input("cp4_dbg_po", (E,), I32), lg.input("cp4_dbg_pe", (P,), I32)
+    po, pe = dbg("cp4_dbg_po", (E,)), dbg("cp4_dbg_pe", (P,))
     tot = lg.tensor((E,), I32)  # each expert's pair count, from rg_moe_pages_scan to pages/asg
     lg.node("rg_moe_pages_scan_f32", [cntm], [tot])
     lg.node("rg_moe_pages_f32", [tot], [po, pe], struct.pack("i", psh))
-    # PERSISTENT, not graph-local: these two are the only record of which page row each (token, route) got,
-    # and a graph-local tensor cannot be read back -- which is why this sub-layer's assignment has never been
-    # inspected. Bound as outputs, the executor can dump them.
-    gidx, bm = lg.input("cp4_dbg_gidx", (S,), I32), lg.input("cp4_dbg_bm", (64, T), I32)
+    gidx, bm = dbg("cp4_dbg_gidx", (S,)), dbg("cp4_dbg_bm", (64, T))
     cur = lg.tensor((E, 24), I32)  # rg_moe_asg_scan: member j's prefix over blocks < j, column j
     lg.node("rg_moe_asg_scan_f32", [cntm], [cur])
     lg.node(

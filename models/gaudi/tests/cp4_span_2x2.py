@@ -84,10 +84,8 @@ def case(seed, T):
         "cp4_zero_b": np.zeros((H, T), np.uint16), "cp4_zero": np.zeros((1, T), np.float32),
         "x13": c13.reshape(E, -1), "x13.s": s13.reshape(E, -1), "x13.k": k13, "x13.c": x13c,
         "x2": c2, "x2.s": s2, "x2.k": k2, "x2.c": x2c,
-        "cp4_dbg_gidx": np.zeros(_S, np.int32), "cp4_dbg_bm": np.zeros((64, T), np.int32),
-        "cp4_dbg_cntm": np.zeros((E, 24), np.int32), "cp4_dbg_po": np.zeros(E, np.int32),
-        "cp4_dbg_pe": np.zeros(_P, np.int32),
-        # no cp4_dbg_hq/cp4_dbg_hsl: `capture=False`, so the routed graph does not declare them
+        # no cp4_dbg_* (routing tables) nor cp4_dbg_hq/hsl: `capture=False`, so the routed graph declares
+        # none of them
     }
     cols = sorted({0, 1, 2, min(511, T - 1), T // 2, max(0, T - 2), T - 1})
     truth, stage = {}, {}

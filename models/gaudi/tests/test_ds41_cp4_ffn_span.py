@@ -118,11 +118,9 @@ def _case(seed: int, T: int):
         "cp4_zero_b": np.zeros((T, H), np.uint16), "cp4_zero": np.zeros((1, T), np.float32),
         "x13": c13.reshape(E, -1), "x13.s": s13.reshape(E, -1), "x13.k": k13, "x13.c": x13c,
         "x2": c2, "x2.s": s2, "x2.k": k2, "x2.c": x2c,
-        "cp4_dbg_gidx": np.zeros(1, np.int32), "cp4_dbg_bm": np.zeros((T, 64), np.int32),
-        "cp4_dbg_cntm": np.zeros((E, 24), np.int32), "cp4_dbg_po": np.zeros(E, np.int32),
-        "cp4_dbg_pe": np.zeros(1, np.int32),
-        # NO `cp4_dbg_hq` / `cp4_dbg_hsl`: those two are `capture=True` keeps, and `cp4_routed_graph` is built
-        # with `capture=False`, so its recipe does not declare them (`Run` rejects an input the recipe has no
+        # NO `cp4_dbg_*` / `cp4_dbg_hq` / `cp4_dbg_hsl`: the routing tables are persistent only under
+        # `capture=True` and hq/hsl are `capture=True` keeps; `cp4_routed_graph` is built with
+        # `capture=False`, so its recipe declares none of them (`Run` rejects an input the recipe has no
         # slot for).
     }
 
@@ -217,7 +215,7 @@ def test_cp4_routed_page_size_does_not_change_the_result(device, recipes, seed):
     big_dev["meta"] = np.array([0, 4096, 0, 0], np.int32)
     # the (T, ...) inputs grow along dim 0 (the token axis, which is the numpy row axis under the convention
     # above); the (1, T) scalars grow along dim 1
-    for name in ("cp4_xq", "cp4_ids", "cp4_wts", "cp4_moe_acc", "cp4_zero_b", "cp4_dbg_bm"):
+    for name in ("cp4_xq", "cp4_ids", "cp4_wts", "cp4_moe_acc", "cp4_zero_b"):
         a = np.zeros((4096,) + dev[name].shape[1:], dev[name].dtype)
         a[:2048] = dev[name]
         big_dev[name] = a
@@ -225,13 +223,6 @@ def test_cp4_routed_page_size_does_not_change_the_result(device, recipes, seed):
         a = np.zeros((1, 4096), dev[name].dtype)
         a[:, :2048] = dev[name]
         big_dev[name] = a
-    from resin_models_gaudi.glm5_3_flash.layers import paged_shape
-
-    _psh, _P, _S = paged_shape(4096, K, E, min_ps=64)
-    big_dev["cp4_dbg_gidx"] = np.zeros(_S, np.int32)
-    big_dev["cp4_dbg_pe"] = np.zeros(_P, np.int32)
-    big_dev["cp4_dbg_cntm"] = np.zeros((E, 24), np.int32)
-    big_dev["cp4_dbg_po"] = np.zeros(E, np.int32)
     big = _bf16(Run(device, recipes, L.cp4_routed_graph(device, _dims(), 4096, min_page=64))(
         big_dev, ["cp4_moe_acc"]
     )["cp4_moe_acc"]).T[:, :2048]
