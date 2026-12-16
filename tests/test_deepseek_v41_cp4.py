@@ -1264,6 +1264,7 @@ def test_the_program_cache_key_carries_the_history_mapping(monkeypatch):
         _span_of=lambda a: None,
     )
     runner = SimpleNamespace(model=model, _cp4_upload_programs={}, rank=0)
+    runner._cp4_build_program = lambda rnd: R.DeepSeekV41GaudiRunner._cp4_build_program(runner, rnd)
     runner._cp4_registers = lambda rnd, ix: R.DeepSeekV41GaudiRunner._cp4_registers(runner, rnd, ix)
     runner._check_cp4_dyn = lambda dyn, regs: R.DeepSeekV41GaudiRunner._check_cp4_dyn(
         runner, dyn, regs
@@ -3626,6 +3627,129 @@ class _RecipeDict(dict):
                                 slot=lambda n: 0)  # fmt: skip
         self[key] = value
         return value
+
+
+def test_the_warmed_program_has_the_same_publish_and_history_copies_as_a_bound_round():
+    """The program warmed at load (with placeholder `win_pub_row` / `hist_block_rows` / `layer_rows`) must be
+    the program a BOUND round gets, because it is cached under the round's geometry key and reused.
+
+    `_cp4_geometry` emits a round's publication and compressed-history scatter copies only when the binding
+    is non-None (`win_page_row(publish=True)` / `hist_block_rows`). Both lists are register-relative -- the
+    page row and the history block rows travel in the CP4 register file (`R_WIN_PUB`, `R_HIST_BASE + k`), so
+    the LISTS do not depend on the bound values, only on whether a binding exists. The warm binds
+    placeholders so the lists are present; this test pins that the lists a warmed build produces are equal to
+    a bound round's, and that a None binding would have produced empty lists (the reason for the
+    placeholders)."""
+    from types import MethodType
+
+    from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+    m = _prog_model()
+    # the real Cp4.win_page_row (the stub always answers): the publish list depends on win_pub_row/layer_rows
+    m.cp4.win_page_row = MethodType(C4.Cp4.win_page_row, m.cp4)
+    rnd = C4.Round(512, 0, 2048, 4)
+    layers = tuple(129 * i for i in range(m.n_layers))
+    # the WARM state: placeholders, as `_cp4_warm` sets them
+    m.cp4.win_pub_row = 0
+    m.cp4.hist_block_rows = lambda block: 0
+    m.cp4.layer_rows = layers
+    warm = m._cp4_program(rnd)
+    # the BOUND state: a real round's bindings (a different publish page and a different history table)
+    m.cp4.win_pub_row = 7777
+    m.cp4.hist_block_rows = lambda block: 5000 + block
+    bound = m._cp4_program(rnd)
+    assert warm["publish"] == bound["publish"] and warm["publish"][0], "publish copies differ or empty"
+    assert warm["hist_publish"] == bound["hist_publish"] and warm["hist_publish"], "hist copies differ"
+    # the template is shared (one geometry, one template) and the seam collectives' names are the same
+    assert warm["attn"][(0, 0)][0] is bound["attn"][(0, 0)][0]
+    for layer in (2, 8, 14, 20):
+        assert [n for n, _ in warm["seam"][layer]["collectives"]] == [
+            n for n, _ in bound["seam"][layer]["collectives"]
+        ]
+    # and WITHOUT a binding the lists are empty -- which is why the warm must set the placeholders
+    m.cp4.win_pub_row = None
+    m.cp4.hist_block_rows = None
+    unbound = m._cp4_program(rnd)
+    assert unbound["publish"][0] == [] and unbound["hist_publish"] == []
+
+
+def test_the_pin_inventory_matches_the_upload_paths():
+    """`_cp4_pin_inventory` (what `_cp4_warm` pre-allocates in both pinned sets) must name every buffer the
+    round's uploads ask `_cp4_pin_buffer` for, with the same sizes: the warm is a pre-allocation only (a
+    missing entry would be allocated lazily as before), so this is the pin that keeps the warm useful.
+
+    Drives the REAL `_cp4_upload_tables` and `_cp4_upload_step_tables` on a stub runner whose `_cp4_send` /
+    `_cp4_send_buffer` / `_cp4_pin_buffer` record (name, nbytes) instead of touching a device."""
+    from collections import defaultdict
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from resin_models_gaudi.deepseek_v41 import runner as R
+    from resin_models_gaudi.deepseek_v41.model import Shape
+
+    rnd = cp4.Round(512, 0, 2048, 4)
+    kmax = 4096
+    pages = kmax // 128
+    buf = defaultdict(int, {
+        "comp_pool_bytes": 0x1000, "win_slots": 0x200000, "owner_col": 0x200100,
+        "cp4_win_pages": 0x200200, "cp4_wslots": 0x200300, "cp4_tok": 0x200400,
+        "cp4_cs0": 0x201000, "cp4_cs1": 0x202000, "cp4_cs0_inv": 0x203000, "cp4_cs1_inv": 0x204000,
+        "cp4_cs_g1": 0x205000, "cp4_cs_g2": 0x206000, "cp4_cmp_groups": 0x207000,
+        "cp4_cmp_rows": 0x208000, "cp4_meta": 0x209000,
+        **{f"cp4_{n}": 0x210000 + 0x1000 * i for i, n in enumerate(
+            ["ix_vis1", "ix_vis2", "ix_visb1", "ix_visb2", "ix_visc1", "ix_visc2",
+             "blk1", "blk2", "cmp_blocks1", "cmp_blocks2"])},
+    })
+    model = SimpleNamespace(
+        cfg=SimpleNamespace(num_attention_heads=64, engram_n_heads=8),
+        cp4=cp4.Cp4(tp=512, arena=0, layers=40, bytes=0, bindings=cp4.layer_layout(CFG), buf=buf),
+        geo=SimpleNamespace(pending_owners=(2, 8, 14, 20), state_row=lambda b, o, p: 0),
+        tables={Shape(512, True): SimpleNamespace(off=defaultdict(int))},
+        table=0x300000, pages=pages, kmax=kmax, rank=0,
+        _cs_all=[np.zeros((kmax, 128), np.float32), np.zeros((kmax, 128), np.float32)],
+        _cp4_eg_layers=(1, 14),
+        _engram_hash=lambda: SimpleNamespace(multipliers=np.zeros((2, 4), np.int64)),
+    )
+    recorded: dict[str, int] = {}
+    runner = SimpleNamespace(model=model, rank=0)
+
+    def pin_buffer(k, name, nbytes):
+        recorded[name] = max(recorded.get(name, 0), int(nbytes))
+        return np.zeros(int(nbytes), np.uint8)
+
+    def send(k, name, address, array):
+        recorded[name] = max(recorded.get(name, 0), int(np.ascontiguousarray(array).nbytes))
+
+    def send_buffer(k, name, address, nbytes):
+        recorded[name] = max(recorded.get(name, 0), int(nbytes))
+
+    runner._cp4_pin_buffer = pin_buffer
+    runner._cp4_send = send
+    runner._cp4_send_buffer = send_buffer
+    runner._cp4_engram_begin = lambda rnd, plan, row_tokens, pin: None
+    runner._cp4_engram_finish = lambda handle: None
+    runner._cp4_table_address = lambda name, r: R.DeepSeekV41GaudiRunner._cp4_table_address(
+        runner, name, r
+    )
+    plan = SimpleNamespace(
+        token_indptr=[0, 2048], token_ids=list(range(2048)),
+        prefill_prompt=list(range(2048)), sequence_ids=[7],
+    )
+    R.DeepSeekV41GaudiRunner._cp4_upload_tables(runner, rnd, None, 0)
+    R.DeepSeekV41GaudiRunner._cp4_upload_step_tables(runner, rnd, plan, 0)
+    inventory = R.DeepSeekV41GaudiRunner._cp4_pin_inventory(runner, rnd)
+    # the engram tables are uploaded by the gather (stubbed out here): their sizes come from the hash width
+    engram = {k: v for k, v in inventory.items() if k.startswith("cp4_eg_emb.")}
+    assert engram == {
+        "cp4_eg_emb.0.0": 4 * 256 * (4 - 1) * 8 * cp4.R,
+        "cp4_eg_emb.0.1": 4 * 256 * (4 - 1) * 8 * cp4.R,
+    }, engram
+    assert recorded == {k: v for k, v in inventory.items() if not k.startswith("cp4_eg_emb.")}, (
+        "the upload paths and `_cp4_pin_inventory` disagree:",
+        {k: (recorded.get(k), inventory.get(k)) for k in set(recorded) | set(inventory)
+         if recorded.get(k) != inventory.get(k)},
+    )
 
 
 def test_the_round_program_re_lists_its_ops_and_fills_the_rounds_fields():

@@ -1739,6 +1739,19 @@ class DeepSeekV41GaudiRunner:
                     file=__import__("sys").stderr,
                     flush=True,
                 )
+            # A ROUND OF A COMPRESSED MODEL ALWAYS PUBLISHES ITS COMPRESSED PAGES INTO THE ARENA's HISTORY
+            # BLOCKS (`cp4.history_copies`), so it needs the plan's history table. With the program warmed at
+            # load (which emits the scatter copies) a round without one would run the scatter with the
+            # R_HIST_BASE registers left at zero and write its pages over arena block 0 -- so refuse by name
+            # instead of skipping it. (A model with no compressed layers has nothing to scatter.)
+            if getattr(getattr(m, "geo", None), "owners", ()):
+                raise RuntimeError(
+                    f"CP4 round on rank {self.rank}: the plan has no history block group "
+                    f"(cache_groups has {len(getattr(plan, 'cache_groups', ()))} group(s)), so the round "
+                    "cannot scatter its compressed pages into the arena's HISTORY blocks: a decode or an "
+                    "ordinary tail row after this round would read zeros. The cache layout must have the "
+                    f"history group (cache_groups[1]); the bind failed with: {error}"
+                ) from error
 
     def _cp4_seed_pool(self, rnd, plan, upload, registers) -> None:
         """Make the round's compressed POOL hold this request's prefix pages, arena -> pool, before the round's
@@ -1961,9 +1974,7 @@ class DeepSeekV41GaudiRunner:
         publication/scatter lengths), `start_pos == 0` (no prior window copy) and the owner rank (the
         broadcast roots).
         """
-        from resin._resin import GaudiProgram
         from resin_models_gaudi.deepseek_v41 import cp4 as C4
-        from resin_models_gaudi.deepseek_v41 import native as N
 
         m = self.model
         key = (rnd.tp, rnd.n_real, min(rnd.start_pos, 128), rnd.owner.rank)
@@ -1971,19 +1982,130 @@ class DeepSeekV41GaudiRunner:
             if len(self._cp4_upload_programs) >= _CP4_PROGRAMS:
                 # a BOUND, not a leak: a 512k context is 128 rounds a request
                 self._cp4_upload_programs.pop(next(iter(self._cp4_upload_programs)))
-            try:
-                program, dyn = N.cp4_program(self, rnd)
-            finally:
-                self.model._cp4_dyn = None
-            upload = GaudiProgram(1)
-            upload.section("cp4 tables")
-            upload.finish()
-            self._cp4_upload_programs[key] = (program, upload, dyn)
+            self._cp4_build_program(rnd)
         program, upload, dyn = self._cp4_upload_programs[key]
         ix_groups = C4.visible_groups(m, rnd)
         registers = self._cp4_registers(rnd, ix_groups)
         self._check_cp4_dyn(dyn, registers)
         return program, upload, registers
+
+    def _cp4_build_program(self, rnd):
+        """Build and cache the round's native program and upload program under its geometry key.
+
+        The program build walks ~1,200 launches and 160 batched copies in Python (~30 ms a geometry); it is
+        cached by `(tp, n_real, min(start_pos, 128), owner.rank)` and warmed at load by `_cp4_warm`, so the
+        first round of a process does not pay it on the request's wall.
+        """
+        from resin._resin import GaudiProgram
+        from resin_models_gaudi.deepseek_v41 import native as N
+
+        key = (rnd.tp, rnd.n_real, min(rnd.start_pos, 128), rnd.owner.rank)
+        try:
+            program, dyn = N.cp4_program(self, rnd)
+        finally:
+            self.model._cp4_dyn = None
+        upload = GaudiProgram(1)
+        upload.section("cp4 tables")
+        upload.finish()
+        self._cp4_upload_programs[key] = (program, upload, dyn)
+        return key
+
+    def _cp4_pin_inventory(self, rnd) -> dict[str, int]:
+        """Every pinned host staging buffer a round of this geometry uploads: name -> bytes.
+
+        MIRRORS the three upload paths (`_cp4_upload_step_tables`, `_cp4_upload_tables`, `_cp4_engram_start`):
+        the pinned sets are allocated on first use, so warming them at load needs the same names and sizes.
+        A host test drives the real upload methods and compares their names and sizes against this dict, so a
+        new table cannot be added to one side only.
+        """
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+        m = self.model
+        R = C4.R
+        nsl = rnd.n_slices
+        pages = m.pages
+        out: dict[str, int] = {
+            "win_slots": 4 * 64 * nsl,
+            "owner_col": 4,
+            "win_pages": 4 * pages * nsl,
+            "wslots": 4 * 8 * R * nsl,
+        }
+        for sl in range(nsl):
+            out[f"cp4_tok.{sl}"] = 4 * R
+            for r in (0, 1):
+                out[f"cp4_cs{r}.{sl}"] = 4 * 128 * R
+                out[f"cp4_cs{r}_inv.{sl}"] = 4 * 128 * R
+            out[f"cp4_cs_g1.{sl}"] = 4 * 128 * R
+            out[f"cp4_cs_g2.{sl}"] = 4 * 128 * (R // 2)
+            out[f"cp4_cmp_groups.{sl}"] = 4 * 4 * (R // 2)
+            for oi in range(len(m.geo.pending_owners)):
+                out[f"cp4_cmp_rows.{sl}.{oi}"] = 4 * R
+            out[f"cp4_meta.{sl}"] = 4 * 8
+            out[f"stage_rows.{sl}"] = 4 * 8 * R
+            for r in (1, 2):
+                out[f"comp_store_r{r}.{sl}"] = 4 * 8 * (R // r)
+        for r in (1, 2):
+            out[f"ix_ix_vis{r}"] = 4 * R * nsl
+            out[f"ix_ix_visb{r}"] = 4 * R * nsl
+            out[f"ix_ix_visc{r}"] = 4 * R * nsl
+            out[f"ix_blk{r}"] = 4 * 2 * R * nsl
+            out[f"ix_cmp_blocks{r}"] = 4 * pages * R * nsl
+        layers = getattr(m, "_cp4_eg_layers", ())
+        if layers:
+            h = m._engram_hash()
+            keep = h.multipliers.shape[1] - 1
+            width = keep * m.cfg.engram_n_heads
+            nbytes = 4 * 256 * width * R
+            for sl in range(nsl):
+                for e in range(len(layers)):
+                    out[f"cp4_eg_emb.{sl}.{e}"] = nbytes
+        return out
+
+    def _cp4_warm(self) -> None:
+        """Build the CP4 round's native programs and pinned host staging sets at load, not on the first request.
+
+        MEASURED (`RESIN_DS41_CP4_HOST_PROF`, 2k prefill): the first round of a process paid `program` 10-31 ms
+        (the `N.cp4_program` walk of ~1,200 launches, a cache miss) and `step_tables` 49-68 ms, whose
+        `index_build` term is the `synHostMalloc` of the fresh pinned set (~42 MB of Engram + index tables: the
+        index tables themselves build in ~1.5 ms at tp=512). Warming both at the end of `attach` moves ~40-50 ms
+        out of the first request's wall (a single-round prompt like a 2k prefill has no later round to amortise
+        it). The geometries are the process's `cp4_round_tps` at their FULL round length from start 0 -- the
+        shape a full prompt takes (tp=512: n_real 2,048; tp=1024: n_real 4,096); a padded round keeps its own
+        geometry key and builds on demand.
+
+        The placeholders below (`win_pub_row`, `hist_block_rows`, `layer_rows`) are what `_cp4_geometry` reads
+        to decide whether a round EMITS its publication and history-scatter copies: a real round binds them in
+        `_cp4_bind_window_page` before its program is looked up, so the warmed program must be the one a bound
+        round gets (a host test pins the warmed and cold programs' publish/hist_publish lists equal). The
+        history binding is now REQUIRED for a round of a model with compressed layers -- `_cp4_bind_window_page`
+        raises without it -- so a warmed program can never run with the scatter registers left at zero.
+        """
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+        m = self.model
+        cp4 = m.cp4
+        saved = (
+            cp4.win_pub_row,
+            cp4.hist_block_rows if hasattr(cp4, "hist_block_rows") else None,
+            cp4.layer_rows,
+        )
+        cp4.win_pub_row = 0
+        cp4.hist_block_rows = lambda block: 0  # noqa: E731 - placeholder: only the presence is read
+        cp4.layer_rows = tuple(int(v) for v in m._layer_rows)
+        try:
+            for tp in m.cp4_round_tps:
+                rnd = C4.Round(tp, 0, C4.row_tokens(tp, m.nranks), m.nranks)
+                self._cp4_pin_warm(rnd)
+                self._cp4_build_program(rnd)
+        finally:
+            cp4.win_pub_row, cp4.hist_block_rows, cp4.layer_rows = saved
+
+    def _cp4_pin_warm(self, rnd) -> None:
+        """Allocate both pinned staging sets for ``rnd``'s geometry (see `_cp4_pin_inventory`)."""
+        inventory = self._cp4_pin_inventory(rnd)
+        for k in range(_CP4_PIN_SETS):
+            for name, nbytes in inventory.items():
+                self._cp4_pin_buffer(k, name, nbytes)
 
     def _cp4_pin_begin(self) -> int:
         """This round's pinned host staging set, ready to be written.
@@ -2596,6 +2718,8 @@ class DeepSeekV41GaudiRunner:
             self._cp4_pin_pending = [False] * _CP4_PIN_SETS
             self._cp4_pin_events = self.device.event_slots(_CP4_PIN_SETS)
             self.forward = self._forward_cp4
+            # the first round's program walk (~30 ms) and pinned-set allocations (~10-18 ms) are paid at load
+            self._cp4_warm()
         else:
             # CP4 IS OFF IN THIS PROCESS: the ordinary full-layer path may serve a prefill only at or below
             # `CP4_MIN_TOKENS`. Above it, this is the one place that refuses -- see `_ordinary_prefill_guard`,
