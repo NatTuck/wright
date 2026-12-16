@@ -5,22 +5,21 @@ columns before permuting K into tau order. The old `put` gathered `hidden * shar
 a 3,932,160 B shard (truncating 25%), and four per-rank permutations concatenate to (5120, 3072) where the graph
 binds (5120, 2304). So the slot is filled by a direct upload of the unsharded quantization.
 """
+import sys
+from pathlib import Path
+
 import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(ROOT), str(ROOT / "models/gaudi"), str(ROOT / "tests")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from ds41_fixture import config as _config  # noqa: E402
 
 
 def _cfg():
-    import json
-    import pathlib
-
-    from resin.models.deepseek_v41 import DeepSeekV41Config
-
-    ckpt = (
-        "/data/nat/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/"
-        "snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170"
-    )
-    return DeepSeekV41Config.from_hugging_face(
-        json.loads(pathlib.Path(ckpt, "config.json").read_text())
-    )
+    return _config()
 
 
 def test_sh_w2_is_ungathered_and_its_slot_is_the_unsharded_size():

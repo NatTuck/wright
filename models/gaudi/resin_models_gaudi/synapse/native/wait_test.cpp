@@ -78,7 +78,11 @@ static void a_wedged_event_expires_at_the_deadline_not_before() {
 // The regression that cost a healthy 20,939-token prefill its request: an in-flight event is the
 // NORMAL case, and its status must read as Pending, never as a failure. The value is the SDK's.
 static void the_real_busy_status_is_pending_not_a_failure() {
-    CHECK(kBusy == 22 || kBusy == synBusy);  // 22 on Gaudi 2; from the header when it is there
+#if __has_include(<habanalabs/synapse_common_types.h>)
+    CHECK(kBusy == synBusy);  // from the SDK header when it is there
+#else
+    CHECK(kBusy == 22);  // 22 on Gaudi 2; the pin is checked against the header by test_synapse_wait.py
+#endif
     const int64_t deadline = 1'000 + wait::DEFAULT_NS;
     CHECK(wait::poll(kBusy, kBusy, 1'000, deadline) == wait::Verdict::Pending);
     CHECK(wait::poll(kBusy, kBusy, 1'000, deadline) != wait::Verdict::Failed);
