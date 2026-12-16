@@ -307,6 +307,27 @@ def test_the_row_split_asks_the_models_own_router_and_does_not_reimplement_its_t
     assert split["rows_per_step"] == 1
 
 
+def test_the_row_split_reports_the_short_round_a_2048_token_prompt_takes(monkeypatch):
+    """A model that built the 2,048-token round (`cp4_round_tps = (512, 1024)`) routes a 2,048-token prompt
+    to the one unpadded `tp = 512` round, and the gate's split says so -- the same `C4.round_tps` call the
+    runner makes."""
+    from resin_models_gaudi.deepseek_v41 import model as _model
+
+    monkeypatch.setattr(_model, "CP4_WRITE", 4096)
+
+    class _Short:
+        cp4_tp = 1024
+        cp4_round_tps = (512, 1024)
+        nranks = 4
+
+    split = _row_split(_Short(), list(range(2048)))
+    assert [r["end"] for r in split["rows"]] == [2048]
+    row = split["rows"][0]
+    assert row["cp4"] is True and row["tp"] == 512 and row["n_slices"] == 1
+    assert row["n_real"] == 2048 and row["start_pos"] == 0
+    assert split["refusals"] == [] and split["cp4_rows"] == 1
+
+
 def test_a_row_the_router_refuses_is_recorded_as_a_refusal_not_as_the_ordinary_path():
     """A refusal means the runner RAISES. Recording it as `cp4: False` would read as a fallback."""
     from resin_models_gaudi.deepseek_v41 import cp4 as C4

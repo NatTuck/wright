@@ -493,8 +493,16 @@ def test_the_cp4_sweep_covers_the_round(cp4_read_write):
         kinds[k] = kinds.get(k, 0) + 1
     assert kinds.get("cp4/head") == 1, "the round's head"
     assert kinds.get("cp4/route") == 1, "the ffn sub-layer's route half"
-    assert kinds.get("cp4/add") == 1, "the ffn sub-layer's combine"
-    assert kinds.get("cp4/routed") == 1, "the routed MoE over the round's global tokens"
+    # ONE A ROUND GEOMETRY (`C4.ROUND_TPS`): the combine over tp columns a rank and the routed MoE over the
+    # round's 4 * tp global tokens -- 512/2,048 for a 2,048-token round and 1,024/4,096 for the shipped one
+    assert kinds.get("cp4/add") == len(C4.ROUND_TPS), "one combine a round geometry"
+    assert kinds.get("cp4/routed") == len(C4.ROUND_TPS), "one routed MoE a round geometry"
+    assert {
+        key[1] for key in cp4_read_write if isinstance(key, tuple) and key[0] == "cp4/add"
+    } == set(C4.ROUND_TPS), "the combine graphs are not keyed by the round's tp"
+    assert {
+        key[1] for key in cp4_read_write if isinstance(key, tuple) and key[0] == "cp4/routed"
+    } == {C4.RANKS * t for t in C4.ROUND_TPS}, "the routed graphs are not keyed by the round's G"
     assert kinds.get("cp4/cmp") == 2, "one compressor a ratio"
     ratios = [m.cfg.compress_ratios[i] for i in range(m.n_layers)]
     zero = ratios.count(0)

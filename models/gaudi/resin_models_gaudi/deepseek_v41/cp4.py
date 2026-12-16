@@ -26,6 +26,12 @@ Wright's own):
 
 Every collective has a shape fixed at ``tp`` (or at ``R``); real lengths and positions mask the padded
 rows, and only the owner of the round's last real token produces logits and DSpark targets.
+
+TWO ROUND WIDTHS RUN IN ONE PROCESS (``ROUND_TPS``): the shipped ``tp = 1024`` (4,096-token rounds) and the
+short ``tp = 512`` (2,048-token rounds, one slice a rank). ``plan_route`` picks per ROW the smallest geometry
+whose round holds it, so a 2,048-token prompt is one unpadded 2,048-token round instead of a padded 4,096 one,
+and the rows of a longer prompt keep the 4,096-token round. Every derivation here takes ``tp`` as a parameter
+and the buffers are sized for the widest geometry, so a 512 round binds their first half.
 """
 
 from __future__ import annotations
@@ -101,7 +107,7 @@ NEEDS_DIRECT_UPLOAD = True
 """Whether any replicated tensor must be uploaded rather than gathered (`sh_w2`; see `arena_slots`)."""
 
 RANKS = 4
-TP_CHOICES = (1024, 2048, 4096)
+TP_CHOICES = (512, 1024, 2048, 4096)
 MAX_TP = TP_CHOICES[-1]
 SWITCH_ENV = "RESIN_DS41_CP4"
 """The switch's environment name, in one place: the runner's CP4-off guard and every refusal message quote it."""
@@ -111,8 +117,34 @@ TP = 1024
 A FIXED NUMBER, NOT AN ENVIRONMENT KNOB. It used to be `RESIN_DS41_CP4_TP`, and an environment override on a
 geometry this load-bearing is a way to boot a configuration nothing was measured on: the round's span is also the
 Engine's prefill row (`model.CP4_WRITE`), the preset's chunk, and every collective's shape. The geometry below
-still takes ``tp`` as a PARAMETER -- the tests exercise 2,048 and 4,096 to check the derivations -- but a process
-has exactly one value, and it is this one.
+still takes ``tp`` as a PARAMETER -- the tests exercise 512, 2,048 and 4,096 to check the derivations -- but a
+process runs exactly the geometries in ``ROUND_TPS`` and no other.
+"""
+TP_SMALL = 512
+"""THE SHORT ROUND WIDTH: one 512-token slice a rank, so a round is ``RANKS * TP_SMALL`` = 2,048 tokens.
+
+A SHORT PROMPT DOES NOT PAY FOR THE LONG ROUND'S PADDING. The shipped round is 4,096 tokens in SHAPE whatever
+its real length, so a 2,048-token prompt (the policy threshold, and the 2,048-token tail row of a 14,336-token
+prompt) ran as a PADDED 4,096 round: every layer's attention, compressor, seams and routed MoE ran over twice
+the tokens it had. At ``tp = 512`` a rank owns one ``R = 512`` slice, so a 2,048-token round is EXACTLY the
+prompt: no padding, half the routed MoE's global token set (``4 * tp`` = 2,048), half the compressor pages and
+half the window stores. ``plan_route`` picks it per ROW: the smallest geometry in the process's ``ROUND_TPS``
+whose round holds the row, so a 2,048-token row takes 512 and a longer row keeps 1,024 (the 20k/200k path is
+unchanged).
+
+``n_slices == 1`` is the only structural difference and every derivation in this module already takes ``tp`` as
+a parameter (the seam's copies, the publication, the compressor pages, the history scatter, the MoE's packed
+gather): a slice-0 seam takes its predecessor's page from the window gather, a rank-0 continuation round takes
+the arena page the ring publication wrote, and the owner is rank 3's slice 0 column 511.
+"""
+ROUND_TPS = (TP_SMALL, TP)
+"""The round geometries a serving process runs, smallest first: 2,048-token rounds and 4,096-token rounds.
+
+BOTH ARE BUILT IN ONE PROCESS -- their graphs (``cp4/routed`` at G = 4 * tp, ``cp4/add`` at T = tp), their
+program templates (``_cp4_templates`` keyed by ``tp``) and their per-round tables are keyed by the geometry --
+because the choice is per ROW: a 2,048-token prompt is one ``tp = 512`` round and the rows of a 20k prompt stay
+``tp = 1024``. The buffers are sized for the WIDEST geometry (``TP``) and a 512 round binds their first half,
+which is what makes the two geometries share one allocation.
 """
 MIN_ROUND_TOKENS = WIN_RING
 """the GEOMETRIC floor: the reference refuses a padded round shorter than its window ring
@@ -131,8 +163,9 @@ NOT the same quantity as ``TMAX`` (2048, ``model.py``), and the two must not be 
   ``min_prompt``/``selected``/``plan_route`` use this one.
 
 A PROMPT OF AT LEAST 2,048 TOKENS IS CP4's (it used to be 2,049: ``min_prompt`` added one so a prompt AT
-``TMAX`` stayed ordinary; a padded round at start 0 costs ~0.34 s for 2048 tokens against the ordinary
-path's ~1.0 s, so the boundary moved to include 2,048). A prompt shorter than it takes the ordinary path.
+``TMAX`` stayed ordinary; a round at start 0 costs ~0.34 s for 2048 tokens against the ordinary path's ~1.0 s,
+so the boundary moved to include 2,048). A prompt shorter than it takes the ordinary path. At 2,048 the round
+is ``tp = 512`` (``TP_SMALL``), so the prompt fills the round exactly: no padding.
 
 WHY 2,048 (IT WAS 8,192). The old value was derived from a 1.63 s round against ~400 us/token ordinary,
 i.e. a crossover near 9,000-10,000 tokens. BOTH SIDES MOVED: a round is now 0.82-0.96 s (batches 1 and 2 of
@@ -169,14 +202,17 @@ the prompt's END, so it is the row that samples) for 1.25 % of a 20k prompt's to
 step costs **1.088 s** of wall, not 0.15 s: the ordinary path carries its own ~0.9 s of fixed step cost, so
 the tail floor saves ~0.5 s a request and not the ~1.4 s a per-token estimate suggested.
 
-WHY 2,048 (IT WAS 2,560): a 2048-token prompt served as ONE padded round at start 0 costs ~0.34 s against
-the ordinary path's ~1.0 s for the same prompt, and the 2048-token tail row of a longer prompt (14,336 ->
-[4096 x 3, 2048]) is a padded round at depth (~0.78 s) against the ordinary 2048 row (~1.0 s). The 256-token
-prefix-cache tail of a long prompt is still far below the floor and stays an ordinary row.
+WHY 2,048 (IT WAS 2,560): a 2048-token prompt served as ONE round at start 0 costs ~0.34 s against the
+ordinary path's ~1.0 s for the same prompt, and the 2048-token tail row of a longer prompt (14,336 ->
+[4096 x 3, 2048]) is a ``tp = 512`` round at depth (unpadded since ``TP_SMALL``: 2,048 tokens is exactly its
+round) against the ordinary 2048 row (~1.0 s). The 256-token prefix-cache tail of a long prompt is still far
+below the floor and stays an ordinary row.
 
 Applied in ``plan_route`` (a row's route), NOT in ``plan_round``: ``plan_round`` is the geometric question
 "can this row be a round at all", and a padded 256-token round is perfectly expressible -- it is simply not
-worth running.
+worth running. NOTE the floor is now the cost of a 2,048-token round (~0.4-0.5 s) and not of a 4,096-token
+one: whether a row between 176 and 2,048 tokens should take a PADDED ``tp = 512`` round rather than the
+ordinary path is a policy question this constant answers with "no" until it is measured.
 """
 
 BF16_NEG_INF = 0xFF80
@@ -2224,6 +2260,36 @@ def row_tokens(tp: int, ranks: int = RANKS) -> int:
     return ranks * tp
 
 
+def round_tps(model) -> tuple[int, ...]:
+    """The round geometries a model's process can run: its ``cp4_round_tps``, else the one ``cp4_tp``.
+
+    ONE SOURCE for the runner, the gate scripts and the tests: a model that names its geometries (the serving
+    ``DeepSeekV41Gaudi`` names ``ROUND_TPS`` filtered to what it built) routes rows across them, and a stub
+    that names only ``cp4_tp`` routes with that one -- so the single-geometry tests keep asking the question
+    they were written to ask.
+    """
+    tps = getattr(model, "cp4_round_tps", None)
+    if tps:
+        return tuple(int(t) for t in tps)
+    return (int(getattr(model, "cp4_tp", TP)),)
+
+
+def route_tp(length: int, tps, ranks: int = RANKS) -> int:
+    """The geometry a row of ``length`` tokens takes from ``tps``: the SMALLEST round that holds it.
+
+    A row that FITS a 2,048-token round takes ``tp = 512`` (no padding at all when it is 2,048 long); a longer
+    row keeps the 4,096-token round. A row longer than every round takes the widest, which ``plan_route`` then
+    refuses as a chunking bug -- never a silent truncation.
+    """
+    choices = sorted(int(t) for t in tps)
+    if not choices:
+        raise Cp4GeometryError("no CP4 round geometry to route a row to")
+    for t in choices:
+        if row_tokens(t, ranks) >= length:
+            return t
+    return choices[-1]
+
+
 def min_prompt(cfg, tp: int, ranks: int = RANKS, ordinary_max: int | None = None) -> int:
     """The shortest prompt CP4 serves.
 
@@ -2262,7 +2328,7 @@ def selected(
 
 
 def plan_route(
-    tp: int,
+    tp,
     ranks: int,
     ordinary_max: int | None,
     rows: int,
@@ -2270,6 +2336,11 @@ def plan_route(
     lengths,
 ):
     """Where a PREFILL plan goes in a CP4 process: ``(round, refusal)``.
+
+    ``tp`` is the process's round geometry: ONE ``tp`` (the single-geometry question the tests ask) or a tuple
+    of them (``ROUND_TPS``, what the runner passes), in which case each row takes ``route_tp``'s geometry --
+    the smallest round that holds it, so a 2,048-token row is one unpadded ``tp = 512`` round and a longer row
+    keeps ``tp = 1024``.
 
     ``(round, None)``   serve this round.
     ``(None, None)``    the ordinary full-layer path. Two cases, and BOTH are correct rather than a
@@ -2290,8 +2361,12 @@ def plan_route(
     One derivation, shared with the planner: this calls ``selected`` and ``plan_round`` and returns
     ``plan_round``'s own ``Round``, so the caller does not re-derive it.
     """
-    if tp not in TP_CHOICES:
-        raise Cp4GeometryError(f"the CP4 round's tokens per rank is {tp}, not one of {TP_CHOICES}")
+    tps = (tp,) if isinstance(tp, int) else tuple(int(t) for t in tp)
+    if not tps:
+        raise Cp4GeometryError("no CP4 round geometry to route a row to")
+    for t in tps:
+        if t not in TP_CHOICES:
+            raise Cp4GeometryError(f"the CP4 round's tokens per rank is {t}, not one of {TP_CHOICES}")
     starts = [int(v) for v in starts]
     lengths = [int(v) for v in lengths]
     if rows != len(starts) or rows != len(lengths):
@@ -2301,7 +2376,7 @@ def plan_route(
     rounds = []
     for start, length in zip(starts, lengths):
         end = start + length
-        if not selected("1", tp, end, ranks, ordinary_max):
+        if not selected("1", max(tps), end, ranks, ordinary_max):
             # SELECTION: below the policy threshold (the ordinary path's own width).
             rounds.append(None)
             continue
@@ -2312,13 +2387,16 @@ def plan_route(
             # serves it with the KV and the Engram Context the rounds before it wrote.
             rounds.append(None)
             continue
-        rnd = plan_round(tp, start, end, ranks)
+        # THE ROW'S OWN GEOMETRY: the smallest round in `tps` that holds it. With `ROUND_TPS` a 2,048-token
+        # row is one unpadded tp=512 round; a longer row keeps tp=1024; a row longer than every round takes
+        # the widest, whose `n_real` is then short of the row and the refusal below names it.
+        rnd = plan_round(route_tp(length, tps, ranks), start, end, ranks)
         if rnd is not None and rnd.n_real != length:
             return None, (
                 f"the round this row plans has n_real={rnd.n_real} but the row is {length} tokens "
-                f"(start {start}, prompt end {end}, round span {row_tokens(tp, ranks)}): a row longer "
-                f"than one round is more than a round, and the Engine caps a prefill row at the round's "
-                f"span (prefill_chunk_size). This is a chunking bug, not a short row."
+                f"(start {start}, prompt end {end}, round span {max(row_tokens(t, ranks) for t in tps)}): "
+                f"a row longer than one round is more than a round, and the Engine caps a prefill row at "
+                f"the round's span (prefill_chunk_size). This is a chunking bug, not a short row."
             )
         # `rnd is None` here means `end - start < MIN_ROUND_TOKENS`: an ALLOWED TAIL by the GEOMETRY (the
         # row is shorter than the window ring, so it cannot be padded). The policy floor above already took
