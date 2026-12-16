@@ -2729,11 +2729,19 @@ impl Ds41Executor {
             };
             self.registers[R_IMAGE] = k as u64;
             self.registers[R_BYTES] = nbytes as u64;
+            // THE EMBED READS `tok`, AND IN A HOST-TOKEN STEP `tok` IS `upload_eg`'S (THE TAIL'S): the head
+            // copies the DEVICE's sampled token into `tok` first (`IO_TOKENS`, the copy the device-token path
+            // runs), so the embed embeds THIS step's token rather than the previous step's -- which is what
+            // made the split's logits wrong (tokens diverged at index 2 in plain steps and stuttered).
+            self.registers[R_TOKBYTES] = (4 * n) as u64;
             let head = Pass {
                 shape: (t, false),
                 sections: self.sections(0, first_eg, None, false),
             };
-            let mut steps = vec![self.io(head.shape, IO_UPLOAD_PRE)?];
+            let mut steps = vec![
+                self.io(head.shape, IO_UPLOAD_PRE)?,
+                self.io(head.shape, IO_TOKENS)?,
+            ];
             steps.extend(
                 head.sections
                     .iter()
