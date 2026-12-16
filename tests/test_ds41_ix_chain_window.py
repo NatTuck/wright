@@ -65,6 +65,25 @@ def _build(kind: str, window: int, tiles: int = M.IX_CHAIN_G, T: int = 1, S: int
     return nodes, deps
 
 
+def _graph(kind: str, tiles: int = M.IX_CHAIN_G, T: int = 1, S: int = 1, qb: int = 1):
+    """The chain's Graph object (stub device), for tests over its declared tensors."""
+    seen: list[Graph] = []
+    node_orig = Graph.node
+
+    def node(self, guid, inputs, outputs, params=b"", name=None):
+        if not seen or seen[-1] is not self:
+            seen.append(self)
+        return node_orig(self, guid, inputs, outputs, params, name)
+
+    Graph.node = node
+    try:
+        L.index_chain_graph(StubDevice(), DIMS, T, S, M.INDEX_KEYS, 16, L.INDEX_RUN, tiles,
+                            query_block=qb, parts=1, cpages=16, kind=kind)
+    finally:
+        Graph.node = node_orig
+    return seen[-1]
+
+
 FIRST = ("rg_ix_slot_q8_f32", "rg_ds_ix_gather_f4_f32")
 # the last node of a tile's merge chain: the fused tile_merge, or the unfused merge / split-merge emit
 MERGES = ("rg_ds_ix_tile_merge_f32", "rg_ds_ix_merge_f32", "rg_ds_ix_emit_f32")
@@ -185,3 +204,30 @@ def test_the_unfused_path_is_still_reachable(monkeypatch):
     assert guids.count("rg_ix_gvis_f32") == M.IX_CHAIN_G
     assert guids.count("rg_ds_ix_merge_f32") == M.IX_CHAIN_G
     assert "rg_ds_ix_tile_merge_f32" not in guids
+
+
+def test_the_fused_chain_declares_no_unused_merge_buffer(monkeypatch):
+    """The fused tile merge reads the running set and the tile directly, so the (K, T) merge buffer is never
+    materialised -- and must not be DECLARED either: an unused graph-local tensor still holds its section
+    (2560 x T x 4 = 20 MiB a tile at T=2048, 160 MiB over 8 tiles). bmax likewise drops its (bK, T) block
+    merge buffer."""
+    from resin_models_gaudi.deepseek_v41 import layers as L
+
+    K = L.INDEX_RUN + 2048
+    bK = L.INDEX_BLOCKS + 2048 // 8
+
+    def locals_of(kind: str, T: int):
+        g = _graph(kind, T=T, S=T, qb=1 if T == 16 else 128)
+        loc = [t for t in g.tensors.values() if not t.persistent]
+        return {tuple(t.shape) for t in loc}, len(loc)
+
+    for kind, per_tile, buf in (("plain", 1, (K, 16)), ("bmax", 2, (bK, 16))):
+        shapes_fused, n_fused = locals_of(kind, 16)
+        monkeypatch.setattr(L, "IX_FUSED_MERGE", False)
+        shapes_unfused, n_unfused = locals_of(kind, 16)
+        monkeypatch.setattr(L, "IX_FUSED_MERGE", True)
+        assert buf in shapes_unfused and buf not in shapes_fused, (kind, buf)
+        assert n_unfused - n_fused == M.IX_CHAIN_G * per_tile, (kind, n_unfused, n_fused)
+    # and the T=2048 shape: the buffer would be (K, 2048) = 20 MiB a tile
+    shapes_fused, _ = locals_of("plain", 2048)
+    assert (K, 2048) not in shapes_fused
