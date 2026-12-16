@@ -410,7 +410,10 @@ def test_every_copy_and_drain_goes_through_the_block_deadline():
 
     # CAPTURE, THEN EXIT -- with its own tag, so it cannot truncate the step wait's capture (that collision has
     # already cost this project a boot's evidence once).
-    assert 'ctx.tag = "block"' in code
+    # `_runtime_code` blanks string literals and `ctx.tag = "block"` IS a string literal assignment, so this
+    # claim reads the raw file like the RESIN_BLOCK_WAIT_S assertion above.
+    raw = (NATIVE / "runtime.cpp").read_text()
+    assert 'ctx.tag = "block";' in raw
     # The DEFINITION, not the forward declaration at the top of the file.
     expire = code[code.index("[[noreturn]] static void block_expire(") :]
     expire = expire[: expire.index("\n}\n")]
