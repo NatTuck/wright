@@ -196,7 +196,8 @@ pub struct Model {
     /// (ratio of the candidate source layer, candidate_topk_blocks), if there is one
     pub candidate: Option<(i64, i64)>,
     pub engram: Option<Engram>,
-    /// decode steps whose columns see more index keys select by radix passes (`RADIX_MIN`)
+    /// VESTIGIAL (the radix selection's gate is `Counts::pfsel`, not this number): kept so the pyo3
+    /// constructor's keyword stays valid.
     pub radix_min: i64,
     /// a prefill step whose every column sees more entries than `prefilter_min` (and 8 x the blocks) selects from
     /// its `prefilter_blocks` best blocks of 8 (`PREFILTER_BLOCKS`, `PREFILTER_MIN`; 0 blocks: never)

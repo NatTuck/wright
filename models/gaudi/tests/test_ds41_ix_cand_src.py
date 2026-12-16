@@ -9,7 +9,6 @@ visibility -3e38), cand_slots[4] == min(visb, cand_blocks).
 from __future__ import annotations
 
 import os
-import struct
 
 import numpy as np
 import pytest
@@ -55,9 +54,6 @@ def _dims():
 @pytest.mark.parametrize("K, T, vis, top", [(16384, 2, [12000, 16384], 512), (8192, 1, [3000], 2048)],
                          ids=["K16k_T2", "K8k_T1"])
 def test_cand_src_publishes_the_top_blocks_of_the_slab(device, recipes, K, T, vis, top):
-    from resin_models_gaudi.synapse.graph import Graph
-    from resin_models_gaudi.synapse.runtime import F32, I32
-
     rng = np.random.default_rng(31)
     score = rng.standard_normal((T, K)).astype(np.float32)
     score[0, 40:60] = 7.0  # a plateau of equal maxima (tie rule at the cut)

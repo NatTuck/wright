@@ -64,7 +64,6 @@ def test_ix_cgather_f4_gathers_the_natural_blocks(device, recipes):
     PR, NB, PAGES, T, S = 256, 64, 40, 1, 1
     KB, KC, C, ooff, page_rows = 1024, 2048, 2048, 7, 129
     arena = rng.integers(0, 256, (NB, PR, 512), dtype=np.uint8)
-    rows = arena.reshape(NB * PR, 512)
     blocks = (200 * (np.arange(PAGES) + 1)).astype(np.int32).reshape(PAGES, 1)
     n = 256
     cand_b = rng.choice(PAGES * 16, n, replace=False)  # NATURAL block indices

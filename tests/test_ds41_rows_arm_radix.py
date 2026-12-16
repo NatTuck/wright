@@ -111,7 +111,7 @@ def _stub_model(T: int, prefill: bool, cs: int = -1):
         "ix_q8": 0x10000, "ix_qs": 0x11000, "ix_w": 0x12000, "ix_thr": 0x13000,
         "ix_list": 0x14000, "ix_lslots": 0x15000, "ix_sink": 0x16000,
         "cand_bmax": 0x17000, "cand_thr": 0x18000, "cand_list": 0x19000, "cand_slots": 0x1A000,
-        "ix_score_sparse": 0x1B000, "ix_cpos": 0x1C000, "cand_list": 0x19000,
+        "ix_score_sparse": 0x1B000, "ix_cpos": 0x1C000,
     }
     class _IO(dict):
         def __missing__(self, key):
