@@ -488,10 +488,18 @@ def _attention_out(lg: LayerGraph, o: Tensor, dbg: str = "", kblocks: int = 1) -
     per = d.heads // d.groups * d.head_dim
     flat = lg.view(o, (d.heads * d.head_dim, T))
     parts = lg.split0(flat, [per] * d.groups) if d.groups > 1 else [flat]
-    outs = []
-    for g, part in enumerate(parts):
-        o8, so = lg.q8p(part)
-        outs.append(lg.gemm8(o8, f"wo_a.{g}", d.o_lora, so))
+    if len(parts) <= 2:
+        # BOTH QUANTIZATIONS BEFORE THE GEMMs (the ordinary TP4 arm: two groups). Each group's quantize gates
+        # its own wo_a GEMM, and emitted between the GEMMs the second one ran only after the first GEMM's
+        # epilogue (measured at bs1: q8z(g1) 75.7..78.6, wo_a.1 79.5) although both only read `o`. A CP4 round
+        # (8 groups at the full width) keeps the interleaved order: 8 live fp8 buffers would be 4 MB more.
+        qp = [lg.q8p(part) for part in parts]
+        outs = [lg.gemm8(o8, f"wo_a.{g}", d.o_lora, so) for g, (o8, so) in enumerate(qp)]
+    else:
+        outs = []
+        for g, part in enumerate(parts):
+            o8, so = lg.q8p(part)
+            outs.append(lg.gemm8(o8, f"wo_a.{g}", d.o_lora, so))
     if len(outs) > 1:
         cat = lg.tensor((d.o_lora * d.groups, T), F32)
         lg.node("concat", outs, [cat], struct.pack("I", 0))
