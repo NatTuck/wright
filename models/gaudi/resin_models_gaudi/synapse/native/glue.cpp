@@ -282,6 +282,13 @@ static bool geom_ix_list(const HabanaKernelParams* p, uint64_t is[5], uint32_t* 
 static bool geom_columns(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = sz(p, true, 0, 1); *rank = 1; return true;
 }
+// ds_ix_tile_stats: one member per column. NOT geom_columns: that reads output 0's dim 1, and this kernel's
+// outputs 0/1 (vis, exact) are (T,) vectors, whose dim 1 is 1 -- the index space collapsed to one column and
+// every column but the first kept a zero record (the B1-T16 chain gate listed col 0 only). Input 0 is the
+// (run, T) running set, whose dim 1 is the column count.
+static bool geom_ix_stats(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = sz(p, false, 0, 1); *rank = 1; return true;
+}
 // ds_ix_qacc: 1024 keys of 4 query tokens (TQ = 4) of a slot per member (S (C, 32 Q, S)); the member grid
 // [C / 1024, Q / 4, S] fills the 24 TPCs at the single-slot (512k-context) tile shape
 static bool geom_ix_qacc(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
@@ -520,7 +527,7 @@ static GeomFn geom_glm(const char* n) {
     if (is("ds_ix_merge")) return geom_ix_list;
     // the fused tile merge: tile_stats is [T] (input 0 run_scores is (run, T), dim 1 = T); tile_merge has the
     // merge's member shape (params[0] = NM, input 0 dim 1 = T)
-    if (is("ds_ix_tile_stats")) return geom_columns;
+    if (is("ds_ix_tile_stats")) return geom_ix_stats;
     if (is("ds_ix_tile_merge")) return geom_ix_list;
     if (is("ds_ix_assemble")) return geom_elem64;
     if (is("ds_ix_bmax_nat")) return geom_k512;

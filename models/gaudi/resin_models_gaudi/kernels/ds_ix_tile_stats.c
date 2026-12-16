@@ -30,6 +30,14 @@ static inline uint64 mkey(float64 v)
     return as_uint64(v_f32_sel_less_f32_b(v, 0.0f, as_float64(~b), as_float64(b | (uint64)0x80000000u)));
 }
 
+// the virtual merge buffer's 64-row block at row r of column c: the running set below `run`, the tile above
+// it (r - run >= rows is past the tile, which the callers' `lim` mask excludes). run is a multiple of 64, so a
+// block never straddles the two buffers.
+#define VROW(r)                                                                                  \
+    ((r) < run ? v_f32_ld_tnsr_b((int5){(r), c, 0, 0, 0}, run_scores)                            \
+               : ((r) - run < rows ? v_f32_ld_tnsr_b((int5){(r) - run, c, 0, 0, 0}, tile_scores)  \
+                                   : as_float64((int64)0)))
+
 void main(tensor run_scores, tensor tile_scores, tensor ixvis, tensor gbase,
           tensor vis, tensor exact, tensor thr, tensor cnt, tensor gsum, int run, int rows, int KS)
 {
@@ -63,11 +71,7 @@ void main(tensor run_scores, tensor tile_scores, tensor ixvis, tensor gbase,
             #pragma unroll 4
             for (int j = 0; j < nv; j++) {
                 const int r = 64 * j;
-                const float64 v = r < run
-                    ? v_f32_ld_tnsr_b((int5){r, c, 0, 0, 0}, run_scores)
-                    : (r - run < rows ? v_f32_ld_tnsr_b((int5){r - run, c, 0, 0, 0}, tile_scores)
-                                      : as_float64((int64)0));
-                const uint64 k = mkey(v);
+                const uint64 k = mkey(VROW(r));
                 KEYS[j] = as_uint64(v_f32_sel_less_f32_b(lanef + (float)r, limf, as_float64(k), as_float64((uint64)0)));
             }
         }
@@ -78,29 +82,32 @@ void main(tensor run_scores, tensor tile_scores, tensor ixvis, tensor gbase,
             for (int it = 0; it < 32; it++) {
                 const uint64 d = hi - lo;
                 const uint64 mid = lo + v_u32_shr_b(d, (int64)1) + (d & (uint64)1);
-                uint64 n[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                float64 tot;
                 if (cached) {
+                    uint64 n[8] = {0, 0, 0, 0, 0, 0, 0, 0};
                     for (int j = 0; j < nv; j += 8) {
                         #pragma unroll
                         for (int u = 0; u < 8; u++)
                             n[u] += v_u32_sel_less_u32_b(KEYS[j + u], mid, (uint64)0, (uint64)1);
                     }
+                    const uint64 all = ((n[0] + n[1]) + (n[2] + n[3])) + ((n[4] + n[5]) + (n[6] + n[7]));
+                    NL_REDUCE_ADD(v_convert_i32_to_f32_b(as_int64(all), SW_RHNE, 0, 1, 0), IDX, tot);
                 } else {  // > NV * 64 visible rows: re-read the virtual buffer each pass (ix_thr's branch)
-                    for (int j = 0; j < nv; j += 8) {
-                        #pragma unroll
-                        for (int u = 0; u < 8; u++) {
-                            const int r = 64 * (j + u);
-                            const float64 v = r < run
-                                ? v_f32_ld_tnsr_b((int5){r, c, 0, 0, 0}, run_scores)
-                                : v_f32_ld_tnsr_b((int5){r - run, c, 0, 0, 0}, tile_scores);
-                            const uint64 k = mkey(v);
-                            n[u] += v_u32_sel_less_u32_b(k, mid, (uint64)0, (uint64)1);
-                        }
+                    // (not reachable from the chain, whose K = run + rows is at most 2560)
+                    float64 c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+                    for (int j = 0; j < nv; j += 4) {
+                        const int r = 64 * j;
+                        #define CNT(rr)                                                                       \
+                            v_f32_sel_less_f32_b(lanef + (float)(rr), limf,                                  \
+                                as_float64(v_u32_sel_less_u32_b(mkey(VROW(rr)), mid, (uint64)0, one)), 0.0f)
+                        c0 += CNT(r);
+                        c1 += CNT(r + 64);
+                        c2 += CNT(r + 128);
+                        c3 += CNT(r + 192);
+                        #undef CNT
                     }
+                    NL_REDUCE_ADD((c0 + c1) + (c2 + c3), IDX, tot);
                 }
-                const uint64 all = ((n[0] + n[1]) + (n[2] + n[3])) + ((n[4] + n[5]) + (n[6] + n[7]));
-                float64 tot;
-                NL_REDUCE_ADD(v_convert_i32_to_f32_b(as_int64(all), SW_RHNE, 0, 1, 0), IDX, tot);
                 const float64 ok = v_f32_sel_less_f32_b(tot, (float)KS, 0.0f, 1.0f);
                 lo = as_uint64(v_f32_sel_eq_f32_b(ok, 1.0f, as_float64(mid), as_float64(lo)));
                 hi = as_uint64(v_f32_sel_eq_f32_b(ok, 1.0f, as_float64(hi), as_float64(mid - (uint64)1)));
@@ -119,10 +126,7 @@ void main(tensor run_scores, tensor tile_scores, tensor ixvis, tensor gbase,
                 if (b >= nb)
                     break;
                 const int r0 = 64 * b;
-                const uint64 k = cached
-                    ? KEYS[b]
-                    : mkey(r0 < run ? v_f32_ld_tnsr_b((int5){r0, c, 0, 0, 0}, run_scores)
-                                    : v_f32_ld_tnsr_b((int5){r0 - run, c, 0, 0, 0}, tile_scores));
+                const uint64 k = cached ? KEYS[b] : mkey(VROW(r0));
                 const float64 live = v_f32_sel_less_f32_b(lanef + (float)(64 * b), limf, 1.0f, 0.0f);
                 const float64 lt = as_float64(v_u32_sel_less_u32_b(k, lo, one, (uint64)0));
                 const float64 eq = as_float64(v_u32_sel_eq_u32_b(k, lo, one, (uint64)0));
