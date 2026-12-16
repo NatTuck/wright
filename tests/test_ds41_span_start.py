@@ -83,6 +83,8 @@ def test_every_path_that_runs_a_decode_step_starts_after_the_settle():
                         after.find("speculate("),
                         after.find("decode_pass("),
                         after.find("params("),
+                        # the host-Engram split submits the plain path through decode_head (4ca6702)
+                        after.find("decode_head("),
                     )
                     if i >= 0
                 ),
