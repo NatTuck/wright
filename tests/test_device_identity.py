@@ -230,7 +230,7 @@ def test_the_two_card_variables_are_in_different_numberings():
 
     assert runtime.CARD_MAP == "RESIN_CARD_MAP"
     # the numbering is stated in the constant's own docstring, so it is part of the contract a reader meets
-    doc = runtime.CARD_MAP.__class__ and open(runtime.__file__).read()
+    doc = open(runtime.__file__).read()
     assert "rank i takes card map[i]" in doc
     # `RESIN_CARD_MAP` is read through `card_map`, whose docstring says it is a module list; the
     # accel-index variable (`RESIN_GAUDI_CARD`) is read by the model scripts, never by the runtime -- if

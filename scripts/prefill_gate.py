@@ -48,6 +48,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 EOS = 1
 DEFAULT_MARGIN = 2.0
@@ -753,7 +754,7 @@ def run_prefill_gate(engine, raw, spec, checkpoint, options) -> int:
             flush=True,
         )
 
-    oracle = None
+    oracle: dict[str, dict[str, Any]] | None = None
     if reference is not None:
         oracle = {}
         for name in names:
@@ -841,11 +842,13 @@ def _teacher_forced(engine, names, prompts, reference, k: int, n_predict: int, m
     out: dict[str, dict] = {}
     for j in range(k):
         forced = {}
+        refs: dict[str, list[int]] = {}
         for name in names:
             want = _reference_ids(reference, name)
             if want is None or j >= len(want):
                 forced[name] = None
                 continue
+            refs[name] = want
             forced[name] = list(prompts[name]) + list(want[:j])
         live = {name: ids for name, ids in forced.items() if ids is not None}
         if not live:
@@ -855,7 +858,7 @@ def _teacher_forced(engine, names, prompts, reference, k: int, n_predict: int, m
         _clear(engine)
         batch = _run_batch(engine, list(live), live, 1, eos=None)
         for name in live:
-            want = _reference_ids(reference, name)[j]
+            want = refs[name][j]
             out.setdefault(name, {"positions": []})
             # WHAT DECIDED THIS POSITION. Forcing a token makes the prompt 20,480 + j tokens, and the last row
             # of that prompt is a TAIL (shorter than CP4_MIN_ROUND_TOKENS) unless j is large enough to fill a

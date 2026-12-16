@@ -26,6 +26,7 @@ import json
 import socket
 import time
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 SIZES_KB = [5, 10, 20, 40, 80]  # f32 elements x 4 B; 20 KB is the step's partial, 80 KB its bs4 (T=4) form
@@ -179,7 +180,7 @@ def report(out: Path, reps: int) -> dict:
     ranks = [r["allreduce"] if isinstance(r, dict) else r for r in recs]
     p2p = [r["p2p"] for r in recs if isinstance(r, dict) and r.get("p2p")]
     print(f"{'KB':>4} {'device us':>10} {'host issue us':>13}   (max over 4 ranks; reps={reps})")
-    table = {}
+    table: dict[int, dict[str, float]] = {}
     for i, kb in enumerate(SIZES_KB):
         dev_us = max(r[i]["device_us"] or 0.0 for r in ranks)
         host_us = max(r[i]["host_issue_us"] for r in ranks)
@@ -194,11 +195,11 @@ def report(out: Path, reps: int) -> dict:
         else "INCONCLUSIVE (1.3 <= ratio < 1.8)"
     )
     print(f"t(20 KB) / t(10 KB) = {ratio:.2f} -> {verdict}")
-    p2p_table = {}
+    p2p_table: dict[int, dict[str, dict[str, Any]]] = {}
     if p2p:
         print(f"\n{'KB':>4} {'alltoall dev':>13} {'host':>7} {'sendrecv dev':>13} {'host':>7}   (max over 4 ranks)")
         for i, kb in enumerate(SIZES_KB):
-            row = {}
+            row: dict[str, dict[str, Any]] = {}
             for arm in ("alltoall", "sendrecv"):
                 row[arm] = {
                     "device_us": max(r[i][arm]["device_us"] or 0.0 for r in p2p),

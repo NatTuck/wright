@@ -1720,17 +1720,18 @@ def index_chain_graph(
         for p in range(P):
             table = lg.input(f"ix_s{i}.p{p}", (IX_SLOT_STRIDE, Sp), I32)
             qs, sq = lg.tensor((INDEX_DIM, M, Sp), F8), lg.tensor((M, Sp), F32)
-            codes = lg.tensor((INDEX_DIM // 2, C, Sp), U8)
-            scales = lg.tensor((INDEX_DIM // 32, C, Sp), U8)
-            sk, ktab, ids = (
-                lg.tensor((C, Sp), F32),
-                lg.tensor((C, Sp), I32),
-                lg.tensor((C, Sp), I32),
-            )
-            codes2 = lg.tensor((INDEX_DIM // 2, C * Sp), U8)
-            scales2 = lg.tensor((INDEX_DIM // 32, C * Sp), U8)
-            ktab2 = lg.tensor((C * Sp,), I32)
-            dec = lg.tensor((INDEX_DIM, C * Sp), F8)
+            # Dead per-slot staging declarations left over from before the fused rg_ds_ix_keys_f4_f32
+            # kernel. Retained as bare calls (in their original evaluation order) so Graph.tensor's
+            # anonymous t{N} numbering, section accounting and compiled recipe hashes stay unchanged.
+            lg.tensor((INDEX_DIM // 2, C, Sp), U8)
+            lg.tensor((INDEX_DIM // 32, C, Sp), U8)
+            sk = lg.tensor((C, Sp), F32)
+            lg.tensor((C, Sp), I32)
+            lg.tensor((C, Sp), I32)
+            lg.tensor((INDEX_DIM // 2, C * Sp), U8)
+            lg.tensor((INDEX_DIM // 32, C * Sp), U8)
+            lg.tensor((C * Sp,), I32)
+            lg.tensor((INDEX_DIM, C * Sp), F8)
             ks2 = lg.tensor((2 * INDEX_DIM, C // 2, Sp), F8)
             sc = lg.tensor((C, M, Sp), BF16 if prefill else F32)
             sink = lg.tensor((64, 1), I32)

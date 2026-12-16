@@ -504,6 +504,7 @@ def test_the_decode_attention_bench_builds_the_production_recipes():
 
     path = ROOT / "models/gaudi/tests/bench_ds41_decode_attn.py"
     spec = importlib.util.spec_from_file_location("bench_ds41_decode_attn", path)
+    assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     cfg = _cfg_fn()

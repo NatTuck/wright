@@ -13,6 +13,7 @@ from __future__ import annotations
 import inspect
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 from resin_models_gaudi.deepseek_v41.runner import (
     DeepSeekV41GaudiRunner as Runner,
@@ -51,6 +52,8 @@ class _Device:
 class _Runner:
     def __init__(self) -> None:
         self.executor = _Executor()
+        # Unset on runners without a device; _timed_calls probes it with getattr(runner, "device", None).
+        self.device: Any = None
 
 
 def test_the_wrapper_prints_the_phases_the_path_and_an_alignable_index(capsys):

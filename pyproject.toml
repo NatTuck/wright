@@ -125,3 +125,128 @@ include = ["tests/test_deploy_models.py"]
 
 [tool.ty.overrides.rules]
 invalid-argument-type = "ignore"
+
+# pytest's @_with_exception decorator wraps skip in a generic _WithException protocol whose
+# `__call__: _F` member ty 0.0.90 mis-reads as taking 0 positional arguments.
+[[tool.ty.overrides]]
+include = [
+  "tests/test_draft_trace_agree.py",
+  "tests/test_ds41_cp4_tail_boundary.py",
+]
+
+[tool.ty.overrides.rules]
+too-many-positional-arguments = "ignore"
+
+# Host-only tests pass duck-typed stand-ins (StubDevice, SimpleNamespace) where the
+# runtime types annotate Device / Dims / DeepSeekV41Gaudi.
+[[tool.ty.overrides]]
+include = [
+  "tests/test_ds41_allreduce_partials.py",
+  "tests/test_ds41_ix_chain_window.py",
+  "tests/test_ds41_ix_decs_graph.py",
+  "tests/test_ds41_ix_gather_graphs.py",
+  "tests/test_gaudi_step_program.py",
+]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+
+# Monkeypatched open_device seams take card=None by default and return an Opened stub
+# rather than a synapse.runtime.Device.
+[[tool.ty.overrides]]
+include = ["tests/test_card_map.py"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+invalid-assignment = "ignore"
+
+[[tool.ty.overrides]]
+include = ["tests/test_device_identity.py"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+
+# The reference Python launch loops call dev.copy on the test suite's stub device
+# (synapse.runtime.Device names the same operation d2d).
+[[tool.ty.overrides]]
+include = ["tests/ds41_reference.py"]
+
+[tool.ty.overrides.rules]
+unresolved-attribute = "ignore"
+
+# object.__new__(DistributedWorker) populated with SimpleNamespace runner/groups stubs.
+[[tool.ty.overrides]]
+include = ["tests/test_distributed.py"]
+
+[tool.ty.overrides.rules]
+invalid-assignment = "ignore"
+
+# _Recipes(dict) records missing-key lookups in a self.keys list, shadowing dict.keys.
+[[tool.ty.overrides]]
+include = ["tests/test_ds41_ix_candidate_arm.py"]
+
+[tool.ty.overrides.rules]
+invalid-attribute-override = "ignore"
+unresolved-attribute = "ignore"
+
+# sorted(order, key=order.get) (dict.get returns int | None) and a SimpleNamespace recipe.
+[[tool.ty.overrides]]
+include = ["tests/test_ds41_draft_order.py"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+no-matching-overload = "ignore"
+
+# object.__new__(Runner) stubs with SimpleNamespace models, dynamic `called` lists,
+# plan_route's Round | None, and a lambda _prepare_media.
+[[tool.ty.overrides]]
+include = ["tests/test_ds41_cp4_no_fallback.py"]
+
+[tool.ty.overrides.rules]
+invalid-assignment = "ignore"
+unresolved-attribute = "ignore"
+
+# Static graph read/write sweep: StubDevice graph builders, the dynamically attached
+# Graph._rw node recorder, object.__new__ model fixture overrides, and pytest.skip.
+[[tool.ty.overrides]]
+include = ["tests/test_ds41_graph_reads.py"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+invalid-assignment = "ignore"
+too-many-positional-arguments = "ignore"
+unresolved-attribute = "ignore"
+
+# CP4 host tests: SimpleNamespace / Stub / Fake stand-ins passed as `self` to unbound
+# methods, Round | None / Reading | None / IndexCopy | None and the lazy _span_cache
+# narrowed by surrounding test invariants, monkeypatched methods, and pytest.skip.
+[[tool.ty.overrides]]
+include = ["tests/test_deepseek_v41_cp4.py"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+invalid-assignment = "ignore"
+not-iterable = "ignore"
+too-many-positional-arguments = "ignore"
+unresolved-attribute = "ignore"
+
+# Rows-arm / radix host tests: StubDevice graph builders and object.__new__(DeepSeekV41Gaudi)
+# populated with stub configs, tables, recipes, method lambdas, and a wrapped Graph.dep.
+[[tool.ty.overrides]]
+include = ["tests/test_ds41_rows_arm_radix.py"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+invalid-assignment = "ignore"
+unresolved-attribute = "ignore"
+
+# Process launcher tests: _FakeProcess peers installed on ProcessContext.processes, a
+# concrete Path marker (Path | None on ProcessContext), and write_text (-> int) callbacks
+# passed where capture_on_terminate declares Callable[[str], None].
+[[tool.ty.overrides]]
+include = ["tests/test_process.py"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+invalid-assignment = "ignore"
+unresolved-attribute = "ignore"

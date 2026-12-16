@@ -368,7 +368,7 @@ def test_cpu_placement_modes_are_available(
 
 def test_invalid_options_fail_before_start() -> None:
     with pytest.raises(ValueError, match="numa"):
-        resin.process.spawn(_sleep, devices=["cpu"], numa="invalid")  # ty: ignore[invalid-argument-type]
+        resin.process.spawn(_sleep, devices=["cpu"], numa="invalid")
     with pytest.raises(ValueError, match="at least one"):
         resin.process.spawn(_sleep, devices=[])
     with pytest.raises(TypeError, match="sequence"):

@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 from scripts.prefill_gate import (
     _first_divergence,
@@ -75,7 +76,7 @@ def _suite_prompts(plan: dict, recipe) -> tuple[dict, dict, dict]:
     """(suite -> {name: ids}, suite -> reference dict or None, name -> description, plus `name#key`)."""
     suites: dict[str, dict[str, list[int]]] = {}
     refs: dict[str, dict | None] = {}
-    notes: dict[str, str] = {}
+    notes: dict[str, str | list[list[int]]] = {}
     for suite, spec in (plan.get("suites") or {}).items():
         suites[suite] = {}
         for name, entry in (spec.get("prompts") or {}).items():
@@ -506,6 +507,7 @@ def run_prefill_seq(engine, raw, spec, checkpoint, options) -> int:
             local_engine.clear_prefix_cache()
         members = [str(m) for m in (entry.get("batch") or [entry.get("prompt")]) if m]
         prompts = {m: suites[suite][m] for m in members}
+        rec: dict[str, Any]
         if len(members) == 1:
             rec = _run_one(engine, label, prompts[members[0]], n, top5=top5)
             rec["kind"] = "single"

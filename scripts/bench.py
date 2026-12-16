@@ -882,7 +882,7 @@ def _run_rank(
         if os.environ.get("RESIN_TF_N") or os.environ.get("RESIN_TF_OUT"):
             from scripts.oracle_mode import run_teacher_force
 
-            if worker is not None and not groups.is_driver:
+            if groups is not None and not groups.is_driver:
                 _empty_report(report_path)
                 raise SystemExit(0)
             try:
@@ -894,7 +894,7 @@ def _run_rank(
         if os.environ.get("RESIN_ORACLE_REFERENCE") or os.environ.get("RESIN_ORACLE_DUMP_NEEDLE"):
             from scripts.oracle_mode import run_oracle
 
-            if worker is not None and not groups.is_driver:
+            if groups is not None and not groups.is_driver:
                 _empty_report(report_path)
                 raise SystemExit(0)
             try:
@@ -907,7 +907,7 @@ def _run_rank(
             from scripts.tail_boundary import run_tail_boundary
 
             arm = os.environ["RESIN_TAIL_BOUNDARY_ARM"]
-            if worker is not None and not groups.is_driver:
+            if groups is not None and not groups.is_driver:
                 _empty_report(report_path)
                 raise SystemExit(0)
             try:
@@ -922,7 +922,7 @@ def _run_rank(
         if os.environ.get("RESIN_PREFILL_SEQ"):
             from scripts.prefill_seq import run_prefill_seq
 
-            if worker is not None and not groups.is_driver:
+            if groups is not None and not groups.is_driver:
                 _empty_report(report_path)
                 raise SystemExit(0)
             try:
@@ -937,7 +937,7 @@ def _run_rank(
         if os.environ.get("RESIN_PREFILL_GATE"):
             from scripts.prefill_gate import run_prefill_gate
 
-            if worker is not None and not groups.is_driver:
+            if groups is not None and not groups.is_driver:
                 _empty_report(report_path)
                 raise SystemExit(0)
             try:
@@ -953,7 +953,7 @@ def _run_rank(
         if os.environ.get("RESIN_CP4_POOL_PROBE"):
             from scripts.cp4_pool_probe import run_cp4_pool_probe
 
-            if worker is not None and not groups.is_driver:
+            if groups is not None and not groups.is_driver:
                 _empty_report(report_path)
                 raise SystemExit(0)
             try:
@@ -967,7 +967,7 @@ def _run_rank(
         if os.environ.get("RESIN_MIXED_PREFILTER_GATE"):
             from scripts.mixed_prefilter_gate import run_mixed_prefilter_gate
 
-            if worker is not None and not groups.is_driver:
+            if groups is not None and not groups.is_driver:
                 _empty_report(report_path)
                 raise SystemExit(0)
             try:
@@ -983,7 +983,7 @@ def _run_rank(
 
             # the followers serve the driver's requests and must not fall through to the sweep; every rank
             # leaves the harness's result file behind, because the driver reads it after the spawn
-            if worker is not None and not groups.is_driver:
+            if groups is not None and not groups.is_driver:
                 _empty_report(report_path)
                 raise SystemExit(0)
             try:

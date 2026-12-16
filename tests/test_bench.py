@@ -27,6 +27,8 @@ from resin.bench import (
 
 class Runner:
     vocab_size = 1024
+    # Optional counter probed by BenchmarkRunner via hasattr; only set on runners that take the CP4 path.
+    cp4_rounds: int
 
     def __init__(self, *, chunked=False, drafts=0):
         self.runner_config = RunnerConfig(

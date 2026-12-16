@@ -29,6 +29,7 @@ import argparse
 import json
 import statistics
 from pathlib import Path
+from typing import Any
 
 from scripts.launch_timeline import read, read_skew
 from scripts.span_floors import family
@@ -123,7 +124,7 @@ def main() -> None:
         print("no launches: nothing to segment")
         return
 
-    report = []
+    report: list[dict[str, Any]] = []
     previous_end = None
     for index, part in enumerate(parts):
         launches = [r for r in part if not r[2].startswith(COLLECTIVE)]

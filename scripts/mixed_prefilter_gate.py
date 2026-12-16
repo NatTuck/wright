@@ -45,6 +45,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 from scripts.prefill_gate import (
     _budget,
@@ -80,7 +81,8 @@ def _build_prompts(checkpoint: str, corpus_dir: Path, long_len: int, short_len: 
     """
     from transformers import AutoTokenizer
 
-    tok = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
+    # AutoTokenizer.from_pretrained's decorator widens its return type with None in transformers 5.x.
+    tok: Any = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
     passages = []
     for name in ("english.jsonl", "coding.jsonl"):
         path = corpus_dir / name
@@ -127,8 +129,12 @@ def run_mixed_prefilter_gate(engine, raw, spec, checkpoint, options) -> int:
     prompts = _build_prompts(str(checkpoint), corpus_dir, long_len, short_len)
     cfg = getattr(getattr(raw, "model", None), "cfg", None) or getattr(raw, "cfg", None)
     cand_layer = getattr(cfg, "candidate_source_layer", None) if cfg is not None else None
-    cand_ratio = cfg.compress_ratios[cand_layer] if cand_layer is not None and cand_layer >= 0 else None
-    kc = (cfg.candidate_topk_blocks * 8) if cand_ratio is not None else 0
+    cand_ratio = (
+        cfg.compress_ratios[cand_layer]
+        if cfg is not None and cand_layer is not None and cand_layer >= 0
+        else None
+    )
+    kc = (cfg.candidate_topk_blocks * 8) if cfg is not None and cand_ratio is not None else 0
     if cand_ratio != 1:
         print(f"[mpgate] NOTE candidate ratio is {cand_ratio}, not 1; ratio-1 pfsel is what this gate drives", flush=True)
     if short_len + n_predict > kc:

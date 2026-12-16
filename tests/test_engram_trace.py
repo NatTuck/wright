@@ -29,6 +29,7 @@ def reader():
     spec = importlib.util.spec_from_file_location(
         "engram_trace", ROOT / "scripts" / "engram_trace.py"
     )
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["engram_trace"] = module
     spec.loader.exec_module(module)

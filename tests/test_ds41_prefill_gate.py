@@ -23,6 +23,8 @@ opt manual asks for.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from scripts.prefill_gate import (
@@ -41,7 +43,7 @@ from scripts.prefill_gate import (
 
 # The schema `gguf-oracle`'s completed references actually use: `per_step_top5` is a list of
 # {"step", "margin_nats", "chosen", "top": [{"id", "logit"}, ...]}. Step 0 is held by 6 nats, step 2 by 0.05.
-REFERENCE = {
+REFERENCE: dict[str, Any] = {
     "n_predict": 4,
     "results": [
         {

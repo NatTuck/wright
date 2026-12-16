@@ -18,7 +18,7 @@ def test_the_tested_builds_are_importable_where_the_guard_uses_them():
     # the name the guard reads must exist in the module that reads it
     assert getattr(runtime, "TESTED_SYNAPSE_BUILDS", None) == TESTED_SYNAPSE_BUILDS
     assert isinstance(TESTED_SYNAPSE_BUILDS, tuple)
-    assert TESTED_SYNAPSE_BUILDS, "the guard would warn for every build"
+    assert any(TESTED_SYNAPSE_BUILDS), "the guard would warn for every build"
     for version in TESTED_SYNAPSE_BUILDS:
         assert version.count(".") == 2, f"{version} is not a three-part Synapse version"
 

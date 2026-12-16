@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -141,7 +142,7 @@ def test_a_stated_capacity_reaches_the_gate_and_the_spawn_with_short_prompts(mon
         dict(phase="decode", context_length=3000, batch_size=1),
         dict(phase="decode", context_length=20000, batch_size=1),
     ]
-    kwargs = dict(
+    kwargs: dict[str, Any] = dict(
         parallelism=Parallelism(world_size=4, attn_tp=4),
         prefill_chunk_size=4096,
         draft_tokens=3,
