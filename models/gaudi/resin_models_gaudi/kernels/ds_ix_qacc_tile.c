@@ -10,14 +10,14 @@
 // guid: rg_ds_ix_qacc_tile_f32 (the glue derives it as rg_<file stem>_f32).
 // tensors: 0 S (C, NH*Q, S) bf16  1 w (NH, T) f32  2 slots  3 sq (NH Q, S) f32  4 sk (C,) f32
 //        | 5 sink (64, 1) i32  6 score (K, T) f32
-// params: scale. index space: [C/1024, Q/8, S]. NH = 32.
+// params: scale. index space: [C/1024, Q/TQ, S] (TQ = 4 tokens per member). NH = 32.
 #define SCORE_OUT  // the score slab is a pure OUTPUT: without this the #else signature takes score as the
                     // FOURTH parameter (an input) and every tensor after it shifts by one
 #include "common.h"
 
 #define NINF (-3.0e38f)
 #define NH 32
-#define TQ 8
+#define TQ 4  // tokens per member (the index space's second axis is Q / TQ)
 #define NB 16
 
 #ifdef SCORE_OUT
@@ -51,39 +51,50 @@ void main(tensor S, tensor w, tensor slots, tensor score, tensor sq, tensor sk, 
                     const int col = tok0 + t;
                     const int seen = (qpos0 + t + 1) / ratio;
                     const int lim = seen < klen ? seen : klen;
-                    float wt[NH];
+                    // HEAD-OUTER: one weight per (token, head) in a scalar, the 1024-key accumulator in
+                    // registers (8 128-lane f32 pairs = 16 f64 registers) across the unrolled key-vector loop.
+                    // Per 256-byte load: set_indx + ld_tnsr + max.bf16 (the relu, exact before the widen) +
+                    // convert + one mac.f32 x2 (both 64-key halves in one instruction): 6.8 instructions and
+                    // no NOPs or local loads in the listing, with 8-16 loads in flight. (The old form indexed
+                    // wt[32] from inside the inner head loop, so the weights spilled to local memory and
+                    // reloaded once per key-pair, and the loads serialised behind a local index load: 9.4
+                    // instructions, 2-3 loads in flight.) The head sum is sequential over h = 0..31; the
+                    // weights stay f32.
+                    float128 acc[NB / 2];
                     #pragma unroll
+                    for (int j = 0; j < NB / 2; j++)
+                        acc[j] = (float128){0.0f, 0.0f};
+                    int5 sc = {64 * NB * g, NH * t, s, 0, 0};
+                    #pragma unroll 2
                     for (int h = 0; h < NH; h++) {
                         int5 wc = {h, col, 0, 0, 0};
                         int5 qc = {h + NH * t, s, 0, 0, 0};
-                        wt[h] = s_f32_ld_g(gen_addr(wc, w)) * scale * s_f32_ld_g(gen_addr(qc, sq));
+                        const float wh =
+                            s_f32_ld_g(gen_addr(wc, w)) * scale * s_f32_ld_g(gen_addr(qc, sq));
+                        sc[1] = h + NH * t;
+                        #pragma unroll
+                        for (int j = 0; j < NB; j += 2) {  // one 256 B load = two 64-key vectors
+                            sc[0] = 64 * (NB * g + j);
+                            const bfloat128 raw = v_bf16_ld_tnsr_b(sc, S);
+                            const float128 x = convert_bfloat128_to_float128(
+                                v_bf16_max_b(raw, (bfloat128)0), SW_LINEAR);
+                            acc[j / 2] = v_f32_mac_x2_svv_b(wh, x.v1, x.v2, acc[j / 2]);
+                        }
                     }
-                    #pragma unroll 1
-                    for (int j = 0; j < NB; j += 2) {  // two vectors of keys per bf16 read
+                    #pragma unroll
+                    for (int j = 0; j < NB; j += 2) {
                         const int b = NB * g + j;
-                        float64 a0 = 0.0f, a1 = 0.0f, c0 = 0.0f, c1 = 0.0f;  // even and odd heads, keys b | b + 1
-                        int5 sc = {64 * b, NH * t, s, 0, 0};
-                        #pragma unroll
-                        for (int h = 0; h < NH; h += 2) {
-                            sc[1] = h + NH * t;
-                            float128 x = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(sc, S), SW_LINEAR);
-                            a0 = v_f32_mac_b(v_f32_max_b(x.v1, 0.0f), wt[h], a0);
-                            c0 = v_f32_mac_b(v_f32_max_b(x.v2, 0.0f), wt[h], c0);
-                            sc[1] = h + 1 + NH * t;
-                            x = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(sc, S), SW_LINEAR);
-                            a1 = v_f32_mac_b(v_f32_max_b(x.v1, 0.0f), wt[h + 1], a1);
-                            c1 = v_f32_mac_b(v_f32_max_b(x.v2, 0.0f), wt[h + 1], c1);
-                        }
-                        #pragma unroll
-                        for (int u = 0; u < 2; u++) {
-                            // the shared gather publishes ONE scale per key (it is per-key, identical across
-                            // slots), so the slot axis is not indexed here
-                            int5 kc = {64 * (b + u), 0, 0, 0, 0};
-                            const float64 acc = (u ? c0 + c1 : a0 + a1) * v_f32_ld_tnsr_b(kc, sk);
-                            const float64 key = lanef + (float)(key0 + 64 * (b + u));
-                            int5 oc = {key0 + 64 * (b + u), col, 0, 0, 0};
-                            v_f32_st_tnsr(oc, score, v_f32_sel_less_f32_b(key, (float)lim, acc, NINF));
-                        }
+                        int5 kc = {64 * b, 0, 0, 0, 0};
+                        int5 oc = {key0 + 64 * b, col, 0, 0, 0};
+                        const float64 key = lanef + (float)(key0 + 64 * b);
+                        v_f32_st_tnsr(oc, score,
+                                      v_f32_sel_less_f32_b(key, (float)lim,
+                                                           acc[j / 2].v1 * v_f32_ld_tnsr_b(kc, sk), NINF));
+                        kc[0] = 64 * (b + 1);
+                        oc[0] = key0 + 64 * (b + 1);
+                        v_f32_st_tnsr(oc, score,
+                                      v_f32_sel_less_f32_b(key + 64.0f, (float)lim,
+                                                           acc[j / 2].v2 * v_f32_ld_tnsr_b(kc, sk), NINF));
                     }
                 }
         }

@@ -59,9 +59,9 @@ def test_rows_arm_record_sections_do_not_overlap(T, ratio):
     slots = m.ix_arm_slots(s)
     stride = m.ix_rec_stride(s)
     # (1) the declared (8, slots) i32 section must fit the tile's 8*stride-record region
-    assert 4 * 8 * slots <= 4 * 8 * stride, (
-        f"T={T} r={ratio}: the score recipe declares (8, {slots}) i32 = {4 * 8 * slots} B per tile but the "
-        f"tile's record region is {4 * 8 * stride} B (ix_rec_stride={stride}, blocks={s.blocks}) -- adjacent "
+    assert 4 * 64 * slots <= 4 * 64 * stride, (
+        f"T={T} r={ratio}: the score recipe declares (64, {slots}) i32 = {4 * 64 * slots} B per tile but the "
+        f"tile's record region is {4 * 64 * stride} B (ix_rec_stride={stride}, blocks={s.blocks}) -- adjacent "
         f"tiles' sections overlap, which Synapse rejects as status=30 and the launch never runs"
     )
     # (2) the recipe must cover exactly the step's columns: one slot per query block, and the query block is

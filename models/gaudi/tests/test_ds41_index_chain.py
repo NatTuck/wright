@@ -14,6 +14,8 @@ import time
 import numpy as np
 import pytest
 
+from resin_models_gaudi.deepseek_v41 import layers as L
+
 pytestmark = pytest.mark.skipif(
     not os.path.exists("/usr/include/habanalabs/synapse_api.h"), reason="needs SDK")
 
@@ -312,6 +314,7 @@ def test_unrolled_chain_matches_full(device, recipes, B, T):
     common = {
         "arena": arena, "cmp_blocks": cmp_blocks, "cmp_loff": loff,
         "ix_q8": ix_q8, "ix_qs": ix_qs, "ix_w": ix_w, "ix_vis": vis,
+        "ix_cbase": np.zeros((L.IX_SLOT_STRIDE, 1), np.int32),
     }
     addr = {n: _malloc_upload(device, a) for n, a in common.items()}
     addr["blk"] = _malloc_upload(device, blk)
@@ -319,9 +322,9 @@ def test_unrolled_chain_matches_full(device, recipes, B, T):
     addr["ix_sink.p0"] = _malloc_upload(device, np.zeros((1, 64), np.int32))
     addr["ix_sink"] = addr["ix_sink.p0"]
     snk = _malloc_upload(device, np.zeros((B, 64), np.int32))
-    rec_c = _malloc_upload(device, np.zeros((B * S, 8), np.int32))
+    rec_c = _malloc_upload(device, np.zeros((B * S * L.IX_SLOT_STRIDE,), np.int32))
     gb_c = _malloc_upload(device, np.zeros((B, 64), np.int32))
-    rec_r = _malloc_upload(device, np.zeros((B * S, 8), np.int32))
+    rec_r = _malloc_upload(device, np.zeros((B * S * L.IX_SLOT_STRIDE,), np.int32))
     gb_r = _malloc_upload(device, np.zeros((B, 64), np.int32))
     rinit = _malloc_upload(device, np.zeros((T, run), np.float32))
     pinit = _malloc_upload(device, np.zeros((T, run), np.int32))
@@ -351,7 +354,7 @@ def test_unrolled_chain_matches_full(device, recipes, B, T):
         bind = {**addr, "ix_rinit": rinit, "ix_pinit": pinit, "ix_rout": rout, "ix_pout": pout, "ix_tile": tile,
                 "ix_list": lst, "ix_lslots": lsl}
         for i in range(B):
-            bind[f"ix_s{i}.p0"] = rec_c + 4 * 8 * S * i
+            bind[f"ix_s{i}.p0"] = rec_c + 4 * L.IX_SLOT_STRIDE * S * i
             bind[f"ix_gb{i}"] = gb_c + 256 * i
             bind[f"ix_snk{i}.0"] = snk + 256 * i
         launch(gchain, bind)
@@ -359,20 +362,20 @@ def test_unrolled_chain_matches_full(device, recipes, B, T):
         got_slots = device.d2h(lsl, (T, 8), np.int32)
         if os.environ.get("CHAIN_DBG"):
             tl = device.d2h(tile, (T, C), np.float32)
-            rc = device.d2h(rec_c, (B * S, 8), np.int32)
-            rr = device.d2h(rec_r, (B * S, 8), np.int32)
+            rc = device.d2h(rec_c, (B * S, L.IX_SLOT_STRIDE), np.int32)
+            rr = device.d2h(rec_r, (B * S, L.IX_SLOT_STRIDE), np.int32)
             print("DBG chain last-tile score[0,:6]", tl[0, :6], "nonzero", np.count_nonzero(tl))
             print("DBG rec_c==rec_r", np.array_equal(rc, rr), "rec_c[0]", rc[0].tolist())
             globals()["_dbg_tl"] = tl
         # ---- reference: per-tile score into a full (KT, T) buffer, then one-pass selection
         for i in range(B):
-            launch(gscore, {**addr, "ix_slots": rec_r + 4 * 8 * S * i, "ix_score": tile})
+            launch(gscore, {**addr, "ix_slots": rec_r + 4 * L.IX_SLOT_STRIDE * S * i, "ix_score": tile})
             tl = device.d2h(tile, (T, C), np.float32)
             bg = device.d2h(big, (T, KT), np.float32)
             bg[:, i * C:(i + 1) * C] = tl
             device.h2d(big, np.ascontiguousarray(bg))
         launch(gfull, {"ix_score": big, "ix_vis": addr["ix_vis"], "ix_list": lst_r,
-                       "ix_lslots": lsl_r, "ix_thr": thr_r})
+                       "ix_lslots": lsl_r, "ix_thr": thr_r, "ix_cbase": addr["ix_cbase"]})
         want = device.d2h(lst_r, (T, run), np.int32)
         want_slots = device.d2h(lsl_r, (T, 8), np.int32)
         # ---- host-copy tiled merge (the b7f405c / model mechanism) on the SAME scores
@@ -432,13 +435,13 @@ def test_unrolled_chain_matches_full(device, recipes, B, T):
         launch(gchain, bind)
         got2 = device.d2h(lst, (T, run), np.int32)
         for i in range(B):
-            launch(gscore, {**addr, "ix_slots": rec_r + 4 * 8 * S * i, "ix_score": tile})
+            launch(gscore, {**addr, "ix_slots": rec_r + 4 * L.IX_SLOT_STRIDE * S * i, "ix_score": tile})
             tl = device.d2h(tile, (T, C), np.float32)
             bg = device.d2h(big, (T, KT), np.float32)
             bg[:, i * C:(i + 1) * C] = tl
             device.h2d(big, np.ascontiguousarray(bg))
         launch(gfull, {"ix_score": big, "ix_vis": addr["ix_vis"], "ix_list": lst_r,
-                       "ix_lslots": lsl_r, "ix_thr": thr_r})
+                       "ix_lslots": lsl_r, "ix_thr": thr_r, "ix_cbase": addr["ix_cbase"]})
         want2 = device.d2h(lst_r, (T, run), np.int32)
         big_new = device.d2h(big, (T, KT), np.float32)
         assert not np.array_equal(big_orig, big_new), "RED: perturbed inputs left the scores unchanged"
@@ -498,12 +501,12 @@ def test_unrolled_chain_matches_full(device, recipes, B, T):
                 # parts=1, so the score graph's slot table is the unsuffixed name; the chain's slots are built by
                 # index_gslot, which this arm does not run, so the records are the tile's own (zeros => a column
                 # sees nothing, which UNDERSTATES the score stage -- noted where the number is reported)
-                "ix_slots": _malloc_upload(device, np.zeros((S, 8), np.int32)),
+                "ix_slots": _malloc_upload(device, np.zeros((L.IX_SLOT_STRIDE * S,), np.int32)),
             }
             # REAL slot records for the R rows (index_gslot at the rows shape), so the score stage carries the
             # production visibility instead of vis=0 -- the understatement the earlier numbers had
             gslot_r = L.index_gslot_graph(device, d, R, S, 1, 1, T, qb, 1, B, C, run, 128)
-            rec_r2 = _malloc_upload(device, np.zeros((B * S, 8), np.int32))
+            rec_r2 = _malloc_upload(device, np.zeros((B * S * L.IX_SLOT_STRIDE,), np.int32))
             gb_r2 = _malloc_upload(device, np.zeros((B, 64), np.int32))
             _rs = recipes.compile(gslot_r)
             for _n in _rs.persistent:
@@ -605,11 +608,12 @@ def test_chain_carry_matches_full(device, recipes, G):
     g1 = L.index_chain_graph(device, d, T, S, C, NB, run, G, query_block=qb, cpages=pages, carry=True)
     gfull = L.index_select_graph(device, d, T, KT)
     common = {"arena": arena, "cmp_blocks": cmp_blocks, "cmp_loff": loff,
-              "ix_q8": np.ascontiguousarray(qb8), "ix_qs": np.ones(W, np.float32), "ix_w": ix_w, "ix_vis": vis}
+              "ix_q8": np.ascontiguousarray(qb8), "ix_qs": np.ones(W, np.float32), "ix_w": ix_w, "ix_vis": vis,
+              "ix_cbase": np.zeros((L.IX_SLOT_STRIDE, 1), np.int32)}
     addr = {n: _malloc_upload(device, a) for n, a in common.items()}
     addr["blk"] = _malloc_upload(device, blk)
     addr["dep"] = _malloc_upload(device, np.zeros(64, np.float32))
-    rec = _malloc_upload(device, np.zeros((B * S, 8), np.int32))
+    rec = _malloc_upload(device, np.zeros((B * S * L.IX_SLOT_STRIDE,), np.int32))
     gb = _malloc_upload(device, np.zeros((B, 64), np.int32))
     addr["ix_sink"] = addr["ix_sink.p0"] = _malloc_upload(device, np.zeros((1, 64), np.int32))
     rbuf = [_malloc_upload(device, np.zeros((T, run), np.float32)) for _ in range(2)]
@@ -639,19 +643,19 @@ def test_chain_carry_matches_full(device, recipes, G):
                     "ix_list": lst, "ix_lslots": lsl}
             for i in range(G):
                 t = k * G + i
-                bind[f"ix_s{i}.p0"] = rec + 4 * 8 * S * t
+                bind[f"ix_s{i}.p0"] = rec + 4 * L.IX_SLOT_STRIDE * S * t
                 bind[f"ix_gb{i}"] = gb + 256 * t
             launch(g, bind)
         got = device.d2h(lst, (T, run), np.int32)
         got_slots = device.d2h(lsl, (T, 8), np.int32)
         for i in range(B):
-            launch(gscore, {**addr, "ix_slots": rec + 4 * 8 * S * i, "ix_score": tile})
+            launch(gscore, {**addr, "ix_slots": rec + 4 * L.IX_SLOT_STRIDE * S * i, "ix_score": tile})
             tl = device.d2h(tile, (T, C), np.float32)
             bg = device.d2h(big, (T, KT), np.float32)
             bg[:, i * C:(i + 1) * C] = tl
             device.h2d(big, np.ascontiguousarray(bg))
         launch(gfull, {"ix_score": big, "ix_vis": addr["ix_vis"], "ix_list": lst_r,
-                       "ix_lslots": lsl_r, "ix_thr": thr_r})
+                       "ix_lslots": lsl_r, "ix_thr": thr_r, "ix_cbase": addr["ix_cbase"]})
         want = device.d2h(lst_r, (T, run), np.int32)
         want_slots = device.d2h(lsl_r, (T, 8), np.int32)
         for c in range(T):
@@ -731,7 +735,8 @@ def test_chain_padded_stride_small_decode(device, recipes, T):
     gscore = L.index_score_graph(device, d, T, S, C, NB, C, query_block=qb, parts=1, cpages=pages)
     gfull = L.index_select_graph(device, d, T, KT)
     common = {"arena": arena, "cmp_blocks": cmp_blocks, "cmp_loff": loff,
-              "ix_q8": np.ascontiguousarray(qb8), "ix_qs": np.ones(W, np.float32), "ix_w": ix_w, "ix_vis": vis}
+              "ix_q8": np.ascontiguousarray(qb8), "ix_qs": np.ones(W, np.float32), "ix_w": ix_w, "ix_vis": vis,
+              "ix_cbase": np.zeros((L.IX_SLOT_STRIDE, 1), np.int32)}
     addr = {n: _malloc_upload(device, a) for n, a in common.items()}
     addr["blk"] = _malloc_upload(device, blk)
     addr["dep"] = _malloc_upload(device, np.zeros(64, np.float32))
@@ -762,19 +767,19 @@ def test_chain_padded_stride_small_decode(device, recipes, T):
         bind = {**addr, "ix_rinit": rinit, "ix_pinit": pinit, "ix_rout": rout, "ix_pout": pout,
                 "ix_list": lst, "ix_lslots": lsl}
         for i in range(B):
-            bind[f"ix_s{i}.p0"] = rec + 4 * 8 * stride * i
+            bind[f"ix_s{i}.p0"] = rec + 4 * L.IX_SLOT_STRIDE * stride * i
             bind[f"ix_gb{i}"] = gb + 256 * i
         launch(gchain, bind)
         got = device.d2h(lst, (T, run), np.int32)
         got_slots = device.d2h(lsl, (T, 8), np.int32)
         for i in range(B):
-            launch(gscore, {**addr, "ix_slots": rec + 4 * 8 * stride * i, "ix_score": tile})
+            launch(gscore, {**addr, "ix_slots": rec + 4 * L.IX_SLOT_STRIDE * stride * i, "ix_score": tile})
             tl = device.d2h(tile, (T, C), np.float32)
             bg = device.d2h(big, (T, KT), np.float32)
             bg[:, i * C:(i + 1) * C] = tl
             device.h2d(big, np.ascontiguousarray(bg))
         launch(gfull, {"ix_score": big, "ix_vis": addr["ix_vis"], "ix_list": lst_r,
-                       "ix_lslots": lsl_r, "ix_thr": thr_r})
+                       "ix_lslots": lsl_r, "ix_thr": thr_r, "ix_cbase": addr["ix_cbase"]})
         want = device.d2h(lst_r, (T, run), np.int32)
         want_slots = device.d2h(lsl_r, (T, 8), np.int32)
         for c in range(T):
@@ -854,12 +859,13 @@ def test_chain_running_blocks_matches_full(device, recipes):
     gsel = L.index_block_select_graph(device, d, T, kb, top, True)
     gfull = L.index_select_graph(device, d, T, KT)
     common = {"arena": arena, "cmp_blocks": cmp_blocks, "cmp_loff": loff,
-              "ix_q8": np.ascontiguousarray(qb8), "ix_qs": np.ones(W, np.float32), "ix_w": ix_w, "ix_vis": vis}
+              "ix_q8": np.ascontiguousarray(qb8), "ix_qs": np.ones(W, np.float32), "ix_w": ix_w, "ix_vis": vis,
+              "ix_cbase": np.zeros((L.IX_SLOT_STRIDE, 1), np.int32)}
     addr = {n: _malloc_upload(device, a) for n, a in common.items()}
     addr["blk"] = _malloc_upload(device, blk)
     addr["dep"] = _malloc_upload(device, np.zeros(64, np.float32))
     addr["ix_sink"] = addr["ix_sink.p0"] = _malloc_upload(device, np.zeros((1, 64), np.int32))
-    rec = _malloc_upload(device, np.zeros((B * S, 8), np.int32))
+    rec = _malloc_upload(device, np.zeros((B * S * L.IX_SLOT_STRIDE,), np.int32))
     gb = _malloc_upload(device, np.zeros((B, 64), np.int32))
     bb = _malloc_upload(device, np.zeros((B, 64), np.int32))
     device.h2d(bb, np.ascontiguousarray(np.array([[i * (C // 8)] + [0] * 63 for i in range(B)], np.int32)))
@@ -900,7 +906,7 @@ def test_chain_running_blocks_matches_full(device, recipes):
                 "cand_slots": cslots, "cand_thr": cthr, "ix_brinit": brinit, "ix_bpinit": bpinit,
                 "ix_brout": brout, "ix_bpout": bpout}
         for i in range(B):
-            bind[f"ix_s{i}.p0"] = rec + 4 * 8 * S * i
+            bind[f"ix_s{i}.p0"] = rec + 4 * L.IX_SLOT_STRIDE * S * i
             bind[f"ix_gb{i}"] = gb + 256 * i
             bind[f"ix_gbb{i}"] = bb + 256 * i
         launch(gchain, bind)
@@ -909,7 +915,7 @@ def test_chain_running_blocks_matches_full(device, recipes):
         got_lst = device.d2h(lst, (T, run), np.int32)
         # reference: per-tile scores -> per-tile block maxima -> full cand_bmax -> ixbl
         for i in range(B):
-            launch(gscore, {**addr, "ix_slots": rec + 4 * 8 * S * i, "ix_score": tile})
+            launch(gscore, {**addr, "ix_slots": rec + 4 * L.IX_SLOT_STRIDE * S * i, "ix_score": tile})
             launch(gblk, {"ix_tile": tile, "ix_vis": addr["ix_vis"], "ix_gbase": gb + 256 * i,
                           "ix_bmax": bmaxfull + 4 * T * (C // 8) * i})
             tl = device.d2h(tile, (T, C), np.float32)
@@ -921,7 +927,7 @@ def test_chain_running_blocks_matches_full(device, recipes):
         want_cl = device.d2h(clist_r, (T, top), np.int32)
         want_cs = device.d2h(cslots_r, (T, 8), np.int32)
         launch(gfull, {"ix_score": big, "ix_vis": addr["ix_vis"], "ix_list": lst_r,
-                       "ix_lslots": lsl_r, "ix_thr": thr_r})
+                       "ix_lslots": lsl_r, "ix_thr": thr_r, "ix_cbase": addr["ix_cbase"]})
         want_lst = device.d2h(lst_r, (T, run), np.int32)
         for c in range(T):
             n = int(want_cs[c, 4])
@@ -1006,12 +1012,13 @@ def test_chain_bmax_mask_matches_full(device, recipes):
     gscore = L.index_score_graph(device, d, T, S, C, NB, C, query_block=qb, parts=1, cpages=pages)
     gfull = L.index_select_graph(device, d, T, KT)
     common = {"arena": arena, "cmp_blocks": cmp_blocks, "cmp_loff": loff,
-              "ix_q8": np.ascontiguousarray(qb8), "ix_qs": np.ones(W, np.float32), "ix_w": ix_w, "ix_vis": vis}
+              "ix_q8": np.ascontiguousarray(qb8), "ix_qs": np.ones(W, np.float32), "ix_w": ix_w, "ix_vis": vis,
+              "ix_cbase": np.zeros((L.IX_SLOT_STRIDE, 1), np.int32)}
     addr = {n: _malloc_upload(device, a) for n, a in common.items()}
     addr["blk"] = _malloc_upload(device, blk)
     addr["dep"] = _malloc_upload(device, np.zeros(64, np.float32))
     addr["ix_sink"] = addr["ix_sink.p0"] = _malloc_upload(device, np.zeros((1, 64), np.int32))
-    rec = _malloc_upload(device, np.zeros((B * S, 8), np.int32))
+    rec = _malloc_upload(device, np.zeros((B * S * L.IX_SLOT_STRIDE,), np.int32))
     gb = _malloc_upload(device, np.zeros((B, 64), np.int32))
     bb = _malloc_upload(device, np.zeros((B, 64), np.int32))
     device.h2d(bb, np.ascontiguousarray(np.array([[i * (C // 8)] + [0] * 63 for i in range(B)], np.int32)))
@@ -1046,13 +1053,13 @@ def test_chain_bmax_mask_matches_full(device, recipes):
         launch(gslot, {"blk": addr["blk"], "ix_rec": rec, "ix_gbase": gb})
         # full scores + one-pass full selection (the oracle)
         for i in range(B):
-            launch(gscore, {**addr, "ix_slots": rec + 4 * 8 * S * i, "ix_score": tile})
+            launch(gscore, {**addr, "ix_slots": rec + 4 * L.IX_SLOT_STRIDE * S * i, "ix_score": tile})
             tl = device.d2h(tile, (T, C), np.float32)
             bg = device.d2h(big, (T, KT), np.float32)
             bg[:, i * C:(i + 1) * C] = tl
             device.h2d(big, np.ascontiguousarray(bg))
         launch(gfull, {"ix_score": big, "ix_vis": addr["ix_vis"], "ix_list": lst_r,
-                       "ix_lslots": lsl_r, "ix_thr": thr_r})
+                       "ix_lslots": lsl_r, "ix_thr": thr_r, "ix_cbase": addr["ix_cbase"]})
         want = device.d2h(lst_r, (T, run), np.int32)
         want_slots = device.d2h(lsl_r, (T, 8), np.int32)
         # bmax chain: running top-2048 blocks -> cand_list; key selection == full
@@ -1061,7 +1068,7 @@ def test_chain_bmax_mask_matches_full(device, recipes):
                  "cand_slots": cslots, "cand_thr": cthr, "ix_brinit": brinit, "ix_bpinit": bpinit,
                  "ix_brout": brout, "ix_bpout": bpout}
         for i in range(B):
-            bbind[f"ix_s{i}.p0"] = rec + 4 * 8 * S * i
+            bbind[f"ix_s{i}.p0"] = rec + 4 * L.IX_SLOT_STRIDE * S * i
             bbind[f"ix_gb{i}"] = gb + 256 * i
             bbind[f"ix_gbb{i}"] = bb + 256 * i
         launch(gbmax, bbind)
@@ -1091,7 +1098,7 @@ def test_chain_bmax_mask_matches_full(device, recipes):
         mbind = {**addr, "ix_rinit": rinit, "ix_pinit": pinit, "ix_rout": rout, "ix_pout": pout,
                  "ix_list": lst, "ix_lslots": lsl, "cand_list": clist, "cand_slots": cslots}
         for i in range(B):
-            mbind[f"ix_s{i}.p0"] = rec + 4 * 8 * S * i
+            mbind[f"ix_s{i}.p0"] = rec + 4 * L.IX_SLOT_STRIDE * S * i
             mbind[f"ix_gb{i}"] = gb + 256 * i
         launch(gmask, mbind)
         gotm = device.d2h(lst, (T, run), np.int32)
@@ -1105,7 +1112,7 @@ def test_chain_bmax_mask_matches_full(device, recipes):
             bg[c, ~np.repeat(keep, 8)] = -3.0e38
         device.h2d(big, np.ascontiguousarray(bg))
         launch(gfull, {"ix_score": big, "ix_vis": addr["ix_vis"], "ix_list": lst_r,
-                       "ix_lslots": lsl_r, "ix_thr": thr_r})
+                       "ix_lslots": lsl_r, "ix_thr": thr_r, "ix_cbase": addr["ix_cbase"]})
         wantm = device.d2h(lst_r, (T, run), np.int32)
         wantm_slots = device.d2h(lsl_r, (T, 8), np.int32)
         for c in range(T):
@@ -1187,11 +1194,12 @@ def test_unrolled_chain_prefill(device, recipes, B):
     gscore = L.index_score_graph(device, d, T, S, C, NB, C, query_block=qb, parts=P, cpages=pages)
     gfull = L.index_select_graph(device, d, T, KT)
     common = {"arena": arena, "cmp_blocks": cmp_blocks, "cmp_loff": loff,
-              "ix_q8": np.ascontiguousarray(qb8), "ix_qs": np.ones(W, np.float32), "ix_w": ix_w, "ix_vis": vis}
+              "ix_q8": np.ascontiguousarray(qb8), "ix_qs": np.ones(W, np.float32), "ix_w": ix_w, "ix_vis": vis,
+              "ix_cbase": np.zeros((L.IX_SLOT_STRIDE, 1), np.int32)}
     addr = {n: _malloc_upload(device, a) for n, a in common.items()}
     addr["blk"] = _malloc_upload(device, blk)
     addr["dep"] = _malloc_upload(device, np.zeros(64, np.float32))
-    rec = _malloc_upload(device, np.zeros((B * S, 8), np.int32))
+    rec = _malloc_upload(device, np.zeros((B * S * L.IX_SLOT_STRIDE,), np.int32))
     gb = _malloc_upload(device, np.zeros((B, 64), np.int32))
     rinit = _malloc_upload(device, np.zeros((T, run), np.float32))
     pinit = _malloc_upload(device, np.zeros((T, run), np.int32))
@@ -1218,14 +1226,14 @@ def test_unrolled_chain_prefill(device, recipes, B):
         bind = {**addr, "ix_rinit": rinit, "ix_pinit": pinit, "ix_rout": rout, "ix_pout": pout, "ix_list": lst, "ix_lslots": lsl}
         for i in range(B):
             for p in range(P):
-                bind[f"ix_s{i}.p{p}"] = rec + 4 * 8 * S * i + 4 * 8 * Sp * p
+                bind[f"ix_s{i}.p{p}"] = rec + 4 * L.IX_SLOT_STRIDE * S * i + 4 * L.IX_SLOT_STRIDE * Sp * p
                 bind[f"ix_sink.p{p}"] = snk + 256 * (i * P + p)
             bind[f"ix_gb{i}"] = gb + 256 * i
         launch(gchain, bind)
         got = device.d2h(lst, (T, run), np.int32)
         got_slots = device.d2h(lsl, (T, 8), np.int32)
         for i in range(B):
-            sb = {**addr, "ix_score": tile, "ix_slots": rec + 4 * 8 * S * i,
+            sb = {**addr, "ix_score": tile, "ix_slots": rec + 4 * L.IX_SLOT_STRIDE * S * i,
                   "ix_sink": snk + 256 * i}
             launch(gscore, sb)
             tl = device.d2h(tile, (T, C), np.float32)
@@ -1233,7 +1241,7 @@ def test_unrolled_chain_prefill(device, recipes, B):
             bg[:, i * C:(i + 1) * C] = tl
             device.h2d(big, np.ascontiguousarray(bg))
         launch(gfull, {"ix_score": big, "ix_vis": addr["ix_vis"], "ix_list": lst_r,
-                       "ix_lslots": lsl_r, "ix_thr": thr_r})
+                       "ix_lslots": lsl_r, "ix_thr": thr_r, "ix_cbase": addr["ix_cbase"]})
         want = device.d2h(lst_r, (T, run), np.int32)
         want_slots = device.d2h(lsl_r, (T, 8), np.int32)
         for c in range(T):

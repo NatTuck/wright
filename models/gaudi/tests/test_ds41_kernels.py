@@ -2010,7 +2010,9 @@ def bf16_value(b: np.ndarray) -> np.ndarray:
 
 def test_prefill_index_scores_from_bf16_products(device, recipes):
     """ds_ix_qacc: each prefill slot's scores from bf16 head products, sum_h w * scale * sq * relu(S) times the key's
-    scale for visible keys (ratio-aware), -3e38 for the rest; entries outside the slots stay as they were."""
+    scale for visible keys (ratio-aware), -3e38 for the rest; entries outside the slots stay as they were.
+    The head-outer loop (TQ = 4 tokens per member, bf16 relu, mac.f32 x2) must agree with the f64 oracle to
+    1e-6 of the terms' summed magnitude."""
     from resin_models_gaudi.synapse.graph import Graph
     from resin_models_gaudi.synapse.runtime import BF16, F32, I32
 
@@ -2526,7 +2528,7 @@ def test_index_group_tables_are_built_on_the_device(device, recipes, prefill):
     g = L.index_gslot_graph(device, d, T, slots, lpg, tp, nblk, qb, ratio, groups, keys, run, page)
     addr = {
         "blk": device.malloc(8 * T),
-        "ix_rec": device.malloc(4 * 8 * groups * S2),
+        "ix_rec": device.malloc(4 * L.IX_SLOT_STRIDE * groups * S2),
         "ix_gbase": device.malloc(4 * 64 * groups),
     }
     recipe = recipes.compile(g)
@@ -2539,7 +2541,7 @@ def test_index_group_tables_are_built_on_the_device(device, recipes, prefill):
             recipe.launch()
             device.sync()
             return (
-                device.d2h(addr["ix_rec"], (groups * S2, 8), np.int32),
+                device.d2h(addr["ix_rec"], (groups * S2, L.IX_SLOT_STRIDE), np.int32)[:, :8],
                 device.d2h(addr["ix_gbase"], (groups, 64), np.int32)[:, 0],
             )
 

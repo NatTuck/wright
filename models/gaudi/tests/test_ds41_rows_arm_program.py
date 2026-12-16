@@ -39,7 +39,7 @@ def _chain_list(device, recipes, fx):
     bind = {**fx["addr"], "ix_rinit": rinit, "ix_pinit": pinit, "ix_rout": rout, "ix_pout": pout,
             "ix_list": lst, "ix_lslots": lsl}
     for i in range(B):
-        bind[f"ix_s{i}.p0"] = fx["rec"] + 4 * 8 * S * i
+        bind[f"ix_s{i}.p0"] = fx["rec"] + 4 * L.IX_SLOT_STRIDE * S * i
         bind["ix_sink.p0"] = snk + 256 * i
         bind[f"ix_gb{i}"] = fx["gb"] + 256 * i
     rc = recipes.compile(gchain)
@@ -99,7 +99,10 @@ def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1, mode="all", l
     m.io = _IO(m.io)
     slab = _malloc_upload(device, np.zeros((T, KT), np.float32))
     m.ix_slab = slab
+    m.ix_slab_cols = T  # the slab is the step's whole width in the fixture: ix_cols(s) = min(T, slab width) = T
+    m.ix_tile = slab  # the dense arm's tile buffer (recorded only: the rows arm never launches the dense ops)
     m.ix_visc = _malloc_upload(device, np.full(T, 8 * 512, np.int32))
+    m.tables[None].off["ix_visc"] = m.ix_visc  # the prefilter selection's per-column packed-entry count
     sinks = _malloc_upload(device, np.zeros((2 * B, 64), np.int32))
     m.io["ix_sink"] = sinks
     class _Rec:
@@ -161,7 +164,7 @@ def _rows_list(device, recipes, fx, corrupt_record=False, RATIO=1, mode="all", l
     head = {"arena": fx["addr"]["arena"], "dep": fx["addr"]["dep"]}
     ops = m._ix_ops(s, RATIO, 0, 0, head, None, _t)
     if corrupt_record:
-        rec = device.d2h(fx["rec"], (B * S, 8), np.int32)
+        rec = device.d2h(fx["rec"], (B * S, L.IX_SLOT_STRIDE), np.int32)
         rec[S, 3] = (rec[S, 3] + 7) % 1000  # tile 1's key0 moved
         device.h2d(fx["rec"], np.ascontiguousarray(rec))
     assert ops["ixp"] and len(recorded) >= len(ops["ixp"]), (len(ops["ixp"]), len(recorded))

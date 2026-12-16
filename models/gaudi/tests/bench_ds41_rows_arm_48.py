@@ -116,7 +116,7 @@ def main() -> None:
         bind = {**addr, "ix_score": slab}
         for j in range(g):
             tt = k * G + j
-            bind[f"ix_s{j}.p0"] = rec + 4 * 8 * stride * tt
+            bind[f"ix_s{j}.p0"] = rec + 4 * 64 * stride * tt
             bind[f"ix_sink{j}"] = sinks + 256 * (2 * tt)
             bind[f"ix_psink{j}"] = sinks + 256 * (2 * tt + 1)
         rc = recipes.compile(graph)

@@ -25,7 +25,7 @@ def _slab_single(device, recipes, fx, g):
     rc = recipes.compile(gscore)
     bg = np.zeros((T, g * C), np.float32)
     for i in range(g):
-        b = {**fx["addr"], "ix_score": tile, "ix_slots": fx["rec"] + 4 * 8 * S * i, "ix_sink": snk + 256 * i}
+        b = {**fx["addr"], "ix_score": tile, "ix_slots": fx["rec"] + 4 * L.IX_SLOT_STRIDE * S * i, "ix_sink": snk + 256 * i}
         for n in rc.persistent:
             rc.bind(n, b[n])
         rc.launch()
@@ -53,7 +53,7 @@ def test_score_g_graph_gate(index_fixtures, g):
         sinks = []
         b = {**fx["addr"], "ix_score": slab}
         for j in range(g):
-            b[f"ix_s{j}.p0"] = fx["rec"] + 256 * j
+            b[f"ix_s{j}.p0"] = fx["rec"] + 4 * L.IX_SLOT_STRIDE * S * j
             sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32)))
             b[f"ix_sink{j}"] = sinks[-1]
             sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32)))
@@ -90,7 +90,7 @@ def test_score_g_graph_gate_RED(index_fixtures, g):
         sinks = []
         b = {**fx["addr"], "ix_score": slab}
         for j in range(g):
-            b[f"ix_s{j}.p0"] = fx["rec"] + 256 * j
+            b[f"ix_s{j}.p0"] = fx["rec"] + 4 * L.IX_SLOT_STRIDE * S * j
             sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32)))
             b[f"ix_sink{j}"] = sinks[-1]
             sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32)))

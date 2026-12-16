@@ -122,7 +122,8 @@ def index_fixtures(device, recipes):
         addr = {n: _malloc_upload(device, a) for n, a in common.items()}
         addr["blk"] = _malloc_upload(device, blk)
         addr["dep"] = _malloc_upload(device, np.zeros(64, np.float32))
-        rec = _malloc_upload(device, np.zeros((B * S, 8), np.int32))
+        # ix_rec is (IX_SLOT_STRIDE, groups * S2): one 64-lane record per slot, slot stride 64 i32
+        rec = _malloc_upload(device, np.zeros((B * S * L.IX_SLOT_STRIDE,), np.int32))
         gb = _malloc_upload(device, np.zeros((B, 64), np.int32))
         gslot = L.index_gslot_graph(device, d, T, S, 1, 1, nblk, qb, 1, B, C, run, 128)
         rc = recipes.compile(gslot)
@@ -141,7 +142,7 @@ def index_fixtures(device, recipes):
         addr["_vis_np"] = vis  # the per-column visible counts, for the fill's block count (ix_visb)
         return {"d": d, "device": device, "recipes": recipes, "B": B, "T": T, "qb": qb, "C": C, "S": S,
                 "Sp": Sp, "P": P, "KT": KT, "ID": ID, "IH": IH, "W": W, "NB": NB, "pages": pages, "run": run,
-                "addr": addr, "rec": rec, "gb": gb, "rec_np_shape": (B * S, 8), "free": free,
+                "addr": addr, "rec": rec, "gb": gb, "rec_np_shape": (B * S, L.IX_SLOT_STRIDE), "free": free,
                 "launch": None}
 
     yield for_B

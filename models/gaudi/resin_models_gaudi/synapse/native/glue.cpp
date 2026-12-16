@@ -282,10 +282,11 @@ static bool geom_ix_list(const HabanaKernelParams* p, uint64_t is[5], uint32_t* 
 static bool geom_columns(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = sz(p, true, 0, 1); *rank = 1; return true;
 }
-// ds_ix_qacc: 1024 keys of 8 query tokens of a slot per member (S (C, 32 Q, S))
+// ds_ix_qacc: 1024 keys of 4 query tokens (TQ = 4) of a slot per member (S (C, 32 Q, S)); the member grid
+// [C / 1024, Q / 4, S] fills the 24 TPCs at the single-slot (512k-context) tile shape
 static bool geom_ix_qacc(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
-    is[0] = sz(p, false, 0, 0) / 1024; is[1] = sz(p, false, 0, 1) / (32 * 8); is[2] = sz(p, false, 0, 2); *rank = 3;
-    return true;
+    is[0] = sz(p, false, 0, 0) / 1024; is[1] = sz(p, false, 0, 1) / (32 * 4); is[2] = sz(p, false, 0, 2);
+    *rank = 3; return true;
 }
 // ds_ix_qacc_tile: the same per-slot slab and index space as ds_ix_qacc (only its sk input is (C,))
 static bool geom_ix_qacc_tile(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
