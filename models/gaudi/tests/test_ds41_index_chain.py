@@ -124,10 +124,15 @@ def test_tile_place_isolated(device, recipes):
     g = Graph(device, "t_tile_place")
     s = g.input("src", (C, T), F32)
     dst = g.input("dst", (kvis, T), F32)
+    slots = g.input("slots", (L.IX_SLOT_STRIDE, 1), I32)  # lane 5 = the chunk's first column (0)
+    gb = g.input("gb", (1,), I32)  # lane 0 = this tile's first key = tile * C
     sink = g.input("sink", (64, 1), I32)
-    g.node("rg_ix_tile_place_f32", [s, dst], [sink], struct.pack("ii", kvis, tile))
+    # the tile index is a RUNTIME binding (gb[0] / keys): params are (kvis, keys)
+    g.node("rg_ix_tile_place_f32", [s, dst, slots, gb], [sink], struct.pack("ii", kvis, C))
     b = {"src": _malloc_upload(device, np.ascontiguousarray(src)),
          "dst": _malloc_upload(device, np.full((T, kvis), -7.0, np.float32)),
+         "slots": _malloc_upload(device, np.zeros((L.IX_SLOT_STRIDE, 1), np.int32)),
+         "gb": _malloc_upload(device, np.array([tile * C], np.int32)),
          "sink": _malloc_upload(device, np.zeros((1, 64), np.int32))}
     r = recipes.compile(g)
     for n in r.persistent:

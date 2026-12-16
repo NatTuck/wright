@@ -113,10 +113,12 @@ def slot_records(blk: np.ndarray, ratio: int, slots: int, stride: int, tiles: in
 
 
 def control_graph(geo, device, d, s, ratio, nb, qb):
-    """The PRE-FIX construction of the score family: `rows_arm_graphs`' four lines, with the query block the
-    round used to pass. `rows_arm_graphs` itself now REFUSES this (that refusal is the fix), so the control
-    arm has to be built here -- which is the point: the guard fires, and if the family is built anyway, half
-    its columns are never scored."""
+    """The PRE-FIX construction of the score family: `rows_arm_graphs`' lines, with the query block the round
+    used to pass. `rows_arm_graphs` itself now REFUSES this (that refusal is the fix), so the control arm has
+    to be built here -- which is the point: the guard fires, and if the family is built anyway, half its
+    columns are never scored. The control is NOT the same graph as `rows_arm_graphs`: it is built with the
+    staging's 64-column query block, which is `Q` in the recipe name (`index_scoreg{g}_T{T}_S{S}_C{C}_Q{qb}_A..`),
+    so the two arms differ in the recipe (and the gate asserts that below)."""
     cols = geo.ix_cols(s)
     kvis = geo.ix_chunks(ratio) * INDEX_KEYS
     return {
@@ -196,13 +198,18 @@ def main() -> int:
     report = {}
     verdict = True
     own = M.rows_arm_query_block(s)
+    key = ("ixr_score", s, args.ratio, geo.score_groups(args.ratio)[0][1])
+    own_graphs = M.DeepSeekV41Gaudi.rows_arm_graphs(geo, device, d, s, args.ratio, nb, own)
     for qb in (R // M.C4.WIN_STAGE_SLOTS, own):
         if qb == own:
-            graphs = M.DeepSeekV41Gaudi.rows_arm_graphs(geo, device, d, s, args.ratio, nb, qb)
+            graphs = own_graphs
         else:
             graphs = control_graph(geo, device, d, s, args.ratio, nb, qb)
-        key = ("ixr_score", s, args.ratio, geo.score_groups(args.ratio)[0][1])
         graph = graphs[key]
+        if qb != own:
+            assert graph.name != own_graphs[key].name, (
+                f"the control graph must differ from the rows arm's (both {graph.name})"
+            )
         rc = recipes.compile(graph)
         # every persistent tensor the recipe declares, then the fixture's values over them
         addrs = {}

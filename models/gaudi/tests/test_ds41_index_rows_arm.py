@@ -8,9 +8,14 @@ one-pass selection over a full ``(KT, T)`` score buffer built tile by tile from 
 weights, at T=1 and T=4 (query_block 1, S = T slots, the gslot's stride-8 records as ``ix_rec_stride``
 gives them at decode). RED control: perturbing one query must change the listing.
 
-The model's decode wiring is ``rows_arm_graphs`` (kvis = ix_chunks(r)*INDEX_KEYS, tile0 = k*IX_CHAIN_G,
-query_block = Shape.qb = 1, cols = T) and ``row_ops`` (the plain ``ixr_sel``: the prefilter is prefill-only
-until a tie differential proves its 576-block superset identical on a decode slab).
+The model's decode wiring is ``rows_arm_graphs`` (kvis = ix_chunks(r)*INDEX_KEYS, one recipe per group SIZE g,
+query_block = Shape.qb = 1, cols = T, the tile's row offset a runtime binding: ix_gb{j} = the step's
+per-tile ix{r}.gb table) and ``row_ops`` (the plain ``ixr_sel``: the prefilter is prefill-only until a tie
+differential proves its 576-block superset identical on a decode slab).
+
+The pattern covers the visibility edges: a full column, vis = 0 (a 1-token prompt at a ratio-2 layer: every
+slot live=0, the tiles unwritten, the selection emits group -1 and count 0), vis < INDEX_TOP (100: every
+visible key listed, the threshold 1 path), and a partial tail (5000).
 """
 from __future__ import annotations
 
@@ -150,7 +155,7 @@ def test_decode_rows_arm_matches_one_pass_selection(device, recipes, T):
     """The rows arm's two-recipe (g=8 + tail) slab selection == the one-pass selection over the full slab."""
     rng = np.random.default_rng(31 + T)
     B = 10  # 8-tile group + a 2-tile tail: the model's score_groups at a 200k ratio-2 layer
-    pattern = [B * 2048, 5000, 900, B * 2048 - 1, 3000, 1500, B * 2048 - 200, 4096]
+    pattern = [B * 2048, 0, 100, 5000, B * 2048 - 1, 3000, 1500, B * 2048 - 200]
     d, addr, rec, gb, stride, KT, pages, NB, S, qb, vis = _fixture(
         device, recipes, rng, T, B, pattern
     )
@@ -207,13 +212,20 @@ def test_decode_rows_arm_matches_one_pass_selection(device, recipes, T):
             n = int(want_slots[c, 4])
             assert n == min(int(vis[c]), L.INDEX_RUN), (T, c, n, int(vis[c]))
             assert int(got_slots[c, 4]) == n, (T, c, got_slots[c, 4], n)
+            if vis[c] == 0:
+                # no visible key: the listing record carries group -1 (nothing listed)
+                assert int(got_slots[c, 0]) == -1 and int(want_slots[c, 0]) == -1, (
+                    T, c, got_slots[c], want_slots[c])
+                continue
             a, b = got[c, :n].tolist(), want[c, :n].tolist()
             assert a == b, (T, c, a[:12], b[:12], len(set(a) ^ set(b)))
-        # RED control: zero column 0's queries -- the listing must change (the comparison is not vacuous)
+        # RED control: zero every query -- the listing must change for a column that sees keys (the
+        # comparison is not vacuous)
         q8 = addr["q8"].copy()
         q8[: 32 * T][:] = 0  # all heads of all columns
         q8_new = _malloc_upload(device, q8)
         got2, slots2 = rows_arm(q8_new)
+        assert vis[0] > 0, (T, "column 0 must see keys for the RED control")
         assert got2[0, : int(slots2[0, 4])].tolist() != got[0, : int(got_slots[0, 4])].tolist(), (
             "perturbing every query left the listing unchanged"
         )
