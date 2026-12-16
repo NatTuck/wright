@@ -13,20 +13,13 @@ void main(tensor cntm, tensor po, tensor pe, int psh)
     const int E = get_dim_size(cntm, 0), NW = get_dim_size(cntm, 1), P = get_dim_size(pe, 0);
     scalar_cache_reset();
     // totals per expert
-    // e OUTER, j INNER, unrolled over the constant NW: `tot[e]` is a SCALAR accumulator (register), so the
-    // inner loop has no local-memory read-modify-write and its NW independent global loads overlap. The old
-    // j-outer form was one serialised `s_i32_ld_g` plus a local RMW per (e, j) -- the same latency-bound
-    // shape `moe_asg.c` had (that scan is 6x fewer bundles this way). Same values, same sum order.
     int tot[MAXE];
-    for (int e = 0; e < E; e++) {
-        int t_ = 0;
-        #pragma unroll
-        for (int j = 0; j < NW; j++) {
+    for (int e = 0; e < E; e++) tot[e] = 0;
+    for (int j = 0; j < NW; j++)
+        for (int e = 0; e < E; e++) {
             int5 c = {e, j, 0, 0, 0};
-            t_ += s_i32_ld_g(gen_addr(c, cntm));
+            tot[e] += s_i32_ld_g(gen_addr(c, cntm));
         }
-        tot[e] = t_;
-    }
     int next = 0;
     for (int e = 0; e < E; e++) {
         int5 oc = {e, 0, 0, 0, 0};
