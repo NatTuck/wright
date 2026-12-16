@@ -493,6 +493,38 @@ def test_the_window_layers_keep_their_window_attention(read_write):
         assert "rg_ds_slot_fused_f32" in guids and "rg_ds_attn_fused_f32" in guids
 
 
+def test_the_decode_attention_bench_builds_the_production_recipes():
+    """The one-card bench's `_plan` builds the model's `_graphs` decode attention family -- same builders,
+    same arguments, same graph names as the production recipes (attn_win_T1_S1_C256_Q1, attn_T1_S1_C256_Q1_r2
+    _B4032_A13730, attn_pre_T1_..._r2oi_G1_R32148, attn_out_T1_B4032_A13730) -- so a change to the step's
+    graphs cannot leave the bench measuring a recipe the step no longer runs."""
+    import importlib.util
+
+    from ds41_fixture import config as _cfg_fn
+
+    path = ROOT / "models/gaudi/tests/bench_ds41_decode_attn.py"
+    spec = importlib.util.spec_from_file_location("bench_ds41_decode_attn", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    cfg = _cfg_fn()
+    dev = StubDevice()
+    built = {name: make(dev) for name, make in mod._plan(cfg, 1)}
+    assert set(built) == {
+        "attn_win", "attn_r1", "attn_r2", "attn_pre_oi_r2", "attn_pre_oi_r1", "attn_pre_i_r1", "attn_out"
+    }, sorted(built)
+    assert set(built) == set(mod.LAUNCHES), (sorted(built), sorted(mod.LAUNCHES))
+    # 48 launches over 40 layers: the 8 pre+out layers launch twice
+    assert sum(mod.LAUNCHES.values()) == 48, sum(mod.LAUNCHES.values())
+    names = {k: g.name for k, g in built.items()}
+    assert names["attn_win"] == "ds41_attn_win_T1_S1_C256_Q1"
+    assert names["attn_r1"] == "ds41_attn_T1_S1_C256_Q1_r1_B4032_A13730"
+    assert names["attn_r2"] == "ds41_attn_T1_S1_C256_Q1_r2_B4032_A13730"
+    assert names["attn_pre_oi_r2"] == "ds41_attn_pre_T1_S1_C256_Q1_r2oi_G1_R32148"
+    assert names["attn_pre_oi_r1"] == "ds41_attn_pre_T1_S1_C256_Q1_r1oi_G1_R32148"
+    assert names["attn_pre_i_r1"] == "ds41_attn_pre_T1_S1_C256_Q1_r1i_G1_R32148"
+    assert names["attn_out"] == "ds41_attn_out_T1_B4032_A13730"
+
+
 def test_the_decode_attention_emits_the_critical_pole_first(read_write):
     """Emit order is what the compiler schedules on (nodes start close to their emission order and only
     adjacent independent ones overlap). Two orderings are pinned because they were measured: the listed
