@@ -149,7 +149,6 @@ def set_shape(t: int) -> None:
     T = t
     prefill = T > 1
     QB = min(T, 128) if prefill else 1
-    blocks = T // QB
     # `S` is the slots of the SCORE tile, which is `ix_arm_slots = ix_cols // qb` for the rows arm:
     #   T=2048: ix_cols = 2048 at <=~30k context (the slab budget allows the whole step) -> 16 slots;
     #   T=512:  ix_cols = 128 at a 512k context (ix_slab_cols_for(512k) = 128) -> 1 slot (the CP4 round's
@@ -320,7 +319,6 @@ def main() -> None:
         bind[f"ix_slots{sfx}"] = rec_parts[p] if P == parts_of_graph else rec
         bind[f"ix_sink{sfx}"] = sink + 256 * p
     full, full_b2b = run("full_tile", g, bind, [], compiled=rc_full, log=True)
-    base_score = device.d2h(score_buf, (T, C), np.float32)  # (T, C) numpy = device (C, T)
 
     # ---- 2. the MME GEMM alone: per-head products (C, M, S), one batch per slot. The production branch's
     # dtype: bf16 on the prefill path (qb % 8 == 0), f32 on the per-slot path (decode qb = 1)

@@ -34,7 +34,6 @@ Line grammar (space separated, `key=value`; `-` is absent):
 
 from __future__ import annotations
 
-import collections
 import glob
 import sys
 from pathlib import Path

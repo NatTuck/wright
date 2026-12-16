@@ -18,7 +18,13 @@ import argparse
 import json
 from pathlib import Path
 
-from scripts.prefill_gate import _classify, _invalid, _reference_ids, _reference_margin, _verdicts
+from scripts.prefill_gate import (
+    _classify,
+    _invalid,
+    _reference_ids,
+    _reference_margin,
+    _verdicts,
+)
 
 
 def compare(report: dict, reference: dict, threshold: float) -> dict:

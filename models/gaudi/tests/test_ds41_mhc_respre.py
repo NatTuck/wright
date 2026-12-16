@@ -56,7 +56,7 @@ def _launch(device, recipes, g, bind):
 
 def _case(device, recipes, T: int, NR: int, seed: int):
     from resin_models_gaudi.synapse.graph import Graph
-    from resin_models_gaudi.synapse.runtime import BF16, F8, F32, I32
+    from resin_models_gaudi.synapse.runtime import BF16, F8, F32
 
     rng = np.random.default_rng(seed + T * 13 + NR)
     X = rng.standard_normal((4 * H, T)).astype(np.float32)

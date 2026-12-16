@@ -24,10 +24,10 @@ from __future__ import annotations
 import json
 
 import pytest
+
 from resin_models_gaudi.synapse.cards import Card
 from resin_models_gaudi.synapse.runtime import (
     CARD_MAP,
-    Claim,
     _pinned_module,
     card_map,
     claim_card,
@@ -210,7 +210,6 @@ def test_pinned_module_reports_the_pin_it_resolved():
 
 def test_the_rank_metadata_records_the_card_it_got_and_the_map_it_was_asked_for(monkeypatch):
     """`module`/`accel` come from the DEVICE, `card_map` from the environment: the fact and the request."""
-    import os
 
     import scripts.bench as bench
 

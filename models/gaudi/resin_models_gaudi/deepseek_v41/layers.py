@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 from resin_models_gaudi.common.layers import MAX_SPANS
 from resin_models_gaudi.deepseek_v41.cache import CMP_PAGE_ROWS
-from resin_models_gaudi.glm5_3_flash.layers import LONG_T, GEMM_NN, GEMM_NT
+from resin_models_gaudi.glm5_3_flash.layers import GEMM_NN, GEMM_NT, LONG_T
 from resin_models_gaudi.glm5_3_flash.layers import LayerGraph as GlmLayerGraph
 from resin_models_gaudi.glm5_3_flash.weights import NS
 from resin_models_gaudi.synapse.graph import Graph, Tensor

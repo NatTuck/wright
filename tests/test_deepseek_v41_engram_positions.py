@@ -41,7 +41,7 @@ synchronous fallbacks -- is the Engine's, not the test's.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import pytest
 from output_helpers import forward_output
@@ -49,7 +49,6 @@ from output_helpers import forward_output
 from resin import BatchPhase, Engine, RunnerConfig, SamplingParams
 from resin.backend.plans import PagedCachePlan
 from resin_models_gaudi.deepseek_v41.cache import (
-    PAGE_TOKENS,
     WINDOW_GROUP,
     CacheGeometry,
 )

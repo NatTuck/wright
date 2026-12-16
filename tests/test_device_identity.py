@@ -33,6 +33,7 @@ import json
 import subprocess
 
 import pytest
+
 from resin_models_gaudi.synapse.cards import Card, visible_cards
 from resin_models_gaudi.synapse.runtime import CARD_MAP, claim_card
 
