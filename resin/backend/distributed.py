@@ -7,6 +7,7 @@ its existing step boundary; model runtimes own partitioning and device collectiv
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from time import perf_counter
 from types import SimpleNamespace
@@ -745,6 +746,8 @@ class DistributedEngine:
         """
         if self.closed:
             raise RuntimeError("distributed engine is closed")
+        _bd = os.environ.get("RESIN_STEP_BREAKDOWN") not in (None, "", "0")
+        _t0 = perf_counter() if _bd else 0.0
         proposal, error = None, self.worker.failure
         try:
             phase = self.local.next_phase()
@@ -794,6 +797,7 @@ class DistributedEngine:
         )
         self.worker._entered = False
         events, error, interrupt = [], None, None
+        _t1 = perf_counter() if _bd else 0.0
         try:
             events = self.local.step(
                 phase=self.worker._phase, allow_overlap=allow_overlap
@@ -802,6 +806,7 @@ class DistributedEngine:
             error, interrupt = "interrupted", exc
         except BaseException as exc:
             error = _message(exc)
+        _t2 = perf_counter() if _bd else 0.0
         if not self.worker._entered:
             # Empty, mismatched, or rejected preparation still joins the vote.
             try:
@@ -823,6 +828,13 @@ class DistributedEngine:
                 pass
             raise interrupt
         self._finish(failure)
+        if _bd:
+            _t3 = perf_counter()
+            print(
+                f"[engbrk] phase_vote {(_t1 - _t0) * 1e3:.2f} local {(_t2 - _t1) * 1e3:.2f} "
+                f"commit_vote {(_t3 - _t2) * 1e3:.2f} phase {phase}",
+                flush=True,
+            )
         return events
 
     def close(self):

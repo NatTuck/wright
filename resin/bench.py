@@ -442,6 +442,8 @@ class _Stepper:
 
     def __call__(self, *, defer_reduce=False) -> dict:
         runner, local, synchronize = self.runner, self.local, self.synchronize
+        _bd = os.environ.get("RESIN_STEP_BREAKDOWN") not in (None, "", "0")
+        _t0 = time.perf_counter() if _bd else 0.0
         before_drafts, before_accepted = runner.speculation()
         before_graphs = runner.graph_counts()
         before_overlap = getattr(local, "overlap_stats", (0, 0))
@@ -464,6 +466,7 @@ class _Stepper:
         if not self.overlap:
             synchronize()
         finished = time.perf_counter()
+        _t1 = finished
         elapsed = finished - started
         self.previous_completion = finished
         plan = runner._plan
@@ -550,6 +553,15 @@ class _Stepper:
                 )
             ),
         }
+        if _bd:
+            _t2 = time.perf_counter()
+            gap = (_t0 - getattr(self, "_last_t2", _t0)) * 1e3
+            print(
+                f"[stepbrk] gap {gap:.2f} engine {(_t1 - _t0) * 1e3:.2f} "
+                f"post {(_t2 - _t1) * 1e3:.2f} total {elapsed * 1e3:.2f} phase {plan.phase}",
+                flush=True,
+            )
+            self._last_t2 = _t2
         return measured if defer_reduce else self.reduce(measured)
 
 
