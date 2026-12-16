@@ -185,7 +185,7 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
                     end = cursor + length
                     # the model's own router, as `_forward_cp4` asks it: a row is a round only if its END is
                     # above `CP4_MIN_TOKENS` AND its length is at least `CP4_MIN_ROUND_TOKENS` (else a tail)
-                    rnd, _reason = _C4.plan_route(1024, 4, _TMAX, 1, [cursor], [length])
+                    rnd, _reason = _C4.plan_route(_C4.ROUND_TPS, 4, _TMAX, 1, [cursor], [length])
                     rows.append(
                         {
                             "start": cursor,

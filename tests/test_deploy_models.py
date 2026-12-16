@@ -478,7 +478,9 @@ def test_the_preset_chunk_is_the_cp4_round_and_the_width_has_no_override(monkeyp
     from deploy import models
     from resin_models_gaudi.deepseek_v41 import cp4 as C4
 
-    assert C4.TP == 1024 and C4.RANKS == 4 and C4.TP_CHOICES[0] == 1024
+    # the shipped round width is still 1,024 tokens a rank; the short round (512, a 2,048-token round)
+    # is a PER-ROW geometry choice (`ROUND_TPS`) and not an override of the shipped width
+    assert C4.TP == 1024 and C4.RANKS == 4 and C4.ROUND_TPS == (512, 1024)
     assert models.CP4_TP == C4.TP and models.CP4_ROUND == C4.RANKS * C4.TP == 4096
     for name in ("deepseek_v41-gaudi2-tp4", "deepseek_v41-gaudi2-tp4-text"):
         assert MODEL_SPECS[name].prefill_chunk_size == models.CP4_ROUND, name

@@ -270,7 +270,8 @@ def _row_split(model, tokens: list[int]) -> dict:
     actually goes through is `C4.plan_route` (runner.py:290), which calls `selected`/`plan_round` and returns
     the round itself, so the decision, the reason and the round cannot disagree. It is called here exactly as
     the runner calls it -- ONE ROW per plan, because a CP4 round is one row and the runner declares
-    `prefill_rows_per_step=1`, which makes the scheduler truncate a prefill cohort to a single row.
+    `prefill_rows_per_step=1`, which makes the scheduler truncate a prefill cohort to a single row -- and with
+    the model's ROUND GEOMETRIES (`C4.round_tps`), so a 2,048-token row reports the `tp = 512` round it takes.
 
     THE SPLIT ITSELF IS NOMINAL (`chunk` tokens a row, then the remainder). Since the chunker merges a ragged
     tail into the row that can carry it (`crates/resin-core/src/planning.rs`), that IS the Engine's own split
@@ -283,7 +284,7 @@ def _row_split(model, tokens: list[int]) -> dict:
     except Exception as error:  # noqa: BLE001 - a diagnostic must not be what fails the run
         return {"error": str(error), "rows": [], "cp4_rows": 0}
     chunk = int(_CHUNK) or 2048
-    tp = int(getattr(model, "cp4_tp", 0) or 0)
+    tp = _C4.round_tps(model)
     ranks = int(getattr(model, "nranks", 0) or 0)
     rows = []
     cursor = 0

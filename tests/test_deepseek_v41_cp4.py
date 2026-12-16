@@ -83,9 +83,9 @@ def test_a_round_starts_on_an_even_position_because_the_compressor_groups_are_pa
 
 
 def test_only_the_implemented_tp_values_are_accepted():
-    for tp in (1024, 2048, 4096):
+    for tp in (512, 1024, 2048, 4096):
         assert round_of(tp).n_slices == tp // 512
-    for tp in (512, 1536, 8192):
+    for tp in (256, 1536, 8192):
         with pytest.raises(cp4.Cp4GeometryError):
             round_of(tp)
 
@@ -974,6 +974,152 @@ def test_a_row_below_the_policy_floor_is_an_allowed_tail_not_a_padded_round():
     # a row LONGER than a round is still the one refusal (a chunking bug), floor or no floor
     _, reason = cp4.plan_route(1024, 4, 2048, 1, [0], [4096 + 1])
     assert reason is not None and "chunking bug" in reason
+
+
+def test_the_short_round_is_the_geometry_a_2048_token_row_takes():
+    """`ROUND_TPS` carries a 2,048-token round (`tp = 512`, one slice a rank) and `plan_route` picks it per
+    ROW: a 2,048-token prompt is ONE unpadded 2,048-token round at start 0 instead of a padded 4,096 one,
+    while every longer row keeps the 4,096-token round (the 20k/200k path is unchanged)."""
+    assert cp4.TP_SMALL == 512 and cp4.ROUND_TPS == (512, 1024)
+    assert cp4.row_tokens(cp4.TP_SMALL) == 2048
+    tps = cp4.ROUND_TPS
+    # the geometry a row takes: the smallest round that holds it
+    assert [cp4.route_tp(n, tps) for n in (176, 2048, 2049, 4096, 4097)] == [512, 512, 1024, 1024, 1024]
+    # THE 2,048-TOKEN PROMPT: one round, tp = 512, NO padding, one slice, owner rank 3 column 511
+    rnd, reason = cp4.plan_route(tps, 4, 2048, 1, [0], [2048])
+    assert reason is None and rnd == cp4.Round(512, 0, 2048, 4)
+    assert rnd.tp == 512 and rnd.n_real == 2048 and not rnd.is_padded and rnd.n_slices == 1
+    assert rnd.round_tokens == 2048 and rnd.owner == cp4.Owner(3, 511, 0, 512)
+    # a 2,048-token TAIL ROW of a longer prompt takes the short round too (and is unpadded as well)
+    rnd, reason = cp4.plan_route(tps, 4, 2048, 1, [12288], [2048])
+    assert reason is None and rnd == cp4.Round(512, 12288, 2048, 4) and not rnd.is_padded
+    # ... and a 2,048-token row at a PREFIX HIT's start (a multiple of 256) is the same unpadded round
+    rnd, reason = cp4.plan_route(tps, 4, 2048, 1, [2048], [2048])
+    assert reason is None and rnd == cp4.Round(512, 2048, 2048, 4)
+    # a longer row keeps the 4,096-token round (padded below 4,096, exact at 4,096)
+    for length, padded in ((2049, True), (3000, True), (4096, False)):
+        rnd, reason = cp4.plan_route(tps, 4, 2048, 1, [0], [length])
+        assert reason is None and rnd.tp == 1024 and rnd.n_real == length and rnd.is_padded is padded
+    # the policy floor is the ROW's, whatever the geometry: 2,047 tokens is an allowed tail, not a padded
+    # 2,048-token round (the 256-token prefix-cache tail of a long prompt stays ordinary)
+    assert cp4.plan_route(tps, 4, 2048, 1, [4096], [2047]) == (None, None)
+    assert cp4.plan_route(tps, 4, 2048, 1, [20224], [256]) == (None, None)
+    # a row LONGER than every round is still the one refusal
+    _, reason = cp4.plan_route(tps, 4, 2048, 1, [0], [4097])
+    assert reason is not None and "chunking bug" in reason and "round span 4096" in reason
+    # a single geometry passed as an INT keeps its single-geometry meaning: a 2,048 row is a PADDED 4,096
+    # round (what the pre-short-round tree did, and the tests that pin it still ask that question)
+    rnd, reason = cp4.plan_route(1024, 4, 2048, 1, [0], [2048])
+    assert reason is None and rnd == cp4.Round(1024, 0, 2048, 4) and rnd.is_padded
+    # and `round_tps` reads the model's geometries, falling back to its single `cp4_tp`
+    assert cp4.round_tps(SimpleNamespace(cp4_tp=1024, nranks=4)) == (1024,)
+    assert cp4.round_tps(SimpleNamespace(cp4_tp=1024, cp4_round_tps=(512, 1024))) == (512, 1024)
+
+
+def test_the_short_round_s_geometry_is_one_slice_a_rank():
+    """`n_slices == 1` at tp = 512: every per-slice derivation the round makes (the seam copies, the window
+    store rows, the slot and stream tables, the index tables, the compressor pages and the history scatter)
+    has one slice and the 512 columns of the rank's own tokens."""
+    r = cp4.Round(512, 0, 2048, 4)
+    # window seam: rank 0's slice 0 has no copy at position 0; rank r > 0 takes its predecessor's last page
+    assert cp4.window_seam(r, 0).copies == (None,)
+    for rank in (1, 2, 3):
+        c = cp4.window_seam(r, rank).copies[0]
+        assert c is not None and c.base == "win_src"
+    assert cp4.window_seam(cp4.Round(512, 2048, 2048, 4), 0).copies[0].base == "win_arena"
+    # publication: the round's tail page is the owner rank 3's last 128 columns (384..511 of its slice),
+    # left-aligned into the arena page
+    copies = cp4.publish_copies(r)
+    assert [c[3] for c in copies] == [128 * cp4.KV_ROW_BYTES, 128 * 4]
+    assert copies[0][0] == "src"
+    # compressor seam: tp=512 is a whole number of ratio-1 (512) and ratio-2 (256) entries = whole pages
+    for ratio, pages in ((1, 4), (2, 2)):
+        seam = cp4.comp_seam(r, 2, ratio)
+        assert seam.entries_per_rank == 512 // ratio and seam.pages_per_rank == pages
+        assert seam.rows_per_rank == pages * cp4.PAIR_ROWS and seam.dst_page == 0
+    # the window store rows: 512 real columns, pages 1..4 of the staging
+    rows = cp4.stage_rows(r, 0, 0)
+    assert rows[0] == 129 and rows[8 * 511] == 4 * 129 + 127 and rows[8 * 511 + 3] == 4 * 129 + 128
+    assert cp4.stage_rows(r, 3, 0) == rows
+    # the slot table: one slice (64 i32), klen = 128 + 512 and kmin 128 only at position 0
+    slots = cp4.win_slots(r, 0)
+    assert len(slots) == 64 and slots[4] == cp4.WINDOW + 512 and slots[6] == 128
+    assert cp4.win_slots(r, 3)[6] == 0
+    # the stream tables: one slice's pages, the five staging pages at the absolute pages of rank r's tokens
+    st = cp4.stream_tables(r, 2, 512)
+    assert len(st["win_pages"]) == 512 and len(st["wslots"]) == 8 * 512
+    # rank 2's slice starts at 1024 -> page 8; page0 = 7 -> staging page q at absolute page 7 + q
+    assert st["win_pages"][7] == 0 and st["win_pages"][8] == 129 and st["win_pages"][9] == 258
+    assert st["wslots"][511 * 8 + 4] == 1024 + 511 + 1
+    # the index tables: one slice of 512 columns, 4 query blocks of 128
+    ix = cp4.index_tables(
+        r, 3, heads=64, qb=cp4.QUERY_BLOCK, pages=16, kmax=2048, pair_rows=cp4.PAIR_ROWS
+    )
+    assert ix["ix_vis1"].shape == (512,) and ix["blk1"].shape == (1024,)
+    assert ix["cmp_blocks1"].shape == (512 * 16,) and ix["ix_vis2"].shape == (512,)
+    assert int(ix["ix_vis1"][0]) == 1537 and int(ix["ix_vis1"][511]) == 2048
+    assert int(ix["ix_vis2"][0]) == 768 and int(ix["ix_vis2"][511]) == 1024
+    # the compressor store rows: 512 entries at ratio 1 (4 pages) and 256 at ratio 2 (2 pages)
+    r1 = cp4.comp_store_rows(r, 0, 1, 3)
+    assert len(r1) == 8 * 512 and r1[0] == 0 and r1[8 * 511] == 3 * cp4.PAIR_ROWS
+    r2 = cp4.comp_store_rows(r, 0, 2, 3)
+    assert len(r2) == 8 * 256 and r2[8 * 255] == 1 * cp4.PAIR_ROWS
+    # the history scatter: 8 ratio-2 pages, inside the 16-block register window
+    geo = SimpleNamespace(owners=(2,), ratios=(2,), owner_pages=lambda o: 64, owner_offset=lambda o: 0)
+    hist = cp4.history_copies(r, geo, 1 << 20)
+    assert len(hist) == 8 and all(cp4.R_HIST_BASE <= h[3] < cp4.R_HIST_BASE + 16 for h in hist)
+    # no ratio-2 group straddles a rank boundary and no tail crosses a slice
+    assert not cp4.groups_span_ranks(r, 2) and not r.tail_spans_slices
+    assert cp4.tail_pad_copies(r, 0, 512) == []
+
+
+def test_the_short_round_s_program_has_one_slice_and_the_short_geometry_s_bindings():
+    """The round PROGRAM at tp = 512: one slice a layer (so one attention op, one route, one combine and one
+    window copy), the packed MoE gather at the 512-token payload, and the routed meta bound to the 2,048-token
+    constant."""
+    m = _prog_model()
+    r = cp4.Round(512, 0, 2048, 4)
+    p = m._cp4_program(r)
+    assert len(p["embed"]) == 1, len(p["embed"])
+    assert sorted(sl for (_l, sl) in p["attn"]) == [0] * m.n_layers
+    assert sorted(sl for (_l, sl) in p["route"]) == [0] * m.n_layers
+    assert p["combine"][(0, 0)] is not None and (0, 1) not in p["combine"]
+    assert set(p["win_copy"]) == {(ly, 0) for ly in range(m.n_layers)}
+    assert p["win_copy"][(0, 0)] is None, "a round at position 0 has no previous page to copy"
+    assert all(
+        len(p["seam"][ly]["kv"]) == 1 for ly in m.cfg.kv_source_layers if ly < m.n_layers
+    )
+    assert p["publish"][0] and all(p["publish"][ly] for ly in range(m.n_layers))
+    assert [pl[3] for _, pl in p["head_bcast"]] == [3, 3, 3]
+    assert p["hist_publish"] == []
+    pack = cp4.MOE_AG_PACK_BYTES(512, m.cfg.hidden_size, m.nranks)
+    assert p["moe_ag"][0][1][1][2] == pack // 4, "the MoE all-gather is not the 512-token payload"
+    # rank 1's slice 0 reads its predecessor's page out of the window gather's receive block
+    m.rank = 1
+    p1 = m._cp4_program(r)
+    assert p1["win_copy"][(0, 0)].base == "win_src"
+    # a continuation short round takes the arena page the ring publication wrote
+    m.rank = 0
+    p2 = m._cp4_program(cp4.Round(512, 2048, 2048, 4))
+    assert p2["win_copy"][(0, 0)].base == "win_arena"
+    assert p2["seam"][2]["collectives"][0][1].dst_page == 2048 // 2 // 128
+
+
+def test_the_short_round_has_its_own_graphs_and_they_are_built_for_every_geometry():
+    """HOST PIN on the device build: `_cp4_graphs` builds a `cp4/add` and a `cp4/routed` graph for EVERY round
+    geometry in `cp4_round_tps` (the routed MoE over 4 * tp tokens, at PS = 128), `_cp4_buffers` sizes the
+    debug buffers at the same page size, and the template binds the round's OWN meta constant."""
+    import inspect
+
+    from resin_models_gaudi.deepseek_v41 import model as M
+
+    src = inspect.getsource(M.DeepSeekV41Gaudi._cp4_graphs)
+    assert "for _tp in self.cp4_round_tps:" in src
+    assert 'graphs["cp4/add", _tp]' in src and 'graphs["cp4/routed", self.nranks * _tp]' in src
+    assert "min_page=128" in src, "the routed MoE at G=2048 would pick PS=64 (decoded weights in DRAM)"
+    assert "min_ps=128" in inspect.getsource(M.DeepSeekV41Gaudi._cp4_buffers)
+    assert "self._cp4_moe_meta[tp]" in inspect.getsource(M.DeepSeekV41Gaudi._cp4_program_template)
+    assert M.CP4_ROUND_TPS == (512, 1024)
 
 
 def test_a_prefix_cached_prompt_s_last_row_carries_the_whole_remainder():
@@ -3007,7 +3153,14 @@ def test_a_checkpoint_that_routes_more_experts_than_the_kernel_collects_is_REFUS
 
 
 # ------------------------------------------------------------------ the round's host half: skip and overlap
-def _cp4_round_stub(sampled, *, sections=("embed", "layer 0 seam", "head"), start=cp4.CP4_MIN_TOKENS):
+def _cp4_round_stub(
+    sampled,
+    *,
+    sections=("embed", "layer 0 seam", "head"),
+    start=cp4.CP4_MIN_TOKENS,
+    length=None,
+    round_tps=None,
+):
     """A runner whose `_forward_cp4` reaches its `ForwardOutput` with NO device and NO recipe.
 
     Stubbed: everything that touches the card (the program cache, the table uploads, the native pass, the sampler
@@ -3015,12 +3168,14 @@ def _cp4_round_stub(sampled, *, sections=("embed", "layer 0 seam", "head"), star
     submits and whether the sampler runs -- because those are what the code under test decides.
 
     The row is one full round at ``start``: its prompt end is above ``CP4_MIN_TOKENS``, so it is a round and
-    not selection.
+    not selection. ``length`` is the row's length (default: the 4,096-token round) and ``round_tps`` the
+    model's round geometries (absent: the stub's single ``cp4_tp``, which is what a single-geometry process
+    looks like to `C4.round_tps`).
     """
     from resin import BatchPhase
     from resin_models_gaudi.deepseek_v41 import runner as R
 
-    n = cp4.row_tokens(1024)
+    n = cp4.row_tokens(1024) if length is None else int(length)
     tokens = [(i * 7 + 3) % 1000 for i in range(n)]
     seen = SimpleNamespace(pass_sections=[], samples=0, pin_order=[], context=[])
 
@@ -3043,6 +3198,8 @@ def _cp4_round_stub(sampled, *, sections=("embed", "layer 0 seam", "head"), star
     runner.executor = Executor()
     runner.geometry = SimpleNamespace(window_block_id=lambda slab, slot: 100 * slab + slot)
     runner.model = SimpleNamespace(cp4_tp=1024, nranks=4, d=SimpleNamespace(vocab=1000))
+    if round_tps is not None:
+        runner.model.cp4_round_tps = tuple(round_tps)
 
     def before(sequence, start_pos, first, ids):
         seen.context.append(("before", start_pos))
@@ -3124,6 +3281,30 @@ def test_a_sampled_round_still_runs_the_whole_program_and_the_sampler():
     assert seen.samples == 1, "the sampled round did not run the sampler"
     assert seen.pass_sections == [[0, 1, 2]], "the sampled round dropped a section"
     assert list(out.token_ids) == [123], "the sampled token was not returned"
+
+
+def test_a_2048_token_prompt_takes_the_short_round_in_the_runner():
+    """The runner hands `plan_route` the MODEL's round geometries (`C4.round_tps(m)`), so a 2,048-token
+    prompt at start 0 is the one unpadded `tp = 512` round -- one slice, owner rank 3 column 511 -- and not a
+    padded 4,096-token one."""
+    from resin_models_gaudi.deepseek_v41 import runner as R
+
+    runner, plan, seen, _tokens = _cp4_round_stub(
+        sampled=True, start=0, length=2048, round_tps=(512, 1024)
+    )
+    rounds = []
+    inner = runner._cp4_programs
+
+    def capture(rnd):
+        rounds.append(rnd)
+        return inner(rnd)
+
+    runner._cp4_programs = capture
+    out = R.DeepSeekV41GaudiRunner._forward_cp4(runner, plan)
+    assert len(rounds) == 1 and rounds[0] == cp4.Round(512, 0, 2048, 4), rounds
+    assert rounds[0].tp == 512 and rounds[0].n_slices == 1 and not rounds[0].is_padded
+    assert rounds[0].owner == cp4.Owner(3, 511, 0, 512)
+    assert seen.samples == 1 and list(out.token_ids) == [123]
 
 
 def test_a_round_decides_the_head_from_the_plans_own_sampling_mask():
@@ -3391,6 +3572,8 @@ def _prog_model():
     })
     self._spans = ()
     self._cp4_spans = ()
+    # the per-geometry routed-MoE meta constants (`_cp4_buffers` allocates one a round geometry)
+    self._cp4_moe_meta = {512: 0x1A1000000, 1024: 0x1A2000000}
     return self
 
 
@@ -3469,6 +3652,10 @@ def test_the_program_template_is_built_at_load_and_the_first_round_re_lists_it()
     `_cp4_program`, i.e. after the prompt arrived. `_cp4_warm_template` builds it at the end of `_cp4_attach`
     and parks it in the SAME cache under the SAME key, so the first round RE-LISTS it: the op list the round
     runs is the object the load built, and no geometry builds a second template.
+
+    ONE TEMPLATE A ROUND GEOMETRY: a 2,048-token prompt is a `tp = 512` round (`C4.ROUND_TPS`), so the load
+    warms BOTH widths and neither the first 2k prompt nor the first 4k row pays for its template on the
+    request's wall.
     """
     import inspect as _inspect
 
@@ -3484,17 +3671,37 @@ def test_the_program_template_is_built_at_load_and_the_first_round_re_lists_it()
 
     m._cp4_program_template = counting
     m._cp4_warm_template()
-    assert built == [(1024, None)], f"the warm build did not run once for (tp, None): {built}"
-    assert list(m._cp4_templates) == [(1024, None)], "the warm build did not park under the round's key"
+    assert built == [(512, None), (1024, None)], f"the warm build did not run once a geometry: {built}"
+    assert set(m._cp4_templates) == {(512, None), (1024, None)}, "the warm build parked under a wrong key"
     tmpl = m._cp4_templates[(1024, None)]
     p1 = m._cp4_program(cp4.Round(1024, 0, 4096))
     p2 = m._cp4_program(cp4.Round(1024, 4096, 3840))
-    assert built == [(1024, None)], "a round rebuilt the template the load already built"
-    assert len(m._cp4_templates) == 1
+    assert built == [(512, None), (1024, None)], "a round rebuilt the template the load already built"
+    assert len(m._cp4_templates) == 2
     assert p1["attn"][(0, 0)][0] is tmpl["attn"][(0, 0)][0], "the round did not run the warmed op list"
     assert p2["attn"][(0, 0)][0] is tmpl["attn"][(0, 0)][0]
+    # AND THE SHORT ROUND RE-LISTS ITS OWN TEMPLATE: one slice, so one attention op a layer and one combine
+    short = m._cp4_program(cp4.Round(512, 0, 2048))
+    assert built == [(512, None), (1024, None)], "the short round rebuilt its template"
+    assert short["attn"][(0, 0)][0] is m._cp4_templates[(512, None)]["attn"][(0, 0)][0]
+    assert (0, 1) not in short["attn"], "a one-slice round built a second slice's attention"
+    # and the short template's routed MoE binds the 2,048-token meta constant, not the 4,096 one
+    m2 = _prog_model()
+    metas = []
+    real_op = m2._op
+
+    def spy(recipe, layer, bind):
+        if "cp4/routed" in str(recipe.name):
+            metas.append((str(recipe.name), bind["meta"]))
+        return real_op(recipe, layer, bind)
+
+    m2._op = spy
+    m2._cp4_program_template(512, None)
+    assert metas and all(name.endswith("2048)") for name, _ in metas), metas[:3]
+    assert {meta for _, meta in metas} == {m2._cp4_moe_meta[512]}
+    assert m2._cp4_moe_meta[512] != m2._cp4_moe_meta[1024]
     m._cp4_warm_template()
-    assert built == [(1024, None)], "a second warm rebuilt the template"
+    assert built == [(512, None), (1024, None)], "a second warm rebuilt the template"
     # and the warm runs at LOAD, after the buffers it reads exist: `_cp4_attach` allocates them and only then
     # warms, so no address in the template can be a stale or absent buffer
     src = _inspect.getsource(_m.DeepSeekV41Gaudi._cp4_attach)

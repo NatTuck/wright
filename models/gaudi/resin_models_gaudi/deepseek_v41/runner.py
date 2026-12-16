@@ -405,6 +405,11 @@ class DeepSeekV41GaudiRunner:
         # WHERE THIS PREFILL GOES, FROM ONE DERIVATION. `plan_route` calls `selected`/`plan_round` and
         # returns the round itself, so the decision, the reason and the round cannot disagree.
         #
+        # THE GEOMETRY IS THE ROW'S: `C4.round_tps(m)` is every round width this process built (2,048-token
+        # rounds at tp=512 and 4,096-token rounds at tp=1024), and `plan_route` picks per row the smallest one
+        # whose round holds it. A 2,048-token prompt is therefore ONE unpadded tp=512 round and the rows of a
+        # 20k prompt keep the 4,096-token round.
+        #
         # TWO OF ITS THREE OUTCOMES ARE THE ORDINARY PATH AND NEITHER IS A FALLBACK:
         #   * SELECTION -- the row's prompt ends at or below `min_prompt` (2049 at TMAX=2048), so the
         #     ordinary path is the cheaper one. That is a choice, and it is the whole of the <= 2048 rule.
@@ -417,7 +422,7 @@ class DeepSeekV41GaudiRunner:
         #     exactly that.
         # The third outcome is the one this whole change is about: a row that SHOULD have been a round and
         # was not. That was a silent delegation to a different implementation, and it raises.
-        rnd, reason = C4.plan_route(m.cp4_tp, m.nranks, TMAX, rows, starts, lengths)
+        rnd, reason = C4.plan_route(C4.round_tps(m), m.nranks, TMAX, rows, starts, lengths)
         if reason is not None:
             _cp4_refuse(plan, reason, self.rank)
         if rnd is None:
@@ -445,7 +450,7 @@ class DeepSeekV41GaudiRunner:
             # a column that reads a non-zero value it never produced names a write that is MISSING rather than
             # a value that is wrong (the two are indistinguishable from a dump of uninitialised memory)
             for _n in ("x0", "x1", "x2"):
-                m.device.memset32(m.cp4.buf[_n], 0, m.cp4_tp * 4 * m.d.hidden)
+                m.device.memset32(m.cp4.buf[_n], 0, rnd.tp * 4 * m.d.hidden)
         # `RESIN_DS41_CP4_HOST_PROF`: the round's HOST phases, in ms, one line a round. The round's wall is
         # 1.63 s and its launches span 1.24 s, so ~0.39 s a round is host work between rounds -- and that host
         # time has four candidate homes: this program build (`_cp4_programs`, whose cache key carries
@@ -1073,22 +1078,22 @@ class DeepSeekV41GaudiRunner:
         # present with the sum still short points at the product instead of the assignment.
         from resin_models_gaudi.glm5_3_flash.layers import paged_shape as _ps
 
-        _psh, _Pp, _S = _ps(m.nranks * m.cp4_tp, m.cfg.num_experts_per_token,
-                            m.cfg.num_routed_experts, min_ps=64)
-        _bm = np.asarray(dev.d2h(b["dbg_bm"], (64 * m.nranks * m.cp4_tp,), np.int32)).reshape(
-            64, m.nranks * m.cp4_tp
+        _psh, _Pp, _S = _ps(m.nranks * rnd.tp, m.cfg.num_experts_per_token,
+                            m.cfg.num_routed_experts, min_ps=128)
+        _bm = np.asarray(dev.d2h(b["dbg_bm"], (64 * m.nranks * rnd.tp,), np.int32)).reshape(
+            64, m.nranks * rnd.tp
         )
         _gi = np.asarray(dev.d2h(b["dbg_gidx"], (_S,), np.int32))
         _live = int((_bm >= 0).sum())
         print(
-            f"[cp4asg] rank {self.rank} psh {_psh} P {_Pp} S {_S}: bm live {_live}/{64 * m.nranks * m.cp4_tp} "
-            f"gidx>=G {(int((_gi >= m.nranks * m.cp4_tp).sum()))}/{_S} gidx<0 {(int((_gi < 0).sum()))}/{_S} "
+            f"[cp4asg] rank {self.rank} psh {_psh} P {_Pp} S {_S}: bm live {_live}/{64 * m.nranks * rnd.tp} "
+            f"gidx>=G {(int((_gi >= m.nranks * rnd.tp).sum()))}/{_S} gidx<0 {(int((_gi < 0).sum()))}/{_S} "
             f"gidx head {_gi[:8].tolist()}",
             file=__import__("sys").stderr, flush=True,
         )
         print(
-            f"[cp4asg] rank {self.rank} sh addr {b['sh']:#x} (bf16, {2 * m.cp4_tp * m.d.hidden} B) "
-            f"sh_s addr {b['sh_s']:#x} (f32, {4 * m.cp4_tp} B)",
+            f"[cp4asg] rank {self.rank} sh addr {b['sh']:#x} (bf16, {2 * rnd.tp * m.d.hidden} B) "
+            f"sh_s addr {b['sh_s']:#x} (f32, {4 * rnd.tp} B)",
             file=__import__("sys").stderr, flush=True,
         )
         _E = m.cfg.num_routed_experts
@@ -1115,7 +1120,7 @@ class DeepSeekV41GaudiRunner:
             # consumed (its fp8 codes and per-token scale), the six routes, and the card's own routed product.
             # `moe_x` is (H, G) FP8 dim-0-contiguous, `moe_xs` (G,) f32, `moe_recv` (H, tp) bf16.
             _H = m.d.hidden
-            _G = m.nranks * m.cp4_tp
+            _G = m.nranks * rnd.tp
             # EVERY ONE OF THESE IS LAYER 0's, from the combine-section captures. They used to come straight
             # off `moe_x`/`moe_xs`/`moe_ids`/`moe_wts`/`moe_acc`, which are one buffer each and hold the LAST
             # layer's by the time the round ends -- comparing layer 39's activations and routes against layer
@@ -2261,11 +2266,19 @@ class DeepSeekV41GaudiRunner:
             return
         prompt = np.asarray(prompt, np.int64)
         start = rnd.real_end
-        n = min(rnd.round_tokens, len(prompt) - start)
+        # THE NEXT ROW IS THE PLANNER'S: a full chunk (the widest round's span) or the whole remainder, and
+        # its geometry is `route_tp`'s -- the same call `plan_route` makes. A prefetch built for the wrong
+        # width would gather rows the next round does not use and then discard them (the `_cp4_engram_begin`
+        # check is on `start`, `n_real` and the tokens), so the guess is the planner's own split:
+        # `min(chunk, remaining)`.
+        tps = C4.round_tps(m)
+        n = min(max(C4.row_tokens(t) for t in tps), len(prompt) - start)
         if n < C4.CP4_MIN_ROUND_TOKENS:
             return  # the next chunk is a tail the ordinary path serves: no round to prefetch for
         toks = prompt[start : start + n]
-        next_rnd = C4.Round(rnd.tp, start, n, rnd.ranks)
+        next_rnd = C4.Round(
+            C4.route_tp(n, C4.round_tps(m), rnd.ranks), start, n, rnd.ranks
+        )
         pin_next = self._cp4_pin_turn
         if self._cp4_pin_pending[pin_next]:
             # the set's previous copies (two rounds back) have landed: a query, not a stall
@@ -2522,12 +2535,19 @@ class DeepSeekV41GaudiRunner:
         self.executor = build_executor(self)
         self.forward = self.executor.forward
         if self.model.cp4_requested:
-            # The CP4 prefill takes a whole round a step, so one Engine prefill step must be one round.
-            if self.prefill_chunk_size != 4 * self.model.cp4_tp:
+            from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+            # The CP4 prefill takes a whole round a step, so one Engine prefill step must be one round. The
+            # chunk size is the WIDEST round's span (`4 * Tp` = 4,096) -- or a round width of its own (the
+            # short 2,048-token round, when every row of the plan is at most that wide): the Engine caps a
+            # prefill row at the chunk size AND at the layout's max_write, and a row wider than every round
+            # is the one chunking bug `plan_route` refuses.
+            _widths = {C4.row_tokens(t) for t in self.model.cp4_round_tps}
+            if self.prefill_chunk_size not in _widths:
                 raise ValueError(
                     f"the CP4 prefill runs one round a step: prefill_chunk_size is {self.prefill_chunk_size}, "
-                    f"but a round is 4 * Tp = {4 * self.model.cp4_tp} tokens (cp4.TP="
-                    f"{self.model.cp4_tp})"
+                    f"but a round is one of {sorted(_widths)} tokens (4 * Tp for tp in "
+                    f"{self.model.cp4_round_tps})"
                 )
             self._cp4_upload_programs: dict = {}
             # the round's pinned host staging, double-buffered: one dict of pinned arrays a set (allocated on
@@ -3052,7 +3072,7 @@ class DeepSeekV41GaudiRunner:
             if plan is not None and plan.phase == BatchPhase.PREFILL:
                 rows, starts, lengths = _cp4_plan(plan)
                 rnd, reason = C4.plan_route(
-                    self.model.cp4_tp, self.model.nranks, TMAX, rows, starts, lengths
+                    C4.round_tps(self.model), self.model.nranks, TMAX, rows, starts, lengths
                 )
                 if reason is not None:
                     _cp4_refuse(plan, reason, self.rank)

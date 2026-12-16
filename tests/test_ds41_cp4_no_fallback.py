@@ -154,6 +154,30 @@ def test_a_prompt_at_or_below_the_policy_threshold_takes_the_ordinary_path():
         assert stub.called == ["ordinary"]
 
 
+def test_the_runner_routes_with_the_models_round_geometries(monkeypatch):
+    """The route is asked with the MODEL's round geometries (`C4.round_tps(m)`): a process that built the
+    2,048-token round as well (`cp4_round_tps = (512, 1024)`) routes a 2,048-token prompt to it, and a stub
+    that names only `cp4_tp` keeps its single-geometry route."""
+    seen = []
+    real_route = C4.plan_route
+
+    def route(tp, *args, **kwargs):
+        seen.append(tp)
+        return None, None
+
+    monkeypatch.setattr(C4, "plan_route", route)
+    stub = runner(ordinary=True)
+    assert Runner._forward_cp4(stub, plan(1, [0], [2048])) == "ordinary"
+    assert seen == [(1024,)], seen
+    stub = runner(ordinary=True)
+    stub.model.cp4_round_tps = (512, 1024)
+    assert Runner._forward_cp4(stub, plan(1, [0], [2048])) == "ordinary"
+    assert seen == [(1024,), (512, 1024)], seen
+    # and the real router takes the short round for that row
+    rnd, reason = real_route((512, 1024), RANKS, TMAX, 1, [0], [2048])
+    assert reason is None and rnd == C4.Round(512, 0, 2048, RANKS) and not rnd.is_padded
+
+
 # ---------------------------------------------------------------- allowed: the tail
 
 

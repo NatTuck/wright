@@ -239,10 +239,16 @@ VISION_MAX_IMAGE_TOKENS = 1024
 # nothing was measured on. `CP4` alone decides WHETHER this process runs the CP4 prefill.
 CP4 = os.environ.get("RESIN_DS41_CP4")
 CP4_TP = C4.TP
+# The round geometries this process BUILDS: the shipped round (4 * 1,024 = 4,096 tokens) and the short round
+# (4 * 512 = 2,048 tokens). `plan_route` picks per ROW the smallest one whose round holds it, so a 2,048-token
+# prompt is one unpadded 2,048-token round and a longer prompt's rows keep the 4,096-token round. Both
+# geometries' graphs, templates and per-round constants live in one process; the BUFFERS are sized for the
+# widest (`CP4_TP`) and a short round binds their first half.
+CP4_ROUND_TPS = tuple(t for t in C4.ROUND_TPS if t <= CP4_TP)
 # The tokens one Engine prefill row may write: a CP4 round is ranks * Tp tokens and the Engine caps a row at
-# the cache layout's window-group max_write_tokens, so a CP4 build declares the round's whole span (otherwise
-# the planner splits every round into 2048-token rows that are not rounds). Off, it stays the largest ordinary
-# prefill bucket.
+# the cache layout's window-group max_write_tokens, so a CP4 build declares the widest round's whole span
+# (otherwise the planner splits every round into 2048-token rows that are not rounds). Off, it stays the
+# largest ordinary prefill bucket.
 CP4_WRITE = C4.row_tokens(CP4_TP) if C4.requested(CP4) else TMAX
 # RESIN_DS41_CP4_VERIFY=0 skips the startup byte-for-byte gate on the replicated arena (it reads every
 # replicated shard back and compares it with the TP4 weight it came from, ~2.8 GiB of device reads a rank)
@@ -975,16 +981,27 @@ class DeepSeekV41Gaudi:
         """Whether this process asked for the CP4 prefill at all (the switch, not the prompt)."""
         return C4.requested(CP4)
 
+    @property
+    def cp4_round_tps(self) -> tuple[int, ...]:
+        """The round geometries this process built: `CP4_ROUND_TPS` (512 and 1024 at the shipped width).
+
+        ONE SOURCE for the runner, the gate scripts and `cp4_round`: `C4.round_tps(model)` reads this, so the
+        route a diagnostic reports is the route the runner takes.
+        """
+        return CP4_ROUND_TPS
+
     def cp4_round(self, prompt_tokens: int, start_pos: int = 0) -> C4.Round | None:
         """The CP4 round this prefill takes, or None when the ordinary full-layer path serves it.
 
-        The policy threshold ``CP4_MIN_TOKENS`` decides: a prompt of at least that many tokens is CP4's (a
-        padded round at 2,048 is cheaper than the ordinary path), and a shorter prompt keeps the ordinary
-        path -- which is what keeps the Engine from planning a row wider than either path can carry.
+        The policy threshold ``CP4_MIN_TOKENS`` decides: a prompt of at least that many tokens is CP4's, and a
+        shorter prompt keeps the ordinary path -- which is what keeps the Engine from planning a row wider
+        than either path can carry. The round's GEOMETRY is `C4.route_tp`'s: the smallest round that holds the
+        row, so a 2,048-token prompt is one unpadded `tp = 512` round.
         """
         if not C4.selected(CP4, self.cp4_tp, prompt_tokens, self.nranks, TMAX):
             return None
-        return C4.plan_round(self.cp4_tp, start_pos, prompt_tokens, self.nranks)
+        tp = C4.route_tp(prompt_tokens - start_pos, self.cp4_round_tps, self.nranks)
+        return C4.plan_round(tp, start_pos, prompt_tokens, self.nranks)
 
     def _cp4_attach(self, *, left_after_arena: int) -> None:
         """Replicate the unsharded attention and shared-expert weights onto every rank, gate the gather
@@ -1163,7 +1180,13 @@ class DeepSeekV41Gaudi:
         return attn, shared, self.d
 
     def _cp4_buffers(self) -> None:
-        """The round's activation, seam and global-MoE buffers (``cp4.ACTIVATIONS``), by name."""
+        """The round's activation, seam and global-MoE buffers (``cp4.ACTIVATIONS``), by name.
+
+        SIZED FOR THE WIDEST GEOMETRY (``self.cp4_tp``, 1,024 tokens a rank): a short round (``tp = 512``, one
+        slice a rank) binds the first half of every one of these buffers, which is what lets one allocation
+        serve both round widths. Only the per-geometry constants whose VALUE depends on the round's token
+        count are separate allocations (``_cp4_moe_meta``).
+        """
         cfg, tp = self.cfg, self.cp4_tp
         H, D, hc = cfg.hidden_size, cfg.head_dim, cfg.hc_mult
         heads = cfg.num_attention_heads
@@ -1349,11 +1372,13 @@ class DeepSeekV41Gaudi:
         b["moe_pack"] = buf(C4.MOE_AG_PACK_BYTES(tp, H))
         b["moe_gather"] = buf(self.nranks * C4.MOE_AG_PACK_BYTES(tp, H))
         # the routed graph's assignment, made readable: which page row each (token, route) got, and the row
-        # of no token. Sizes are the graph's own `paged_shape(G, top, experts, min_ps=64)`.
+        # of no token. Sizes are the graph's own `paged_shape(G, top, experts, min_ps=128)` -- the CP4 routed
+        # graphs are built with `min_page=128` (see `_cp4_graphs`), so the widest geometry's sizes are the
+        # largest any geometry binds.
         from resin_models_gaudi.glm5_3_flash.layers import paged_shape as _ps
 
         _psh, _P, _S = _ps(self.nranks * tp, self.cfg.num_experts_per_token,
-                           self.cfg.num_routed_experts, min_ps=64)
+                           self.cfg.num_routed_experts, min_ps=128)
         b["dbg_gidx"] = buf(4 * _S)
         b["dbg_cntm"] = buf(4 * 24 * self.cfg.num_routed_experts)
         b["dbg_po"] = buf(4 * self.cfg.num_routed_experts)
@@ -1453,12 +1478,18 @@ class DeepSeekV41Gaudi:
             np.array([0, -1] + [0] * 62, np.int32)
         )
         self._cp4_loff0 = b["cp4_loff0"]
-        # the routed MoE's meta: one round-global entry (pos0 0, the round's G tokens). The fill's TMAX-wide
-        # `meta` is never written for a round, and moe_cnt/moe_asg read meta[1] as the token count -- so the
-        # MoE routed ZERO tokens and only the shared expert survived the combine.
-        b["moe_meta"] = self._cp4_const(
-            np.array([0, self.nranks * tp, 0, 0, 0, 0, 0, 0], np.int32)
-        )
+        # the routed MoE's meta: one round-global entry (pos0 0, the round's G tokens). PER GEOMETRY, because
+        # word 1 IS the round's token count and the routed graph reads it as T: a tp=512 round hands the graph
+        # 2,048 and a tp=1024 round 4,096. The other constants the routed/combine graphs bind are reusable
+        # as they are -- `moe_identity`/`moe_one_w`/`moe_one_s` are the same values over their first tp
+        # entries and `cp4_zero_b`/`cp4_zero` are zeros, so the widest geometry's buffers hold both.
+        self._cp4_moe_meta = {
+            t: self._cp4_const(
+                np.array([0, self.nranks * t, 0, 0, 0, 0, 0, 0], np.int32)
+            )
+            for t in self.cp4_round_tps
+        }
+        b["moe_meta"] = self._cp4_moe_meta[self.cp4_tp]
         # the round's own INDEX tables (the fill writes these for a plan row; a round is 4*Tp tokens, so
         # without them every compressed layer selected its keys out of the previous ordinary step's tables)
         for r in (1, 2):
@@ -1535,13 +1566,17 @@ class DeepSeekV41Gaudi:
         return self.cp4.buf["cp4_eg_emb"] + 4 * 256 * J * C4.R * (slice_ * len(self._cp4_eg_layers) + e)
 
     def _cp4_warm_template(self) -> None:
-        """Build the round's op-list TEMPLATE at load, not on the first round's critical path.
+        """Build the round's op-list TEMPLATES at load, not on the first round's critical path.
 
-        `_cp4_program_template` is geometry-independent (one a `tp`) and costs 535-547 ms once a process; it
+        `_cp4_program_template` is geometry-independent (one a ``tp``) and costs 535-547 ms once a process; it
         used to be built inside the FIRST round's `_cp4_program`, i.e. after the prompt arrived and on the
         prefill's wall. Every address it reads -- the step tables, the CP4 buffers, the arena and its state --
         exists by the end of `_cp4_attach`, so it is built here and parked in the SAME cache `_cp4_program`
         reads, under the SAME key, so the first round re-lists it and nothing is built twice.
+
+        ONE TEMPLATE A ROUND GEOMETRY: a 2,048-token prompt is a `tp = 512` round and must not pay for its
+        template on the request's wall any more than a 4,096-token one does, so every geometry in
+        `cp4_round_tps` is warmed here.
         """
         if self._cp4_capture:
             # the capture key is the round's OWNER, a property of the prompt rather than the model: a prebuild
@@ -1549,15 +1584,16 @@ class DeepSeekV41Gaudi:
             # round as it always did.
             return
         templates = self.__dict__.setdefault("_cp4_templates", {})
-        key = (self.cp4_tp, None)
-        if key in templates:
-            return
-        _t0 = time.perf_counter()
-        templates[key] = self._cp4_program_template(self.cp4_tp, None)
-        _evidence(
-            f"ds41 CP4 rank {self.rank}: program template built at load "
-            f"({1e3 * (time.perf_counter() - _t0):.0f} ms, tp {self.cp4_tp})"
-        )
+        for tp in self.cp4_round_tps:
+            key = (tp, None)
+            if key in templates:
+                continue
+            _t0 = time.perf_counter()
+            templates[key] = self._cp4_program_template(tp, None)
+            _evidence(
+                f"ds41 CP4 rank {self.rank}: program template built at load "
+                f"({1e3 * (time.perf_counter() - _t0):.0f} ms, tp {tp})"
+            )
 
     def _cp4_program(self, rnd: C4.Round) -> dict:
         """The CP4 round's launches, by section: what ``native.cp4_program`` walks.
@@ -2227,8 +2263,8 @@ class DeepSeekV41Gaudi:
                     )
 
                     _hq_w = cfg.moe_intermediate_size // self.nranks
-                    _hq_S = _psq(self.nranks * self.cp4_tp, cfg.num_experts_per_token,
-                                 cfg.num_routed_experts, min_ps=64)[2]
+                    _hq_S = _psq(G, cfg.num_experts_per_token,
+                                 cfg.num_routed_experts, min_ps=128)[2]
                     prog.setdefault("combine_capture", []).append(
                         (
                             layer,
@@ -2236,13 +2272,13 @@ class DeepSeekV41Gaudi:
                             # of the round belong to the LAST layer and index the wrong rows of layer 0's
                             # capture (three of six were empty, which is what a layer mismatch looks like)
                             [("hq", b["dbg_hq"], _hq_w * _hq_S), ("hsl", b["dbg_hsl"], 4 * _hq_S),
-                             ("bm0", b["dbg_bm"], 4 * 64 * self.nranks * self.cp4_tp),
+                             ("bm0", b["dbg_bm"], 4 * 64 * G),
                              ("gidx0", b["dbg_gidx"], 4 * _hq_S),
-                             ("moe_x0", b["moe_x"], cfg.hidden_size * self.nranks * self.cp4_tp),
-                             ("moe_xs0", b["moe_xs"], 4 * self.nranks * self.cp4_tp),
-                             ("moe_ids0", b["moe_ids"], 4 * 64 * self.nranks * self.cp4_tp),
-                             ("moe_wts0", b["moe_wts"], 4 * 64 * self.nranks * self.cp4_tp),
-                             ("moe_acc0", b["moe_acc"], 2 * cfg.hidden_size * self.nranks * self.cp4_tp)],
+                             ("moe_x0", b["moe_x"], cfg.hidden_size * G),
+                             ("moe_xs0", b["moe_xs"], 4 * G),
+                             ("moe_ids0", b["moe_ids"], 4 * 64 * G),
+                             ("moe_wts0", b["moe_wts"], 4 * 64 * G),
+                             ("moe_acc0", b["moe_acc"], 2 * cfg.hidden_size * G)],
                             [b["cap_hq"], b["cap_hsl"], b["cap_bm0"], b["cap_gidx0"],
                              b["cap_moe_x"], b["cap_moe_xs"], b["cap_moe_ids"], b["cap_moe_wts"],
                              b["cap_moe_acc"]],
@@ -2339,7 +2375,7 @@ class DeepSeekV41Gaudi:
             ]
             prog["moe"][layer] = self._op(
                 self.r["cp4/routed", G], layer,
-                {"meta": b["moe_meta"], "cp4_xq": b["moe_x"], "cp4_xs": b["moe_xs"],
+                {"meta": self._cp4_moe_meta[tp], "cp4_xq": b["moe_x"], "cp4_xs": b["moe_xs"],
                  "cp4_ids": b["moe_ids"], "cp4_wts": b["moe_wts"], "cp4_moe_acc": b["moe_acc"],
                  "cp4_zero_b": b["cp4_zero_b"], "cp4_zero": b["cp4_zero"],
                  "cp4_dbg_gidx": b["dbg_gidx"], "cp4_dbg_bm": b["dbg_bm"],
@@ -2764,7 +2800,7 @@ class DeepSeekV41Gaudi:
         """
         dev, cfg = self.device, self.cfg
         attn, shared, routed = self._cp4_dims()
-        R, G = C4.R, self.nranks * self.cp4_tp
+        R = C4.R
         s = Shape(R, True)
         graphs: dict[tuple, object] = {}
         # the round's head runs on ONE column, and that column's ffn partial is COMPLETE on the owner (CP4 does
@@ -2790,9 +2826,37 @@ class DeepSeekV41Gaudi:
         # ONE combine a layer over the whole per-rank width (both slices, T = tp): the two slice launches ran
         # the same kernel twice on half the columns each (80 launches a round, 28 ms isolated at 20k); the
         # slices are contiguous columns in every buffer it reads, and `moe_identity`/`moe_one_w`/`moe_one_s`
-        # are already sized `tp`
-        graphs["cp4/add", self.cp4_tp] = L.cp4_moe_add_graph(dev, attn, self.cp4_tp)
-        graphs["cp4/routed", G] = L.cp4_routed_graph(dev, routed, G, capture=self._cp4_capture)
+        # are already sized `tp`. ONE GRAPH A ROUND GEOMETRY: a 2,048-token round combines 512 columns a rank,
+        # not 1,024, and the graph declares its T (a 1,024-column graph over a 512-token round would read the
+        # next slice's columns -- stale data -- and write them back into `p_ffn`, so the geometry's own graph
+        # is the only honest one).
+        for _tp in self.cp4_round_tps:
+            graphs["cp4/add", _tp] = L.cp4_moe_add_graph(dev, attn, _tp)
+        # THE ROUTED MoE, ONE GRAPH A ROUND GEOMETRY (`G = 4 * tp`): the global token set is the round's, so a
+        # 2,048-token round routes 2,048 tokens, not 4,096. `min_page=128` (not the 64 default): at G = 2,048
+        # the default's `2 * G * top / experts` = 64 picks PS = 64, which `paged_shape`'s own measurement
+        # refuses for this expert geometry (PS 64 materialises the decoded weights in DRAM workspace, 4.6 GiB
+        # and 5.17 ms a launch against 4.30 ms at PS 128); `min_page=128` keeps PS = 128 at BOTH widths (at
+        # G = 4,096 it is what the default already chose, so the shipped graph is unchanged).
+        for _tp in self.cp4_round_tps:
+            graphs["cp4/routed", self.nranks * _tp] = L.cp4_routed_graph(
+                dev, routed, self.nranks * _tp, min_page=128, capture=self._cp4_capture
+            )
+        # the compressor's send staging declares its block count (`ceil(stage_rows / ARENA_BLOCK_ROWS)`), and
+        # the blocks are ONE at every round geometry (776 rows at tp=1024, 388 at tp=512), so the one graph
+        # `cp4/cmp` serves both. Asserted rather than assumed: a geometry whose stage crosses a block boundary
+        # would silently bind a stage one block short.
+        _stage_blocks = {}
+        for _tp in self.cp4_round_tps:
+            _sr = C4.comp_seam(
+                C4.Round(_tp, 0, self.nranks * _tp, self.nranks), 2, 1
+            ).stage_rows(_tp)
+            _stage_blocks[_tp] = -(-_sr // C4.ARENA_BLOCK_ROWS)
+        if len(set(_stage_blocks.values())) != 1:
+            raise RuntimeError(
+                f"the CP4 compressor's send staging needs different arena block counts a round geometry "
+                f"({_stage_blocks}): one `cp4/cmp` graph cannot serve them"
+            )
         stage_rows = C4.comp_seam(
             C4.Round(self.cp4_tp, 0, self.nranks * self.cp4_tp, self.nranks), 2, 1
         ).stage_rows(self.cp4_tp)
