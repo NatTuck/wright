@@ -68,14 +68,15 @@ def main() -> None:
         gemm_ms = timeit(rc.launch)
         lg.g.destroy()
 
-        # a valid slot record: every slot sees keys [0, C), 128 columns each, ratio 1
-        rec = np.zeros((S, 8), np.int32)
-        rec[:, 0] = 0
-        rec[:, 2] = np.arange(S) * QB      # qpos0
-        rec[:, 3] = 0                       # key0
-        rec[:, 4] = C                       # klen
-        rec[:, 5] = np.arange(S) * QB      # tok0
-        rec[:, 6] = 1
+        # a valid slot record: every slot sees keys [0, C), 128 columns each, ratio 1. (IX_SLOT_STRIDE, S):
+        # the graphs declare `ix_slots` (IX_SLOT_STRIDE, S) and the kernels address it as {lanes, slot}.
+        rec = np.zeros((L.IX_SLOT_STRIDE, S), np.int32)
+        rec[0, :] = 0
+        rec[2, :] = np.arange(S) * QB      # qpos0
+        rec[3, :] = 0                      # key0
+        rec[4, :] = C                      # klen
+        rec[5, :] = np.arange(S) * QB      # tok0
+        rec[6, :] = 1
         rec_b = _malloc_upload(device, rec)
         w_b = _malloc_upload(device, np.full((NH, T), 0.5, np.float32))
         sq_b = _malloc_upload(device, np.ones((M, S), np.float32))
@@ -85,7 +86,7 @@ def main() -> None:
         lg = L.LayerGraph(device, f"scale_qacc_C{C}", d, T)
         lg.node("rg_ds_ix_qacc_tile_f32",
                 [lg.input("sc", (C, M, S), L.BF16), lg.input("w", (NH, T), F32),
-                 lg.input("slots", (8, S), I32), lg.input("score", (C, T), F32),
+                 lg.input("slots", (L.IX_SLOT_STRIDE, S), I32), lg.input("score", (C, T), F32),
                  lg.input("sq", (M, S), F32), lg.input("sk", (C, S), F32)],
                 [lg.input("sink", (64, 1), I32)], struct.pack("f", L.INDEX_SCALE))
         rc = recipes.compile(lg.g)
