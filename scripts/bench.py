@@ -962,6 +962,20 @@ def _run_rank(
             finally:
                 _empty_report(report_path)
             raise SystemExit(0)
+        # THE MIXED-LENGTH PREFILTER GATE: one long row turns pfsel on while one short row keeps sparse off,
+        # gating c01edf0's per-column ix_visc on device (see scripts/mixed_prefilter_gate.py).
+        if os.environ.get("RESIN_MIXED_PREFILTER_GATE"):
+            from scripts.mixed_prefilter_gate import run_mixed_prefilter_gate
+
+            if worker is not None and not groups.is_driver:
+                _empty_report(report_path)
+                raise SystemExit(0)
+            try:
+                if rank == 0:
+                    run_mixed_prefilter_gate(engine, raw, spec, checkpoint, options)
+            finally:
+                _empty_report(report_path)
+            raise SystemExit(0)
         # the needle gate is switched by an ENVIRONMENT variable, not an option: `run_benchmark` forwards the
         # options through three signatures and a dict, and one of them drops a key it does not know
         if os.environ.get("RESIN_NEEDLE_DEPTHS"):
@@ -1127,6 +1141,7 @@ DIAGNOSTIC_MODES = (
     "RESIN_PREFILL_SEQ",
     "RESIN_PREFILL_GATE",
     "RESIN_CP4_POOL_PROBE",
+    "RESIN_MIXED_PREFILTER_GATE",
     "RESIN_NEEDLE_DEPTHS",
 )
 
