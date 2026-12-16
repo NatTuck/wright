@@ -1641,7 +1641,10 @@ def index_chain_graph(
     for i in range(tiles):
         base = lg.input(f"ix_gb{i}", (1,), I32)
         tile = lg.tensor((rows, T), F32)
-        m = lg.tensor((K, T), F32)
+        # the fused tile merge never materialises the (K, T) merge buffer, so don't declare it either: an
+        # unused graph-local tensor still occupies its section (20 MiB a tile at T=2048)
+        fused = IX_FUSED_MERGE and not IX_SPLIT_MERGE and stop == "merge"
+        m = None if fused else lg.tensor((K, T), F32)
         rnext = lg.tensor((run, T), F32)
         pnext = lg.tensor((run, T), I32)
         first_nodes = []
@@ -1776,7 +1779,7 @@ def index_chain_graph(
         # tile's running set lands in the persistent ix_rout/ix_pout so the next G-tile recipe can carry it.
         lo, li = (lslots, ilist) if i == tiles - 1 else (lg.tensor((8, T), I32), lg.tensor((run, T), I32))
         rn, pn = (rout, pout) if i == tiles - 1 else (rnext, pnext)
-        if IX_FUSED_MERGE and not IX_SPLIT_MERGE and stop == "merge":
+        if fused:
             # THE FUSED TILE MERGE: a stats node (gvis + thr + bcnt over the virtual merge buffer
             # m[r] = r < run ? rprev[r] : scored[r - run]) and a merge node reading rprev/scored directly --
             # the five per-tile merge nodes become two and the (K, T) merge buffer is never materialised.
