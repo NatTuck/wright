@@ -142,10 +142,10 @@ def _fixture(device, recipes, rng, T, B, pattern):
         "ix_qs": np.ones(W, np.float32),
         "ix_w": ix_w,
         "ix_vis": vis,
-        "ix_cbase": rec,
         "dep": np.zeros(64, np.float32),
     }
     addr = {n: _malloc_upload(device, a) for n, a in common.items()}
+    addr["ix_cbase"] = rec  # a device address (the slot-record table), not an upload
     addr["q8"] = q8
     return d, addr, rec, gb, stride, KT, pages, NB, S, qb, vis
 
@@ -165,7 +165,7 @@ def test_decode_rows_arm_matches_one_pass_selection(device, recipes, T):
     lst = _malloc_upload(device, np.zeros((T, L.INDEX_RUN), np.int32))
     lsl = _malloc_upload(device, np.zeros((T, 8), np.int32))
     thr = _malloc_upload(device, np.zeros((T, 64), np.int32))
-    sinks = [_malloc_upload(device, np.zeros((1, 64), np.int32)) for _ in range(2 * 8)]
+    sinks = [_malloc_upload(device, np.zeros((1, 64), np.int32)) for _ in range(2 * B)]
     big = _malloc_upload(device, np.zeros((T, KT), np.float32))
     lst_r = _malloc_upload(device, np.zeros((T, L.INDEX_RUN), np.int32))
     lsl_r = _malloc_upload(device, np.zeros((T, 8), np.int32))
@@ -234,5 +234,6 @@ def test_decode_rows_arm_matches_one_pass_selection(device, recipes, T):
     finally:
         if q8_new is not None:
             device.free(q8_new)
-        for a in {slab, lst, lsl, thr, big, lst_r, lsl_r, tile, rec, gb, *sinks, *addr.values()}:
+        addrs = [v for k, v in addr.items() if k != "q8"]  # q8 is the numpy copy, not an address
+        for a in {slab, lst, lsl, thr, big, lst_r, lsl_r, tile, rec, gb, *sinks, *addrs}:
             device.free(a)
