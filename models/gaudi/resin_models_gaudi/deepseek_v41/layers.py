@@ -1307,7 +1307,22 @@ def index_score_g_graph(
     pages, loff = lg.input("cmp_blocks", (cpages, T), I32), lg.input("cmp_loff", (64,), I32)
     arena = lg.arena(blocks)
     slab = lg.input("ix_score", (kvis, cols), F32)
-    prev = -1
+    # THE STAGING WINDOW: tile i's first nodes wait for tile i - window's last node, so at most `window`
+    # tiles' staging is live at once (the compiler aliases `window` staging sets) and the tiles in between
+    # run concurrently. window 1 is the old serial chain (every tile waited for its predecessor); the
+    # budget is the chain's own IX_CHAIN_WINDOW (16 MiB), so the workspace stays bounded as the tiles'
+    # staging is: qs/sq + codes/scales/ktab + dec + sc + tile.
+    staging = (
+        INDEX_DIM * M * S
+        + M * S * 4
+        + C * (INDEX_DIM // 2 + INDEX_DIM // 32) * S
+        + C * S * 4
+        + INDEX_DIM * C * S
+        + C * M * S * 4
+        + C * T * 4
+    )
+    window = max(1, min(g, IX_SCORE_WINDOW // max(1, staging)))
+    lasts: list[int] = []
     for i in range(g):
         # per-tile graph-local staging (the chain's pattern): the dep chain makes the previous tile's dead, so
         # the compiler aliases them -- one workspace, G tiles
@@ -1329,9 +1344,9 @@ def index_score_g_graph(
             [codes, scales, sk, ktab, ids],
             struct.pack("ii", CMP_PAGE_ROWS, 0),  # shared=0
         )
-        if prev >= 0:  # tile i's gather waits for tile i-1's qacc: the staging is reused
-            lg.g.dep(prev, nq)
-            lg.g.dep(prev, ng)
+        if i >= window:  # tile i's key prep waits for tile i - window's place: the staging is reused
+            lg.g.dep(lasts[i - window], nq)
+            lg.g.dep(lasts[i - window], ng)
         lg.node("reshape", [codes], [codes2])
         lg.node("reshape", [scales], [scales2])
         lg.node("reshape", [ktab], [ktab2])
@@ -1356,11 +1371,13 @@ def index_score_g_graph(
             [lg.input(f"ix_sink{i}", (64, 1), I32), tile],
             struct.pack("f", INDEX_SCALE),
         )
-        prev = lg.g.node(
-            "rg_ix_tile_place_f32",
-            [tile, slab, table, lg.input(f"ix_gb{i}", (1,), I32)],
-            [lg.input(f"ix_psink{i}", (64, 1), I32)],
-            struct.pack("ii", kvis, C),  # (kvis, keys): tile = gb[0] / keys
+        lasts.append(
+            lg.g.node(
+                "rg_ix_tile_place_f32",
+                [tile, slab, table, lg.input(f"ix_gb{i}", (1,), I32)],
+                [lg.input(f"ix_psink{i}", (64, 1), I32)],
+                struct.pack("ii", kvis, C),  # (kvis, keys): tile = gb[0] / keys
+            )
         )
     return lg.g
 
@@ -1498,6 +1515,7 @@ def index_select_graph(
 
 
 INDEX_TILE = 2048  # index keys per tile (one launch's chunk of a slot)
+IX_SCORE_WINDOW = 16 << 20  # bytes of score-tile staging that may be live at once (the chain's own window)
 INDEX_RUN = INDEX_TOP  # the rows of a tile group's running candidates (the top entries so far)
 # The merge can run as ONE kernel (three reductions per listed entry: one to find the next entry and two to
 # broadcast the position and the score at the chosen lane to the slot's lane) or as TWO nodes (`ds_ix_lanes` +
@@ -1955,6 +1973,38 @@ def index_select_plain_graph(device: Device, dims: Dims, tokens: int, scores: in
         [score, vis, thr, cnt, gsum, lg.input("ix_cbase", (IX_SLOT_STRIDE, 1), I32)],
         [lg.input("ix_list", (INDEX_TOP, T), I32), lg.input("ix_lslots", (8, T), I32)],
         struct.pack("iii", max(1, 48 // T), INDEX_TOP, d.heads),
+    )
+    return lg.g
+
+
+def index_cand_src_graph(
+    device: Device, dims: Dims, tokens: int, scores: int, cand_blocks: int
+) -> Graph:
+    """The candidate source's block publication over the rows-arm score slab: each column's top
+    ``cand_blocks`` blocks of 8 (NATURAL block order, ``ds_ix_bmax_nat``) as ``cand_list``/``cand_slots`` for
+    the sparse decode arm's user layers (plus ``cand_bmax``/``cand_thr``, the same buffers the chain's bmax
+    arm binds). Reads the slab ``ix_score`` (scores, T) and the column's visible entries ``ix_vis`` (T,);
+    ``ix_visb`` (T,) is the column's visible block count (the fill's ``ix_visb``); ``ix_gbase`` is the slab's
+    first block (0). Four nodes, all the existing kernels: bmax over the slab, the threshold, the counts and
+    the listing (``H = 0``, the block-list record)."""
+    d, T, K = dims, tokens, scores
+    KB = K // 8
+    lg = LayerGraph(device, f"ix_candsrc_T{T}_K{K}_B{cand_blocks}", d, T)
+    score, vis = lg.input("ix_score", (K, T), F32), lg.input("ix_vis", (T,), I32)
+    visb = lg.input("ix_visb", (T,), I32)
+    bmax = lg.input("cand_bmax", (KB, T), F32)
+    cthr = lg.input("cand_thr", (64, T), I32)
+    # ix_none: the zeroed const table (the slab's first block is 0; the same zeros bind ix_cbase below)
+    lg.node("rg_ds_ix_bmax_nat_f32", [score, vis, lg.input("ix_none", (1,), I32)], [bmax])
+    lg.node("rg_ix_thr_f32", [bmax, visb], [cthr], struct.pack("i", cand_blocks))
+    groups = -(-KB // 4096)
+    cnt, gsum = lg.tensor((64 * groups, T), I32), lg.tensor((groups, T), I32)
+    lg.node("rg_ix_bcnt_f32", [bmax, visb, cthr], [cnt, gsum])
+    lg.node(
+        "rg_ix_list_f32",
+        [bmax, visb, cthr, cnt, gsum, lg.input("ix_cbase", (IX_SLOT_STRIDE, 1), I32)],
+        [lg.input("cand_list", (cand_blocks, T), I32), lg.input("cand_slots", (8, T), I32)],
+        struct.pack("iii", max(1, 48 // T), cand_blocks, 0),
     )
     return lg.g
 

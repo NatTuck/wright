@@ -137,21 +137,39 @@ def test_the_consumer_keeps_the_sparse_arm_only_after_the_source():
 
 
 def test_the_decode_step_uses_the_rows_arm():
-    """Decode runs the rows arm: every key tile scored once into the (kvis, T) slab, ONE plain one-pass
-    selection per layer, no running set and no per-tile merge chain.
+    """Decode: the SOURCE layers (before and including the candidate source) run the rows arm -- every key
+    tile scored once into the (kvis, T) slab, ONE selection per layer (the plain one-pass selection below the
+    fill's pfsel gate, the radix threshold above it), no running set and no per-tile merge chain. The
+    candidate source also publishes cand_list/cand_slots from the slab (`ixcand`) for the user layers.
 
-    The prefilter stays prefill-only for now: its 576-block superset proof covers keys strictly above the cut,
-    and a decode slab can have many equal scores at the cut (the plain selection is exact by construction).
-    The tiled chain's candidate arms are not emitted at decode at all.
+    The USER layers (after the candidate source) keep the chain's sparse candidate arm at decode: it scores
+    only the candidate source's top-candidate_topk_blocks blocks of 8 (16384 keys) instead of every key.
+    The prefilter stays prefill-only: its 576-block superset proof covers keys strictly above the cut, and a
+    decode slab can have many equal scores at the cut. Decode's second arm is the RADIX selection
+    (`ixr_selr`, the same 512th-largest threshold across all cores) -- never the prefilter.
     """
     m = _model()
-    for layer in (2, 20, 24):
+    for layer in (2, 20):
         ops = _ops(m, layer, rows=True)
         assert "ixc2" not in ops and "ixsp" not in ops, (layer, sorted(ops))
-        assert ops["ixpf"] is None, (layer, "decode must select with the plain one-pass selection")
+        assert ops["ixpf"] is not None, (layer, "decode's second selection arm is the radix threshold")
         assert ops["ixdense"] == [], (layer, "the dense arm is prefill-only")
         assert len(ops["ixchunks"]) == 1, (layer, "one column chunk at T=1")
         scores, sel, pf = ops["ixchunks"][0]
-        assert scores == ops["ixp"] and pf is None
+        assert scores == ops["ixp"] and pf is ops["ixpf"]
         assert len(scores) == m.ix_chain_recipes(m.cfg.compress_ratios[layer])
         assert sel is ops["ixsel"]
+        ratio = m.cfg.compress_ratios[layer]
+        assert ("ixr_selr", M.Shape(1, False), ratio) in m.r.keys, m.r.keys
+        assert ("ixr_selpf", M.Shape(1, False), ratio) not in m.r.keys, m.r.keys
+        if layer == 20:  # the candidate source publishes the candidate block list from the slab
+            assert len(ops["ixcand"]) == 1, ops["ixcand"]
+            assert ("ixr_cand", M.Shape(1, False), ratio) in m.r.keys, m.r.keys
+        else:
+            assert ops["ixcand"] == [], layer
+    # the user layers keep the sparse candidate arm
+    for layer in (24, 32, 36):
+        ops = _ops(m, layer, rows=True)
+        assert "ixchunks" not in ops, (layer, sorted(ops))
+        assert "ixc2" in ops and "ixsp" in ops, (layer, sorted(ops))
+        assert ops["ixp"], layer

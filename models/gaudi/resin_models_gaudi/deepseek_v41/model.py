@@ -3373,6 +3373,24 @@ class DeepSeekV41Gaudi:
         # the cut. Registering it only for prefill keeps the decode shapes' recipe set smaller.
         if s.prefill:
             out["ixr_selpf", s, r] = L.index_select_graph(dev, d, cols, kvis, prefilter=PREFILTER_BLOCKS)
+        else:
+            # DECODE's long-context selection. `index_select_plain_graph`'s ix_thr bisects the 512th-largest
+            # key in 32 passes over the column's visible keys on ONE member per column, and it holds the keys
+            # in VLM only up to NV * 64 = 20480 (a decode column at 200k sees 200,000 ratio-1 keys = 32 passes
+            # over 800 KB on one TPC, ~0.4 ms a layer). The radix selection (ix_rcnt/ix_rsel: 8 passes,
+            # 24 // T members a column, all TPCs) computes the same 512th-largest threshold. The fill's
+            # Counts::pfsel register (visible key tiles >= PREFILTER_MIN_CHUNKS = 16 = 32768 keys -- the same
+            # gate the prefilter uses) selects it: plain below, radix above. Both list the same top 512
+            # (the threshold is the same key, then ix_bcnt/ix_list are identical).
+            out["ixr_selr", s, r] = L.index_select_graph(dev, d, cols, kvis, radix=True)
+            # THE CANDIDATE SOURCE'S BLOCK PUBLICATION over the slab: the user layers keep the chain's
+            # sparse candidate arm at decode (it scores only the candidate source's top-candidate_topk_blocks
+            # blocks of 8 instead of every key -- 16384 keys vs 200,000 at 200k), and that arm reads
+            # cand_list/cand_slots. Four nodes over the slab: ds_ix_bmax_nat (natural block maxima), ix_thr
+            # (KS = the candidate block count), ix_bcnt, ix_list.
+            out["ixr_cand", s, r] = L.index_cand_src_graph(
+                dev, d, cols, kvis, self.cfg.candidate_topk_blocks
+            )
         # THE DENSE ARM'S MASK, for real. `attention_out_graph(dense=...)` masks on `ix_tile` (the visible
         # range's scores), `ix_thr` and `ix_lslots`; nothing ever wrote the first two, so the mask was inert and
         # the arm attended over ~4x the keys the reference specifies -- measured: disabling it costs 23% at 4k,
@@ -3631,7 +3649,13 @@ class DeepSeekV41Gaudi:
                 # the prefiltered selection is PREFILL only for now: its superset proof covers keys strictly
                 # above the cut, and the tie set at the cut can span more than its 576 blocks on a decode
                 # slab with many equal scores. Decode selects with the plain one-pass selection.
-                pf_sel = self._op(RC(("ixr_selpf", s, ratio)), layer, pf) if s.prefill else None
+                # the second selection arm, launched by the fill's Counts::pfsel register (`_R_PFSEL`):
+                # prefill's candidate-pruned prefilter, decode's radix threshold (both above 32768 visible
+                # keys; below it the plain one-pass selection runs)
+                if s.prefill:
+                    pf_sel = self._op(RC(("ixr_selpf", s, ratio)), layer, pf)
+                else:
+                    pf_sel = self._op(RC(("ixr_selr", s, ratio)), layer, sel)
                 chunks.append((scores, plain_sel, pf_sel))
             # the dense arm's mask inputs: tile 0's scores into ix_tile, their threshold into ix_thr. Only a
             # dense step launches them (the step program selects on the fill's Counts::dense register), so a
@@ -3672,23 +3696,56 @@ class DeepSeekV41Gaudi:
         # chain at 43% of device time and one launch per index layer, and `ixr_score` at 0.2% over a whole 93k
         # rung (measurements/prefill-pipeline/rows-ladder-f20406e.md has the inventory). Nothing else in the
         # rows arm consumes `cand_list`: with `ixsp` gone its only consumer is gone too.
-        # BOTH shapes take the rows arm: on decode it replaces the tiled chain's per-tile running merge (the
-        # 200k context term). The prefilter stays prefill-only for now (row_ops): its 576-block superset is
-        # proven for keys strictly above the cut, and a decode step can have many equal scores at the cut.
-        rows_arm = IX_ROWS
+        # THE ROWS ARM AT DECODE IS FOR THE SOURCE LAYERS ONLY. A user layer (after the candidate source) at
+        # decode keeps the chain's sparse candidate arm: it scores only the candidate source's top
+        # candidate_topk_blocks blocks of 8 (16384 keys) instead of every key -- at 200k a user layer scores
+        # 8 tiles on the sparse arm against 98 on the rows arm, and there are 4 user layers (24/28/32/36).
+        # The rows arm scores every key into the slab and selects once (no running merge); the source
+        # layers have no candidate prefilter in the reference, so they take it. The candidate source layer
+        # itself (cand == "source") takes the rows arm AND publishes cand_list/cand_slots from the slab
+        # (`ixcand`) for the user layers' sparse arm. Prefill takes the rows arm for every layer (the
+        # production prefill path).
+        rows_arm = IX_ROWS and (s.prefill or cand != "user")
         if rows_arm:
             scores, plain_sel, pf_sel, ops_dense, chunks = row_ops()
+            cand_ops: list = []
+            if not s.prefill and cand == "source":
+                # the zeroed const table (sized by the radix selection's ix_none): the slab's first block is
+                # 0 and the listing's cbase record is all zeros (the candidate arm's records need no offset)
+                zero_tbl = self.consts["ix_none"] if "ix_none" in self.consts else self.ix_czero
+                cand_ops = [
+                    self._op(
+                        RC(("ixr_cand", s, ratio)),
+                        layer,
+                        {
+                            **head,
+                            "ix_score": self.ix_slab,
+                            "ix_vis": T(f"ix_vis{ratio}"),
+                            "ix_visb": T(self._visb(ratio)),
+                            # the zeroed const table: the slab's first block is 0 and the listing's cbase
+                            # record is all zeros (no column offset; the candidate arm's records need none)
+                            "ix_none": zero_tbl,
+                            "ix_cbase": zero_tbl,
+                            "cand_bmax": self.io["cand_bmax"],
+                            "cand_thr": self.io["cand_thr"],
+                            "cand_list": self.io["cand_list"],
+                            "cand_slots": self.io["cand_slots"],
+                        },
+                    )
+                ]
             # THREE lists, not two: `ixp` is the score launches and ONLY those, because the step program TAKES
             # `counts.ix[ratio]` of them (the step's visible tile groups) and a take is a prefix -- with the
             # selection appended to that list it was truncated away whenever the take was smaller than the
             # score count, which is every step of more than one tile group. `ixsel` is the plain one-pass
             # selection, `ixpf` the candidate-pruned one; the program launches one of them by `Counts::pfsel`.
             ops: dict = {"ixp": scores, "ixsel": plain_sel,
-                         "ixpf": pf_sel if (IX_PREFILTER and s.prefill) else None,
+                         "ixpf": pf_sel if IX_PREFILTER else None,
                          "ixdense": ops_dense,
                          # the rows arm's launch order as DATA, one entry a column chunk: the chunks share the
                          # one slab, so chunk c's selection must run before chunk c+1's first score launch
-                         "ixchunks": chunks}
+                         "ixchunks": chunks,
+                         # the candidate source's block publication over the slab (decode), after the selection
+                         "ixcand": cand_ops}
             return ops
         ixp, ixpf = chain_ops("plain"), []
         ops: dict = {"ixp": ixp, "ixpf": ixpf}
@@ -6062,6 +6119,10 @@ class DeepSeekV41Gaudi:
                         native.end()
                     else:
                         launch(psel)
+                # the candidate source's block publication over the slab (decode): after the chunk's
+                # selection, before the user layers' sparse arm reads cand_list
+                for op in ops.get("ixcand") or []:
+                    launch(op)
                 return
             taken = plain
             arms = (
