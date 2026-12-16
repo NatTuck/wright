@@ -1343,8 +1343,11 @@ def index_score_g_graph(
         # (The #else form writes `score` through an input slot; a write-through-input is NOT ordered before a
         # later read of that input inside one recipe -- measured: the place copied the previous tile's scores.)
         tile = lg.tensor((C, T), F32)
+        # the accumulator: prefill's 4-token-member qacc (index space [C/1024, Q/4, S]; Q = qb >= 8 there) or
+        # decode's per-slot acc (index space [C/64, S]; Q = qb = 1). The qacc's grid divides by 4 tokens, so
+        # at decode it collapses to 0 members and writes nothing.
         lg.g.node(
-            "rg_ds_ix_qacc_o_f32",
+            "rg_ds_ix_qacc_o_f32" if prefill else "rg_ds_ix_slot_acc8_o_f32",
             [sc, w, table, sq, sk],
             [lg.input(f"ix_sink{i}", (64, 1), I32), tile],
             struct.pack("f", INDEX_SCALE),

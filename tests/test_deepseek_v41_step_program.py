@@ -93,6 +93,7 @@ def model(nranks: int):
     m.pbuf, m.pall = [0x10_0000, 0x20_0000], [0x30_0000, 0x40_0000]
     m.io = {"eg_emb": 0x50_0000, "eg_kv": 0x60_0000, "eg_kv_all": 0x70_0000}
     m._native_programs, m._registers = {}, np.zeros(M._REGISTERS, np.uint64)
+    m._test_op = op  # the fixture's op factory, for tests that build a layer of their own
     # RESIN_DS41_CP4_DEBUG's per-layer capture: None is the production value (the flag unset), and
     # `DeepSeekV41Gaudi.__init__` sets exactly this. The reader is the PROGRAM BUILDER under test,
     # `DeepSeekV41Gaudi._step_program` (the buffers it allocates at `model.py:5496`, the capture calls it makes at
@@ -272,6 +273,52 @@ def test_the_sections_are_the_parts_of_a_step():
         *(f"layer {i}" for i in range(2, n)),
         "inject",
     ]
+
+
+def test_the_rows_arm_launches_each_chunks_scores_once():
+    """The rows arm's chunk loop is the ONLY score launch path.
+
+    Its `ixp` is every chunk's scores flattened, and its arms are vacuous: `ixc2`/`ixsp` are absent so the
+    tiled chain's select/arms block would launch `ixp` (truncated by `_R_IX`) as arm 0, and the chunk loop then
+    launches each chunk's scores again -- on a decode step (one column chunk) that is the WHOLE score list
+    twice. The rows arm now takes the chunk branch before the select, so each chunk's scores run once (a take
+    group over the visible-group register) followed by that chunk's selection.
+    """
+    M, m, prog = model(1)
+    s = M.Shape(1, False)
+    op = m._test_op
+    chunks = [
+        ([op("x", f"c{c}s0"), op("x", f"c{c}s1")], op("x", f"c{c}sel"), None)
+        for c in range(2)
+    ]
+    prog.layers[1] = {
+        "attn": op("x"),
+        "ffn": op("x", "y"),
+        "p_attn": m.pbuf[0],
+        "p_ffn": m.pbuf[1],
+        "out": op("o"),
+        "ixp": [o for c in chunks for o in c[0]],
+        "ixsel": chunks[-1][1],
+        "ixpf": None,
+        "ixdense": [],
+        "ixchunks": chunks,
+    }
+    program = m._step_program(s, prog)
+    counts = {flag: False for flag in FLAGS} | {1: 1, 2: 1}
+    calls = program.calls(registers(M, m, counts, None), m._sections(0, m.n_layers, None))
+    handles = [o.recipe.handle for c in chunks for o in c[0]] + [
+        c[1].recipe.handle for c in chunks
+    ]
+    ours = set(handles)
+    launched = [c[1][0] for c in calls if c[0] == "launch" and c[1][0] in ours]
+    # each chunk's first score (take 1 of 2) then its selection: no score handle appears twice, and the
+    # second score of each chunk (past the take) never runs
+    assert launched == [
+        chunks[0][0][0].recipe.handle,
+        chunks[0][1].recipe.handle,
+        chunks[1][0][0].recipe.handle,
+        chunks[1][1].recipe.handle,
+    ], (launched, handles)
 
 
 def test_the_selection_and_dense_flags_are_read():

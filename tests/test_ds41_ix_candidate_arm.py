@@ -89,9 +89,17 @@ def _model():
     return m
 
 
-def _ops(m, layer: int, T: int = 1):
+def _ops(m, layer: int, T: int = 1, rows: bool = False):
+    """The layer's index ops. ``rows=False`` forces the TILED CHAIN arm (the bisection arm, IX_ROWS False) so
+    the chain's candidate-arm rules stay pinned; the default decode shape now runs the ROWS arm (see
+    ``test_the_decode_step_uses_the_rows_arm``)."""
     s = M.Shape(T, False)
-    return m._ix_ops(s, m.cfg.compress_ratios[layer], layer, 0, {"arena": 0}, {}, lambda n: 0)
+    old = M.IX_ROWS
+    M.IX_ROWS = rows
+    try:
+        return m._ix_ops(s, m.cfg.compress_ratios[layer], layer, 0, {"arena": 0}, {}, lambda n: 0)
+    finally:
+        M.IX_ROWS = old
 
 
 def test_the_pre_source_layers_emit_no_candidate_arm():
@@ -126,3 +134,24 @@ def test_the_consumer_keeps_the_sparse_arm_only_after_the_source():
     assert "ixsp" not in _ops(m, 2)
     assert "ixsp" not in _ops(m, 20)
     assert "ixsp" in _ops(m, 24)
+
+
+def test_the_decode_step_uses_the_rows_arm():
+    """Decode runs the rows arm: every key tile scored once into the (kvis, T) slab, ONE plain one-pass
+    selection per layer, no running set and no per-tile merge chain.
+
+    The prefilter stays prefill-only for now: its 576-block superset proof covers keys strictly above the cut,
+    and a decode slab can have many equal scores at the cut (the plain selection is exact by construction).
+    The tiled chain's candidate arms are not emitted at decode at all.
+    """
+    m = _model()
+    for layer in (2, 20, 24):
+        ops = _ops(m, layer, rows=True)
+        assert "ixc2" not in ops and "ixsp" not in ops, (layer, sorted(ops))
+        assert ops["ixpf"] is None, (layer, "decode must select with the plain one-pass selection")
+        assert ops["ixdense"] == [], (layer, "the dense arm is prefill-only")
+        assert len(ops["ixchunks"]) == 1, (layer, "one column chunk at T=1")
+        scores, sel, pf = ops["ixchunks"][0]
+        assert scores == ops["ixp"] and pf is None
+        assert len(scores) == m.ix_chain_recipes(m.cfg.compress_ratios[layer])
+        assert sel is ops["ixsel"]

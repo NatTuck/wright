@@ -3363,18 +3363,23 @@ class DeepSeekV41Gaudi:
         # max, their entries packed, then the same threshold/list. PROVABLY a superset of the plain list above
         # the cut (NBL >= INDEX_TOP: a dropped block carrying an above-cut key would need 513 keys above the
         # 512th), and measured 4.67x at 400k / 0.48x at 4k -- the fill picks per step (Counts::pfsel).
-        out["ixr_selpf", s, r] = L.index_select_graph(dev, d, cols, kvis, prefilter=PREFILTER_BLOCKS)
+        # the prefilter is PREFILL only for now (row_ops passes pf_sel=None at decode): its 576-block
+        # superset proof covers keys strictly above the cut, and a decode slab can have many equal scores at
+        # the cut. Registering it only for prefill keeps the decode shapes' recipe set smaller.
+        if s.prefill:
+            out["ixr_selpf", s, r] = L.index_select_graph(dev, d, cols, kvis, prefilter=PREFILTER_BLOCKS)
         # THE DENSE ARM'S MASK, for real. `attention_out_graph(dense=...)` masks on `ix_tile` (the visible
         # range's scores), `ix_thr` and `ix_lslots`; nothing ever wrote the first two, so the mask was inert and
         # the arm attended over ~4x the keys the reference specifies -- measured: disabling it costs 23% at 4k,
         # so it is worth keeping, with real inputs. A dense step's columns see at most DENSE_KEYS = 2048 entries,
         # i.e. exactly one tile, so one score launch at kvis = INDEX_KEYS fills `ix_tile` and `index_thr_graph`
         # over that tile fills `ix_thr`.
-        out["ixr_dscore", s, r] = L.index_score_g_graph(
-            dev, d, T, self.ix_arm_slots(s), INDEX_KEYS, nb, 1, kvis=INDEX_KEYS, tile0=0,
-            query_block=qb, cpages=self.pages,
-        )  # fmt: skip
-        out["ixr_dthr", s, r] = L.index_thr_graph(dev, d, T, INDEX_KEYS)
+        if s.prefill:
+            out["ixr_dscore", s, r] = L.index_score_g_graph(
+                dev, d, T, self.ix_arm_slots(s), INDEX_KEYS, nb, 1, kvis=INDEX_KEYS, tile0=0,
+                query_block=qb, cpages=self.pages,
+            )  # fmt: skip
+            out["ixr_dthr", s, r] = L.index_thr_graph(dev, d, T, INDEX_KEYS)
         return out
 
     def score_groups(self, ratio: int) -> list[tuple[int, int]]:
@@ -3616,7 +3621,10 @@ class DeepSeekV41Gaudi:
                       # the per-column packed-entry count (min(8 * blocks_of, 8 * PREFILTER_BLOCKS)): the
                       # fill writes it for the ordinary path, `cp4.index_tables` for the round
                       "ix_visc": (tbl(f"ix_visc{ratio}") if tbl is not None else T("ix_visc")) + 4 * co}
-                pf_sel = self._op(RC(("ixr_selpf", s, ratio)), layer, pf)
+                # the prefiltered selection is PREFILL only for now: its superset proof covers keys strictly
+                # above the cut, and the tie set at the cut can span more than its 576 blocks on a decode
+                # slab with many equal scores. Decode selects with the plain one-pass selection.
+                pf_sel = self._op(RC(("ixr_selpf", s, ratio)), layer, pf) if s.prefill else None
                 chunks.append((scores, plain_sel, pf_sel))
             # the dense arm's mask inputs: tile 0's scores into ix_tile, their threshold into ix_thr. Only a
             # dense step launches them (the step program selects on the fill's Counts::dense register), so a
@@ -3627,20 +3635,24 @@ class DeepSeekV41Gaudi:
                    "ix_qs": self.io["ix_qs"], "ix_w": self.io["ix_w"],
                    "ix_s0.p0": T(f"ix{ratio}.rec"),
                    "ix_sink0": self.io["ix_sink"], "ix_psink0": self.io["ix_sink"] + 256}
-            ops_dense = [self._op(RC(("ixr_dscore", s, ratio)), layer, dsc),
-                         self._op(RC(("ixr_dthr", s, ratio)), layer,
-                                  {"ix_score": self.ix_tile, "ix_vis": vis_b,
-                                   "ix_thr": io("ix_thr")})]
+            ops_dense = (
+                [self._op(RC(("ixr_dscore", s, ratio)), layer, dsc),
+                 self._op(RC(("ixr_dthr", s, ratio)), layer,
+                          {"ix_score": self.ix_tile, "ix_vis": vis_b,
+                           "ix_thr": io("ix_thr")})]
+                if s.prefill
+                else []
+            )  # fmt: skip
             return out, plain_sel, pf_sel, ops_dense, chunks
 
-        # the rows arm is PREFILL only: decode keeps the chain (its merge / radix selection is decode-tuned,
-        # and the rows arm's record layout is the prefill one -- running it on T=1 lost the needle at 4k while
-        # every prefill index buffer matched the tiled arm bit for bit). BOTH ratios take it: the ratio-1 gate
-        # (f1c94b7) was a bisection step for the needle bug, which 4fe10fa found to be the slot-record width --
-        # ratio-independent. The ratio-2 extents are consistent by construction: rows_arm_graphs and row_ops
-        # both use kvis = ix_chunks(2)*INDEX_KEYS = kmax/2 (kmax is a 4096 multiple), the score recipe and the
-        # selection declare the same (kvis, T) view of the one (kmax, TMAX) slab, and each layer's score
-        # launches rewrite [0, kvis) before its selection reads it.
+        # BOTH shapes and BOTH ratios take the rows arm. Decode used to keep the tiled chain: the "rows arm
+        # lost the needle at T=1" note was the slot-record-width bug (4fe10fa found it, 6d482dd fixed it --
+        # ratio-independent), not a decode defect, and the chain's per-tile running merge is the 200k decode
+        # context term (245 tiles/step at 200k, each a serial selection chain). The ratio extents are
+        # consistent by construction: rows_arm_graphs and row_ops both use
+        # kvis = ix_chunks(r)*INDEX_KEYS (the score recipe and the selection declare the same (kvis, cols) view
+        # of the one (kmax, TMAX) slab), and each layer's score launches rewrite [0, kvis) before its selection
+        # reads it.
         # THE ROWS ARM REPLACES THE TILED INDEX PATH, so it emits ONLY its own ops. It scores every visible
         # key into the slab and selects once; the candidate chain's merge and running set are exactly what it
         # removes, and the sparse reindex (`ixsp`) is a speed path for the chain's own selection. Emitting them
@@ -3652,7 +3664,10 @@ class DeepSeekV41Gaudi:
         # chain at 43% of device time and one launch per index layer, and `ixr_score` at 0.2% over a whole 93k
         # rung (measurements/prefill-pipeline/rows-ladder-f20406e.md has the inventory). Nothing else in the
         # rows arm consumes `cand_list`: with `ixsp` gone its only consumer is gone too.
-        rows_arm = IX_ROWS and s.prefill
+        # BOTH shapes take the rows arm: on decode it replaces the tiled chain's per-tile running merge (the
+        # 200k context term). The prefilter stays prefill-only for now (row_ops): its 576-block superset is
+        # proven for keys strictly above the cut, and a decode step can have many equal scores at the cut.
+        rows_arm = IX_ROWS
         if rows_arm:
             scores, plain_sel, pf_sel, ops_dense, chunks = row_ops()
             # THREE lists, not two: `ixp` is the score launches and ONLY those, because the step program TAKES
@@ -3661,7 +3676,8 @@ class DeepSeekV41Gaudi:
             # score count, which is every step of more than one tile group. `ixsel` is the plain one-pass
             # selection, `ixpf` the candidate-pruned one; the program launches one of them by `Counts::pfsel`.
             ops: dict = {"ixp": scores, "ixsel": plain_sel,
-                         "ixpf": pf_sel if IX_PREFILTER else None, "ixdense": ops_dense,
+                         "ixpf": pf_sel if (IX_PREFILTER and s.prefill) else None,
+                         "ixdense": ops_dense,
                          # the rows arm's launch order as DATA, one entry a column chunk: the chunks share the
                          # one slab, so chunk c's selection must run before chunk c+1's first score launch
                          "ixchunks": chunks}
@@ -4327,12 +4343,16 @@ class DeepSeekV41Gaudi:
                 # IX_CHAIN_G tiles into ONE launch carrying the running top-512 device-resident; recipe 0 starts
                 # fresh (carry=False), later recipes fold the incoming running set (carry=True). One slot per
                 # query block (s.blocks); the record stride is ix_rec_stride for 256-aligned section bases.
-                    if IX_ROWS and s.prefill:
+                    if IX_ROWS:
                         # the rows arm: the chain's own per-tile score body, G=IX_CHAIN_G tiles per recipe (dep-
                         # chained, each tile's qacc_o writing a graph-local (C, T) that ix_tile_place copies into
-                        # its row range of the full (kvis, T) slab), then ONE candidate-pruned selection over the
-                        # slab (prefilter=512: 17.45 us/col at 400k vs the plain 84.75). Launches per layer:
-                        # ceil(ntiles/G) + 1 -- the chain's count. No running set, no merge, no row chunks.
+                        # its row range of the full (kvis, T) slab), then ONE selection over the slab (the
+                        # candidate-pruned prefilter on prefill; the plain one-pass selection on decode until a
+                        # tie differential proves the prefilter's 576-block superset identical there). Launches
+                        # per layer: ceil(ntiles/G) + 1 -- the chain's count. No running set, no merge, no
+                        # row chunks. BOTH shapes and BOTH ratios take it: decode used to keep the tiled chain
+                        # (whose per-tile running merge is the 200k context term), and the "rows arm lost the
+                        # needle at T=1" note was the slot-record-width bug fixed in 6d482dd.
                         graphs.update(self.rows_arm_graphs(dev, d, s, r, nb, rows_arm_query_block(s)))
                 for kind in ("plain", "bmax", "mask"):
                     for carry in (False, True):
@@ -5995,6 +6015,46 @@ class DeepSeekV41Gaudi:
             # Counts::pfsel) picks which launch runs -- the prefilter pays only from 32768 visible keys up.
             ixpf = ops.get("ixpf") or []
             ixsel = ops.get("ixsel")
+            ixd = ops.get("ixdense") or []
+            chunks = ops.get("ixchunks")
+            if chunks:
+                # THE ROWS ARM (decode and prefill): its arm select is VACUOUS -- `ixp`, `ixc2` and `ixsp` are
+                # all the same score list and the select table is all arm 0 -- so emitting the tiled chain's
+                # select/arms block here launched the first chunk's first `counts.ix` score launches a SECOND
+                # time (on a decode step, one column chunk, that is the whole score list twice). The chunk loop
+                # is the only score launch path: each chunk's scores as a take group over the visible-group
+                # register, then its selection. The chunks share ONE slab, so chunk c's selection must run
+                # before chunk c+1's first score launch. `ix_thr`'s whole-buffer writer (the dense arm) goes
+                # before the FIRST selection, or it would clobber that chunk's thresholds for good.
+                if ixd and ratio in _R_DENSE:
+                    native.select([(_R_DENSE[ratio], 2)], [0, 1])
+                    native.arm()
+                    for op in ixd:
+                        launch(op)
+                    native.arm()
+                    native.end()
+                for ci, (scores, psel, pfsel_) in enumerate(chunks):
+                    native.take(_R_IX[ratio])
+                    for op in scores:
+                        launch(op)
+                    native.end()
+                    if ci == 0 and ixd:
+                        native.select([(_R_DENSE[ratio], 2)], [0, 1])
+                        native.arm()
+                        for op in ixd:
+                            launch(op)
+                        native.arm()
+                        native.end()
+                    if pfsel_ is not None and ratio in _R_PFSEL:
+                        native.select([(_R_PFSEL[ratio], 2)], [0, 1])
+                        native.arm()
+                        launch(psel)
+                        native.arm()
+                        launch(pfsel_)
+                        native.end()
+                    else:
+                        launch(psel)
+                return
             taken = plain
             arms = (
                 (taken, _R_IX[ratio], []),
@@ -6027,7 +6087,6 @@ class DeepSeekV41Gaudi:
             # the dense arm's mask inputs, when this step is dense (the fill's `Counts::dense`: every column of
             # the chunk sees at most DENSE_KEYS entries). Arm 0 is empty for a sparse step, so long context pays
             # nothing.
-            ixd = ops.get("ixdense") or []
             if ixd and ratio in _R_DENSE:
                 native.select([(_R_DENSE[ratio], 2)], [0, 1])
                 native.arm()
@@ -6035,37 +6094,6 @@ class DeepSeekV41Gaudi:
                     launch(op)
                 native.arm()
                 native.end()
-            # one selection over the slab -- the plain one-pass, or the candidate-pruned one, by the step's
-            # counts. It is NOT part of the taken list: `take` truncates a prefix, so a selection appended to
-            # the score launches is dropped as soon as the step needs fewer groups than the plan has.
-            chunks = ops.get("ixchunks")
-            ixd = ops.get("ixdense") or []
-            if chunks:
-                # the rows arm's column chunks: the chunks share ONE slab, so chunk c's selection must run
-                # before chunk c+1's first score launch. `ix_thr`'s whole-buffer writer (the dense arm) goes
-                # before the FIRST selection, or it would clobber that chunk's thresholds for good.
-                for ci, (scores, psel, pfsel_) in enumerate(chunks):
-                    native.take(_R_IX[ratio])
-                    for op in scores:
-                        launch(op)
-                    native.end()
-                    if ci == 0 and ixd:
-                        native.select([(_R_DENSE[ratio], 2)], [0, 1])
-                        native.arm()
-                        for op in ixd:
-                            launch(op)
-                        native.arm()
-                        native.end()
-                    if pfsel_ is not None and ratio in _R_PFSEL:
-                        native.select([(_R_PFSEL[ratio], 2)], [0, 1])
-                        native.arm()
-                        launch(psel)
-                        native.arm()
-                        launch(pfsel_)
-                        native.end()
-                    else:
-                        launch(psel)
-                return
             if ixsel is not None and ixpf:
                 native.select([(_R_PFSEL[ratio], 2)], [0, 1])
                 native.arm()
