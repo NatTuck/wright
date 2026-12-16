@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 from resin_models_gaudi.common.layers import MAX_SPANS
 from resin_models_gaudi.deepseek_v41.cache import CMP_PAGE_ROWS
-from resin_models_gaudi.glm5_3_flash.layers import GEMM_NN, GEMM_NT
+from resin_models_gaudi.glm5_3_flash.layers import LONG_T, GEMM_NN, GEMM_NT
 from resin_models_gaudi.glm5_3_flash.layers import LayerGraph as GlmLayerGraph
 from resin_models_gaudi.glm5_3_flash.weights import NS
 from resin_models_gaudi.synapse.graph import Graph, Tensor
@@ -118,6 +118,33 @@ class LayerGraph(GlmLayerGraph):
             struct.pack("fi", self.d.eps, 0),
         )
         return h16, h32, h8, hs
+
+    def residual_collapse8(
+        self, coef: Tensor, ln: str
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """``residual()`` + ``collapse8`` as ONE kernel (rg_mhc_respre8_p2_f32, T <= LONG_T only): the residual
+        update writes Xo and the collapse/norm/FP8 of the same block is computed from those Xo values with
+        collapse8's own association, so every byte matches the two-kernel graph (models/gaudi/tests/
+        test_ds41_mhc_respre.py gates it). One launch instead of two at each of the 80 mhc sites a step.
+        Returns (Xo, h16, h32, h8, hs)."""
+        H, T = self.d.hidden, self.T
+        ranks = self.d.ranks if self.d.gathered(T) else 1
+        y = self.input("p", (H, T, ranks), F32)
+        X = self.input("X", (NS * H, T), F32)
+        Xo = self.input("X_out", (NS * H, T), F32)
+        h16, h32 = self.tensor((H, T), BF16), self.tensor((H, T), F32)
+        h8, hs = self.tensor((H, T), F8), self.tensor((1, T), F32)
+        self._rt = None
+        # THE OUTPUT ORDER IS THE KERNEL'S (h16, h32, q, qs, Xo): the residual output is the LAST
+        # output, not the first. Declaring [Xo, h16, ...] writes the residual into qs and the
+        # collapse into Xo -- the graph compiles, and the values are garbage.
+        self.node(
+            "rg_mhc_respre8_p2_f32",
+            [X, y, coef, self.input(ln, (H,), F32)],
+            [h16, h32, h8, hs, Xo],
+            struct.pack("fi", self.d.eps, 0),
+        )
+        return Xo, h16, h32, h8, hs
 
     def q8p(
         self,
@@ -397,8 +424,11 @@ def attention_window_graph(
     D, nh = d.head_dim, d.heads
     W, M = nh * T, nh * qb
     Mp = -(-M // 64) * 64
-    X = lg.residual() if residual else lg.input("X", (NS * d.hidden, T), F32)
-    _, _, h8, _ = lg.collapse8(X, lg.input("c", (T, 24), F32), "attn_norm")
+    if residual and T <= LONG_T:
+        X, _, _, h8, _ = lg.residual_collapse8(lg.input("c", (T, 24), F32), "attn_norm")
+    else:
+        X = lg.residual() if residual else lg.input("X", (NS * d.hidden, T), F32)
+        _, _, h8, _ = lg.collapse8(X, lg.input("c", (T, 24), F32), "attn_norm")
     if T == 1:  # one token: the coefficients before the first GEMM
         lg.site(X, "hca")
     qa, kva = lg.split0(lg.gemm8(h8, "w_a", d.q_lora + D), [d.q_lora, D])
@@ -661,8 +691,11 @@ def ffn_graph(device: Device, dims: Dims, tokens: int, paged: bool = False) -> G
     H, K, E, w = d.hidden, d.top, d.experts, d.expert
     w0 = w // 128 * 128
     S = K * T
-    X = lg.residual()
-    h16, h32, h8, hs = lg.collapse8(X, lg.input("c", (T, 24), F32), "ffn_norm")
+    if T <= LONG_T:
+        X, h16, h32, h8, hs = lg.residual_collapse8(lg.input("c", (T, 24), F32), "ffn_norm")
+    else:
+        X = lg.residual()
+        h16, h32, h8, hs = lg.collapse8(X, lg.input("c", (T, 24), F32), "ffn_norm")
     if (
         T == 1 and not paged
     ):  # one token: the coefficients before the router and shared-expert GEMMs
@@ -1064,10 +1097,15 @@ def attention_pre_graph(
     # cores). First in the graph it runs while the mhc cluster and w_a do.
     if after_collapse is not None:
         after_collapse(lg)
-    X = lg.residual() if residual else lg.input("X", (NS * H, T), F32)
-    if capture:
-        lg.node("rg_ds_smean_f32", [X], [lg.input("dsp_main", (H, T), F32)])
-    h16, h32, h8, _ = lg.collapse8(X, lg.input("c", (T, 24), F32), "attn_norm")
+    if residual and T <= LONG_T:
+        X, h16, h32, h8, _ = lg.residual_collapse8(lg.input("c", (T, 24), F32), "attn_norm")
+        if capture:
+            lg.node("rg_ds_smean_f32", [X], [lg.input("dsp_main", (H, T), F32)])
+    else:
+        X = lg.residual() if residual else lg.input("X", (NS * H, T), F32)
+        if capture:
+            lg.node("rg_ds_smean_f32", [X], [lg.input("dsp_main", (H, T), F32)])
+        h16, h32, h8, _ = lg.collapse8(X, lg.input("c", (T, 24), F32), "attn_norm")
     if T == 1:  # one token: the coefficients before the first GEMM
         lg.site(X, "hca")
     qa, kva = lg.split0(lg.gemm8(h8, "w_a", d.q_lora + D), [d.q_lora, D])
