@@ -94,7 +94,7 @@ def _prompt(recipe, tokenizer, depth: int, seed: int) -> tuple[list[int], str]:
 
 
 
-def _step_budget(prompt_tokens: int, answer_tokens: int) -> int:
+def _step_budget(prompt_tokens: int, answer_tokens: int, nranks: int = 4) -> int:
     """How many `engine.step()` calls a run needs: one a prefill ROW, then one a generated token.
 
     The budget used to be `answer_tokens + 8`, sized for the decode length and never for the prefill's round
@@ -104,9 +104,10 @@ def _step_budget(prompt_tokens: int, answer_tokens: int) -> int:
     """
     chunk = 4096
     try:
-        from resin_models_gaudi.deepseek_v41.model import CP4_WRITE as _CHUNK
+        from resin_models_gaudi.deepseek_v41 import cp4 as _C4
+        from resin_models_gaudi.deepseek_v41.model import TMAX as _TMAX
 
-        chunk = int(_CHUNK) or 4096
+        chunk = _C4.row_tokens(_C4.TP) if _C4.enabled(nranks) else _TMAX
     except Exception:  # noqa: BLE001 - the budget must not fail the run
         pass
     rounds = -(-prompt_tokens // max(1, chunk))
@@ -175,10 +176,13 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
             dump_ids = os.environ.get("RESIN_NEEDLE_DUMP_IDS")
             if dump_ids:
                 from resin_models_gaudi.deepseek_v41 import cp4 as _C4
-                from resin_models_gaudi.deepseek_v41.model import CP4_WRITE as _CHUNK
                 from resin_models_gaudi.deepseek_v41.model import TMAX as _TMAX
 
-                chunk = int(_CHUNK) or 4096
+                _nranks = int(getattr(getattr(raw, "model", None), "nranks", 4) or 4)
+                try:
+                    chunk = _C4.row_tokens(_C4.TP) if _C4.enabled(_nranks) else _TMAX
+                except Exception:  # noqa: BLE001 - a diagnostic must not be what fails the run
+                    chunk = _TMAX
                 rows, cursor = [], 0
                 while cursor < len(tokens):
                     length = min(chunk, len(tokens) - cursor)
@@ -218,7 +222,11 @@ def run_needle(engine, raw, spec, checkpoint, options) -> int:
                     f"{sum(1 for r in rows if r['cp4'])}/{len(rows)} rows CP4)",
                     flush=True,
                 )
-            budget = _step_budget(len(tokens), answer_tokens)
+            budget = _step_budget(
+                len(tokens),
+                answer_tokens,
+                int(getattr(getattr(raw, "model", None), "nranks", 4) or 4),
+            )
             seen: list[list[int]] = []
             for turn in range(repeat):
                 lease = engine.submit(tokens, sampling_params=params)

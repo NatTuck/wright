@@ -41,6 +41,7 @@ from deploy.models import (
     create_recipe,
     create_runner,
     default_draft_tokens,
+    default_served_name,
     engram_table_bytes,
     gaudi_defers_cache,
     gaudi_supports_ranks,
@@ -504,7 +505,7 @@ def main(argv=None, on_error=None) -> None:
     signal.signal(signal.SIGTERM, _stop_while_loading)
     board = Board()
     progress.attach(board)
-    _start_progress(board, args.alias or spec.repo_id)
+    _start_progress(board, args.alias or default_served_name(spec))
     try:
         with claim_card(0, numa=args.numa) as claim:
             if claim is None:
@@ -755,7 +756,7 @@ def main_layout(
             )
         except (RuntimeError, FileNotFoundError, ValueError) as error:
             parser.error(f"{spec.name}: {error}")
-        name = args.alias or spec.repo_id
+        name = args.alias or default_served_name(spec)
         served = dict(name=name, modules=modules, argv=argv)
         if shared:
             # rank -> the replica that shares its card
@@ -771,7 +772,7 @@ def main_layout(
             "--optimize throughput is for replicas on the cards of the first model; these "
             "replicas have cards of their own"
         )
-    names = [first.alias or first_spec.repo_id] + [
+    names = [first.alias or default_served_name(first_spec)] + [
         served["name"] for served in replicated
     ]
     if len(set(names)) != len(names):
@@ -943,7 +944,7 @@ def _serve_one(args, spec, device: str) -> None:
         server = HttpServer(
             engine,
             recipe=recipe,
-            model=args.alias or spec.repo_id,
+            model=args.alias or default_served_name(spec),
             stream_interval=args.stream_interval,
             request_queue_capacity=args.request_queue_capacity,
             drain_seconds=args.drain_timeout,
@@ -981,7 +982,7 @@ class CardModel:
 
     @property
     def name(self) -> str:
-        return self.alias or self.spec.repo_id
+        return self.alias or default_served_name(self.spec)
 
 
 def serve_card_models(
@@ -1456,7 +1457,7 @@ def _serve_gaudi_rank(rank: int, options: dict) -> None:
     board = Board(options["ranks"], 1, options["progress"])
     progress.attach(board, rank)
     if rank == 0:
-        _start_progress(board, options["alias"] or get_model(options["model"]).repo_id)
+        _start_progress(board, options["alias"] or default_served_name(get_model(options["model"])))
     modules = options.get("rank_modules")
     try:
         # THE PRODUCTION GATE, IN THE PROCESS THAT CLAIMS THIS RANK'S CARD AND BEFORE THE CLAIM: the parent
@@ -2018,7 +2019,7 @@ def _serve_claimed_rank(rank: int, options: dict, claim, replica=None) -> None:
         server = HttpServer(
             engine,
             recipe=recipe,
-            model=options["alias"] or spec.repo_id,
+            model=options["alias"] or default_served_name(spec),
             stream_interval=options["stream_interval"],
             request_queue_capacity=options["request_queue_capacity"],
             drain_seconds=options["drain_timeout"],

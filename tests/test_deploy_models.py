@@ -696,3 +696,38 @@ def test_small_context_and_draft0_overrides_fail_at_the_SERVING_entry(monkeypatc
         check_production(_prod(), draft_tokens=3, context_capacity=16384, prefix_cache=True)
     with pytest.raises(ValueError, match="draft_tokens=0"):
         check_production(_prod(), draft_tokens=0, context_capacity=512_000, prefix_cache=True)
+
+
+def test_the_default_served_name_is_the_family_and_alias_wins(monkeypatch):
+    """The DSv4.1 served name is the family's stable name, not the versioned checkpoint repo id (so a client does
+    not change name between 1017 and 1214). Every other family still defaults to its repo id."""
+    from deploy.models import default_served_name
+    from deploy.serving import argument_parser
+
+    for name in ("deepseek_v41-gaudi2", "deepseek_v41-gaudi2-tp4", "deepseek_v41-gaudi2-tp4-text"):
+        assert default_served_name(name) == "deepseek-ai/deepseek-flash", name
+    assert default_served_name("qwen3_5-9b-gaudi2") == MODEL_SPECS["qwen3_5-9b-gaudi2"].repo_id
+    # an explicit --alias still wins at every call site
+    args = argument_parser().parse_args(
+        ["--model", "deepseek_v41-gaudi2-tp4", "--alias", "my-ds", "--checkpoint", "/ckpt"]
+    )
+    assert args.alias == "my-ds"
+
+
+def test_the_prefill_chunk_is_4096_on_4_ranks_and_2048_when_debug_disabled(monkeypatch):
+    """`_ds41_prefill_unit` follows the runner's own geometry: a CP4 round on 4 ranks, the largest ordinary
+    bucket (2,048) on 8 ranks OR on 4 ranks with `DEBUG_DISABLE_RESIN_DS41_CP4=1`. The 8-card preset stays legal."""
+    from deploy.models import _ds41_prefill_unit, validate_gaudi_options
+
+    monkeypatch.delenv("DEBUG_DISABLE_RESIN_DS41_CP4", raising=False)
+    monkeypatch.delenv("ENABLE_DEBUG_ONLY_CONFIGS", raising=False)
+    four = get_model("deepseek_v41-gaudi2-tp4")
+    eight = get_model("deepseek_v41-gaudi2")
+    assert _ds41_prefill_unit(four) == 4096
+    assert _ds41_prefill_unit(eight) == 2048
+    monkeypatch.setenv("DEBUG_DISABLE_RESIN_DS41_CP4", "1")
+    assert _ds41_prefill_unit(four) == 2048
+    # the 8-card preset's 2048 chunk is legal, and the 4-card preset takes 4096 (its preset)
+    validate_gaudi_options(eight, max_batch_size=8, prefill_chunk_size=2048, draft_tokens=3)
+    validate_gaudi_options(four, max_batch_size=8, prefill_chunk_size=4096, draft_tokens=3)
+

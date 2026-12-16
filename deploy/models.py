@@ -35,10 +35,28 @@ def _ds41_prefill_unit(spec: "ModelSpec") -> int:
 
     On the FOUR-card shipping shape CP4 is the DEFAULT prefill and a round is `4 * tp` = 4,096 tokens, so the
     chunk must be a multiple of 4,096. Every other shape (the eight-card preset, or a 1-card diagnostic) serves
-    the ordinary full-layer path and its row is the largest ordinary bucket, 2,048. Mirrors the runner's own
-    `PREFILL_CHUNK_SIZE`/`CP4_WRITE` decision, which is made from the rank count.
+    the ordinary full-layer path and its row is the largest ordinary bucket, 2,048 -- as does a four-card run
+    whose debug switch `DEBUG_DISABLE_RESIN_DS41_CP4` turned CP4 off. The Gaudi package is absent on CUDA hosts,
+    where the static answer stands.
     """
-    return CP4_ROUND if spec.world_size == 4 else 2048
+    try:
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+        return C4.row_tokens(C4.TP) if C4.enabled(spec.world_size) else 2048
+    except Exception:  # noqa: BLE001 - shared with deployments that do not install the Gaudi package
+        return CP4_ROUND if spec.world_size == 4 else 2048
+
+
+# The API-facing model name a family serves under when no --alias is given. The DeepSeek-V4.1 checkpoints are
+# versioned (1017, 1214) while the served model is one family with one stable name, so a client does not have
+# to know which checkpoint is mounted.
+SERVED_FAMILY_NAMES = {"deepseek_v41": "deepseek-ai/deepseek-flash"}
+
+
+def default_served_name(spec: "ModelSpec | str") -> str:
+    """The served name for ``spec`` (a preset or its name) when no ``--alias`` was given."""
+    spec = get_model(spec)
+    return SERVED_FAMILY_NAMES.get(spec.family, spec.repo_id)
 
 
 @dataclass(frozen=True, kw_only=True)

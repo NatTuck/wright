@@ -589,6 +589,11 @@ def test_cp4_is_default_on_for_4_ranks_and_the_debug_switch_is_the_only_switch(m
         with pytest.raises(C4.Cp4GeometryError, match="DEBUG_DISABLE_RESIN_DS41_CP4"):
             C4.enabled(RANKS)
     monkeypatch.delenv("RESIN_DS41_CP4")
+    # on a NON-four-rank process the retired variable is a harmless no-op: CP4 is off there regardless, so a
+    # stale RESIN_DS41_CP4=0 must not crash an eight-rank run
+    monkeypatch.setenv("RESIN_DS41_CP4", "0")
+    assert C4.enabled(8) is False
+    monkeypatch.delenv("RESIN_DS41_CP4")
     # the round width is inert in the environment
     monkeypatch.setenv("RESIN_DS41_CP4_TP", "2048")
     assert production.cp4_violations(four) == [], "an environment value still moves the round width"

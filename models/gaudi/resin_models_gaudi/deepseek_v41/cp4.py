@@ -2311,8 +2311,12 @@ def enabled(
         env = env_of(DISABLE_ENV)
     if legacy is None:
         legacy = env_of("RESIN_DS41_CP4")
+    if nranks != RANKS:
+        return False
+    # the retired switch only misleads on the four-rank shape CP4 defaults on; an eight-rank process runs the
+    # ordinary path either way, so a stale `RESIN_DS41_CP4=0` there is a harmless no-op
     check_legacy_switch(legacy)
-    return nranks == RANKS and not debug_disabled(env)
+    return not debug_disabled(env)
 
 
 def row_tokens(tp: int, ranks: int = RANKS) -> int:

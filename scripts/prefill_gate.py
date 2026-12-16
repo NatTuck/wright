@@ -100,9 +100,10 @@ def _budget(prompt_tokens: int, n_predict: int, requests: int = 1) -> int:
     """
     chunk = 4096
     try:
-        from resin_models_gaudi.deepseek_v41.model import CP4_WRITE as _CHUNK
+        from resin_models_gaudi.deepseek_v41 import cp4 as _C4
+        from resin_models_gaudi.deepseek_v41.model import TMAX as _TMAX
 
-        chunk = int(_CHUNK) or 4096
+        chunk = _C4.row_tokens(_C4.TP) if _C4.enabled(4) else _TMAX
     except Exception:  # noqa: BLE001 - the budget must not be what fails the run
         pass
     rounds = -(-prompt_tokens // max(1, chunk))
@@ -280,11 +281,14 @@ def _row_split(model, tokens: list[int]) -> dict:
     """
     try:
         from resin_models_gaudi.deepseek_v41 import cp4 as _C4
-        from resin_models_gaudi.deepseek_v41.model import CP4_WRITE as _CHUNK
         from resin_models_gaudi.deepseek_v41.model import TMAX as _TMAX
     except Exception as error:  # noqa: BLE001 - a diagnostic must not be what fails the run
         return {"error": str(error), "rows": [], "cp4_rows": 0}
-    chunk = int(_CHUNK) or 2048
+    _nranks = int(getattr(model, "nranks", 4) or 4)
+    try:
+        chunk = _C4.row_tokens(_C4.TP) if _C4.enabled(_nranks) else _TMAX
+    except Exception as error:  # noqa: BLE001 - a diagnostic must not be what fails the run
+        return {"error": str(error), "rows": [], "cp4_rows": 0}
     tp = _C4.round_tps(model)
     ranks = int(getattr(model, "nranks", 0) or 0)
     rows = []

@@ -244,10 +244,13 @@ def run_oracle(engine, raw, spec, checkpoint, options) -> int:
         import json as _json
 
         from resin_models_gaudi.deepseek_v41 import cp4 as _C4
-        from resin_models_gaudi.deepseek_v41.model import CP4_WRITE as _CHUNK
         from resin_models_gaudi.deepseek_v41.model import TMAX as _TMAX
 
-        chunk = int(_CHUNK) or 4096
+        _nranks = int(getattr(getattr(raw, "model", None), "nranks", 4) or 4)
+        try:
+            chunk = _C4.row_tokens(_C4.TP) if _C4.enabled(_nranks) else _TMAX
+        except Exception:  # noqa: BLE001 - a diagnostic must not be what fails the run
+            chunk = _TMAX
         rows, cursor = [], 0
         while cursor < len(payload["prompt_tokens"]):
             length = min(chunk, len(payload["prompt_tokens"]) - cursor)
