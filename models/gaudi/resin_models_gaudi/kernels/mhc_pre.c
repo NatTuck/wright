@@ -81,7 +81,12 @@ void main(tensor X, tensor coef, tensor w, tensor h16, tensor h32, float eps, in
                 }
                 if (yc[2] < NR) yv0 += v_f32_ld_tnsr_b(yc, y);
                 yv0 += yw0;
+                // THE RANK SLICE MUST BE RESET for the second 64-lane half: the loop above leaves yc[2] at
+                // NR-1 (1 for NR=1, 3 for NR=4), and the first load below would then read that slice instead
+                // of slice 0 -- Xo[0..63] right and Xo[64..] wrong. mhc_res.c never hits this because it takes
+                // a fresh yc per block.
                 yc[0] = i + 64;
+                yc[2] = 0;
                 float64 yw1 = 0.0f;
                 yv1 = v_f32_ld_tnsr_b(yc, y);
                 for (yc[2] = 1; yc[2] + 1 < NR; yc[2] += 2) {

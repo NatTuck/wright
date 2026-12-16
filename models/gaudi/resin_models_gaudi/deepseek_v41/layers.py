@@ -135,10 +135,13 @@ class LayerGraph(GlmLayerGraph):
         h16, h32 = self.tensor((H, T), BF16), self.tensor((H, T), F32)
         h8, hs = self.tensor((H, T), F8), self.tensor((1, T), F32)
         self._rt = None
+        # THE OUTPUT ORDER IS THE KERNEL'S (h16, h32, q, qs, Xo): the residual output is the LAST
+        # output, not the first. Declaring [Xo, h16, ...] writes the residual into qs and the
+        # collapse into Xo -- the graph compiles, and the values are garbage.
         self.node(
             "rg_mhc_respre8_p2_f32",
             [X, y, coef, self.input(ln, (H,), F32)],
-            [Xo, h16, h32, h8, hs],
+            [h16, h32, h8, hs, Xo],
             struct.pack("fi", self.d.eps, 0),
         )
         return Xo, h16, h32, h8, hs

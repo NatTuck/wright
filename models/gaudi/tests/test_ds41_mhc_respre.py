@@ -106,7 +106,10 @@ def _case(device, recipes, T: int, NR: int, seed: int):
     Xo2 = g2.input("X_out", (4 * H, T), F32)
     h16_2, h32_2 = g2.input("h16", (H, T), BF16), g2.input("h32", (H, T), F32)
     q_2, qs_2 = g2.input("q", (H, T), F8), g2.input("qs", (1, T), F32)
-    g2.node("rg_mhc_respre8_p2_f32", [X_i, y_i, c_i, w_i], [Xo2, h16_2, h32_2, q_2, qs_2],
+    # THE OUTPUT ORDER IS THE KERNEL'S (h16, h32, q, qs, Xo): the residual is the LAST output. Declaring
+    # [Xo, h16, ...] writes the residual into qs and the collapse into Xo -- the graph compiles and every
+    # value is garbage, which is exactly how this test first failed.
+    g2.node("rg_mhc_respre8_p2_f32", [X_i, y_i, c_i, w_i], [h16_2, h32_2, q_2, qs_2, Xo2],
             struct.pack("fi", EPS, 0))
     b2 = {"X": b["X"], "p": b["y"], "c": b["c"], "w": b["w"],
           "X_out": outs2["Xo"][0], "h16": outs2["h16"][0], "h32": outs2["h32"][0],
@@ -156,7 +159,7 @@ def test_mhc_respre8_final_head_mode(device, recipes):
             g.node("rg_mhc_pre8_p2_f32", [Xo_i, c_i, w_i], [h16_i, h32_i, q_i, qs_i],
                    struct.pack("fi", EPS, 1))
         else:
-            g.node("rg_mhc_respre8_p2_f32", [X_i, y_i, c_i, w_i], [Xo_i, h16_i, h32_i, q_i, qs_i],
+            g.node("rg_mhc_respre8_p2_f32", [X_i, y_i, c_i, w_i], [h16_i, h32_i, q_i, qs_i, Xo_i],
                    struct.pack("fi", EPS, 1))
         bind = {"X": b["X"], "p": b["p"], "c": b["c"], "w": b["w"], "X_out": outs["Xo"][0],
                 "h16": outs["h16"][0], "h32": outs["h32"][0], "q": outs["q"][0], "qs": outs["qs"][0]}
