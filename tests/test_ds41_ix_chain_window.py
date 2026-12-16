@@ -39,7 +39,8 @@ DIMS = L.Dims(hidden=256, heads=2, head_dim=512, q_lora=64, o_lora=64, groups=1,
               route_scale=1.5, ranks=1)  # fmt: skip
 
 
-def _build(kind: str, window: int, tiles: int = M.IX_CHAIN_G, T: int = 1, S: int = 1, qb: int = 1):
+def _build(kind: str, window: int, tiles: int = M.IX_CHAIN_G, T: int = 1, S: int = 1, qb: int = 1,
+           stop: str = "merge"):
     """Build the real chain graph on a stub device. Returns (nodes, deps): nodes is [(handle, guid, inputs,
     outputs)] in creation order and deps is [(blocking handle, blocked handle)]."""
     nodes: list[tuple[int, str, list, list]] = []
@@ -59,7 +60,7 @@ def _build(kind: str, window: int, tiles: int = M.IX_CHAIN_G, T: int = 1, S: int
     Graph.node, Graph.dep = node, dep
     try:
         L.index_chain_graph(StubDevice(), DIMS, T, S, M.INDEX_KEYS, 16, L.INDEX_RUN, tiles,
-                            query_block=qb, parts=1, cpages=16, kind=kind, window=window)
+                            query_block=qb, parts=1, cpages=16, kind=kind, window=window, stop=stop)
     finally:
         Graph.node, Graph.dep = node_orig, dep_orig
     return nodes, deps
@@ -193,20 +194,27 @@ def test_the_chain_tile_is_two_nodes_through_the_fused_merge():
     assert set(stats[0][3]) <= set(merge[0][2])
 
 
-def test_the_unfused_path_is_still_reachable(monkeypatch):
-    """RESIN_IX_FUSED_MERGE=0 (the module constant) restores the five-node chain -- the A/B arm."""
+def test_the_fused_path_has_no_skip_flag():
+    """The fused tile merge is UNCONDITIONAL: the temporary RESIN_IX_FUSED_MERGE A/B knob is gone (the A/B was
+    gated on the device, bit-exact), so nothing can turn the fused path off. The five-node chain survives only
+    as the partial-graph arms' structure (stop != "merge", the RESIN_IX_STOP breakdown instrument)."""
     from resin_models_gaudi.deepseek_v41 import layers as L
 
-    monkeypatch.setattr(L, "IX_FUSED_MERGE", False)
+    assert not hasattr(L, "IX_FUSED_MERGE")
     nodes, _ = _build("plain", M.IX_CHAIN_G)
     guids = [guid for _, guid, _, _ in nodes]
-    assert guids.count("rg_ds_ix_assemble_f32") == M.IX_CHAIN_G
-    assert guids.count("rg_ix_gvis_f32") == M.IX_CHAIN_G
-    assert guids.count("rg_ds_ix_merge_f32") == M.IX_CHAIN_G
-    assert "rg_ds_ix_tile_merge_f32" not in guids
+    assert guids.count("rg_ds_ix_tile_merge_f32") == M.IX_CHAIN_G
+    assert "rg_ds_ix_assemble_f32" not in guids
+    # the breakdown instrument's partial arms keep the unfused nodes
+    for stop in ("gemm", "acc", "assemble", "gvis", "thr", "bcnt"):
+        nodes, _ = _build("plain", M.IX_CHAIN_G, stop=stop)
+        g = [guid for _, guid, _, _ in nodes]
+        assert "rg_ds_ix_tile_merge_f32" not in g, stop
+        want = M.IX_CHAIN_G if stop in ("assemble", "gvis", "thr", "bcnt") else 0
+        assert g.count("rg_ds_ix_assemble_f32") == want, stop
 
 
-def test_the_fused_chain_declares_no_unused_merge_buffer(monkeypatch):
+def test_the_fused_chain_declares_no_unused_merge_buffer():
     """The fused tile merge reads the running set and the tile directly, so the (K, T) merge buffer is never
     materialised -- and must not be DECLARED either: an unused graph-local tensor still holds its section
     (2560 x T x 4 = 20 MiB a tile at T=2048, 160 MiB over 8 tiles). bmax likewise drops its (bK, T) block
@@ -221,13 +229,9 @@ def test_the_fused_chain_declares_no_unused_merge_buffer(monkeypatch):
         loc = [t for t in g.tensors.values() if not t.persistent]
         return {tuple(t.shape) for t in loc}, len(loc)
 
-    for kind, per_tile, buf in (("plain", 1, (K, 16)), ("bmax", 2, (bK, 16))):
-        shapes_fused, n_fused = locals_of(kind, 16)
-        monkeypatch.setattr(L, "IX_FUSED_MERGE", False)
-        shapes_unfused, n_unfused = locals_of(kind, 16)
-        monkeypatch.setattr(L, "IX_FUSED_MERGE", True)
-        assert buf in shapes_unfused and buf not in shapes_fused, (kind, buf)
-        assert n_unfused - n_fused == M.IX_CHAIN_G * per_tile, (kind, n_unfused, n_fused)
+    for kind, buf in (("plain", (K, 16)), ("bmax", (bK, 16))):
+        shapes_fused, _ = locals_of(kind, 16)
+        assert buf not in shapes_fused, (kind, buf)
     # and the T=2048 shape: the buffer would be (K, 2048) = 20 MiB a tile
     shapes_fused, _ = locals_of("plain", 2048)
     assert (K, 2048) not in shapes_fused
