@@ -112,11 +112,12 @@ def main() -> None:
     groups = [(k, min(G, ntiles - k * G)) for k in range(-(-ntiles // G))]
     for k, g in groups:
         graph = L.index_score_g_graph(device, d, T, T // QB, C, nblocks, g, kvis=kvis,
-                                      tile0=k * G, query_block=QB, cpages=KT // 128)
+                                      query_block=QB, cpages=KT // 128)
         bind = {**addr, "ix_score": slab}
         for j in range(g):
             tt = k * G + j
             bind[f"ix_s{j}.p0"] = rec + 4 * 64 * stride * tt
+            bind[f"ix_gb{j}"] = gb + 256 * tt
             bind[f"ix_sink{j}"] = sinks + 256 * (2 * tt)
             bind[f"ix_psink{j}"] = sinks + 256 * (2 * tt + 1)
         rc = recipes.compile(graph)

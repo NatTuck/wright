@@ -1267,7 +1267,6 @@ def index_score_g_graph(
     blocks: int,
     g: int,
     kvis: int = 0,
-    tile0: int = 0,
     query_block: int = 0,
     cpages: int = 0,
     cols: int = 0,
@@ -1282,7 +1281,12 @@ def index_score_g_graph(
 
     The slab is persistent and is NOT read in this recipe (the selection recipe reads it), so every section has
     one producer and no reader in-graph -- the cross-recipe pattern that compiles.
-    """
+
+    The tile's slab row offset is a RUNTIME binding (``ix_gb{i}``: the step's per-tile ``ix{r}.gb`` table, lane 0
+    = the tile's first key = tile * keys, published by ``ds_ix_gslot`` for every tile), not a recipe parameter:
+    the recipe is then the same for every group of the same size g, so a decode shape needs 4 score recipes
+    (g = 8 and the tail, per ratio) instead of one per tile group -- 350 recipes at the shipped capacity became
+    28 (COLD compile 11.5 s -> ~1 s on a fresh cache)."""
     d, T, S, C = dims, tokens, slots, keys
     cols = cols or T
     qb = query_block or T
@@ -1291,7 +1295,7 @@ def index_score_g_graph(
     # graphs' names -- and so their identities and cached recipes -- exactly as they were
     lg = LayerGraph(
         device,
-        f"index_scoreg{g}_t{tile0}_T{T}_S{S}_C{C}_Q{qb}_A{blocks}_v4"
+        f"index_scoreg{g}_T{T}_S{S}_C{C}_Q{qb}_A{blocks}_v4"
         + ("" if cols == T else f"_X{cols}"),
         d,
         T,
@@ -1353,8 +1357,10 @@ def index_score_g_graph(
             struct.pack("f", INDEX_SCALE),
         )
         prev = lg.g.node(
-            "rg_ix_tile_place_f32", [tile, slab, table], [lg.input(f"ix_psink{i}", (64, 1), I32)],
-            struct.pack("ii", kvis, tile0 + i),
+            "rg_ix_tile_place_f32",
+            [tile, slab, table, lg.input(f"ix_gb{i}", (1,), I32)],
+            [lg.input(f"ix_psink{i}", (64, 1), I32)],
+            struct.pack("ii", kvis, C),  # (kvis, keys): tile = gb[0] / keys
         )
     return lg.g
 

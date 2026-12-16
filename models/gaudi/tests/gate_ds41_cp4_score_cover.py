@@ -120,9 +120,9 @@ def control_graph(geo, device, d, s, ratio, nb, qb):
     cols = geo.ix_cols(s)
     kvis = geo.ix_chunks(ratio) * INDEX_KEYS
     return {
-        ("ixr_score", s, ratio, k): L.index_score_g_graph(
+        ("ixr_score", s, ratio, g): L.index_score_g_graph(
             device, d, s.T, geo.ix_arm_slots(s), INDEX_KEYS, nb, g, kvis=kvis,
-            tile0=k * M.IX_CHAIN_G, query_block=qb, cpages=geo.pages, cols=cols,
+            query_block=qb, cpages=geo.pages, cols=cols,
         )
         for k, g in geo.score_groups(ratio)
     }  # fmt: skip
@@ -201,7 +201,7 @@ def main() -> int:
             graphs = M.DeepSeekV41Gaudi.rows_arm_graphs(geo, device, d, s, args.ratio, nb, qb)
         else:
             graphs = control_graph(geo, device, d, s, args.ratio, nb, qb)
-        key = ("ixr_score", s, args.ratio, 0)
+        key = ("ixr_score", s, args.ratio, geo.score_groups(args.ratio)[0][1])
         graph = graphs[key]
         rc = recipes.compile(graph)
         # every persistent tensor the recipe declares, then the fixture's values over them
@@ -218,6 +218,11 @@ def main() -> int:
                 # the tile's first `slots` records: the recipe declares (IX_SLOT_STRIDE, slots) i32, and the
                 # program binds the same `slots`-wide window of the tile's `stride`-wide region
                 device.h2d(addrs[name], np.ascontiguousarray(rec[i * stride : i * stride + slots]))
+            gname = f"ix_gb{i}"
+            if gname in addrs:  # the tile's slab row offset: lane 0 = tile * INDEX_KEYS
+                gb = np.zeros(64, np.int32)
+                gb[0] = i * INDEX_KEYS
+                device.h2d(addrs[gname], np.ascontiguousarray(gb))
         for name, addr in addrs.items():
             rc.bind(name, addr)
         slab = np.zeros((cols, kvis), np.float32)

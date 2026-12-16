@@ -74,7 +74,7 @@ def _fixture(device, recipes, rng, T, B, pattern):
     d = _dims()
     C, ID, IH = 2048, L.INDEX_DIM, L.INDEX_HEADS
     S, qb = T, 1
-    stride = L.ix_rec_stride(L.Shape(T, False))
+    stride = -(-T // 8) * 8  # model.ix_rec_stride(Shape(T, False)): query blocks rounded to 8
     KT = B * C
     W = IH * T
     PR, NB, PAIR = 1024, 16, 97
@@ -170,13 +170,13 @@ def test_decode_rows_arm_matches_one_pass_selection(device, recipes, T):
     def rows_arm(q8_addr):
         for k, g in ((0, 8), (1, 2)):
             graph = L.index_score_g_graph(
-                device, d, T, S, C, NB, g, kvis=kvis, tile0=k * 8, query_block=qb,
-                cpages=pages, cols=T,
+                device, d, T, S, C, NB, g, kvis=kvis, query_block=qb, cpages=pages, cols=T,
             )  # fmt: skip
             bind = {**addr, "ix_score": slab, "ix_q8": q8_addr}
             for j in range(g):
                 tt = k * 8 + j
                 bind[f"ix_s{j}.p0"] = rec + 4 * L.IX_SLOT_STRIDE * stride * tt
+                bind[f"ix_gb{j}"] = gb + 256 * tt
                 bind[f"ix_sink{j}"] = sinks[2 * tt]
                 bind[f"ix_psink{j}"] = sinks[2 * tt + 1]
             _run(device, recipes, graph, bind)

@@ -16,7 +16,7 @@ import resin_models_gaudi.deepseek_v41.model as M
 # Every name each rows-arm recipe declares, kept explicit: a test that derives the contract from the same code
 # it is testing cannot catch a mismatch in that code.
 SCORE_G_NAMES = {"ix_score", "ix_vis", "cmp_blocks", "cmp_loff", "ix_q8", "ix_qs", "ix_w"}
-SCORE_G_PER_TILE = ("ix_s{j}.p0", "ix_sink{j}", "ix_psink{j}")
+SCORE_G_PER_TILE = ("ix_s{j}.p0", "ix_gb{j}", "ix_sink{j}", "ix_psink{j}")
 SEL_NAMES = {"ix_score", "ix_vis", "ix_visb", "ix_visc", "ix_list", "ix_lslots"}
 
 

@@ -5,7 +5,8 @@ that ix_tile_place copies into its row range of the (kvis, T) slab) must produce
 launches of index_score_graph produce (the chain's own per-tile score, each into a standalone (C, T) tile that
 the test lays into the same slab). Inputs are the shared index_fixtures: a real fp4 arena, real gslot records.
 
-RED control: tile0=1 for the first tile shifts every tile's row range by C -- the slab must disagree.
+RED control: a gb table whose lane 0 starts at tile 1 shifts every tile's row range by C -- the slab must
+disagree.
 """
 
 import numpy as np
@@ -13,6 +14,14 @@ import pytest
 from test_ds41_index_chain import _malloc_upload
 
 from resin_models_gaudi.deepseek_v41 import layers as L
+
+
+def _gb_table(device, g, first_tile, C):
+    """The step's per-tile gb table: 64 i32 a tile, lane 0 = the tile's first key = tile * C."""
+    a = np.zeros((g * 64,), np.int32)
+    for j in range(g):
+        a[j * 64] = (first_tile + j) * C
+    return _malloc_upload(device, a)
 
 
 def _slab_single(device, recipes, fx, g):
@@ -47,13 +56,15 @@ def test_score_g_graph_gate(index_fixtures, g):
         T, S, C, KT = fx["T"], fx["S"], fx["C"], fx["KT"]
         want = _slab_single(device, recipes, fx, g)
 
-        gg = L.index_score_g_graph(device, fx["d"], T, S, C, fx["NB"], g, kvis=KT, tile0=0,
+        gg = L.index_score_g_graph(device, fx["d"], T, S, C, fx["NB"], g, kvis=KT,
                                    query_block=fx["qb"], cpages=fx["pages"])
         slab = _malloc_upload(device, np.zeros((T, KT), np.float32))
         sinks = []
+        gbs = _gb_table(device, g, 0, C)  # tile j's gb lane 0 = j * C (the runtime row offset)
         b = {**fx["addr"], "ix_score": slab}
         for j in range(g):
             b[f"ix_s{j}.p0"] = fx["rec"] + 4 * L.IX_SLOT_STRIDE * S * j
+            b[f"ix_gb{j}"] = gbs + 256 * j
             sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32)))
             b[f"ix_sink{j}"] = sinks[-1]
             sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32)))
@@ -78,19 +89,22 @@ def test_score_g_graph_gate(index_fixtures, g):
 
 @pytest.mark.parametrize("g", [2], ids=["g2"])
 def test_score_g_graph_gate_RED(index_fixtures, g):
-    """tile0=1 shifts the first tile's row range by C: the slab MUST differ. If this passes, the gate is blind."""
+    """first_tile=1 in the gb table shifts every tile's row range by C: the slab MUST differ. If this passes,
+    the gate is blind."""
     fx = index_fixtures(g)
     device, recipes = fx["device"], fx["recipes"]
     try:
         T, S, C, KT = fx["T"], fx["S"], fx["C"], fx["KT"]
         want = _slab_single(device, recipes, fx, g)
-        gg = L.index_score_g_graph(device, fx["d"], T, S, C, fx["NB"], g, kvis=KT, tile0=1,
+        gg = L.index_score_g_graph(device, fx["d"], T, S, C, fx["NB"], g, kvis=KT,
                                    query_block=fx["qb"], cpages=fx["pages"])
         slab = _malloc_upload(device, np.zeros((T, KT), np.float32))
         sinks = []
+        gbs = _gb_table(device, g, 1, C)  # first_tile=1: the gb binding shifts every tile by C
         b = {**fx["addr"], "ix_score": slab}
         for j in range(g):
             b[f"ix_s{j}.p0"] = fx["rec"] + 4 * L.IX_SLOT_STRIDE * S * j
+            b[f"ix_gb{j}"] = gbs + 256 * j
             sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32)))
             b[f"ix_sink{j}"] = sinks[-1]
             sinks.append(_malloc_upload(device, np.zeros((1, 64), np.int32)))
@@ -102,8 +116,8 @@ def test_score_g_graph_gate_RED(index_fixtures, g):
         device.sync()
         got = device.d2h(slab, (T, KT), np.float32)
         m = float(np.abs(got - want).max())
-        print(f"\nSCORE_G_GATE_RED g={g} tile0=1: max|diff|={m:.3e} (must be nonzero)", flush=True)
-        assert m != 0.0, "RED control: a shifted tile0 produced the reference slab -- the gate cannot see placement"
+        print(f"\nSCORE_G_GATE_RED g={g} first_tile=1: max|diff|={m:.3e} (must be nonzero)", flush=True)
+        assert m != 0.0, "RED control: a shifted gb produced the reference slab -- the gate cannot see placement"
         for s_ in sinks:
             device.free(s_)
         device.free(slab)

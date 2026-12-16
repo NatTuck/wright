@@ -3342,9 +3342,14 @@ class DeepSeekV41Gaudi:
             )
         kvis = self.ix_chunks(r) * INDEX_KEYS
         out = {}
+        # ONE recipe per group SIZE g, shared by every group of that size: the tile's slab row offset is the
+        # runtime binding ix_gb{j} (the step's per-tile ix{r}.gb table), not a recipe parameter. A decode shape
+        # therefore needs 4 score recipes (g = 8 and the tail, per ratio) instead of one per tile group.
         for k, g in self.score_groups(r):
-            out["ixr_score", s, r, k] = L.index_score_g_graph(
-                dev, d, T, self.ix_arm_slots(s), INDEX_KEYS, nb, g, kvis=kvis, tile0=k * IX_CHAIN_G,
+            if ("ixr_score", s, r, g) in out:
+                continue
+            out["ixr_score", s, r, g] = L.index_score_g_graph(
+                dev, d, T, self.ix_arm_slots(s), INDEX_KEYS, nb, g, kvis=kvis,
                 query_block=qb, cpages=self.pages, cols=cols,
             )  # fmt: skip
         # the PLAIN one-pass selection: the chain's own production code, exact by construction. The
@@ -3376,7 +3381,7 @@ class DeepSeekV41Gaudi:
         # over that tile fills `ix_thr`.
         if s.prefill:
             out["ixr_dscore", s, r] = L.index_score_g_graph(
-                dev, d, T, self.ix_arm_slots(s), INDEX_KEYS, nb, 1, kvis=INDEX_KEYS, tile0=0,
+                dev, d, T, self.ix_arm_slots(s), INDEX_KEYS, nb, 1, kvis=INDEX_KEYS,
                 query_block=qb, cpages=self.pages,
             )  # fmt: skip
             out["ixr_dthr", s, r] = L.index_thr_graph(dev, d, T, INDEX_KEYS)
@@ -3601,9 +3606,11 @@ class DeepSeekV41Gaudi:
                             T(f"ix{ratio}.rec")
                             + 4 * L.IX_SLOT_STRIDE * stride * tt + 4 * L.IX_SLOT_STRIDE * b0
                         )
+                        # the tile's slab row offset: lane 0 of its per-tile gb table = tile * INDEX_KEYS
+                        names[f"ix_gb{j}"] = T(f"ix{ratio}.gb") + 256 * tt
                         names[f"ix_sink{j}"] = self.io["ix_sink"] + 256 * (2 * tt)
                         names[f"ix_psink{j}"] = self.io["ix_sink"] + 256 * (2 * tt + 1)
-                    scores.append(self._op(RC(("ixr_score", s, ratio, k)), layer, names))
+                    scores.append(self._op(RC(("ixr_score", s, ratio, g)), layer, names))
                 out.extend(scores)
                 # the selection over THIS chunk's slab: its columns are relative, its outputs go to the chunk's
                 # absolute column, and `ix_cbase` carries the chunk's first block so the listing's record is
@@ -3634,6 +3641,7 @@ class DeepSeekV41Gaudi:
                    "cmp_loff": lof, "ix_q8": self.io["ix_q8"],
                    "ix_qs": self.io["ix_qs"], "ix_w": self.io["ix_w"],
                    "ix_s0.p0": T(f"ix{ratio}.rec"),
+                   "ix_gb0": T(f"ix{ratio}.gb"),
                    "ix_sink0": self.io["ix_sink"], "ix_psink0": self.io["ix_sink"] + 256}
             ops_dense = (
                 [self._op(RC(("ixr_dscore", s, ratio)), layer, dsc),
