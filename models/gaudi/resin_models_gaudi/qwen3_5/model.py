@@ -57,6 +57,7 @@ from resin_models_gaudi.common.dflash import tap_graph as dflash_tap_graph
 from resin_models_gaudi.common.layers import (
     ARENA_BLOCK_ROWS,
     FUSED_QUERY_BLOCK,
+    MAX_SPANS,
     QUERY_BLOCK,
     SLOT_KEYS,
     Dims,
@@ -285,6 +286,16 @@ class RowCache:
     state_rows: tuple[int, ...] = ()
     draft_blocks: np.ndarray | None = None  # the DFlash drafter's DRAFT blocks (window)
     draft_first: int = 0  # the logical block of draft_blocks[0]
+    # what the rope index is offset by: the prompt's mrope delta (`ImagePrompt.delta`). Only
+    # the rope is compressed - `pos0` is the token position and stays the cache's index, and
+    # `pos0 + pos_delta` is the position the model rotates as. After an image prompt the two
+    # differ by the image's token count minus its merged grid's larger side.
+    pos_delta: int = 0
+
+    @property
+    def rope_at(self) -> int:
+        """The rope position of this row's first token."""
+        return self.pos0 + self.pos_delta
 
     def state_at(self, position: int) -> int:
         if not self.state_rows:
@@ -405,6 +416,86 @@ class _SpecHost:
         return getattr(self._m, name)
 
 
+def slice_media(media, i: int, real: int, columns: int):
+    """The parts of a prompt's media that fall inside the chunk starting at token ``i``.
+
+    ``media`` is (features (total image tokens, hidden), spans ((first, count, offset) per
+    image, in prompt order), the prompt's mrope delta ... see `_vision`). Returns the packed
+    features the chunk's splice reads, the ``(first, count, off)`` rows of its span table rebased
+    on the chunk, the rope rows and the delta - or None when the chunk holds no image token at
+    all, the usual case for a long text prompt, where the plan must not carry the splice.
+
+    Every span is declared to the engine as an atomic prefill span, so the planner keeps each one
+    whole inside a row. The intersection is still done per span, because a prefix-cache restore
+    can begin a chunk anywhere: a safety net for a state the planner should never produce.
+    """
+    features, spans, rope, delta = media
+    rows, pieces, off = [], [], 0
+    for first, count, offset in spans:
+        lo, hi = max(first - i, 0), min(first + count - i, real)
+        if hi <= lo:
+            continue  # this chunk holds no part of this image
+        rows.append((lo, hi - lo, off))
+        pieces.append(features[offset + lo + i - first : offset + hi + i - first])
+        off += hi - lo
+    if not rows:
+        return None
+    rope_rows = rope[i : i + columns]
+    if (
+        len(rope_rows) < columns
+    ):  # the last chunk is short; the tail columns are padding
+        rope_rows = np.concatenate(
+            [rope_rows, np.zeros((columns - len(rope_rows), rope.shape[1]), np.float32)]
+        )
+    return (
+        np.concatenate(pieces) if pieces else np.zeros((0, features.shape[1])),
+        tuple(rows),
+        np.ascontiguousarray(rope_rows, np.float32),
+        delta,
+    )
+
+
+def image_block(
+    features: np.ndarray, count: int, tokens: int, hidden: int
+) -> np.ndarray:
+    """The host array `splice`'s ``img`` input must receive: (tokens, hidden) f32.
+
+    Device tensors are token-major - a logical ``(n, T)`` tensor lives at flat ``t * n + i``
+    - so the ``(H, T)`` tensor the embed graph declares takes a ``(T, H)`` host array, and
+    the features go in its first ``count`` rows. ``features`` is (count, hidden), the spans'
+    features **packed** in span order: span s's rows at ``off_s``, which is what its row of the
+    span table says.
+
+    Getting this wrong is silent and severe: the compact ``(hidden, count)`` array the
+    upload used to send put feature ``k`` at flat ``h * count``, which the kernel read as
+    some other ``(h, t)``. Every value was still there, in the wrong place, so the model
+    could tell an image was present and never what it was. `test_qwen_vision` pins the
+    layout; `emb_img_check` and the accuracy set pin the behaviour.
+    """
+    features = np.asarray(features, np.float32)
+    if features.shape != (count, hidden):
+        raise ValueError(f"features must be ({count}, {hidden}), got {features.shape}")
+    block = np.zeros((tokens, hidden), np.float32)
+    block[:count] = features
+    return block
+
+
+def splice_table(spans) -> np.ndarray:
+    """The flat ``(3 * (MAX_SPANS + 1),)`` i32 array ``rg_splice_f32`` reads: [nspans, 0, 0],
+    then one ``[first, count, off]`` per span. Flat, because a device tensor's dim 0 is
+    contiguous and a 2-D table would take a transposed host array. The count is a runtime input
+    so one compiled graph serves any number of images."""
+    if len(spans) > MAX_SPANS:
+        raise NotImplementedError(
+            f"{len(spans)} image spans in one prefill chunk: the splice's span table holds {MAX_SPANS}"
+        )
+    table = np.zeros(3 * (MAX_SPANS + 1), np.int32)
+    table[0] = len(spans)
+    for k, span in enumerate(spans):
+        table[3 * (k + 1) : 3 * (k + 2)] = span
+    return table
+
+
 class Qwen35Gaudi:
     """``prefill(row, ids)`` runs one sequence's tokens; ``decode(rows, tokens)`` one token of
     each sequence; with MTP, ``verify(rows, anchors, drafts)`` one speculative step of each."""
@@ -432,6 +523,7 @@ class Qwen35Gaudi:
         reduce_capacity: Callable[[int], int] | None = None,
         native: bool = False,
         cache_types: tuple[str, str] = ("bf16", "bf16"),
+        media: bool = False,
     ) -> None:
         """``tensor_parallel``: (rank, ranks) of a tensor-parallel model, whose part of the model this rank
         holds (``loading.shard``); the caller has made the device's communicator.
@@ -444,6 +536,9 @@ class Qwen35Gaudi:
         (``cache.KV_TYPES``: bf16 or fp8)."""
         self.reduce_capacity = reduce_capacity
         self.device = device
+        # a text-only deployment must not pay for the media embed graph, and a request that
+        # arrives with media on a model built without it is a bug worth failing on
+        self.media = media
         ckpt = Qwen35Checkpoint(checkpoint)
         self.config = config = ckpt.config
         shard: DenseShard | None = None
@@ -670,6 +765,17 @@ class Qwen35Gaudi:
             "kv_rows": buf(T * 8 * 4),
             "tok": buf(T * 4),
             "pos": buf(T * 4),
+            # the image rows of an embed splice, packed per span, and its flat
+            # (3 * (MAX_SPANS + 1),) span table: [nspans, 0, 0], then [first, count, off] per
+            # image. Only when this runner serves images: H * T * 4 is tens of MB a rank.
+            **(
+                {
+                    "img": buf(H * T * 4),
+                    "img_span": buf(12 * (MAX_SPANS + 1)),
+                }
+                if self.media
+                else {}
+            ),
             "logits": buf(V * T * 4),
             "tok_out": buf(T * 4),
             "lp_out": buf(T * 4),
@@ -684,8 +790,15 @@ class Qwen35Gaudi:
             "score_top_v": buf(SCORE_TOPS[-1] * SCORE_ROWS * 4),
             "score_top_i": buf(SCORE_TOPS[-1] * SCORE_ROWS * 4),
             "cs_tab": buf(self.max_positions * 512),
+            # the media plan's own rope rows: the text table is never overwritten, so there is
+            # no restore and nothing can race with the launches
+            "cs_tab_media": buf(self.max_positions * 512),
             "hidden_table": buf(2 * B * 4),
         }
+        # `rg_splice_f32` reads its span count out of the table, and `synDeviceMalloc` does not
+        # zero: with the count at 0 a splice arm selected by mistake is a plain copy
+        if self.media:
+            dev.memset32(self.buf["img_span"], 0, 3 * (MAX_SPANS + 1) // 4)
         for name in (
             "meta",
             "one",
@@ -789,6 +902,12 @@ class Qwen35Gaudi:
             graphs[("embed", m.name)] = embed_graph(dev, d, T)
             split = self.split
             R = self.gathered(m.name)
+            if self.media and m.name[0] == "p":
+                # media only arrives in a prefill, and only a deployment that serves images
+                # builds this variant, so a text-only preset keeps exactly the graphs it has
+                # today - including at startup, where this would otherwise be one extra
+                # compile for something that can never be used
+                graphs[("embed_img", m.name)] = embed_graph(dev, d, T, media=True)
             graphs[("gdn", m.name)] = gdn_layer_graph(
                 dev,
                 d,
@@ -956,6 +1075,9 @@ class Qwen35Gaudi:
                 names["h16"] = final["h16"]
                 names["x"] = final["x"]
                 names["next_norm"] = w["l0.attn_norm"]
+                if kind == "embed_img":
+                    names["img"] = self.buf["img"]
+                    names["img_span"] = self.buf["img_span"]
                 if self.K:
                     names["gdn_pend"], names["gdn_pconv"] = self.pend, self.pconv
             else:
@@ -1069,12 +1191,21 @@ class Qwen35Gaudi:
 
     # ---- launching
     def _upload(self, address: int, array: np.ndarray) -> None:
-        """Queue a table upload behind the launches already submitted."""
-        array = np.ascontiguousarray(array)
-        if array.nbytes <= 65536:
-            self.device.h2d_nb(address, array)
-        else:
-            self.device.h2d(address, array)
+        """Queue a table upload behind the launches already submitted.
+
+        ``h2d_nb`` carries at most 64 KiB, so a larger table goes as consecutive queued
+        chunks instead of falling back to the blocking ``h2d``. That fallback was silent
+        and changed the meaning of every caller: below 64 KiB the copy was ordered after
+        the launches already submitted, above it the host waited for a copy that is not
+        ordered against them at all. The tables this matters for are exactly the large
+        ones - ``kv_rows`` for a big prefill bucket, the image block, a long rope table -
+        and a copy landing under a pending launch is how a plan reads a table that has
+        not been written yet.
+        """
+        raw = np.ascontiguousarray(array).view(np.uint8).reshape(-1)
+        for offset in range(0, raw.size, 65536):
+            chunk = np.ascontiguousarray(raw[offset : offset + 65536])
+            self.device.h2d_nb(address + offset, chunk)
 
     # ---- the drafter's host (``dflash.DrafterHost``)
     def weight(self, name: str) -> int:
@@ -1162,11 +1293,18 @@ class Qwen35Gaudi:
             np.concatenate([b.addresses, addresses]),
         )
 
-    def _attention_steps(self, mode: _Mode, layer: int, variant: str, tables) -> list:
-        """A full-attention layer's launches: pre, one slot launch per table, post."""
+    def _attention_steps(
+        self, mode: _Mode, layer: int, variant: str, tables, media: bool = False
+    ) -> list:
+        """A full-attention layer's launches: pre, one slot launch per table, post.
+
+        ``media`` binds the pre graph's rope table to the media buffer, so a media plan reads
+        the mrope rows it uploaded and a text plan keeps the standard table untouched.
+        """
         recipe = self.recipe[("slots", mode.name)]
         b = self.binds[("slots", mode.name, layer, variant)]
-        steps = [self._step("pre", mode.name, layer, variant)]
+        extra = {"cs_tab": self.buf["cs_tab_media"]} if media else None
+        steps = [self._step("pre", mode.name, layer, variant, extra=extra)]
         for slots, addresses in tables:
             steps.append(
                 (
@@ -1200,6 +1338,7 @@ class Qwen35Gaudi:
         real: int,
         params: np.ndarray,
         token_source: int | None = None,
+        media: tuple[np.ndarray, int, int, np.ndarray] | None = None,
     ) -> None:
         """Launch the target model over ``mode``'s columns: ``tokens`` (columns,), or a
         callable returning them (called once the step's tables are queued), or with
@@ -1213,12 +1352,17 @@ class Qwen35Gaudi:
         dev.h2d_nb(self.buf["samp_params"], params)
         pos = np.zeros(T, np.int32)
         if prefill:
-            pos[:] = np.minimum(rows[0].pos0 + np.arange(T), self.max_positions - 1)
+            # `pos` is the rope index, so it is the compressed position; `starts` is the
+            # cache's, so it is not. A media chunk overwrites `pos` with arange(T) because
+            # its rope table is per-token (see `_splice_media`).
+            pos[:] = np.minimum(
+                rows[0].rope_at + np.arange(T), self.max_positions - 1
+            )
             starts = ([rows[0].pos0], real)
         else:
             q = mode.per_row
             for i, row in enumerate(rows):
-                pos[i * q : (i + 1) * q] = row.pos0 + np.arange(q)
+                pos[i * q : (i + 1) * q] = row.rope_at + np.arange(q)
             starts = ([row.pos0 for row in rows], q)
         if (
             int(pos[: real if prefill else len(rows) * mode.per_row].max())
@@ -1240,22 +1384,56 @@ class Qwen35Gaudi:
             tokens = tokens() if callable(tokens) else tokens
             dev.h2d_nb(self.buf["tok"], np.asarray(tokens).astype(np.int32))
         # a pass's launches depend only on its mode, slot launches and token source
-        key = ("target", mode.name, len(tables), token_source)
+        # media changes the embed graph, so it is part of the plan's identity: without it
+        # the text plan would be reused for an image prompt, silently
+        key = ("target", mode.name, len(tables), token_source, media is not None)
         plan = self._plans.get(key)
         if plan is None:
             extra = None if token_source is None else {"tok": token_source}
-            steps = [self._step("embed", mode.name, extra=extra)]
+            kind = "embed_img" if media is not None else "embed"
+            steps = [self._step(kind, mode.name, extra=extra)]
             taps = self.drafter.tap_steps(mode.name) if self.drafter is not None else {}
             for i in range(self.n_layers):
                 if i in self.gdn:
                     steps.append(self._step("gdn", mode.name, i))
                 else:
-                    steps += self._attention_steps(mode, i, "", tables)
+                    steps += self._attention_steps(
+                        mode, i, "", tables, media=media is not None
+                    )
                 if i in taps:  # the drafter's context projection of this layer's output
                     steps.append(taps[i])
             steps.append(self._step("head", mode.name))
             plan = self._plans[key] = LaunchPlan(self.device, steps)
+        if media is not None:
+            if not self.media:
+                raise ValueError(
+                    "this model was built without media support (media=False); "
+                    "enable it on the preset rather than sending image rows"
+                )
+            self._splice_media(media, T)
         plan.run()
+
+    def _splice_media(self, media, T: int) -> None:
+        """Queue this chunk's image rows and its per-token rope rows.
+
+        ``media`` is (packed image rows for this chunk (n, H), spans ((first, count, off) per
+        image, rebased on this chunk), rope rows (T, 128), the sequence's mrope delta).
+        The rope is safe to express as a per-token table because `attn_pre_graph` gathers
+        `cs_tab` by a per-token index: `pos = arange(T)` selects the row this token needs.
+        If that gather is ever changed to a position index, mrope breaks here and a batched
+        prefill collides.
+        """
+        img, spans, rope, _delta = media  # the delta is the sequence's, not the plan's
+        count = sum(s[1] for s in spans)
+        self._upload(self.buf["img"], image_block(img, count, T, self.dims.hidden))
+        self._upload(self.buf["img_span"], splice_table(spans))
+        # blocking, into the media plan's own buffer: ordered by construction (the host does not
+        # proceed until the copy completes) and not at `_upload`'s size threshold, so no launch
+        # can read a stale table and no other plan can clobber it
+        self.device.h2d(
+            self.buf["cs_tab_media"], np.ascontiguousarray(np.asarray(rope, np.float32))
+        )
+        self._upload(self.buf["pos"], np.arange(T, dtype=np.int32))
 
     def _write_state_tables(self, rows: Sequence[RowCache], prefill: bool) -> None:
         """Every GDN layer's state rows for this step: [conv_src, ssm_src, conv_dst, ssm_dst]
@@ -1317,8 +1495,11 @@ class Qwen35Gaudi:
         pos = np.zeros(T, np.int32)
         q = mode.per_row
         for i, start in enumerate(starts):
+            # the MTP layer rotates at the compressed position too; its KV rows are at
+            # `starts`, which stay the token positions
+            shift = rows[i].pos_delta
             pos[i * q : i * q + (real if mode.name[0] == "p" else q)] = (
-                start + np.arange(real if mode.name[0] == "p" else q)
+                start + shift + np.arange(real if mode.name[0] == "p" else q)
             )
         dev.h2d_nb(self.buf["pos"], np.minimum(pos, self.max_positions - 1))
         slot_rows = self._pages(mode, rows, True, (list(starts), real))
@@ -1425,6 +1606,7 @@ class Qwen35Gaudi:
         sampling: Sampling | np.ndarray | None = None,
         scores: ScoreRequest | None = None,
         draft: bool = True,
+        media: tuple[np.ndarray, int, int, np.ndarray] | None = None,
     ) -> Prefilled:
         """One sequence's tokens at row.pos0, in bucketed chunks: the next token, sampled with
         ``sampling`` (1 row) after the last chunk (None: greedy), the requested prompt scores
@@ -1456,14 +1638,26 @@ class Qwen35Gaudi:
             params = np.zeros((1, PARAMS), np.float32)
             if last and sampling is not None:
                 params[:] = sampling.params[:1]
-            self._target(mode, [chunk], tokens, real, params)
+            chunk_media = None
+            if media is not None:
+                # the image span is in prompt coordinates; the splice works in this chunk's
+                chunk_media = slice_media(media, i, real, T)
+            self._target(mode, [chunk], tokens, real, params, media=chunk_media)
             token = int(self.device.d2h(self.buf["tok_out"], (1,), np.int32)[0])
             if scores is not None:
                 inside = np.flatnonzero(
                     (scores.positions >= i) & (scores.positions < i + real)
                 )
                 self._score(scores, inside, i, result)
-            if self.mtp:
+            # An image prompt does not use MTP. The MTP layer over the prompt's image tokens
+            # would need those tokens' mrope rows, and `_mtp_pass` binds the position-indexed
+            # text table; the columns are also shifted by one from the target's, so the rows
+            # are not simply this chunk's. Rather than bind the wrong table, the whole MTP
+            # pass is skipped for a media prompt - no MTP KV, no drafts - and the runner
+            # decodes such a sequence without speculation. (A decode step after an image is
+            # fine either way: the text table is indexed by position, and the positions are
+            # the compressed ones `RowCache.pos_delta` passes.)
+            if self.mtp and media is None:
                 drafts = self._prefill_mtp(
                     chunk, ids, i, real, tokens, last and draft, sampling
                 )
@@ -2024,6 +2218,7 @@ class SingleSequence:
 
     def reset(self) -> None:
         self.pos = 0
+        self.pos_delta = 0
         self.state_blocks: dict[int, int] = {}
         self.drafts: np.ndarray | None = None
 
@@ -2063,12 +2258,24 @@ class SingleSequence:
             raise MemoryError("sequence exceeds its slabs")
         rows = g.kv_block_row(kv_slabs, blocks % per_slab)
         return RowCache(
-            self.pos, rows, src, dst, mtp_rows, first, states, draft_rows, draft_first
+            self.pos,
+            rows,
+            src,
+            dst,
+            mtp_rows,
+            first,
+            states,
+            draft_rows,
+            draft_first,
+            pos_delta=self.pos_delta,
         )
 
-    def prefill(self, ids: Sequence[int], sampling=None) -> int:
-        done = self.model.prefill(self._row(len(ids)), ids, sampling)
+    def prefill(self, ids: Sequence[int], sampling=None, media=None) -> int:
+        done = self.model.prefill(self._row(len(ids)), ids, sampling, media=media)
         self.pos += len(ids)
+        # the prompt's own positions come from its rope rows; every later step rotates at the
+        # token position plus this, which is what makes a decode after an image correct
+        self.pos_delta = 0 if media is None else int(media[4])
         self.drafts = done.drafts
         return done.token
 

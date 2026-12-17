@@ -33,6 +33,7 @@ def test_persistent_progress_survives_worker_failure(tmp_path, monkeypatch, fail
             [{"phase": "decode", "context_length": 128, "batch_size": 1}],
             parallelism=Parallelism(world_size=4, attn_tp=4),
             progress_path=output,
+            text={"prompt_files": {"english": "/unused"}, "text_output_tokens": 512},
         )
 
     if fails:

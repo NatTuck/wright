@@ -1,0 +1,74 @@
+{
+ "suites": {
+  "up": {
+   "prompts": {
+    "p20k_up": {
+     "file": "/data/nat/Models/GGUF/reference/prompts-20k.json",
+     "key": "p20k_up"
+    }
+   },
+   "reference": "/data/nat/Models/GGUF/reference/reference-20k.json"
+  },
+  "down": {
+   "prompts": {
+    "p20k_down": {
+     "file": "/data/nat/Models/GGUF/reference/prompts-20k.json",
+     "key": "p20k_down"
+    }
+   },
+   "reference": "/data/nat/Models/GGUF/reference/reference-20k.json"
+  },
+  "seq": {
+   "prompts": {
+    "p20k_seq": {
+     "file": "/data/nat/Models/GGUF/reference/prompts-20k-final.json",
+     "key": "p20k_seq"
+    }
+   },
+   "reference": "/data/nat/Models/GGUF/reference/reference-20k-final.json"
+  }
+ },
+ "requests": [
+  {
+   "label": "A_cold",
+   "suite": "up",
+   "prompt": "p20k_up",
+   "clear": true,
+   "kind": "cold"
+  },
+  {
+   "label": "B_shared",
+   "suite": "down",
+   "prompt": "p20k_down",
+   "clear": false,
+   "kind": "shared",
+   "expect_hit_min": 20224
+  },
+  {
+   "label": "A_after_B",
+   "suite": "up",
+   "prompt": "p20k_up",
+   "clear": false,
+   "kind": "warm",
+   "compare_with": "A_cold",
+   "expect_hit_min": 20224
+  },
+  {
+   "label": "C_diff",
+   "suite": "seq",
+   "prompt": "p20k_seq",
+   "clear": false,
+   "kind": "single"
+  },
+  {
+   "label": "A_after_C",
+   "suite": "up",
+   "prompt": "p20k_up",
+   "clear": false,
+   "kind": "warm",
+   "compare_with": "A_cold",
+   "expect_hit_min": 20224
+  }
+ ],
+ "_note": "MIXED-HISTORY / WARM 20k. A is request #1 after attach (the only guaranteed cold baseline); B shares A's prefix; A again after B and again after a materially different C, each with NO clear, so the cache is genuinely warm. Every arm is also compared against its own reference (p20k_up/p20k_down 4.3649/4.7325, p20k_seq 4.98951 nats), so an id change is adjudicable. No arm after the first is called cold: pinned-prefix semantics make a clear-then-submit non-cold, and the gate marks such an arm INVALID if it shows a hit. B_shared declares expect_hit_min 20224 and is validated cache-only: it has no earlier arm of its own to compare ids with, so its ids are checked against its REFERENCE and its hit against the shared prefix's block floor. The engine handle is the LOCAL engine (the DistributedEngine wrapper does not forward prefix_cache_stats or clear_prefix_cache, so `clear: true` was a no-op on it)."
+}

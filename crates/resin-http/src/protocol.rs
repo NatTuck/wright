@@ -4,6 +4,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+/// The effort a request asks for: a named level (`low`, `high`, `max`) or a model-specific
+/// integer budget. The recipe owns what it accepts — DSv4.1 takes an integer in 1..=100 as
+/// well as the three names, while GLM and GPT-OSS take names only — so the wire carries either
+/// shape and the recipe is the validator. Serialising is untagged for the same reason: the
+/// engine receives this as the JSON value the client sent, so a number must stay a number.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ReasoningEffort {
+    Name(String),
+    Number(serde_json::Number),
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ConversationRequest {
     pub id: String,
@@ -21,7 +33,7 @@ pub struct ConversationRequest {
     pub prompt_logprobs: bool,
     pub routed_dp_rank: Option<usize>,
     pub stop: Vec<String>,
-    pub reasoning_effort: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub extra: BTreeMap<String, Value>,
     /// Render the prompt and report its tokens (`GenerationEvent::Tokenized`) without
     /// generating: the tokens a generation request with the same body would submit.
@@ -130,6 +142,12 @@ pub enum GenerationEvent {
     Error {
         message: String,
     },
+    /// The stream was closed because its client stopped taking output: it is too far behind or
+    /// took nothing for too long. Not the server's failure, so a protocol adapter must not
+    /// report it as one -- a client that retries needs to know it was the one that stalled.
+    ClientTooSlow {
+        message: String,
+    },
 }
 
 /// Prompt processing of one request, in tokens. `processed` counts the prompt tokens in the
@@ -206,6 +224,9 @@ impl ResponseAccumulator {
         while let Some(event) = receiver.recv().await {
             match event {
                 GenerationEvent::Error { message } => return Err(RequestFailure::Server(message)),
+                GenerationEvent::ClientTooSlow { message } => {
+                    return Err(RequestFailure::ClientTooSlow(message));
+                }
                 GenerationEvent::Rejected { message } => {
                     return Err(RequestFailure::Rejected(message));
                 }
@@ -265,7 +286,8 @@ impl ResponseAccumulator {
             | GenerationEvent::PromptProgress(_)
             | GenerationEvent::Tokenized { .. }
             | GenerationEvent::Rejected { .. }
-            | GenerationEvent::Error { .. } => {}
+            | GenerationEvent::Error { .. }
+            | GenerationEvent::ClientTooSlow { .. } => {}
         }
     }
 }
@@ -277,6 +299,8 @@ pub(crate) enum RequestFailure {
     Rejected(String),
     /// The server failed (HTTP 500).
     Server(String),
+    /// The client stopped taking output and the stream was closed (HTTP 503): it can retry.
+    ClientTooSlow(String),
 }
 
 pub(crate) fn json_error(message: impl Into<String>, error_type: &str) -> Value {

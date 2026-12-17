@@ -50,6 +50,12 @@ function demo(responses) {
     ResizeObserver: class { observe() {} },
     requestAnimationFrame: callback => callback(),
     performance: {now: () => 1000},
+    // THE PAGE USES `crypto.getRandomValues` (index.html:123, the conversation's replica rank) and a browser has
+    // `crypto` as a global -- `getRandomValues` is available in insecure contexts too, so serving the page over
+    // plain HTTP is not a problem. A bare `vm` context is not a browser and has no `crypto` unless it is given
+    // one, which is why this sandbox needs the line: without it all three tests died on
+    // `ReferenceError: crypto is not defined` before reaching the behaviour they test.
+    crypto: require('node:crypto').webcrypto,
     setInterval: () => { const id = timers.size + 1; timers.add(id); return id; },
     clearInterval: id => timers.delete(id),
     TextDecoder, Uint8Array,

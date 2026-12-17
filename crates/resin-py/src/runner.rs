@@ -29,6 +29,8 @@ pub(crate) struct RunnerConfig {
     pub(super) max_speculative_rows: Option<u32>,
     pub(super) continuation_extension: Option<NonZeroU32>,
     pub(super) draft_tokens: u32,
+    pub(super) prefill_rows_per_step: Option<NonZeroU32>,
+    pub(super) unrounded_single_chunk_prefill: bool,
 }
 
 impl RunnerConfig {
@@ -45,6 +47,8 @@ impl RunnerConfig {
             max_speculative_rows: self.max_speculative_rows,
             continuation_extension: self.continuation_extension,
             draft_tokens: self.draft_tokens,
+            prefill_rows_per_step: self.prefill_rows_per_step,
+            unrounded_single_chunk_prefill: self.unrounded_single_chunk_prefill,
         }
     }
 }
@@ -61,7 +65,9 @@ impl RunnerConfig {
         cache_layout = None,
         max_speculative_rows = None,
         continuation_extension = None,
-        draft_tokens = 0
+        draft_tokens = 0,
+        prefill_rows_per_step = None,
+        unrounded_single_chunk_prefill = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -74,6 +80,8 @@ impl RunnerConfig {
         max_speculative_rows: Option<u32>,
         continuation_extension: Option<u32>,
         draft_tokens: u32,
+        prefill_rows_per_step: Option<u32>,
+        unrounded_single_chunk_prefill: bool,
     ) -> PyResult<Self> {
         if cache_write_lookahead_tokens > 0 && cache_layout.is_none() {
             return Err(PyValueError::new_err(
@@ -89,6 +97,8 @@ impl RunnerConfig {
             max_speculative_rows,
             continuation_extension: positive_u32("continuation_extension", continuation_extension)?,
             draft_tokens,
+            prefill_rows_per_step: positive_u32("prefill_rows_per_step", prefill_rows_per_step)?,
+            unrounded_single_chunk_prefill,
         })
     }
 
@@ -125,6 +135,28 @@ impl RunnerConfig {
         self.max_speculative_rows
     }
 
+    /// The most rows one PREFILL step may carry (None: the batch limit).
+    ///
+    /// A runner that serves a prefill row as a unit it cannot share declares one here. The DeepSeek-V4.1
+    /// CP4 runner is the live case: a round is ONE row, so a step carrying two rows cannot be a round, and
+    /// the only other answer the executor has is the ordinary full-layer path -- a silent substitution of a
+    /// different implementation. The cap therefore lives on the runner, not on a launcher: a launcher that
+    /// forgot it would reintroduce the delegation.
+    #[getter]
+    fn prefill_rows_per_step(&self) -> Option<u32> {
+        self.prefill_rows_per_step.map(NonZeroU32::get)
+    }
+
+    /// Keep a prompt that fits one chunk at its whole length instead of rounding the row down to a
+    /// checkpoint. The DeepSeek-V4.1 CP4 runner sets it: a round's row is the prompt end (a 2048-token
+    /// prompt at start 0 is one padded round), and rounding it down to 1792 would leave a 256-token tail
+    /// row. Default false: the ordinary path keeps the rounding so a repeat hits the single-row
+    /// prompt's checkpoint.
+    #[getter]
+    fn unrounded_single_chunk_prefill(&self) -> bool {
+        self.unrounded_single_chunk_prefill
+    }
+
     /// Decode continuations may cross cache blocks (pages leased in place); a
     /// chain still ends where a row reaches a multiple of this many tokens, so
     /// that prefixes can be published. None: continuations stay within a block.
@@ -142,7 +174,7 @@ impl RunnerConfig {
 
     fn __repr__(&self) -> String {
         format!(
-            "RunnerConfig(max_batch_tokens={:?}, prefill_chunk_size={:?}, continuation_prefill={}, cache_write_lookahead_tokens={}, cache={}, max_speculative_rows={:?}, continuation_extension={:?})",
+            "RunnerConfig(max_batch_tokens={:?}, prefill_chunk_size={:?}, continuation_prefill={}, cache_write_lookahead_tokens={}, cache={}, max_speculative_rows={:?}, continuation_extension={:?}, prefill_rows_per_step={:?}, unrounded_single_chunk_prefill={})",
             self.max_batch_tokens(),
             self.prefill_chunk_size(),
             self.continuation_prefill,
@@ -150,6 +182,8 @@ impl RunnerConfig {
             self.cache_layout.is_some(),
             self.max_speculative_rows,
             self.continuation_extension(),
+            self.prefill_rows_per_step(),
+            self.unrounded_single_chunk_prefill,
         )
     }
 }
@@ -208,6 +242,27 @@ pub(super) fn runner_error_is_post_accept(py: Python<'_>, error: &PyErr) -> bool
         // returning native resources to allocators which may still be in use.
         Err(_) => true,
     }
+}
+
+/// The plan rows a runner refused (`_resin_failed_rows` on its exception): a rejected plan error
+/// that names rows fails exactly those requests and keeps the rest, so a row the runner cannot
+/// execute costs one request rather than the batch and the serving process. A marker that is not a
+/// list of rows is the runner's bug: it fails loudly, because a silent fallback here is the process
+/// kill the marker exists to prevent.
+pub(super) fn runner_error_failed_rows(py: Python<'_>, error: &PyErr) -> PyResult<Vec<usize>> {
+    let Ok(marker) = error.value(py).getattr("_resin_failed_rows") else {
+        return Ok(Vec::new());
+    };
+    if marker.is_none() {
+        return Ok(Vec::new());
+    }
+    marker
+        .extract::<Vec<usize>>()
+        .map_err(|_| {
+            PyRuntimeError::new_err(format!(
+                "_resin_failed_rows must be a list of row indices, not {marker}"
+            ))
+        })
 }
 
 pub(super) fn resolve_runner_contract(

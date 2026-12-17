@@ -33,9 +33,11 @@ PUBLISH = 2048  # the runner's continuation_extension (CONTINUATION_PUBLISH_TOKE
 # two KV owners of ratio 1 make a HISTORY block 768 rows, so three WINDOW blocks share a slab
 GEOMETRY = CacheGeometry(2, (0, 1), (1, 1), 128, CHUNK)
 CONTEXTS = [EngramContext]
+NATIVE = None
 try:
     from resin._resin import Ds41Context
 
+    NATIVE = Ds41Context
     CONTEXTS.append(Ds41Context)
 except ImportError:  # resin built without the gaudi feature
     pass
@@ -43,6 +45,11 @@ except ImportError:  # resin built without the gaudi feature
 
 @pytest.fixture(params=CONTEXTS, ids=lambda c: c.__name__)
 def context_class(request):
+    """the context the tests construct. The native one also takes its record's vocabulary at construction: these
+    tests record tokens no Engram hashes, and the numpy reference they are compared against does not substitute
+    either, so it is built unhashed."""
+    if request.param is NATIVE:
+        return lambda n, window_blocks: request.param(n, window_blocks, None)
     return request.param
 
 

@@ -7,6 +7,7 @@ configuration and driver votes do not use it.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import secrets
@@ -14,6 +15,8 @@ import shutil
 import socket
 import sys
 import tempfile
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal, Protocol
 
 import torch
@@ -21,6 +24,8 @@ import torch
 from resin.backend.command_transport import CommandTransport
 from resin.backend.control_plane import ControlOperation, ControlPlane
 from resin.backend.topology import ParallelGroups, RankGroup
+from resin.scratch import mkdtemp as scratch_mkdtemp
+from resin.scratch import root as scratch_root
 
 logger = logging.getLogger(__name__)
 
@@ -38,11 +43,88 @@ def first_error(group: RankGroup, errors) -> str | None:
     )
 
 
+#: The marker a runner's plan error carries when it refused rows of the plan and no row's
+#: persistent state changed (``resin._resin``'s ``_resin_failed_rows``). A rank reports it to the gate
+#: as ``<message>\nRESIN_REFUSED_ROWS[...]``; the transport decides containment from the gathered
+#: reports and hands the rows back OUT OF BAND (``Refusal``), never in the message a client sees:
+#: a failure that is not unanimous must leave no marker in its text, or the worker's gate would
+#: contain it by mistake.
+REFUSED_ROWS = "RESIN_REFUSED_ROWS"
+
+
+def refused_message(message: str | None, rows: list[int]) -> str:
+    """A gate report of a refusal: the runner's message, the marker and the rows."""
+
+    text = message or "the step refused rows"
+    body = text.split(REFUSED_ROWS, 1)[0].rstrip()
+    return f"{body}\n{REFUSED_ROWS}{json.dumps(rows)}"
+
+
+def refused_rows(message: str | None) -> list[int] | None:
+    """The rows a gate report names, or None when it is not a refusal."""
+
+    if not message or REFUSED_ROWS not in message:
+        return None
+    try:
+        return json.loads(message.split(REFUSED_ROWS, 1)[1].splitlines()[0])
+    except ValueError:
+        return None
+
+
+def strip_refusal(message: str | None) -> str | None:
+    """A failure message with the marker removed: what a client or a log may see."""
+
+    if not message or REFUSED_ROWS not in message:
+        return message
+    return message.split(REFUSED_ROWS, 1)[0].rstrip() or "the step refused rows"
+
+
+def unanimous_refusal(errors) -> list[int] | None:
+    """The rows every rank refused, when every rank refused the same rows and none reported
+    another failure: the one failure a distributed step can contain. None otherwise."""
+
+    rows = [refused_rows(error) for error in errors]
+    if not rows or any(item is None for item in rows):
+        return None
+    first = rows[0]
+    assert first is not None
+    return first if all(item == first for item in rows) else None
+
+
+@dataclass(frozen=True, slots=True)
+class Refusal:
+    """A step gate's verdict that every rank refused the same rows: the rows, out of band, and
+    the message a client may see (the marker stripped). The worker raises it as a contained
+    failure; nothing about it is inferred from text."""
+
+    rows: list[int]
+    message: str
+
+
+def gate_text(verdict: Refusal | str | None) -> str | None:
+    """The text a transport may put on the wire for a gate's verdict: a refusal is not a failure
+    the followers act on (every rank's own engine contains it), so it carries no text; a failure
+    carries its message."""
+
+    return None if isinstance(verdict, Refusal) else verdict
+
+
+def gate_verdict(group: RankGroup, errors) -> Refusal | str | None:
+    """One gate's outcome from every rank's report: a unanimous refusal (contained), else the
+    first rank's failure with any marker stripped (fatal), else None (every rank succeeded)."""
+
+    rows = unanimous_refusal(errors)
+    if rows is not None:
+        return Refusal(rows, strip_refusal(next((e for e in errors if e), None)) or "the step refused rows")
+    return strip_refusal(first_error(group, errors))
+
+
 class StepTransport(Protocol):
     """Commands from a replica driver to its followers, and the step gates.
 
-    Every method that returns ``str | None`` returns the failure that stops the
-    step, as "rank N: error", or None. A method raises only when the transport
+    Every gate returns ``Refusal | str | None``: a ``Refusal`` when every rank refused the
+    same rows (the worker contains it), the failure that stops the step as "rank N: error"
+    (with any refusal marker stripped), or None. A method raises only when the transport
     itself fails; the worker then treats the step as failed on every rank.
     Commands keep the dictionary layout of CommandTransport.
     """
@@ -55,11 +137,11 @@ class StepTransport(Protocol):
         """Follower: block until the next command from the driver."""
         ...
 
-    def prepared(self, step_id: int, error: str | None) -> str | None:
+    def prepared(self, step_id: int, error: str | None) -> Refusal | str | None:
         """Every rank of the domain: the gate before the first device collective."""
         ...
 
-    def finished(self, step_id: int, error: str | None) -> str | None:
+    def finished(self, step_id: int, error: str | None) -> Refusal | str | None:
         """Every rank of the domain: the step's execution status.
 
         For an enqueued step, the status covers the enqueue and the harvest of
@@ -67,7 +149,7 @@ class StepTransport(Protocol):
         """
         ...
 
-    def acknowledge(self, error: str | None) -> str | None:
+    def acknowledge(self, error: str | None) -> Refusal | str | None:
         """Every rank of the replica: the status of bind, release or metrics."""
         ...
 
@@ -104,17 +186,19 @@ class GlooStepTransport:
     def receive(self) -> dict:
         return self._wire.receive()
 
-    def _validate(self, group: RankGroup, error: str | None) -> str | None:
+    def _validate(self, group: RankGroup, error: str | None) -> Refusal | str | None:
         _, errors = self._control.gather(group, ControlOperation.VALIDATE, error=error)
-        return first_error(group, errors)
+        # A refusal every rank made of the same rows is contained (the engine fails those requests):
+        # the rows come back out of band, never in the message a non-unanimous failure carries.
+        return gate_verdict(group, errors)
 
-    def prepared(self, step_id: int, error: str | None) -> str | None:
+    def prepared(self, step_id: int, error: str | None) -> Refusal | str | None:
         return self._validate(self.groups.domain, error)
 
-    def finished(self, step_id: int, error: str | None) -> str | None:
+    def finished(self, step_id: int, error: str | None) -> Refusal | str | None:
         return self._validate(self.groups.domain, error)
 
-    def acknowledge(self, error: str | None) -> str | None:
+    def acknowledge(self, error: str | None) -> Refusal | str | None:
         return self._validate(self.groups.replica, error)
 
     def gather_bytes(self, payload: bytes) -> list[bytes]:
@@ -203,14 +287,49 @@ class _SetupError(RuntimeError):
     pass
 
 
+_SOCKET_PATH_LIMIT = 108
+# The last-resort directory for a socket path when the configured scratch roots are too long.
+# Kept as a module value so a test can prove the call succeeds when it is unavailable.
+_SOCKET_FALLBACKS = (Path("/tmp"),)
+
+
+def _socket_candidates() -> list[Path]:
+    candidates: list[Path] = []
+    try:
+        candidates.append(scratch_root())
+    except (OSError, RuntimeError):
+        pass
+    fallbacks = {Path(tempfile.gettempdir()).expanduser(), *_SOCKET_FALLBACKS}
+    candidates.extend(sorted(fallbacks, key=lambda path: len(str(path))))
+    unique: list[Path] = []
+    for path in candidates:
+        if path not in unique:
+            unique.append(path)
+    return unique
+
+
 def socket_directory(prefix: str = "wright-step-", name: str = "channel") -> str:
-    """A new private directory in which a socket path for ``name`` fits the 108-byte limit of
-    Unix sockets: in the temporary directory, else in /tmp. The caller removes it."""
-    directory = tempfile.mkdtemp(prefix=prefix)
-    if len(os.path.join(directory, name).encode()) < 100:
-        return directory
-    os.rmdir(directory)
-    return tempfile.mkdtemp(prefix=prefix, dir="/tmp")
+    """A new private directory in which a socket path for ``name`` fits the 108-byte limit.
+
+    The configured scratch root is preferred when its path is short enough; otherwise the shortest
+    of the system temporary directory and ``/tmp`` is used.  Every candidate is checked before it is
+    returned, and an unavailable or unwritable one is skipped.  The caller removes the directory.
+    """
+
+    errors: list[str] = []
+    for candidate in _socket_candidates():
+        try:
+            directory = scratch_mkdtemp(prefix, directory=candidate)
+        except OSError as error:
+            errors.append(f"{candidate}: {error}")
+            continue
+        if len(os.path.join(str(directory), name).encode()) < _SOCKET_PATH_LIMIT:
+            return str(directory)
+        shutil.rmtree(directory, ignore_errors=True)
+        errors.append(f"{candidate}: socket path exceeds {_SOCKET_PATH_LIMIT} bytes")
+    raise RuntimeError(
+        f"no writable scratch directory can hold a {name!r} socket: {'; '.join(errors)}"
+    )
 
 
 def _connect(groups: ParallelGroups, timeout: float) -> StepTransport:

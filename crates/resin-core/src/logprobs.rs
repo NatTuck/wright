@@ -3,7 +3,7 @@
 use crate::engine::{Error, Result};
 use crate::output::TokenRows;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
 pub struct TokenLogprobs {
     pub logprob: f32,
     pub top_logprobs: Vec<(u32, f32)>,

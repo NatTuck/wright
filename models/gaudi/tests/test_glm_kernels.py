@@ -246,10 +246,14 @@ def test_padding_columns_route_nowhere(device, recipes):
     cntm = g.tensor((E, 24), I32)
     g.node("rg_moe_cnt_f32", [ids, meta], [cntm], struct.pack("ii", 0, K))
     po, pe = g.tensor((E,), I32), g.tensor((P,), I32)
-    g.node("rg_moe_pages_f32", [cntm], [po, pe], struct.pack("i", psh))
+    tot = g.tensor((E,), I32)
+    g.node("rg_moe_pages_scan_f32", [cntm], [tot])
+    g.node("rg_moe_pages_f32", [tot], [po, pe], struct.pack("i", psh))
+    cur = g.tensor((E, 24), I32)
+    g.node("rg_moe_asg_scan_f32", [cntm], [cur])
     g.node(
         "rg_moe_asg_f32",
-        [ids, meta, cntm, po, pe],
+        [ids, meta, po, pe, tot, cur],
         [g.input("gidx", (S,), I32), g.input("bm", (64, T), I32)],
         struct.pack("iii", 0, K, psh),
     )

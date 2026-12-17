@@ -331,3 +331,25 @@ fn null_http_reasoning_effort_preserves_the_codec_default() {
     let inherited = recipe.render(&serde_json::json!({"messages": request["messages"], "extra": {"reasoning_effort": null}})).unwrap();
     assert!(inherited.rendered_text().contains("Reasoning: low"));
 }
+
+/// A numeric budget is a real thing on the wire now (DSv4.1 takes one), so this template
+/// must say so rather than fall back to `medium` and run a budget nobody asked for.
+#[test]
+fn a_numeric_reasoning_effort_is_refused_rather_than_defaulted_to_medium() {
+    let recipe = GptOssRecipe::default();
+    let error = recipe
+        .render(&serde_json::json!({"messages":[{"role":"user","content":"hi"}],"reasoning_effort": 50}))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "GPT-OSS reasoning_effort must be low, medium, or high"
+    );
+    // No effort at all still means the codec default.
+    assert!(
+        recipe
+            .render(&serde_json::json!({"messages":[{"role":"user","content":"hi"}]}))
+            .unwrap()
+            .rendered_text()
+            .contains("Reasoning: medium")
+    );
+}

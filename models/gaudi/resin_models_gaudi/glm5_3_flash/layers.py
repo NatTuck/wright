@@ -15,6 +15,7 @@ Its residual is one stream ``x``; the collapse runs on 4 equal streams with the 
 
 from __future__ import annotations
 
+import os
 import struct
 from dataclasses import dataclass
 
@@ -107,6 +108,14 @@ class Dims:
 
     def gathered(self, tokens: int) -> bool:
         return self.ranks > 1 and tokens <= self.gather_tokens
+
+
+# The mHC site's `rt` from its own reduction, so the mixT product can take the MME `gemm` branch at the sites
+# that never call `residual()` (`residual=False`). Those sites take the TPC `rg_mhc_mix_f32` ONLY because that
+# kernel produces `rt` as a side output; `rg_mhc_mix_f32` measures ~1 TFLOP/s where the gemm branch runs the
+# same product on the MME. OFF by default until the three-arm gate has run on a device.
+# `RESIN_DS41_MHC_RT=1` turns it on.
+MHC_RT_SEPARATE = os.environ.get("RESIN_DS41_MHC_RT", "0") == "1"
 
 
 class LayerGraph:
@@ -209,7 +218,8 @@ class LayerGraph:
         Xo = self.input("X_out", (NS * H, T), F32)
         self._rt = None
         if T > LONG_T:
-            self._rt = self.tensor((64, T), F32)
+            # bound, not a graph temporary: callers that carry or inspect the site's r need its graph address
+            self._rt = self.input("rt", (64, T), F32)
             self.node("rg_mhc_post_f32", [X, y, coef], [Xo, self._rt], struct.pack("fi", self.d.eps, 0))
         else:
             self.node("rg_mhc_res_f32", [X, y, coef], [Xo])
@@ -247,6 +257,11 @@ class LayerGraph:
         mix = self.tensor((T, 32), F32)
         if self._rt is not None:
             rt = self._rt
+            self.node("gemm", [fn, X], [mix], GEMM_NT)
+        elif MHC_RT_SEPARATE:
+            # rt from its own reduction, then the MME gemm -- the branch the `_rt is not None` sites use
+            rt = self.tensor((64, T), F32)
+            self.node("rg_mhc_rt_f32", [X], [rt], struct.pack("f", self.d.eps))
             self.node("gemm", [fn, X], [mix], GEMM_NT)
         else:
             rt = self.tensor((64, T), F32)
@@ -714,6 +729,7 @@ def attn_sparse_graph(device: Device, dims: Dims, tokens: int, blocks: int, page
             lg.dep(),
         ],
         [ks],
+        struct.pack("i", 0),  # shared=0: the page table is (P, T), this column's own row
     )
     sc = lg.tensor((C, M, T), F32)
     lg.node("batch_gemm", [q, ks], [sc], GEMM_NT)
@@ -957,9 +973,26 @@ def ffn_graph(
     return lg.g
 
 
-def paged_shape(tokens: int, top: int, experts: int) -> tuple[int, int, int]:
-    """(row shift, pages, rows): pages for every pair, ceil(T K / PS) + E"""
+def paged_shape(tokens: int, top: int, experts: int, min_ps: int = 8) -> tuple[int, int, int]:
+    """(row shift, pages, rows): pages for every pair, ceil(T K / PS) + E. ``min_ps`` floors the page size PS:
+    the SRAM slicer only places the dequant tile when PS is large enough; a smaller PS leaves the master
+    operand "too small" to slice and materializes the decoded expert weights (H*w*P F8) in DRAM workspace
+    (GiB-scale). Default 8 preserves the legacy behavior.
+
+    THE FLOOR IS MEASURED AT 128 FOR THE DSv4.1 EXPERT GEOMETRY (H 5120, w 576, E 384, top 6, G 4096), not
+    64: `bench_ds41_cp4_round.py --only cp4/routed` on one card, same cache, back to back, `--reps 20`:
+
+        PS 128 (spread 2, P 576): 4.302 ms/launch, workspace   721.6 MiB   (x40 = 172.1 ms/round)
+        PS  64 (spread 1, P 768): 5.173 ms/launch, workspace 4 672.4 MiB   (x40 = 206.9 ms/round)
+
+    The 6.5x workspace is the decoded weights landing in DRAM at PS=64 -- the slicer's refusal the docstring
+    above describes -- and it costs more than the 33 % row reduction (768 x 64 = 49,152 rows against
+    576 x 128 = 73,728) saves. So PS=64 is a DEAD END for the CP4 routed MoE; the earlier "PS>=64 on Gaudi 2
+    for the DSv4.1 expert geometry" was an assumption, not a measurement. Do not re-try it without a
+    different expert geometry."""
     psh = 3
+    while (1 << psh) < min_ps:
+        psh += 1
     while (1 << psh) < 2 * tokens * top / experts:
         psh += 1
     PS = 1 << psh
@@ -978,9 +1011,13 @@ def _paged_experts(lg, h32, ids, wts, sh, shs, W13, C13, W2, C2) -> None:
     cntm = lg.tensor((E, 24), I32)
     lg.node("rg_moe_cnt_f32", [ids, meta], [cntm], struct.pack("ii", 0, K))
     po, pe = lg.tensor((E,), I32), lg.tensor((P,), I32)
-    lg.node("rg_moe_pages_f32", [cntm], [po, pe], struct.pack("i", psh))
+    tot = lg.tensor((E,), I32)  # each expert's pair count, from rg_moe_pages_scan to pages/asg
+    lg.node("rg_moe_pages_scan_f32", [cntm], [tot])
+    lg.node("rg_moe_pages_f32", [tot], [po, pe], struct.pack("i", psh))
     gidx, bm = lg.tensor((S,), I32), lg.tensor((64, T), I32)
-    lg.node("rg_moe_asg_f32", [ids, meta, cntm, po, pe], [gidx, bm], struct.pack("iii", 0, K, psh))
+    cur = lg.tensor((E, 24), I32)  # rg_moe_asg_scan: member j's prefix over blocks < j, column j
+    lg.node("rg_moe_asg_scan_f32", [cntm], [cur])
+    lg.node("rg_moe_asg_f32", [ids, meta, po, pe, tot, cur], [gidx, bm], struct.pack("iii", 0, K, psh))
     xq, sxr = lg.tensor((H, S), F8), lg.tensor((1, S), F32)
     lg.node("rg_ds_xqg_f32", [h32, gidx], [xq, sxr])
     xv = lg.view(xq, (H, PS, P))

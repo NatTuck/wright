@@ -30,6 +30,22 @@ static bool geom_elem(const HabanaKernelParams* p, uint64_t is[5], uint32_t* ran
     uint64_t c = sz(p, true, 0, 0);
     is[0] = (c + 127) / 128; is[1] = sz(p, true, 0, 1); *rank = 2; return true;
 }
+// rope_heads: (n, T) bf16, one member per (token, pair of heads): [T, n/128]
+static bool geom_rope_heads(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = sz(p, true, 0, 1); is[1] = sz(p, true, 0, 0) / 128; *rank = 2; return true;
+}
+// split_heads: (heads*64, T) -> (64, T, heads), one member per (token, head): [T, heads]
+static bool geom_split_heads(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = sz(p, true, 0, 1); is[1] = sz(p, true, 0, 2); *rank = 2; return true;
+}
+// join_heads: (64, T, heads) -> (heads*64, T), one member per (token, head): [T, heads]
+static bool geom_join_heads(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = sz(p, true, 0, 1); is[1] = sz(p, true, 0, 0) / 64; *rank = 2; return true;
+}
+// softmax_heads: (K, T, H) scores, one member per (query, head): [T, H]
+static bool geom_softmax_heads(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = sz(p, true, 0, 1); is[1] = sz(p, true, 0, 2); *rank = 2; return true;
+}
 static bool geom_one(const HabanaKernelParams*, uint64_t is[5], uint32_t* rank) {
     is[0] = 1; *rank = 1; return true;
 }
@@ -193,6 +209,10 @@ static bool geom_elem64(const HabanaKernelParams* p, uint64_t is[5], uint32_t* r
 static bool geom_k512(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = (sz(p, false, 0, 0) + 511) / 512; is[1] = sz(p, false, 0, 1); *rank = 2; return true;
 }
+// ds_ix_bmax_nat: input 0 is the (K/8, 8, T) reshape of the tile scores, so K = dim0*8 and the column is dim2
+static bool geom_bmax_nat(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = (sz(p, false, 0, 0) * 8 + 511) / 512; is[1] = sz(p, false, 0, 2); *rank = 2; return true;
+}
 // ix_rcnt: (64, M, T) partial counts, one member per (slice, column)
 static bool geom_rcnt(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = sz(p, true, 0, 1); is[1] = sz(p, true, 0, 2); *rank = 2; return true;
@@ -200,6 +220,10 @@ static bool geom_rcnt(const HabanaKernelParams* p, uint64_t is[5], uint32_t* ran
 // ix_cgather: 64 slab entries (8 candidate blocks, 32 rows of the (256, 1024, S) slab) of a slot per member
 static bool geom_cgather(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = 1; is[1] = sz(p, true, 0, 1) / 32; is[2] = sz(p, true, 0, 2); *rank = 3; return true;
+}
+// ix_cgather_f4: 64 keys (8 blocks) of the (64, 2048, S) code staging per member
+static bool geom_cgather_f4(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = 1; is[1] = sz(p, true, 0, 1) / 64; is[2] = sz(p, true, 0, 2); *rank = 3; return true;
 }
 // ix_bgather: 64 listed blocks of a column per member (input 1 (NBL, T))
 static bool geom_bgather(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
@@ -209,11 +233,52 @@ static bool geom_bgather(const HabanaKernelParams* p, uint64_t is[5], uint32_t* 
 static bool geom_pairs16(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = 1; is[1] = sz(p, true, 0, 1) / 16; is[2] = sz(p, true, 0, 2); *rank = 3; return true;
 }
+// ds_ix_gather_f4: 32 keys of the (64, C, S) code staging per member
+static bool geom_ix_gather_f4(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = 1; is[1] = sz(p, true, 0, 1) / 32; is[2] = sz(p, true, 0, 2); *rank = 3; return true;
+}
+// ds_ix_gather_tile: the same shape and index space as ds_ix_gather_f4 (it gathers a whole tile, S = 1)
+static bool geom_ix_gather_tile(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    return geom_ix_gather_f4(p, is, rank);
+}
+// ds_ix_keys_f4: fused gather + dequant, 8 keys a member; output 0 is the (2 * INDEX_DIM, C / 2, S) key
+// operand, so its dim 1 is C / 2 and the member count along keys is C / 8 = dim 1 / 4
+static bool geom_ix_keys_f4(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = 1; is[1] = sz(p, true, 0, 1) / 4; is[2] = sz(p, true, 0, 2); *rank = 3; return true;
+}
 // ds_mk_add: 64 vocabulary entries of one rank's slice for one row per member
 static bool geom_mk_add(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = (sz(p, false, 0, 0) + 63) / 64; is[1] = sz(p, true, 0, 1); is[2] = sz(p, false, 0, 2); *rank = 3; return true;
 }
+// ds_ix_gslot: one member per (merge group, slot of that group); params: S2 (lpg*slots), nblk, qb, heads,
+// ratio, keys, run, tp, page. rec (8, groups*S2) -> [groups, S2]
+static bool geom_ix_gslot(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    const int32_t* prm = (const int32_t*)p->nodeParams.nodeParams;
+    const uint64_t S2 = prm[0] > 0 ? uint64_t(prm[0]) : 1;
+    is[0] = (sz(p, true, 0, 1) + S2 - 1) / S2;
+    is[1] = S2;
+    *rank = 2;
+    return true;
+}
+// ix_gvis: one member per column (its outputs are (T,) vectors)
+static bool geom_ix_gvis(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = sz(p, true, 0, 0);
+    *rank = 1;
+    return true;
+}
 // ix_list
+// ix_tile_place: index space [ceil(C/64), T] from the SOURCE tile (input 0)
+static bool geom_ix_tile_place(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = blocks64(sz(p, false, 0, 0)); is[1] = sz(p, false, 0, 1); *rank = 2; return true;
+}
+// scatter probes: index space [T] from the output's dim 1
+static bool geom_scatter_probe(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = sz(p, true, 0, 1); *rank = 1; return true;
+}
+// f32_max_probe: one member per column of the (V', T) tensors
+static bool geom_f32_max_probe(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = sz(p, true, 0, 1); *rank = 1; return true;
+}
 static bool geom_ix_list(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     const int n = p->nodeParams.nodeParams && p->nodeParams.nodeParamsSize >= 4 ? *(const int*)p->nodeParams.nodeParams : 1;
     is[0] = n > 0 ? n : 1; is[1] = sz(p, true, 0, 1); *rank = 2; return true;
@@ -222,10 +287,41 @@ static bool geom_ix_list(const HabanaKernelParams* p, uint64_t is[5], uint32_t* 
 static bool geom_columns(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = sz(p, true, 0, 1); *rank = 1; return true;
 }
-// ds_ix_qacc: 1024 keys of 8 query tokens of a slot per member (S (C, 32 Q, S))
+// ds_ix_tile_stats: one member per column. NOT geom_columns: that reads output 0's dim 1, and this kernel's
+// outputs 0/1 (vis, exact) are (T,) vectors, whose dim 1 is 1 -- the index space collapsed to one column and
+// every column but the first kept a zero record (the B1-T16 chain gate listed col 0 only). Input 0 is the
+// (run, T) running set (or the (INDEX_BLOCKS, T) block running set), whose dim 1 is the column count -- it must
+// keep that 2-D declaration even on a run0 = 0 first tile (the tensor is still declared (run, T), only unused).
+static bool geom_ix_stats(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = sz(p, false, 0, 1); *rank = 1; return true;
+}
+// ds_ix_qacc: 1024 keys of 4 query tokens (TQ = 4) of a slot per member (S (C, 32 Q, S)); the member grid
+// [C / 1024, Q / 4, S] fills the 24 TPCs at the single-slot (512k-context) tile shape
 static bool geom_ix_qacc(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
-    is[0] = sz(p, false, 0, 0) / 1024; is[1] = sz(p, false, 0, 1) / (32 * 8); is[2] = sz(p, false, 0, 2); *rank = 3;
-    return true;
+    is[0] = sz(p, false, 0, 0) / 1024; is[1] = sz(p, false, 0, 1) / (32 * 4); is[2] = sz(p, false, 0, 2);
+    *rank = 3; return true;
+}
+// ds_ix_qacc_tile: the same per-slot slab and index space as ds_ix_qacc (only its sk input is (C,))
+static bool geom_ix_qacc_tile(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    return geom_ix_qacc(p, is, rank);
+}
+// ds_ix_qacc_w: the same index space with the score slab's axes swapped -- key blocks from dim 1, columns
+// from dim 0, slots from the slots tensor
+// ds_cat_blk: one member per (key, column); dim 0 is a whole bfloat128 (64 bf16 of D = 128)
+static bool geom_cat_blk(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = 1; is[1] = sz(p, false, 0, 1); is[2] = sz(p, false, 0, 2); *rank = 3; return true;
+}
+static bool geom_ix_qacc_w(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    // the slab's first axis is the WHOLE step (NH*T), but a slot covers only qb of those columns, so the
+    // per-slot query count comes from sq (input 3, (NH*qb, S)) and the slot count from slots (input 2)
+    is[0] = sz(p, false, 0, 1) / 1024; is[1] = sz(p, false, 3, 0) / (32 * 8); is[2] = sz(p, false, 2, 1);
+    *rank = 3; return true;
+}
+// ds_bcast3: one 256-byte vector (two columns of one slot) per member; the tensors are viewed so dim 0 is
+// vector-granular, so dim 1 is C/2
+static bool geom_bcast3(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = 1; is[1] = sz(p, true, 0, 1); is[2] = sz(p, true, 0, 2);
+    *rank = 3; return true;
 }
 // ix_slot_acc
 static bool geom_ix_slot_acc(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
@@ -277,8 +373,8 @@ static bool geom_mixp(const HabanaKernelParams* p, uint64_t is[5], uint32_t* ran
 }
 // mhc_mix
 static bool geom_mhc_mix(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
-    const uint64_t T = sz(p, true, 0, 0);
-    if (T > 2) { is[0] = sz(p, true, 0, 1) / 4; is[1] = (T + 3) / 4; *rank = 2; return true; }
+    // one member per output row (column j); the per-column full-store branch is correct for every T
+    // (the T>2 partial-store branch replicated lane 0 into lanes 11-23).
     is[0] = sz(p, true, 0, 1); *rank = 1; return true;
 }
 // kda_ck_step
@@ -345,12 +441,38 @@ static bool geom_gather16(const HabanaKernelParams* p, uint64_t is[5], uint32_t*
 static bool geom_mx4(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
     is[0] = (sz(p, true, 0, 0) + 2047) / 2048; is[1] = sz(p, true, 0, 1); *rank = 2; return true;
 }
+// ds_ix_decs: the INDEX dequant -- rows of INDEX_DIM = 128 (4 blocks of 32), one per key; a member handles
+// 4 keys, so the grid is [ceil(M / 4)] from output 0's dim 1 (out (128, M)). NOT geom_mx4: that unit is
+// 2048 along dim 0 and would decode 16x the data on a 128-row tensor.
+static bool geom_ix_decs(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = (sz(p, true, 0, 1) + 3) / 4; *rank = 1; return true;
+}
+// ds_ldec_f4: one column (512 latent elements) of the staging slab per member
+static bool geom_ldec_f4(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = 1; is[1] = sz(p, true, 0, 1); *rank = 2; return true;
+}
+// ds_attn_online / ds_attn_acc / ds_attn_online_fin: one member per (head, tile column); input 1 is the
+// (nh, Q) running stats (max / sscale), so the index space is [nh, Q] regardless of the in/out acc_o split.
+static bool geom_attn_stats(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    is[0] = sz(p, false, 1, 0); is[1] = sz(p, false, 1, 1); *rank = 2; return true;
+}
+// ds_attn_online_init: [nh, Q] from acc_o (D, nh, Q) — output 0 when the buffers are fresh outputs,
+// input 0 when they are passed in place (mla_acc_init style).
+static bool geom_attn_init(const HabanaKernelParams* p, uint64_t is[5], uint32_t* rank) {
+    const bool out = p->outputTensorNr > 0;
+    is[0] = sz(p, out, 0, 1); is[1] = sz(p, out, 0, 2); *rank = 2; return true;
+}
 static GeomFn geom_glm(const char* n) {
     auto is = [&](const char* pre) { return strncmp(n, pre, strlen(pre)) == 0; };
     if (is("mhc_mixp")) return geom_mixp;               // (prefix: before mhc_mix)
     if (is("mhc_mixc")) return geom_mixc;
     if (is("mhc_mix")) return geom_mhc_mix;
+    if (is("mhc_respre")) return geom_tok1;  // (prefix: before mhc_res) one member per token
     if (is("mhc_res")) return geom_mhc_res;
+    // mhc_rt: mhc_post's rt side-output alone -- one member per token, [1, T] (the header's contract).
+    // Without an entry the glue gives it the default geometry and the kernel sees a flattened 512-wide
+    // grid with get_dim_size(X,1) == 0 -- which is exactly what the in-kernel diagnostic measured.
+    if (is("mhc_rt")) return geom_tok1;
     if (is("mhc_pre") || is("mhc_post")) return geom_tok1;
     if (is("mhc_coeft") || is("mhc_coefp")) return geom_out0_d0;   // (prefix: before mhc_coef)
     if (is("mhc_coef")) return geom_blk64;
@@ -377,7 +499,10 @@ static GeomFn geom_glm(const char* n) {
     if (is("gx_gather")) return geom_mla_gather;
     if (is("gx_mask")) return geom_gx_mask;
     if (is("mx4_dec")) return geom_mx4;
+    if (is("ds_ix_decs")) return geom_ix_decs;
     if (is("ds_slot_pw1") || is("ds_slot_p1")) return geom_slot_p1;   // (prefix: before ds_slot_pw)
+    if (is("ds_slot_fused_dense")) return geom_slot_p;
+    if (is("ds_slot_fused")) return geom_slot_p1;
     if (is("ds_slot_pw")) return geom_slot_p;
     if (is("ds_slot_pk")) return geom_slot_p;
     if (is("ds_slot_out")) return geom_slot_out;
@@ -390,13 +515,45 @@ static GeomFn geom_glm(const char* n) {
     if (is("ds_slot_mld")) return geom_slot_out;
     if (is("ds_slot_ml")) return geom_slot_out;
     if (is("ds_attn_comb")) return geom_sink2;
+    if (is("ds_attn_fused_dense")) return geom_sink2;
+    if (is("ds_attn_fused")) return geom_sink2;
+    if (is("ds_attn_online_init")) return geom_attn_init;   // (prefix: before ds_attn_online)
+    if (is("ds_attn_online_fin")) return geom_attn_stats;   // (prefix: before ds_attn_online)
+    if (is("ds_attn_online")) return geom_attn_stats;
+    if (is("ds_attn_acc")) return geom_attn_stats;
     if (is("ds_ix_slot_acc")) return geom_ix_slot_acc;
+    if (is("ds_bcast3")) return geom_bcast3;
+    if (is("ds_cat_blk")) return geom_cat_blk;
+    if (is("ds_ix_qacc_w")) return geom_ix_qacc_w;
+    if (is("ds_ix_qacc_tile")) return geom_ix_qacc_tile;  // before the ds_ix_qacc prefix
     if (is("ds_ix_qacc")) return geom_ix_qacc;
+    if (is("ds_gather_win_blk")) return geom_mla_gather;
+    if (is("ds_gather_list_blk_f4")) return geom_gather16;  // (prefix: before ds_gather_list)
+    // the fused variant: same 16-keys-a-member grid, its own name so it does not fall to the default
     if (is("ds_gather_list")) return geom_gather16;
+    if (is("ds_ldec_f4")) return geom_ldec_f4;
+    if (is("ds_gather_dense_f4")) return geom_mla_gather;
     if (is("ds_smean")) return geom_elem64;
     if (is("ds_argmax")) return geom_columns;
     if (is("ds_mk_add")) return geom_mk_add;
+    if (is("ds_ix_emit")) return geom_ix_list;      // the split merge's node B: the merge's member shape
+    if (is("ds_ix_lanes")) return geom_ix_list;     // node A
+    if (is("ds_ix_merge")) return geom_ix_list;
+    // the fused tile merge: tile_stats is [T] (input 0 run_scores is (run, T), dim 1 = T); tile_merge has the
+    // merge's member shape (params[0] = NM, input 0 dim 1 = T)
+    if (is("ds_ix_tile_stats")) return geom_ix_stats;
+    if (is("ds_ix_tile_merge")) return geom_ix_list;
+    if (is("ds_ix_assemble")) return geom_elem64;
+    if (is("ds_ix_bmax_nat")) return geom_k512;
+    if (is("ds_ix_bmax")) return geom_k512;
+    if (is("ds_ix_pin")) return geom_columns;
+    if (is("ds_ix_keys_cand_f4")) return geom_ix_keys_f4;  // same (2*DIM, C/2, S) key operand, C/8 members
+    if (is("ds_ix_keys_f4")) return geom_ix_keys_f4;
+    if (is("ds_ix_gather_tile")) return geom_ix_gather_tile;
+    if (is("ds_ix_gather_f4")) return geom_ix_gather_f4;
     if (is("ds_ix_gather")) return geom_pairs16;
+    if (is("ds_ix_gslot")) return geom_ix_gslot;
+    if (is("ix_gvis")) return geom_ix_gvis;
     return nullptr;
 }
 
@@ -474,10 +631,15 @@ static GeomFn geom_for(const char* n) {
     if (is("lq_qdqp_")) return geom_qdqp;
     if (is("lq_")) return geom_param0;
     if (is("ml4_rope")) return geom_out_d12;
+    if (is("rope_heads")) return geom_rope_heads;
+    if (is("split_heads")) return geom_split_heads;
+    if (is("join_heads")) return geom_join_heads;
+    if (is("softmax_heads")) return geom_softmax_heads;
     if (is("ml4_perm")) return geom_perm;
     if (is("ml4_moe_sum") || is("rsum")) return geom_elem;
     if (is("ml4_ix_acc")) return geom_elem64;
     if (is("mla_store")) return geom_mla_store;
+    if (is("ds_store_f4")) return geom_mla_store;
     if (is("mla_slot_out")) return geom_slot_out;
     if (is("mla_gather")) return geom_mla_gather;
     if (is("mla_slot_q")) return geom_slot_q;
@@ -487,10 +649,14 @@ static GeomFn geom_for(const char* n) {
     if (is("ix_bcnt")) return geom_elem64;
     if (is("ix_bmax") || is("ix_cmask")) return geom_k512;
     if (is("ix_rcnt")) return geom_rcnt;
+    if (is("ix_cgather_f4")) return geom_cgather_f4;
     if (is("ix_cgather")) return geom_cgather;
     if (is("ix_bgather")) return geom_bgather;
     if (is("ix_cfix")) return geom_k512;
     if (is("ix_slot_q8")) return geom_slot_q;
+    if (is("ds_scatter_probe") || is("ds_scatter_lane")) return geom_scatter_probe;
+    if (is("f32_max_probe")) return geom_f32_max_probe;
+    if (is("ix_tile_place")) return geom_ix_tile_place;
     if (is("ix_q8")) return geom_columns;
     if (is("ix_rsel")) return geom_columns;
     if (is("ix_mask")) return geom_elem64;
@@ -573,6 +739,57 @@ static void ap_gather8(const HabanaKernelParams* p, HabanaKernelInstantiation* i
     o.allRequired = 0;
     amap(o, 0, 0, D, 0, D - 1); amap(o, 1, 1, 8, 0, 7); amap(o, 2, 2, 1, 0, 0);
 }
+// ds_gather_list_f4 staging: codes (256, C, T) + scales (32, C, T), 16 keys a member
+static void ap_gather_list_f4(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) {
+    TensorAccessPattern& c = inst->outputTensorAccessPattern[0];
+    c.allRequired = 0;
+    amap(c, 0, 0, 256, 0, 255); amap(c, 1, 1, 16, 0, 15); amap(c, 2, 2, 1, 0, 0);
+    TensorAccessPattern& s = inst->outputTensorAccessPattern[1];
+    s.allRequired = 0;
+    amap(s, 0, 0, 32, 0, 31); amap(s, 1, 1, 16, 0, 15); amap(s, 2, 2, 1, 0, 0);
+}
+// ds_gather_list_blk_f4 staging: codes (256, B, Q) + scales (32, B, Q) + idx (B, Q), 16 keys a member
+static void ap_gather_list_blk_f4(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) {
+    TensorAccessPattern& c = inst->outputTensorAccessPattern[0];
+    c.allRequired = 0;
+    amap(c, 0, 0, 256, 0, 255); amap(c, 1, 1, 16, 0, 15); amap(c, 2, 2, 1, 0, 0);
+    TensorAccessPattern& s = inst->outputTensorAccessPattern[1];
+    s.allRequired = 0;
+    amap(s, 0, 0, 32, 0, 31); amap(s, 1, 1, 16, 0, 15); amap(s, 2, 2, 1, 0, 0);
+    TensorAccessPattern& x = inst->outputTensorAccessPattern[2];
+    x.allRequired = 0;
+    amap(x, 0, 1, 16, 0, 15); amap(x, 1, 2, 1, 0, 0);
+}
+// ds_gather_win_blk: ks_blk (D, B, Q) bf16 + idx (B, Q) i32, 32 keys a member (mla_gather layout)
+static void ap_gather_win_blk(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) {
+    const int D = int(sz(p, true, 0, 0));
+    TensorAccessPattern& o = inst->outputTensorAccessPattern[0];
+    o.allRequired = 0;
+    amap(o, 0, 0, D, 0, D - 1); amap(o, 1, 1, 32, 0, 31); amap(o, 2, 2, 1, 0, 0);
+    TensorAccessPattern& x = inst->outputTensorAccessPattern[1];
+    x.allRequired = 0;
+    amap(x, 0, 1, 32, 0, 31); amap(x, 1, 2, 1, 0, 0);
+}
+// ds_ldec_f4: dequant one column of codes (256) + scales (32) -> 512 bf16
+static void ap_ldec_f4(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) {
+    for (int t = 0; t < 2; t++) {
+        TensorAccessPattern& w = inst->inputTensorAccessPattern[t];
+        w.allRequired = 0;
+        amap(w, 0, 0, t ? 32 : 256, 0, t ? 31 : 255); amap(w, 1, 1, 1, 0, 0);
+    }
+    TensorAccessPattern& o = inst->outputTensorAccessPattern[0];
+    o.allRequired = 0;
+    amap(o, 0, 0, 512, 0, 511); amap(o, 1, 1, 1, 0, 0);
+}
+// ds_gather_dense_f4 staging: codes (256, C, S) + scales (32, C, S), 32 keys a member
+static void ap_gather_dense_f4(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) {
+    TensorAccessPattern& c = inst->outputTensorAccessPattern[0];
+    c.allRequired = 0;
+    amap(c, 0, 0, 256, 0, 255); amap(c, 1, 1, 32, 0, 31); amap(c, 2, 2, 1, 0, 0);
+    TensorAccessPattern& s = inst->outputTensorAccessPattern[1];
+    s.allRequired = 0;
+    amap(s, 0, 0, 32, 0, 31); amap(s, 1, 1, 32, 0, 31); amap(s, 2, 2, 1, 0, 0);
+}
 static void ap_mla_slot_q(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) {
     const int D = int(sz(p, true, 0, 0));
     TensorAccessPattern& o = inst->outputTensorAccessPattern[0];
@@ -619,7 +836,6 @@ static void ap_mx4(const HabanaKernelParams* p, HabanaKernelInstantiation* inst,
 }
 static void ap_mx4_dec(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) { ap_mx4(p, inst, false); }
 static void ap_mx4_decs(const HabanaKernelParams* p, HabanaKernelInstantiation* inst) { ap_mx4(p, inst, true); }
-
 static ApFn ap_for(const char* n) {
     if (strcmp(n, "mx4_dec") == 0) return ap_mx4_dec;
     if (strcmp(n, "mx4_decs") == 0) return ap_mx4_decs;
@@ -628,7 +844,12 @@ static ApFn ap_for(const char* n) {
     if (strncmp(n, "lq_qdqp_", 8) == 0) return ap_qdqp;
     if (strcmp(n, "mla_slot_q") == 0) return ap_mla_slot_q;
     if (strcmp(n, "mla_gather") == 0 || strcmp(n, "mla_gather_list") == 0) return ap_mla_gather;
+    if (strcmp(n, "ds_gather_dense_f4") == 0) return ap_gather_dense_f4;
     if (strcmp(n, "ds_gather_list") == 0) return ap_gather8;
+    if (strcmp(n, "ds_gather_list_f4") == 0) return ap_gather_list_f4;
+    if (strcmp(n, "ds_gather_list_blk_f4") == 0) return ap_gather_list_blk_f4;
+    if (strcmp(n, "ds_gather_win_blk") == 0) return ap_gather_win_blk;
+    if (strcmp(n, "ds_ldec_f4") == 0) return ap_ldec_f4;
     if (strcmp(n, "attn_slot_q") == 0) return ap_slot_q;
     if (strcmp(n, "kv_gather") == 0 || strcmp(n, "kv_gather8") == 0) return ap_kv_gather;
     return nullptr;
@@ -680,6 +901,7 @@ GlueCodeReturn InstantiateTpcKernel(HabanaKernelParams* p, HabanaKernelInstantia
 
     uint64_t is[5] = {1, 1, 1, 1, 1};
     uint32_t rank = 1;
+    if (!k->geom) return GLUE_INCOMPATIBLE_INPUT_SIZE;  // a kernel with no geom_for rule: name it, don't crash
     if (!k->geom(p, is, &rank)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
     inst->indexSpaceRank = rank;
     for (int d = 0; d < 5; d++) inst->indexSpaceGeometry[d] = d < (int)rank ? is[d] : 1;

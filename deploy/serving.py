@@ -41,6 +41,8 @@ from deploy.models import (
     create_recipe,
     create_runner,
     default_draft_tokens,
+    default_served_name,
+    engram_table_bytes,
     gaudi_defers_cache,
     gaudi_supports_ranks,
     get_model,
@@ -428,6 +430,14 @@ def _validate(parser, args, spec) -> None:
             assistant=args.assistant_checkpoint,
         )
         resolve_cache_types(spec, args)
+        if (
+            getattr(args, "engram", None) is not None
+            or getattr(args, "engram_gather", None) is not None
+            or getattr(args, "engram_prewarm", None) is not None
+        ) and spec.family != "deepseek_v41":
+            raise ValueError(
+                "--engram/--engram-gather/--engram-prewarm are DeepSeek-V4.1 only"
+            )
     except ValueError as error:
         parser.error(str(error))
     if (
@@ -438,6 +448,34 @@ def _validate(parser, args, spec) -> None:
     problem = check_listen_address(args.host, args.port)
     if problem is not None:
         parser.error(problem)
+
+
+def check_production_configuration(parser, spec, args, *, draft_tokens=None) -> None:
+    """THE PRODUCTION GATE, IN THE PARENT PROCESS, BEFORE A CARD IS CLAIMED OR A WEIGHT IS LOADED.
+
+    Every serving entry calls this immediately before the thing that claims a card: ``main``'s one-card path
+    (``claim_card(0)``), ``serve_gaudi_ranks`` (the rank group, which spawns the processes that claim),
+    ``main_layout`` (each replica, whose card a child claims) and ``main_models`` (the shared card). The gate
+    previously ran inside ``_one_card_model`` -- after the claim, in the child -- so a wrong DSv4.1 configuration
+    could still take a card and load a checkpoint before anyone refused it.
+
+    The four invariants are media, drafts, capacity and the prefix cache; the first three come from the preset and
+    the resolved CLI values, and the prefix cache is the Engine option as this CLI resolved it (``None`` only when
+    the caller genuinely cannot see it). ``_one_card_model`` keeps its own call as the last line of defence.
+    """
+    from deploy.production import check_production
+
+    try:
+        check_production(
+            spec,
+            draft_tokens=(
+                resolve_draft_tokens(spec, args) if draft_tokens is None else draft_tokens
+            ),
+            context_capacity=args.context_length or spec.context_length,
+            prefix_cache=getattr(args, "prefix_cache", None),
+        )
+    except ValueError as error:
+        parser.error(str(error))
 
 
 def main(argv=None, on_error=None) -> None:
@@ -456,6 +494,9 @@ def main(argv=None, on_error=None) -> None:
         )
     if _spans_cards(spec, args):
         return serve_gaudi_ranks(parser, args, spec)
+    # THE PRODUCTION GATE, BEFORE `claim_card(0)` BELOW: this process claims the card, so the refusal must happen
+    # here and not in the child that loads the weights.
+    check_production_configuration(parser, spec, args)
     _check_one_card(parser, args, spec)
     from resin_models_gaudi.loading.progress import Board, progress
     from resin_models_gaudi.synapse.runtime import claim_card
@@ -464,13 +505,13 @@ def main(argv=None, on_error=None) -> None:
     signal.signal(signal.SIGTERM, _stop_while_loading)
     board = Board()
     progress.attach(board)
-    _start_progress(board, args.alias or spec.repo_id)
+    _start_progress(board, args.alias or default_served_name(spec))
     try:
         with claim_card(0, numa=args.numa) as claim:
             if claim is None:
                 logger.error(f"{spec.name} needs 1 card, and none is free")
                 raise SystemExit(1)
-            logger.info(f"card: module {claim.card.module}")
+            logger.info(f"card: module {claim.card.module}, accel {claim.card.accel}, pci {claim.card.pci}")
             try:
                 _serve_one(args, spec, f"hpu:{claim.card.accel}")
             except KeyboardInterrupt:
@@ -560,6 +601,9 @@ def main_models(
                 "card for all of them"
             )
         first = first or args
+        # THE PRODUCTION GATE, BEFORE `serve_card_models` CLAIMS THE CARD: this loop is the parent's last chance
+        # to refuse a configuration without a load.
+        check_production_configuration(parser, spec, args)
         models.append(
             CardModel(
                 spec,
@@ -700,6 +744,9 @@ def main_layout(
         # Check what the replicas check when they load, before the first model loads.
         _check_one_card(parser, args, spec, replica=True, spans=replica_ranks > 1)
         draft_tokens = resolve_draft_tokens(spec, args)
+        # THE PRODUCTION GATE, BEFORE THIS REPLICA'S CARD IS CLAIMED: the replica claims it in `_serve_replica`'s
+        # process, so the refusal has to happen here in the parent, alongside the checks above.
+        check_production_configuration(parser, spec, args, draft_tokens=draft_tokens)
         try:
             checkpoint = require_checkpoint(
                 spec, checkpoint=args.checkpoint, draft_tokens=draft_tokens
@@ -709,7 +756,7 @@ def main_layout(
             )
         except (RuntimeError, FileNotFoundError, ValueError) as error:
             parser.error(f"{spec.name}: {error}")
-        name = args.alias or spec.repo_id
+        name = args.alias or default_served_name(spec)
         served = dict(name=name, modules=modules, argv=argv)
         if shared:
             # rank -> the replica that shares its card
@@ -725,7 +772,7 @@ def main_layout(
             "--optimize throughput is for replicas on the cards of the first model; these "
             "replicas have cards of their own"
         )
-    names = [first.alias or first_spec.repo_id] + [
+    names = [first.alias or default_served_name(first_spec)] + [
         served["name"] for served in replicated
     ]
     if len(set(names)) != len(names):
@@ -796,9 +843,11 @@ def _one_card_model(
         logger.error(f"{spec.name}: {error}")
         raise SystemExit(1) from None
     ranks = 1 if native_ranks is None else native_ranks.size
-    estimate_kv_pool(
-        current_device_free(), checkpoint_weight_bytes(spec, checkpoint), ranks
-    )
+    engram = getattr(args, "engram", None) or spec.engram
+    weight_bytes = checkpoint_weight_bytes(spec, checkpoint)
+    if engram == "host":  # the Engram tables stay in host RAM, not on the cards
+        weight_bytes -= engram_table_bytes(spec, checkpoint)
+    estimate_kv_pool(current_device_free(), weight_bytes, ranks)
     _remember_load(
         spec,
         checkpoint,
@@ -807,8 +856,19 @@ def _one_card_model(
         assistant=args.assistant_checkpoint,
     )
 
+    # THE PRODUCTION GATE, AGAIN, AND AS THE LAST LINE OF DEFENCE: every serving entry now refuses a wrong DSv4.1
+    # configuration in the PARENT, before a card is claimed (`check_production_configuration` in `main`,
+    # `serve_gaudi_ranks`, `main_layout`, `main_models` and `serve_card_models`). This call is what a caller that
+    # drives `_one_card_model` directly gets -- it runs after the claim, so it is a backstop, not the gate.
+    from deploy.production import check_production
     from resin import Engine, SchedulerConfig
 
+    check_production(
+        spec,
+        draft_tokens=draft_tokens,
+        context_capacity=context_length,
+        prefix_cache=getattr(args, "prefix_cache", None),
+    )
     runner = create_runner(
         spec,
         checkpoint,
@@ -822,6 +882,9 @@ def _one_card_model(
         defer_cache=defer_cache,
         native_ranks=native_ranks,
         cache_types=resolve_cache_types(spec, args),
+        engram=getattr(args, "engram", None),
+        engram_gather=getattr(args, "engram_gather", None),
+        engram_prewarm=getattr(args, "engram_prewarm", None),
     )
     loaded = SimpleNamespace(
         runner=runner, recipe=None, checkpoint=checkpoint, engine=None
@@ -848,6 +911,8 @@ def _one_card_model(
         progress.phase("warm-up")
         logger.info("warming up")
         warm_engine(loaded.engine, loaded.recipe, spec, rank)
+        if os.environ.get("RESIN_DS41_DUMP") and getattr(runner, "model", None) is not None:
+            runner.model.dump_step(f"warm-up {spec.name}")
         return loaded.engine
 
     loaded.start_engine = start_engine
@@ -879,7 +944,7 @@ def _serve_one(args, spec, device: str) -> None:
         server = HttpServer(
             engine,
             recipe=recipe,
-            model=args.alias or spec.repo_id,
+            model=args.alias or default_served_name(spec),
             stream_interval=args.stream_interval,
             request_queue_capacity=args.request_queue_capacity,
             drain_seconds=args.drain_timeout,
@@ -917,7 +982,7 @@ class CardModel:
 
     @property
     def name(self) -> str:
-        return self.alias or self.spec.repo_id
+        return self.alias or default_served_name(self.spec)
 
 
 def serve_card_models(
@@ -943,6 +1008,21 @@ def serve_card_models(
     names = [model.name for model in models]
     if len(set(names)) != len(names):
         raise ValueError(f"two models of one card have one name: {names}")
+    # THE PRODUCTION GATE, BEFORE `claim_card(0)` BELOW. This is an API entry (the CLI checks in `main_models`
+    # first), so it reports through the channel this function already uses: a ValueError.
+    from deploy.production import check_production
+
+    for model in models:
+        check_production(
+            model.spec,
+            draft_tokens=(
+                model.spec.draft_tokens
+                if model.draft_tokens is None
+                else model.draft_tokens
+            ),
+            context_capacity=model.context_length or model.spec.context_length,
+            prefix_cache=model.prefix_cache,
+        )
     signal.signal(signal.SIGTERM, _stop_while_loading)
     board = Board(1, len(models))
     progress.attach(board, 0, 0)
@@ -953,7 +1033,10 @@ def serve_card_models(
             if claim is None:
                 logger.error(f"{len(models)} models need 1 card, and none is free")
                 raise SystemExit(1)
-            logger.info(f"card: module {claim.card.module}, {len(models)} models")
+            logger.info(
+                f"card: module {claim.card.module}, accel {claim.card.accel}, pci {claim.card.pci}, "
+                f"{len(models)} models"
+            )
             for index, model in enumerate(models):
                 progress.attach(board, 0, index)
                 draft_tokens = (
@@ -1107,6 +1190,10 @@ def serve_gaudi_ranks(parser, args, spec, replicated: list[dict] | None = None) 
 
     ranks = args.ranks or spec.world_size
     draft_tokens = resolve_draft_tokens(spec, args)
+    # THE PRODUCTION GATE, BEFORE THE CHECKPOINT IS REQUIRED AND BEFORE ANY RANK CLAIMS A CARD: the ranks claim
+    # their cards in `_serve_gaudi_rank`, minutes later and in another process, so this is the only place the
+    # refusal costs nothing. It sits before `require_checkpoint`/`visible_cards` for the same reason.
+    check_production_configuration(parser, spec, args, draft_tokens=draft_tokens)
     if args.gpu_memory_utilization is not None:
         parser.error(f"{spec.name} sizes its KV cache from free memory on every rank")
     if spec.family == "qwen3_5" and feature_enabled(args, "oldqwen"):
@@ -1120,6 +1207,17 @@ def serve_gaudi_ranks(parser, args, spec, replicated: list[dict] | None = None) 
         parser.error(
             "--step-transport native: in layouts of several models, DeepSeek-V4.1 and GLM-5.3-Flash only (their "
             "ranks take the cards' gates)"
+        )
+    if args.step_transport == "native" and spec.media:
+        # A follower's replay calls the native executor's `forward_step` directly, so it never runs
+        # the runner's media preparation: its Engram mask is empty and its splice register is clear,
+        # so it launches the plain embed graph while rank 0 splices - the image is dropped on every
+        # rank but the first. Refused rather than silently wrong; the default (`auto`, which is
+        # socket on one host) is what every vision measurement used.
+        parser.error(
+            f"--step-transport native: {spec.name} serves images, and a native rank's replay "
+            "skips the runner's media preparation, so every rank but the first would drop the "
+            "image. Use --step-transport socket (the default on one host)"
         )
     try:
         checkpoint = require_checkpoint(
@@ -1153,7 +1251,21 @@ def serve_gaudi_ranks(parser, args, spec, replicated: list[dict] | None = None) 
         num_layers=args.num_layers,
         numa=args.numa,
         checkpoint=str(checkpoint),
-        weight_bytes=checkpoint_weight_bytes(spec, checkpoint),
+        weight_bytes=(
+            checkpoint_weight_bytes(spec, checkpoint)
+            - (
+                engram_table_bytes(spec, checkpoint)
+                if (getattr(args, "engram", None) or spec.engram) == "host"
+                else 0
+            )
+        ),
+        engram=getattr(args, "engram", None) or spec.engram,
+        engram_gather=getattr(args, "engram_gather", None) or spec.engram_gather,
+        engram_prewarm=(
+            spec.engram_prewarm
+            if getattr(args, "engram_prewarm", None) is None
+            else args.engram_prewarm
+        ),
         tokenizer=None if args.tokenizer is None else str(args.tokenizer),
         alias=args.alias,
         assistant=(
@@ -1178,12 +1290,11 @@ def serve_gaudi_ranks(parser, args, spec, replicated: list[dict] | None = None) 
         parent=os.getpid(),
         control_port=port,
     )
-    import tempfile
-
+    from resin.scratch import temporary_directory
     from resin_models_gaudi.loading.progress import Board
 
     with (
-        tempfile.TemporaryDirectory(prefix="wright-progress-") as board_directory,
+        temporary_directory(prefix="wright-progress-") as board_directory,
         ExitStack() as cleanup,
     ):
         # The ranks report startup progress to one shared board, and rank 0 shows it.
@@ -1258,6 +1369,10 @@ def serve_gaudi_ranks(parser, args, spec, replicated: list[dict] | None = None) 
                 logger.info("stopped during startup")
                 return
             raise
+        finally:
+            # The process directory is durable scratch and is not swept: every exit, including a
+            # signal-handler setup failure before join_stopping_on_signals' own try, must clean it.
+            context.close()
 
 
 def _serve_layout_process(index: int, options: dict, roles: list[tuple]) -> None:
@@ -1287,11 +1402,26 @@ def _serve_replica(model: int, index: int, options: dict) -> None:
     os.environ["HABANA_VISIBLE_MODULES"] = ",".join(map(str, served["modules"]))
     args = argument_parser().parse_args(served["argv"])
     spec = get_model(args.model)
+    # THE PRODUCTION GATE, IN THE PROCESS THAT CLAIMS THIS REPLICA'S CARD AND BEFORE THE CLAIM: `main_layout`
+    # refused a violating configuration in the parent already, so this is the ordering guarantee, not the first
+    # refusal.
+    from deploy.production import check_production
+
+    try:
+        check_production(
+            spec,
+            draft_tokens=resolve_draft_tokens(spec, args),
+            context_capacity=args.context_length or spec.context_length,
+            prefix_cache=args.prefix_cache,
+        )
+    except ValueError as error:
+        logger.error(f"{name}: {error}")
+        raise SystemExit(EXIT_REPORTED) from None
     with claim_card(index, numa=options["numa"]) as claim:
         if claim is None:
             logger.error(f"{name}: no card of modules {served['modules']} is free")
             raise SystemExit(EXIT_REPORTED)
-        logger.info(f"card: module {claim.card.module}")
+        logger.info(f"card: module {claim.card.module}, accel {claim.card.accel}, pci {claim.card.pci}")
         device = f"hpu:{claim.card.accel}"
         with _one_card_engine(args, spec, device) as (engine, recipe, checkpoint):
             capabilities = model_capabilities(spec, recipe, checkpoint)
@@ -1327,9 +1457,28 @@ def _serve_gaudi_rank(rank: int, options: dict) -> None:
     board = Board(options["ranks"], 1, options["progress"])
     progress.attach(board, rank)
     if rank == 0:
-        _start_progress(board, options["alias"] or get_model(options["model"]).repo_id)
+        _start_progress(board, options["alias"] or default_served_name(get_model(options["model"])))
     modules = options.get("rank_modules")
     try:
+        # THE PRODUCTION GATE, IN THE PROCESS THAT CLAIMS THIS RANK'S CARD AND BEFORE THE CLAIM: the parent
+        # refused a violating configuration already (`check_production_configuration` in `serve_gaudi_ranks`), so
+        # this is the same ordering guarantee `scripts/bench.py::_rank` makes, not the first refusal. Rank 0
+        # reports and the parent reads only its exit code; the other ranks leave the way `_serve_claimed_rank`
+        # leaves when rank 0 reports.
+        from deploy.production import check_production
+
+        try:
+            check_production(
+                get_model(options["model"]),
+                draft_tokens=options["draft_tokens"],
+                context_capacity=options["context_length"],
+                prefix_cache=options["prefix_cache"],
+            )
+        except ValueError as error:
+            if rank != 0:
+                return
+            logger.error(str(error))
+            raise SystemExit(EXIT_REPORTED) from None
         with claim_card(
             rank,
             numa=options["numa"],
@@ -1770,6 +1919,9 @@ def _serve_claimed_rank(rank: int, options: dict, claim, replica=None) -> None:
         num_layers=options["num_layers"],
         defer_cache=shared_kv,
         cache_types=tuple(options["cache_types"]),
+        engram=options.get("engram"),
+        engram_gather=options.get("engram_gather"),
+        engram_prewarm=options.get("engram_prewarm"),
     )
     engine = None
     try:
@@ -1856,6 +2008,8 @@ def _serve_claimed_rank(rank: int, options: dict, claim, replica=None) -> None:
         progress.phase("warm-up")
         logger.info("warming up")
         warm_engine(engine, recipe, spec, rank)
+        if os.environ.get("RESIN_DS41_DUMP") and getattr(runner, "model", None) is not None:
+            runner.model.dump_step(f"warm-up {spec.name}")
         if replica is not None:
             replica.start()  # it joins the router of this process
         for name, router in routers:
@@ -1865,7 +2019,7 @@ def _serve_claimed_rank(rank: int, options: dict, claim, replica=None) -> None:
         server = HttpServer(
             engine,
             recipe=recipe,
-            model=options["alias"] or spec.repo_id,
+            model=options["alias"] or default_served_name(spec),
             stream_interval=options["stream_interval"],
             request_queue_capacity=options["request_queue_capacity"],
             drain_seconds=options["drain_timeout"],
@@ -1888,6 +2042,11 @@ def _serve_claimed_rank(rank: int, options: dict, claim, replica=None) -> None:
         compiles = getattr(runner, "compiles_after_start", None)
         if compiles is not None:
             logger.info(f"graph compilations after startup: {compiles}")
+        # THE CP4 ROUNDS, in the same place and for the same reason: a serving log that says "0 compiles after
+        # startup" says nothing about whether the prefill took the CP4 path.
+        rounds = getattr(runner, "cp4_rounds", None)
+        if rounds is not None:
+            logger.info(f"CP4 prefill rounds: {rounds}")
         if replica is not None:
             replica.close()
         runner.close()

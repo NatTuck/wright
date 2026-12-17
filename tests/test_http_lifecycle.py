@@ -38,6 +38,13 @@ class Recipe:
         return Parser()
 
 
+class RefusedRowsError(ValueError):
+    """A plan error naming the rows it refused: the native runner's contract
+    (``_resin_failed_rows``), which the engine contains to those requests."""
+
+    _resin_failed_rows: list[int]
+
+
 class Runner:
     def __init__(self):
         self.counts = {}
@@ -121,6 +128,16 @@ def post(base, body):
     return urllib.request.urlopen(request, timeout=5)
 
 
+def _wait_until(condition, *, timeout=3.0):
+    """Poll `condition` until it holds, so a test never depends on a tick landing on time."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.01)
+    return condition()
+
+
 def get_json(base, path):
     with urllib.request.urlopen(f"{base}{path}", timeout=5) as response:
         return json.load(response)
@@ -138,6 +155,7 @@ def test_models_lists_engine_limits_without_capabilities():
                 "created": 0,
                 "owned_by": "resin",
                 "max_context_tokens": 2048,
+                "max_model_len": 2048,
                 "max_output_tokens": 2048,
                 "supports_prompt_caching": False,
             }
@@ -178,6 +196,7 @@ def test_models_lists_given_capabilities_and_prefix_cache():
         "created": 0,
         "owned_by": "resin",
         "max_context_tokens": 4096,
+        "max_model_len": 4096,
         "max_output_tokens": 4096,
         "supports_vision": False,
         "supports_function_calling": True,
@@ -564,26 +583,86 @@ def test_parser_finalization_failure_does_not_poison_other_requests(stream):
         assert errors == []
 
 
-def test_slow_client_is_cancelled_without_blocking_other_clients():
+def test_slow_client_pauses_then_resumes_without_losing_a_token():
+    """A client that stops reading pauses its stream; it is not destroyed.
+
+    The engine has one running slot, so this also proves the paused stream gave that slot up:
+    the healthy request below cannot run while a paused stream still holds it. The stalled
+    client is not cancelled -- its lease is still held, and it is still generating when it
+    starts reading again -- and the resumed stream carries every token, in order.
+    """
+    # 65_536 bytes a token. The socket's send buffer and the client's channel absorb about
+    # 5 MB before anything is held back, so the stream has to be longer than that for the stall
+    # to persist -- and the client's deliberately tiny receive buffer makes the tail slow to
+    # read, so it should not be much longer.
+    tokens = 96
     runner = Runner()
-    with running_server(runner) as (_server, _engine, _thread, errors, base, port):
+    with running_server(runner, engine_options={"max_running_requests": 1}) as (
+        _server,
+        _engine,
+        _thread,
+        errors,
+        base,
+        port,
+    ):
         with socket.socket() as slow:
             slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
-            slow.settimeout(2)
+            slow.settimeout(5)
             slow.connect(("127.0.0.1", port))
-            body = request_body("slow", stream=True, max_tokens=2000)
+            body = request_body("slow", stream=True, max_tokens=tokens)
             slow.sendall(
-                f"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                f"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                f"Connection: close\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n\r\n".encode()
                 + body
             )
             assert runner.started.wait(timeout=3)
-            # The slow socket is deliberately never read. Another client must
-            # finish while the actor cancels the blocked stream's generation.
+            # The slow socket is deliberately never read. The stream keeps advancing until the
+            # socket's send buffer and the client's channel are full; then the pause holds and
+            # the stream stops being scheduled.
+            assert _wait_until(lambda: runner.counts.get(runner.slow_id, 0) > 1)
+
+            def settled():
+                before = runner.counts[runner.slow_id]
+                time.sleep(0.15)
+                return runner.counts[runner.slow_id] == before
+
+            assert _wait_until(settled, timeout=5), "a stalled stream must stop being scheduled"
+            stalled = runner.counts[runner.slow_id]
+            # The slot the paused stream gave up lets a healthy request finish.
             with post(base, request_body()) as response:
                 assert json.load(response)["choices"][0]["message"]["content"] == "okok"
-            assert runner.slow_released.wait(timeout=3)
-            assert runner.counts[runner.slow_id] < 2000
-            assert errors == []
+            assert not runner.slow_released.is_set(), "a paused stream is not cancelled"
+            assert runner.counts[runner.slow_id] <= stalled + 1, (
+                "a paused stream stops being scheduled"
+            )
+            # Now read: the stream resumes and completes, with every token.
+            payload = b""
+            while b"[DONE]" not in payload:
+                chunk = slow.recv(65536)
+                if not chunk:
+                    break
+                payload += chunk
+            assert runner.slow_released.wait(timeout=5)
+        assert errors == []
+    chunks = [
+        json.loads(line[len("data: ") :])
+        for line in payload.decode().splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    text = "".join(
+        choice["delta"]["content"]
+        for chunk in chunks
+        for choice in chunk["choices"]
+        if choice["delta"].get("content")
+    )
+    assert text == "x" * (tokens * 65_536), "every token arrived, in order, and none repeated"
+    assert [
+        choice["finish_reason"]
+        for chunk in chunks
+        for choice in chunk["choices"]
+        if choice["finish_reason"]
+    ] == ["length"]
 
 
 def test_admission_burst_yields_to_inference_before_draining_queue():
@@ -757,7 +836,7 @@ def test_request_lifecycle_is_logged_under_the_client_request_id():
         "job-7: queued behind 0 requests: 1 messages, 0 tools, max_output_tokens 3"
         in text
     )
-    assert "job-7: admitted as engine request #" in text
+    assert "job-7: admitted as client #" in text
     assert "1 prompt tokens, 0 cached" in text
     assert "job-7: prefill done: 1 tokens computed (0 cached)" in text
     assert "first token" in text
@@ -852,3 +931,99 @@ def test_native_log_level_follows_the_python_level():
         resin.set_log_level(logging.CRITICAL + 1)
         logger.setLevel(previous)
         logger.removeHandler(handler)
+
+
+def test_a_refused_row_fails_its_request_and_the_server_goes_on():
+    """A runner that refuses a plan's rows (the native DSv4.1 runner does this when a row's
+    sampled token is outside the vocabulary, instead of taking the serving process down): that
+    request gets an error and the server keeps serving the others."""
+
+    class RefusingRunner(Runner):
+        """Decode steps refuse the row whose prompt is `slow` (token 1); every other row decodes."""
+
+        def __init__(self):
+            super().__init__()
+            self.doomed = None
+
+        def forward(self, plan):
+            self.counts = getattr(self, "counts", {})
+            if plan.phase == BatchPhase.PREFILL:
+                for row, sequence_id in enumerate(plan.sequence_ids):
+                    if plan.token_ids[plan.token_indptr[row]] == 1:
+                        self.doomed = int(sequence_id)
+                return forward_output([3] * plan.num_sequences)
+            if self.doomed in [int(s) for s in plan.sequence_ids]:
+                rows = [
+                    r
+                    for r, sequence in enumerate(plan.sequence_ids)
+                    if int(sequence) == self.doomed
+                ]
+                error = RefusedRowsError(
+                    f"row {rows[0]} at position 122141: token 2147483647 is outside the "
+                    "vocabulary of 129280 tokens (from the sampled)"
+                )
+                error._resin_failed_rows = rows
+                raise error
+            return forward_output([4] * plan.num_sequences)
+
+    class OneTokenRecipe(Recipe):
+        """Every decode token spells `ok` (the base recipe's parser spells a 64 KiB delta)."""
+
+        def create_parser(self, prompt):
+            class Parser:
+                def feed(self, token_ids):
+                    return [resin.recipe.TextDelta("ok")]
+
+            return Parser()
+
+    runner = RefusingRunner()
+    with running_server(runner, OneTokenRecipe()) as (
+        server,
+        engine,
+        thread,
+        errors,
+        base,
+        _port,
+    ):
+        body = json.dumps(
+            {
+                "model": "test",
+                "messages": [{"role": "user", "content": "slow"}],
+                "max_tokens": 3,
+            }
+        ).encode()
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            post(base, body)
+        assert caught.value.code == 500
+        assert "outside the vocabulary" in caught.value.read().decode()
+        # the server is healthy and serves the next request
+        with post(base, request_body(max_tokens=1)) as response:
+            choice = json.load(response)["choices"][0]
+        assert choice["message"]["content"] == "ok"
+        assert server.running
+        assert thread.is_alive()
+        assert not engine.poisoned
+        assert errors == []
+
+
+def test_a_refused_row_streams_an_error_event_and_the_server_goes_on():
+    class RefusingRunner(Runner):
+        def forward(self, plan):
+            if plan.phase == BatchPhase.DECODE:
+                error = RefusedRowsError(
+                    "row 0: token 2147483647 is outside the vocabulary"
+                )
+                error._resin_failed_rows = [0]
+                raise error
+            return forward_output([3] * plan.num_sequences)
+
+    with running_server(RefusingRunner()) as (server, engine, thread, errors, base, _port):
+        with post(base, request_body(max_tokens=3, stream=True)) as response:
+            payload = response.read().decode()
+        assert '"error"' in payload
+        assert "outside the vocabulary" in payload
+        assert '"finish_reason":"length"' not in payload
+        assert server.running
+        assert thread.is_alive()
+        assert not engine.poisoned
+        assert errors == []

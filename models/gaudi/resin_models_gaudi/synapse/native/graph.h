@@ -11,7 +11,12 @@
 #define RG_API extern "C" __attribute__((visibility("default")))
 
 // Per thread: graphs may compile concurrently, and the caller reads the error on its own thread.
-extern thread_local char g_err[1024];
+// Big enough for a deadline message's head (~130-170 B) AND the step ring's whole 16-entry tail
+// (~50-60 B a line) without dropping any of it; the ring's own truncation keeps the newest
+// entries either way, this is so the common case loses nothing. One definition of the size, here,
+// because graph.cpp and runtime.cpp both declare and write the buffer.
+constexpr int RG_ERR_BYTES = 2048;
+extern thread_local char g_err[RG_ERR_BYTES];
 
 inline bool fail(synStatus s, const char* what) {
     char desc[STATUS_DESCRIPTION_MAX_SIZE] = {0};

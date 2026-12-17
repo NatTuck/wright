@@ -14,7 +14,6 @@ import logging
 import os
 import re
 import subprocess
-import tempfile
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +24,7 @@ from pathlib import Path
 from blake3 import blake3
 
 from resin.kernel_cache import ArtifactCache
+from resin.scratch import temporary_directory
 from resin_models_gaudi.loading.progress import progress
 
 PACKAGE = Path(__file__).resolve().parent.parent
@@ -82,6 +82,10 @@ def _tool_version(tool: str) -> str:
 
 
 TESTED_SYNAPSE = "1.24.1"
+# Synapse builds this engine is tested against. The warning below fires for anything else, so a
+# driver that we have in fact validated must be added here rather than silenced at the call site.
+# 1.24.2-481 is the build the current box runs and every gate in notes/ was measured on.
+TESTED_SYNAPSE_BUILDS = ("1.24.1", "1.24.2")
 
 
 @cache
@@ -152,6 +156,13 @@ def kernel_digests() -> dict[str, str]:
 
 RUNTIME_SOURCES = ("runtime.cpp", "graph.cpp")
 GRAPH_SOURCES = ("graph.h", "graph.cpp")
+# Everything the runtime library is built from, headers included: the runtime's identity keys the
+# artifact cache, and a header that is not listed here would be served stale after an edit.
+RUNTIME_IDENTITY = ("graph.h", "wait.h", "step_ring.h", "diag.h", "ccl_site.h", *RUNTIME_SOURCES)
+# The runtime alone includes hlthunk.h for the stall capture's device reads, and hlthunk.h includes
+# drm.h from /usr/include/drm. Runtime-only: it is not part of CXXFLAGS, so the recipe-keying graph
+# digest (and the recipe cache) is untouched -- only the runtime library recompiles.
+RUNTIME_INCLUDES = ("-I/usr/include/drm",)
 
 
 def _identity(digests: Mapping[str, str]) -> tuple[str, str, str]:
@@ -161,8 +172,8 @@ def _identity(digests: Mapping[str, str]) -> tuple[str, str, str]:
     graph = _digest(cxx, " ".join(CXXFLAGS), *(NATIVE / name for name in GRAPH_SOURCES))
     runtime = _digest(
         cxx,
-        " ".join(CXXFLAGS + RUNTIME_LIBS),
-        *(NATIVE / name for name in ("graph.h", *RUNTIME_SOURCES)),
+        " ".join(CXXFLAGS + RUNTIME_LIBS + RUNTIME_INCLUDES),
+        *(NATIVE / name for name in RUNTIME_IDENTITY),
     )
     kernels = json.dumps(dict(sorted(digests.items())))
     return _digest(runtime, glue, kernels), glue, graph
@@ -232,6 +243,7 @@ def _build(scratch: Path) -> None:
         CXX,
         *CXXFLAGS,
         include,
+        *RUNTIME_INCLUDES,
         "-shared",
         "-o",
         scratch / RUNTIME_LIBRARY,
@@ -271,7 +283,7 @@ def build_native(cache_root: str | os.PathLike[str] | None = None) -> NativeLibr
             logger = logging.getLogger("wright")
             logger.info(f"building the {len(kernel_sources())} kernels for this Synapse version")
             start = time.monotonic()
-            with tempfile.TemporaryDirectory(prefix="resin-gaudi-build-") as tmp:
+            with temporary_directory(prefix="resin-gaudi-build-") as tmp:
                 scratch = Path(tmp)
                 _build(scratch)
                 (scratch / KERNEL_MANIFEST).write_text(manifest)
@@ -308,7 +320,7 @@ def build_skip_validation(cache_root: str | os.PathLike[str] | None = None) -> P
     with open(store.root / "skip-validation.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not store.validate(artifact, identity=identity):
-            with tempfile.TemporaryDirectory(prefix="resin-gaudi-skip-validation-") as tmp:
+            with temporary_directory(prefix="resin-gaudi-skip-validation-") as tmp:
                 out = Path(tmp) / SKIP_VALIDATION_LIBRARY
                 _run(CC, *CFLAGS, "-shared", "-o", out, source)
                 store.publish_from(out, artifact, identity=identity)
@@ -332,7 +344,7 @@ def build_pack(cache_root: str | os.PathLike[str] | None = None) -> Path:
     with open(store.root / "pack.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not store.validate(artifact, identity=identity):
-            with tempfile.TemporaryDirectory(prefix="resin-gaudi-pack-") as tmp:
+            with temporary_directory(prefix="resin-gaudi-pack-") as tmp:
                 out = Path(tmp) / PACK_LIBRARY
                 _run(CC, *CFLAGS, "-shared", "-o", out, NATIVE / "pack.c")
                 store.publish_from(out, artifact, identity=identity)

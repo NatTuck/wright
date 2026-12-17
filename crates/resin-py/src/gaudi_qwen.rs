@@ -835,7 +835,9 @@ impl QwenExecutor {
                 .collect();
             // SAFETY: the Python builder bound device allocations and the pinned host images and staging buffers
             // that this executor keeps, and recipes and event slots of the loaded runtime.
-            let mut stream = unsafe { step::CardStream::new(&glue.glue) };
+            // Name this thread's waits (the step's, and every collective gate's) with the submit's recipe
+            // and run, so a deadline here says what it waited for rather than `recipe ?` and a stale run.
+            let mut stream = unsafe { step::CardStream::with_context(&glue.glue, name, self.native_steps) };
             step::run_sequence(&steps, &run.registers, &mut stream)
         })
         .map_err(|error| post_accept(py, format!("Qwen step {name}: {}", error.message)))?;
@@ -2133,7 +2135,11 @@ impl QwenExecutor {
         ids: &[u64],
     ) -> PyResult<()> {
         if let Some(ranks) = self.ranks.as_ref() {
-            self.timings.announce += ranks.announce(py, op, plan, continues, speculating, ids)?;
+            let lease = match plan {
+                Some(plan) if plan.sequence_ids.len() <= SPEC_ROWS => self.lookahead,
+                _ => 0,
+            };
+            self.timings.announce += ranks.announce(py, op, plan, continues, speculating, lease, ids)?;
         }
         Ok(())
     }
@@ -3482,7 +3488,7 @@ impl Replay for QwenExecutor {
             .map(|r| r.group.clone_ref(py))
     }
 
-    fn set_speculating(&mut self, decision: Option<bool>) {
+    fn set_frame(&mut self, decision: Option<bool>, _lease: Option<i64>) {
         self.forced_speculating = decision;
     }
 

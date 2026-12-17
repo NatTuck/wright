@@ -3,7 +3,8 @@
 // DeepSeek-V4.1 candidate blocks, sparse scoring: the FP8 index keys of one slot's 256 candidate blocks of 8
 // entries into a dense slab with their scales (as ds_ix_gather), and each slab entry's position. Slot s is column c = slots[5, s]
 // and slab entries key0 .. key0 + 2047 (key0 = slots[3, s]) of the column's candidate entries: block u of the
-// column's candidate list cand[u, c] (ix_list over ix_bmax's block order, cslots[4, c] blocks) holds positions
+// column's candidate list cand[u, c] (natural block indices -- the bmax chain's ds_ix_bmax_nat order,
+// cslots[4, c] blocks) holds positions
 // 8 b .. 8 b + 7. Index key of position p: unit p & 127 (four per row) of the index page after latent page
 // blocks[p >> 7, c] plus the owner's latent offset; its scale in the page's row 32. Blocks past the column's count read position 0; slots of group -1 are skipped.
 // tensors: 0 arena (512, PR, NB) u8  1 cand (KB, T) i32  2 cslots (8, T) i32  3 blocks (P, T) i32
@@ -16,7 +17,7 @@
 #define ROW(r) (r) & pm, (r) >> psh
 
 void main(tensor arena, tensor cand, tensor cslots, tensor blocks, tensor loff, tensor slots, tensor after,
-          tensor out, tensor scales, tensor cpos, int page_rows)
+          tensor out, tensor scales, tensor cpos, int page_rows, int shared)
 {
     const int5 off = get_index_space_offset();
     const int5 end = off + get_index_space_size();
@@ -47,11 +48,14 @@ void main(tensor arena, tensor cand, tensor cslots, tensor blocks, tensor loff, 
                 int5 cc = {u0 + u, c, 0, 0, 0};
                 const int P = u0 + u < n ? s_i32_ld_g(gen_addr(cc, cand)) : 0;
                 // ix_bmax stores block 8 j + k of a group of 64 at lane 8 k + j
-                p0[u] = 8 * ((P & ~63) + 8 * (P & 7) + ((P >> 3) & 7));
+                // NATURAL block index P -> the block's first key position 8 * P.  (The transpose
+                // (P & ~63) + 8 * (P & 7) + ((P >> 3) & 7) belonged to the old permuted ds_ix_bmax
+                // order; cand_list has been natural since ds_ix_bmax_nat.)
+                p0[u] = 8 * P;
             }
             #pragma unroll
             for (int u = 0; u < 8; u++) {
-                int5 bc = {p0[u] >> 7, c, 0, 0, 0};
+                int5 bc = {p0[u] >> 7, shared ? 0 : c, 0, 0, 0};
                 r0[u] = s_i32_ld_g(gen_addr(bc, blocks)) + ioff;  // the index page's first row
             }
             int64 pv = 0;

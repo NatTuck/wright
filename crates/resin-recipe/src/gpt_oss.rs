@@ -227,7 +227,7 @@ impl Grammar for GptOssGrammar {
 #[serde(default, deny_unknown_fields)]
 pub struct GptOssRecipeParams {
     pub add_generation_prompt: Option<bool>,
-    pub reasoning_effort: Option<String>,
+    pub reasoning_effort: Option<crate::ReasoningEffort>,
     pub use_system_prompt: Option<bool>,
     pub model_identity: Option<String>,
     pub knowledge_cutoff: Option<String>,
@@ -251,10 +251,17 @@ impl crate::Recipe for GptOssRecipe {
         let request = &request;
         let messages = messages(request, "GPT-OSS")?;
         let tools = list(&request["tools"]);
-        let effort = option(request, "reasoning_effort")
-            .and_then(Value::as_str)
-            .unwrap_or("medium")
-            .to_ascii_lowercase();
+        // A number cannot name one of this model's levels, and defaulting it to `medium` would
+        // run a budget the client did not ask for; refuse it instead.
+        let effort = match option(request, "reasoning_effort") {
+            Some(Value::String(effort)) => effort.to_ascii_lowercase(),
+            Some(_) => {
+                return Err(Error::new(
+                    "GPT-OSS reasoning_effort must be low, medium, or high",
+                ));
+            }
+            None => "medium".to_owned(),
+        };
         if !["low", "medium", "high"].contains(&effort.as_str()) {
             return Err(Error::new(
                 "GPT-OSS reasoning_effort must be low, medium, or high",

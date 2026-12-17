@@ -22,9 +22,11 @@ from resin_models_gaudi.deepseek_v41.cache import (
 N = 3
 FAMILY = 10_000
 CONTEXTS = [EngramContext]
+NATIVE = None
 try:
     from resin._resin import Ds41Context
 
+    NATIVE = Ds41Context
     CONTEXTS.append(Ds41Context)
 except ImportError:  # resin built without the gaudi feature
     pass
@@ -32,8 +34,17 @@ except ImportError:  # resin built without the gaudi feature
 
 @pytest.fixture(autouse=True, params=CONTEXTS, ids=lambda c: c.__name__)
 def context_class(request, monkeypatch):
-    """the context the tests construct (as ``EngramContext``)"""
-    monkeypatch.setitem(globals(), "EngramContext", request.param)
+    """the context the tests construct (as ``EngramContext``). The native one also takes its record's vocabulary
+    at construction: these tests record tokens no Engram hashes, and the numpy reference they are compared against
+    does not substitute either, so it is built unhashed."""
+    native = request.param is NATIVE
+    monkeypatch.setitem(
+        globals(),
+        "EngramContext",
+        (lambda n, window_blocks: request.param(n, window_blocks, None))
+        if native
+        else request.param,
+    )
     return request.param
 CHUNK = 256
 # two KV owners of ratio 1 make a HISTORY block 768 rows, so three WINDOW blocks share a slab
@@ -49,11 +60,8 @@ class ContextRunner:
     """Uses ``EngramContext`` as the Gaudi runner does (``before`` for each row, then ``seen`` for its tokens) and
     checks each ``before`` against the tokens of the row's family."""
 
-    def __init__(self, capacity: int, replay: int = 0, chunk: int = CHUNK) -> None:
-        self.cache_layout = replace(GEOMETRY, max_write=chunk).layout(capacity, replay)
-        self.replay = replay
-        # (pos0, prefill end) of each request's first prefill row
-        self.first_positions: list[tuple[int, int]] = []
+    def __init__(self, capacity: int, chunk: int = CHUNK) -> None:
+        self.cache_layout = replace(GEOMETRY, max_write=chunk).layout(capacity)
         self.runner_config = RunnerConfig(
             prefill_chunk_size=chunk,
             continuation_prefill=True,
@@ -75,8 +83,6 @@ class ContextRunner:
             family = ids[0] // FAMILY
             assert ids == tokens(family, pos0, pos0 + len(ids))
             known = self.context.has(sequence)
-            if not known:
-                self.first_positions.append((pos0, int(plan.prefill_lengths[r])))
             ids_win = GEOMETRY.window_block_id(win.block_slabs(r), win.block_slots(r))
             before = self.context.before(
                 sequence, pos0, int(win.block_table_start_indices[r]), ids_win
@@ -121,36 +127,6 @@ def test_hits_after_prefill_and_after_a_hit():
         )  # then publishes 768 from its own blocks
         assert run(e, 1, 1000).cached_tokens == 768
     assert runner.restored == 2
-
-
-def test_replay_leaves_the_kept_span_to_compute():
-    """Bounded replay: a hit never reaches into the prompt's last ``replay`` positions, whose layers after the
-    cut have no cached windows."""
-    plain, replay = ContextRunner(64), ContextRunner(64, replay=128)
-    with engine(plain) as e:
-        run(e, 1, 700)  # publishes 256 and 512
-        assert run(e, 1, 600).cached_tokens == 512
-    with engine(replay) as e:
-        run(e, 1, 700)
-        # 512 would leave only 88 of the kept 128
-        assert run(e, 1, 600).cached_tokens == 256
-        assert run(e, 1, 700).cached_tokens == 512
-    assert all(pos0 <= end - 128 for pos0, end in replay.first_positions)
-
-
-def test_replay_hits_a_repeated_prompt_in_one_chunk():
-    """Bounded replay with prefill chunks longer than a cache block: a chunk ends at the last block boundary
-    before the kept span, so a repeated prompt finds that prefix. (A chunk that ends at the last block boundary
-    before the prompt end publishes a prefix that a repeat of the prompt may not use.)"""
-    runner = ContextRunner(64, replay=256, chunk=2048)
-    with engine(runner, chunk=2048) as e:
-        assert run(e, 1, 1051).cached_tokens == 0
-        # 1051 - 256 = 795, down to a 256-token boundary
-        assert run(e, 1, 1051).cached_tokens == 768
-        assert run(e, 1, 1300).cached_tokens == 768  # it publishes 1300 - 256 = 1044, down to 1024
-        assert run(e, 1, 1300).cached_tokens == 1024
-    assert runner.restored == 3
-    assert all(pos0 <= end - 256 for pos0, end in runner.first_positions)
 
 
 def test_hit_on_blocks_that_decode_wrote():

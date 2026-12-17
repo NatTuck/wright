@@ -194,6 +194,69 @@ class TestEngineExecution:
             1,
         )
 
+    def test_refused_rows_fail_their_requests_and_keep_the_engine_serving(self) -> None:
+        """A runner that names the rows it refused (an out-of-vocabulary sampled token, as the
+        native DSv4.1 runner does) fails exactly those requests: the engine stays healthy, the
+        other rows run on, and the failed request's lease names the reason instead of returning a
+        shorter answer."""
+
+        class RefusedRowsError(ValueError):
+            """A plan error naming the rows it refused (the native runner's contract)."""
+
+            _resin_failed_rows: list[int]
+
+        class RefusingRunner(RecordingRunner):
+            def __init__(self, cache_layout: CacheLayout | None = None):
+                super().__init__(cache_layout=cache_layout)
+                self.refuse: set[int] = set()
+
+            def forward(self, plan: BatchPlan):
+                self.plans.append(plan)
+                if self.refuse:
+                    rows = [r for r, seq in enumerate(plan.sequence_ids) if seq in self.refuse]
+                    self.refuse.clear()
+                    if rows:
+                        error = RefusedRowsError(
+                            "row 1: token 2147483647 is outside the vocabulary"
+                        )
+                        error._resin_failed_rows = rows
+                        raise error
+                return super().forward(plan)
+
+        runner = RefusingRunner(cache_layout=history_layout(4))
+        engine = Engine(runner, max_running_requests=4)
+        a = engine.submit([1], sampling_params=SamplingParams(max_output_tokens=2))
+        b = engine.submit([2], sampling_params=SamplingParams(max_output_tokens=2))
+        # the prefill step of both rows succeeds
+        engine.step()
+        assert not a.done and not b.done
+        # the decode step: row b's sampled token is out of vocabulary
+        runner.refuse.add(b.request_id)
+        assert engine.step() == []
+        assert not engine.poisoned
+        assert b.done
+        assert not b.cancelled
+        assert "row 1: token 2147483647 is outside the vocabulary" in b.failure
+        assert b.take_result() == []
+        assert runner.released == [b]
+        # a decodes on to its length
+        events = engine.step()
+        assert [event.request_id for event in events] == [a]
+        assert a.done
+        assert a.failure is None
+        assert a.take_result() == [2, 3]
+
+    def test_unmarked_failure_names_no_rows(self) -> None:
+        """An ordinary rejection still restores every request (no containment without a promise)."""
+
+        runner = RecordingRunner(failures=1, cache_layout=history_layout(2))
+        engine = Engine(runner)
+        first = engine.submit([1], sampling_params=SamplingParams(max_output_tokens=1))
+        with pytest.raises(RuntimeError, match="forward rejected"):
+            engine.step()
+        assert first.failure is None
+        assert not first.done
+
     def test_close_retires_ready_requests_and_is_idempotent(self) -> None:
         runner = RecordingRunner(cache_layout=history_layout(2))
         engine = Engine(runner)

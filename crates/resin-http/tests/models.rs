@@ -44,6 +44,7 @@ fn model(id: &str, text: &'static str, context: u32) -> ModelRoute {
             id,
             ModelMetadata {
                 max_context_tokens: NonZeroU32::new(context),
+                max_model_len: NonZeroU32::new(context),
                 ..ModelMetadata::default()
             },
         ),
@@ -140,8 +141,11 @@ async fn the_model_list_has_every_model_with_its_metadata() {
     assert_eq!(data.len(), 2);
     assert_eq!(data[0]["id"], "big");
     assert_eq!(data[0]["max_context_tokens"], 131072);
+    // the same limit under vLLM's name, which is the one nest and olla probe for
+    assert_eq!(data[0]["max_model_len"], 131072);
     assert_eq!(data[1]["id"], "small");
     assert_eq!(data[1]["max_context_tokens"], 32768);
+    assert_eq!(data[1]["max_model_len"], 32768);
 }
 
 #[tokio::test]

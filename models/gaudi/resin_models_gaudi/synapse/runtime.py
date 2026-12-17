@@ -15,6 +15,7 @@ import os
 import signal
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,13 +26,13 @@ import numpy as np
 from resin_models_gaudi import features
 from resin_models_gaudi.loading.progress import progress
 from resin_models_gaudi.synapse.build import (
-    TESTED_SYNAPSE,
+    TESTED_SYNAPSE_BUILDS,
     NativeLibraries,
     build_native,
     default_cache_root,
     synapse_build,
 )
-from resin_models_gaudi.synapse.cards import Card, visible_cards
+from resin_models_gaudi.synapse.cards import Card, parse_modules, visible_cards
 
 logger = logging.getLogger("wright")
 
@@ -59,6 +60,20 @@ _SIGNATURES: dict[str, tuple[object, list[object]]] = {
     "rg_last_error": (C.c_char_p, []),
     "rg_init": (C.c_int, [C.c_int]),
     "rg_module_id": (C.c_int, []),
+    # The diag's rank and the on-demand capture: this process's rank for the file name and body, and a way to write
+    # the file from a failure path that is not the rank's own deadline (a peer failed first).
+    "rg_set_rank": (None, [C.c_int]),
+    "rg_diag_capture": (C.c_int, [C.c_char_p]),
+    # the collective gate's accumulated block time and gate count (diagnostic; one clock read either side of a
+    # call that already blocks)
+    "rg_ccl_wait_ns": (C.c_uint64, []),
+    "rg_ccl_wait_count": (C.c_uint64, []),
+    # the split: the pre-collective kernel drain vs the collective's own wait, plus how many polls and sleeps
+    "rg_ccl_kernel_ns": (C.c_uint64, []),
+    "rg_ccl_ccl_ns": (C.c_uint64, []),
+    "rg_ccl_polls": (C.c_uint64, []),
+    "rg_ccl_sleeps": (C.c_uint64, []),
+    "rg_ccl_dump_arrivals": (None, []),
     "rg_driver_version": (C.c_int, [C.c_char_p, C.c_int]),
     "rg_sync": (C.c_int, []),
     "rg_sync_all": (C.c_int, []),
@@ -105,6 +120,8 @@ _SIGNATURES: dict[str, tuple[object, list[object]]] = {
     "rg_compile_count": (C.c_uint64, []),
     "rg_graph_destroy": (C.c_int, [C.c_int]),
     "rg_recipe_workspace": (C.c_uint64, [C.c_int]),
+    "rg_recipe_name": (C.c_int, [C.c_int, C.c_char_p]),
+    "rg_launch_log_start": (C.c_int, []),
     "rg_slot": (C.c_int, [C.c_int, C.c_char_p]),
     "rg_bind_slots": (C.c_int, [C.c_int, C.c_void_p, C.c_void_p, C.c_int]),
     "rg_launch": (C.c_int, [C.c_int]),
@@ -116,7 +133,21 @@ _SIGNATURES: dict[str, tuple[object, list[object]]] = {
     "rg_ccl_init": (C.c_int, [C.c_void_p, C.c_int, C.c_int]),
     "rg_ccl_allreduce": (C.c_int, [C.c_uint64, C.c_uint64, C.c_uint64, C.c_int]),
     "rg_ccl_allgather": (C.c_int, [C.c_uint64, C.c_uint64, C.c_uint64, C.c_int]),
+    "rg_ccl_reduce_scatter": (C.c_int, [C.c_uint64, C.c_uint64, C.c_uint64, C.c_int]),
+    "rg_ccl_broadcast": (C.c_int, [C.c_uint64, C.c_uint64, C.c_uint64, C.c_int, C.c_int]),
+    # a P2P exchange's two shapes (bench/hccl_allreduce_latency.py): all-to-all and grouped send/recv
+    "rg_ccl_alltoall": (C.c_int, [C.c_uint64, C.c_uint64, C.c_uint64, C.c_int]),
+    "rg_ccl_send": (C.c_int, [C.c_uint64, C.c_uint64, C.c_int, C.c_int]),
+    "rg_ccl_recv": (C.c_int, [C.c_uint64, C.c_uint64, C.c_int, C.c_int]),
+    "rg_ccl_group_start": (C.c_int, []),
+    "rg_ccl_group_end": (C.c_int, []),
     "rg_ccl_destroy": (C.c_int, []),
+    "rg_ccl_count": (C.c_int64, []),
+    "rg_wait_context": (C.c_int, [C.c_char_p, C.c_int64]),
+    "rg_wait_timeouts": (C.c_int64, []),
+    "rg_step_ring_push": (C.c_int, [C.c_int64, C.c_int]),
+    "rg_step_ring_count": (C.c_int64, []),
+    "rg_step_ring_tail": (C.c_int, [C.c_void_p, C.c_size_t, C.c_int, C.c_char_p]),
 }
 
 
@@ -141,6 +172,24 @@ def _u64(values: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(values, dtype=np.uint64)
 
 
+_DEFAULT_PLUGINS = "/opt/habanalabs/habana_plugins"
+
+
+def _profiler_hint() -> str:
+    """The profiler's own configuration state, for a ``prof_start`` that failed: which plugin
+    directory this process resolved, whether the HwTrace plugin is in it, and which config file
+    ``HABANA_PROF_CONFIG`` names."""
+    directory = Path(os.environ.get("HABANA_PLUGINS_LIB_PATH") or _DEFAULT_PLUGINS)
+    plugin = directory / "libhw_trace.so"
+    config = os.environ.get("HABANA_PROF_CONFIG") or "<unset>"
+    state = "present" if plugin.exists() else "MISSING"
+    return (
+        f" [profiler: HABANA_PLUGINS_LIB_PATH={directory} libhw_trace.so={state}, "
+        f"HABANA_PROFILE={os.environ.get('HABANA_PROFILE') or '<unset>'}, "
+        f"HABANA_PROF_CONFIG={config}]"
+    )
+
+
 class Device:
     """The acquired Gaudi card of this process."""
 
@@ -155,6 +204,57 @@ class Device:
         self._glue: Any = None
         self._compiles: dict[int, int] = {}
         self._compiles_lock = threading.Lock()
+
+    def set_rank(self, rank: int) -> None:
+        """State this process's rank for the diag: its file name and body carry it, so four ranks' captures from one
+        stall can be compared. The runtime keeps -1 (unknown) until this is called -- a guessed 0 would make the
+        ranks indistinguishable, which is the defect the capture exists to fix."""
+        self.lib.rg_set_rank(int(rank))
+
+    def ccl_wait(self) -> tuple[int, int]:
+        """(the removed collective gate's accumulated block time in ns, the number of gates) since process start.
+
+        THE COUNTERS ARE KEPT, AND NOTHING INCREMENTS THEM: the gate is gone (it cost 13.6 ms of a 19.9 ms bs1
+        decode step, 81 x ~168 us), so this reads (0, 0) -- which is the removal's own evidence on a boot's
+        TIMINGS line (`ccl_gates`). Dead once that boot is in. When the gate was live it was the one measurement
+        that separated "the per-layer collective is most of the ~290 us between two recipe launches" from "the
+        kernel is", and the answer (kernel 0.0) is why the gate went."""
+        return int(self.lib.rg_ccl_wait_ns()), int(self.lib.rg_ccl_wait_count())
+
+    def ccl_dump_arrivals(self) -> None:
+        """Print this rank's last 128 collective arrivals to stderr as `CCLSKEW` lines (ordinal, monotonic ns).
+
+        A collective cannot complete until every rank has issued it, so the spread across the four ranks' rings at
+        the same ordinal is the skew -- the one cost a single rank's counters cannot show. Recorded where each
+        collective is ISSUED (it was recorded inside the gate, which is gone)."""
+        self.lib.rg_ccl_dump_arrivals()
+
+    def ccl_split(self) -> tuple[int, int, int, int]:
+        """(kernel drain ns, collective ns, polls, sleeps) accumulated by the removed collective gate.
+
+        Kept for one boot with nothing to increment them, so they read (0, 0, 0, 0) -- the gate's removal, on the
+        boot's own TIMINGS line. When the gate was live: a `pre_*` gate measured the kernel drain since the
+        previous gate, a gate after the collective measured the collective, and the polls and sleeps said how much
+        of either was our own 50 us poll quantization rather than the device."""
+        lib = self.lib
+        return (
+            int(lib.rg_ccl_kernel_ns()),
+            int(lib.rg_ccl_ccl_ns()),
+            int(lib.rg_ccl_polls()),
+            int(lib.rg_ccl_sleeps()),
+        )
+
+    def diag_capture(self, reason: str) -> bool:
+        """Write this rank's diag NOW, from a failure path (best effort; never raises).
+
+        The deadline path already writes one, but only the rank whose gate expires: the ranks that were merely ahead
+        are killed by the launcher before their own deadlines fire, so a four-rank stall produced one file and the
+        error's advice -- "compare the ranks' collective counts" -- could not be followed. Every rank calls this when
+        it sees a step failure, so the capture is one file a rank, no collectives, no blocking."""
+        try:
+            return self.lib.rg_diag_capture(str(reason).encode()) == 0
+        except Exception:  # noqa: BLE001 - a capture must never mask the failure it is documenting
+            return False
 
     @property
     def glue(self) -> Any:
@@ -317,13 +417,22 @@ class Device:
     # ---- events
     EVENT_SLOTS = 64
     """The runtime's event slots (``kEvents`` in runtime.cpp), all handed out by ``event_slots``."""
+    RESERVED_EVENT_SLOTS = 3
+    """The step path's own slots at the top of the pool, which no model may take: 61 is the
+    ``RESIN_STEP_SYNC`` wait's, 62 was the collective gate's (unused now that the gate is gone, and still
+    reserved: a model that took it would collide with a gate the moment one came back), 63 the fence's
+    (``step.rs`` FENCE_SLOT). A model that recorded one of these could overwrite the step path's event and a
+    lost completion would be silently missed."""
 
     def event_slots(self, count: int) -> int:
-        """The first of ``count`` event slots that no other model of this process uses."""
+        """The first of ``count`` event slots that no other model of this process uses, below the
+        step path's reserved three."""
         first = self._events
-        if first + count > self.EVENT_SLOTS:
+        ceiling = self.EVENT_SLOTS - self.RESERVED_EVENT_SLOTS
+        if first + count > ceiling:
             raise SynapseError(
-                f"event slots: {count} more do not fit in {self.EVENT_SLOTS}"
+                f"event slots: {count} more do not fit in the {ceiling} a model may use "
+                f"({self.EVENT_SLOTS} less the step path's reserved {self.RESERVED_EVENT_SLOTS})"
             )
         self._events += count
         return first
@@ -364,7 +473,14 @@ class Device:
 
     # ---- profiling (trace.enable_profiler must configure the process first)
     def prof_start(self) -> None:
-        self.check(self.lib.rg_prof_start(), "prof_start")
+        try:
+            self.check(self.lib.rg_prof_start(), "prof_start")
+        except SynapseError as error:
+            # A status-18 (synUnsupported) here is libSynapse's profiler stub answering, i.e. the
+            # HwTrace plugin was never loaded: either HABANA_PLUGINS_LIB_PATH lacks libhw_trace.so or
+            # the profiler was armed after the device was opened. The bare status names neither, so
+            # name the state the process actually resolved (ch5: a stale plugin path fails silently).
+            raise SynapseError(f"{error}{_profiler_hint()}") from None
 
     def prof_stop(self, tsv_path: str | Path) -> int:
         """Stop after every context drains; write the events as TSV and return their count."""
@@ -393,6 +509,39 @@ class Device:
     ) -> None:
         """``recv`` <- every rank's ``count`` values, rank-major."""
         self.check(self.lib.rg_ccl_allgather(send, recv, count, int(bf16)), "allgather")
+
+    def reduce_scatter(
+        self, send: int, recv: int, count: int, *, bf16: bool = False
+    ) -> None:
+        """``recv`` <- the sum over the ranks, rank ``r``'s ``count``-value block of it."""
+        self.check(
+            self.lib.rg_ccl_reduce_scatter(send, recv, count, int(bf16)), "reduce_scatter"
+        )
+
+    def broadcast(
+        self, send: int, recv: int, count: int, *, bf16: bool = False, root: int = 0
+    ) -> None:
+        """``recv`` <- rank ``root``'s ``count`` values, on every rank."""
+        self.check(
+            self.lib.rg_ccl_broadcast(send, recv, count, int(bf16), root), "broadcast"
+        )
+
+    def alltoall(self, send: int, recv: int, count: int, *, bf16: bool = False) -> None:
+        """``recv`` <- every rank's ``count`` values for this rank; ``count`` is per peer (the send buffer is
+        ``nranks * count`` values, rank-major)."""
+        self.check(self.lib.rg_ccl_alltoall(send, recv, count, int(bf16)), "alltoall")
+
+    def send(self, send: int, count: int, peer: int, *, bf16: bool = False) -> None:
+        self.check(self.lib.rg_ccl_send(send, count, int(bf16), peer), "send")
+
+    def recv(self, recv: int, count: int, peer: int, *, bf16: bool = False) -> None:
+        self.check(self.lib.rg_ccl_recv(recv, count, int(bf16), peer), "recv")
+
+    def group_start(self) -> None:
+        self.check(self.lib.rg_ccl_group_start(), "group_start")
+
+    def group_end(self) -> None:
+        self.check(self.lib.rg_ccl_group_end(), "group_end")
 
     def close(self) -> None:
         global _DEVICE
@@ -468,8 +617,13 @@ def open_device(
     if progress.current() is None:
         progress.phase("kernels")
     libraries = libraries or build_native()
-    if not synapse_build().startswith(("synapse-", f"habanalabs-graph-{TESTED_SYNAPSE}")):
-        logger.warning(f"{synapse_build()} is not the tested Synapse {TESTED_SYNAPSE}")
+    if not synapse_build().startswith(
+        ("synapse-", *(f"habanalabs-graph-{v}" for v in TESTED_SYNAPSE_BUILDS))
+    ):
+        logger.warning(
+            f"{synapse_build()} is not a tested Synapse "
+            f"({' or '.join(TESTED_SYNAPSE_BUILDS)})"
+        )
     os.environ["GC_KERNEL_PATH"] = f"{libraries.kernels}:{STOCK_KERNELS}"
     os.environ.setdefault("ENABLE_CONSOLE", "false")
     os.environ.setdefault("LOG_LEVEL_ALL", "4")
@@ -525,22 +679,95 @@ class Claim:
     """The ``resin.numa.Binding`` this rank runs under, or None with ``numa="off"``."""
 
 
+CARD_MAP = "RESIN_CARD_MAP"
+"""``rank i takes card map[i]``: a comma-separated module list, such as ``0,1,2,3``.
+
+WHY IT EXISTS. Without it a rank's card is emergent: ``claim_card(rank)`` starts at the rank's own offset in
+the visible list and takes the first card ``rg_init`` accepts, so which of four rank processes lands on
+which card is decided by a race among them. Every ``.meta`` we have written records the rank and not the
+module, so a run cannot say which card it used -- and the two wedges that read "rank 1 on module 5" are
+consistent with spawn order rather than with a fact. A pin makes the mapping a decision, which is what a
+card-versus-code-path experiment needs before it can move a rank to a known different card and say so.
+
+UNSET IS TODAY'S BEHAVIOUR, unchanged. A pin that can silently degrade to "first accepted" would be worse
+than no pin, because the metadata would then claim a mapping the run did not use, so every bad map is an
+error at startup and a pinned rank never falls through to another card.
+"""
+
+
+def card_map(environ: Mapping[str, str] = os.environ) -> tuple[int, ...] | None:
+    """``RESIN_CARD_MAP`` as a module tuple, or None when it is unset (or empty, which is unset).
+
+    Syntax and duplicates are ``cards.parse_modules``' -- one parser for the two places a module list is
+    given, so a list the launcher rejects here is the list ``HABANA_VISIBLE_MODULES`` rejects too.
+    """
+    text = (environ.get(CARD_MAP) or "").strip()
+    if not text:
+        return None
+    try:
+        return parse_modules(text)
+    except ValueError as error:
+        raise ValueError(f"{CARD_MAP}={text!r}: {error}") from None
+
+
+def _pinned_module(rank: int, module: int | None, mapping: tuple[int, ...] | None) -> int | None:
+    """The module this rank must take: the pin's, checked against the argument and the rank count.
+
+    A disagreement is an error rather than a precedence rule: the caller passing ``module`` (a layout's
+    ``--gpu``) and the environment naming a different card for the same rank means the run has two pins,
+    and whichever one won, the artifact would describe the other.
+    """
+    if mapping is None:
+        return module
+    if rank >= len(mapping):
+        raise ValueError(
+            f"{CARD_MAP}={','.join(map(str, mapping))} names {len(mapping)} cards, and rank {rank} "
+            f"asked for one: give a card for every rank, or none"
+        )
+    pinned = mapping[rank]
+    if module is not None and module != pinned:
+        raise ValueError(
+            f"rank {rank} is pinned to module {pinned} by {CARD_MAP} and to module {module} by its "
+            f"caller: two pins for one rank, and a run cannot be recorded under both"
+        )
+    return pinned
+
+
 @contextmanager
 def claim_card(
     rank: int = 0, *, wait: float = 60.0, numa: str = "auto", module: int | None = None
 ):
     """Open a visible card for this rank, and stay on its NUMA node for the body.
 
-    The rank starts at its own position in the list and skips busy cards; with ``module``, it
-    takes only the card of that module. Each candidate is tried under its own binding. Yields a
-    :class:`Claim`, or None when no card came free within ``wait`` seconds.
+    The rank starts at its own position in the list and skips busy cards; with ``module`` -- given, or
+    named by ``RESIN_CARD_MAP`` for this rank (``card_map``) -- it takes only the card of that module.
+    Each candidate is tried under its own binding. Yields a :class:`Claim`, or None when no card came
+    free within ``wait`` seconds.
+
+    A PINNED rank never takes another card, and it fails loudly rather than degrade: a module that is not
+    visible, a map that does not reach this rank, and a map that disagrees with ``module`` are all errors
+    before the first ``rg_init``, and a pinned card that stays busy raises instead of yielding None.
+
+    THE CARD IS IDENTIFIED BY ITS MODULE, AND THE ACQUIRE IS CHECKED AGAINST IT. ``card.accel`` is only
+    the ``/sys/class/accel`` path used to read ``module_id``; ``rg_init`` acquires by that module
+    (``synDeviceAcquireByModuleId``), and the device reports back the module it holds (``Device.module_id``).
+    The two must be the same module, and a disagreement is refused here rather than served: an index and a
+    module id are different numberings (``03-porting.md`` §3.7 -- "card N == module N" is a coincidence when
+    it holds), so a mapping built from one and applied to the other is the failure this check exists for.
     """
     from resin import numa as numa_module
 
+    pinned = _pinned_module(rank, module, card_map())
     cards = visible_cards()
     order = cards[rank % len(cards) :] + cards[: rank % len(cards)] if cards else []
-    if module is not None:
-        order = [card for card in cards if card.module == module]
+    if pinned is not None:
+        order = [card for card in cards if card.module == pinned]
+        if not order:
+            raise ValueError(
+                f"rank {rank} is pinned to module {pinned}, which is not among this process's visible "
+                f"cards ({','.join(str(card.module) for card in cards) or 'none'}): the pin cannot be "
+                f"honoured, and taking another card would record a mapping the run did not use"
+            )
     deadline = time.monotonic() + wait
     while True:
         for card in order:
@@ -551,12 +778,25 @@ def claim_card(
             )
             with placement as binding:
                 try:
-                    open_device(card.accel, wait=0.0)
+                    device = open_device(card.accel, wait=0.0)
                 except SynapseError:
                     continue
+                if device.module_id != card.module:
+                    raise SynapseError(
+                        f"rank {rank} asked for the card at accel {card.accel}, whose module_id is "
+                        f"{card.module}, and the device acquired module {device.module_id}: an accel "
+                        f"index and a module id are different numberings, so this process would run on "
+                        f"a card other than the one it recorded"
+                    )
                 yield Claim(card, binding)
                 return
         if time.monotonic() >= deadline:
+            if pinned is not None:
+                raise SynapseError(
+                    f"rank {rank} is pinned to module {pinned} (accel {order[0].accel}) and it did not "
+                    f"come free in {wait:g} s: another process holds it. The pin is not allowed to fall "
+                    f"back to a different card, so this is the failure rather than a different mapping."
+                )
             yield None
             return
         time.sleep(1.0)

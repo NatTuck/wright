@@ -1,0 +1,142 @@
+{
+ "suites": {
+  "ctl3k": {
+   "prompts": {
+    "ctl3k_needle": {
+     "needle": {
+      "depth": 3000,
+      "seed": 7
+     }
+    }
+   },
+   "reference": null
+  },
+  "3k": {
+   "prompts": {
+    "p3k_up": {
+     "file": "/data/nat/Models/GGUF/reference/prompts-3k.json",
+     "key": "p3k_up"
+    }
+   },
+   "reference": "/data/nat/Models/GGUF/reference/reference-3k.json"
+  },
+  "20k": {
+   "prompts": {
+    "p20k_up": {
+     "file": "/data/nat/Models/GGUF/reference/prompts-20k.json",
+     "key": "p20k_up"
+    },
+    "p20k_down": {
+     "file": "/data/nat/Models/GGUF/reference/prompts-20k.json",
+     "key": "p20k_down"
+    }
+   },
+   "reference": "/data/nat/Models/GGUF/reference/reference-20k.json"
+  },
+  "217k": {
+   "prompts": {
+    "p217k_needle": {
+     "file": "/data/nat/Models/GGUF/reference/prompt-217k.json",
+     "key": "p217k_needle",
+     "key_text": "QW93-ZT81",
+     "retrieval_label": "construction",
+     "expect_ids": [
+      [
+       123318,
+       6420,
+       22765,
+       54,
+       5929
+      ],
+      [
+       1646,
+       57,
+       6420,
+       22765,
+       54,
+       5929
+      ]
+     ]
+    }
+   },
+   "reference": null
+  }
+ },
+ "requests": [
+  {
+   "label": "ctl3k_needle_cold",
+   "suite": "ctl3k",
+   "prompt": "ctl3k_needle",
+   "clear": true,
+   "kind": "single",
+   "n": 32
+  },
+  {
+   "label": "3k_A_cold",
+   "suite": "3k",
+   "prompt": "p3k_up",
+   "clear": true,
+   "kind": "cold"
+  },
+  {
+   "label": "3k_A_warm",
+   "suite": "3k",
+   "prompt": "p3k_up",
+   "clear": false,
+   "kind": "warm",
+   "compare_with": "3k_A_cold",
+   "expect_hit_min": 2816
+  },
+  {
+   "label": "20k_A_cold",
+   "suite": "20k",
+   "prompt": "p20k_up",
+   "clear": true,
+   "kind": "cold"
+  },
+  {
+   "label": "20k_A_warm",
+   "suite": "20k",
+   "prompt": "p20k_up",
+   "clear": false,
+   "kind": "warm",
+   "compare_with": "20k_A_cold",
+   "expect_hit_min": 20224
+  },
+  {
+   "label": "20k_B_shared",
+   "suite": "20k",
+   "prompt": "p20k_down",
+   "clear": false,
+   "kind": "shared",
+   "compare_with": "20k_B_cold",
+   "expect_hit_min": 20224
+  },
+  {
+   "label": "20k_B_cold",
+   "suite": "20k",
+   "prompt": "p20k_down",
+   "clear": true,
+   "kind": "cold"
+  },
+  {
+   "label": "217k_cold",
+   "suite": "217k",
+   "prompt": "p217k_needle",
+   "clear": true,
+   "kind": "cold",
+   "n": 32
+  },
+  {
+   "label": "217k_warm",
+   "suite": "217k",
+   "prompt": "p217k_needle",
+   "clear": false,
+   "kind": "warm",
+   "n": 32,
+   "compare_with": "217k_cold",
+   "expect_hit_min": 216832
+  }
+ ],
+ "_note": "BOOT 2: the 217k integration/semantic gate, plus the WARM-PREFIX arms boot 1 could not answer (it ran with the prefix cache off: `--prefix-cache` was not passed and the default is off, so every cached_tokens was 0 and every cache arm correctly reported INCONCLUSIVE). 217k floor 216832 = floor((217000-1)/256)*256. The 217k retrieval verdict is labelled construction/semantic: there is no independent oracle at that length and llama.cpp failed the same far-needle design at 20,480."
+}

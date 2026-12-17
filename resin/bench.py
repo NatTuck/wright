@@ -63,7 +63,9 @@ def decode_output_budget(
     in addition to the worst-case accepted output count. Before constructing a
     runner, the default lookahead conservatively covers the extra speculative
     cache row used by GLM and Qwen; callers with a runner use its actual config.
-    Untraced requests keep their existing budget.
+    The sweep's own requests take their output budget from the workload
+    (``TextWorkload.output_tokens``); this is the engine capacity the harness
+    reserves around them (``scripts/bench.py::_context_capacity``).
     """
     for name, value, minimum in (
         ("warmup_steps", warmup_steps, 0),
@@ -247,6 +249,31 @@ class BenchmarkRunner:
         return (0, 0) if stats is None else (stats.drafts, stats.accepted)
 
 
+def draft_counts(samples) -> dict:
+    """The COUNTS a measured accept rate is derived from, so a record carries its own inputs.
+
+    `measured_accept_rate` is `accepted / drafts`, and until this existed a record carried the ratio with
+    neither number: `draft_tokens` is the CONFIGURATION (3), and `accepted_drafts` was the benchmark's OVERRIDE
+    hook (`BenchmarkRunner.accepted_drafts`, null unless `--accepted-drafts` was given). So a reader holding
+    `measured_accept_rate 0.3333` and `committed_tokens 375` over `measure_steps 300` had to reconstruct
+    `accepted = 375 - 300 = 75`, `drafts = 3v`, `75/(3v) = 1/3`, `v = 75` verify steps -- a derivation they had
+    to trust, not a check they could run. It cost two agents and a retraction.
+
+    `verify_steps` is the number of steps that DRAFTED at all (`drafts > 0`). It is not the denominator: that is
+    `drafts_total`, which is emitted raw because a verifying step need not draft the full width.
+
+    THE IDENTITY `accepted_total == committed_tokens - committed_rows` holds on a step where every row commits:
+    a plain step commits one token a row, a verify step one plus its accepted drafts. It does NOT hold where a
+    row commits nothing -- a terminal or refused row is still a row and commits zero -- so it is not asserted
+    here. The record carries the counts and the reader applies the identity to the shape in front of them.
+    """
+    return {
+        "drafts_total": sum(sample["drafts"] for sample in samples),
+        "accepted_total": sum(sample["accepted"] for sample in samples),
+        "verify_steps": sum(1 for sample in samples if sample["drafts"] > 0),
+    }
+
+
 def distributed_reducer(groups):
     """Reduce unique attention-replica driver counters after each timed step."""
 
@@ -415,6 +442,8 @@ class _Stepper:
 
     def __call__(self, *, defer_reduce=False) -> dict:
         runner, local, synchronize = self.runner, self.local, self.synchronize
+        _bd = os.environ.get("RESIN_STEP_BREAKDOWN") not in (None, "", "0")
+        _t0 = time.perf_counter() if _bd else 0.0
         before_drafts, before_accepted = runner.speculation()
         before_graphs = runner.graph_counts()
         before_overlap = getattr(local, "overlap_stats", (0, 0))
@@ -437,6 +466,7 @@ class _Stepper:
         if not self.overlap:
             synchronize()
         finished = time.perf_counter()
+        _t1 = finished
         elapsed = finished - started
         self.previous_completion = finished
         plan = runner._plan
@@ -448,6 +478,34 @@ class _Stepper:
                 for event in events
                 if event.request_id == self.sample_request
             )
+            if os.environ.get("RESIN_DS41_CP4_DEBUG"):
+                # gate 2's headline: the token each arm samples from the same prompt
+                print(
+                    f"[sample] phase {plan.phase} tokens {self.sample_tokens}",
+                    flush=True,
+                )
+        # RESIN_DS41_DUMP_STEP=<N>: dump the model's per-step diagnostic tensors for the Nth PREFILL step
+        # (every prefill step when N=0), under RESIN_DS41_DUMP_DIR. This is the only synchronous entry point
+        # into `model.dump_step` (the HTTP server drives its steps from Rust, so it can only dump after the
+        # warm-up): it exists to compare two engine configurations on the SAME prompt, which is how a
+        # divergence between the current path and a candidate path is classified.
+        _dump_n = os.environ.get("RESIN_DS41_DUMP_STEP")
+        if _dump_n is not None and plan.phase == BatchPhase.PREFILL:
+            self._prefill_steps = getattr(self, "_prefill_steps", 0) + 1
+            _n = int(_dump_n)
+            if _n == 0 or _n == self._prefill_steps:
+                # the model lives on the real runner as `.model` (DeepSeekV41GaudiRunner.model); the
+                # BenchmarkRunner wraps that runner as `.runner`, and `_model` is the HTTP server's model NAME
+                _r = getattr(runner, "runner", None) or runner
+                _model = getattr(_r, "model", None) or getattr(_r, "_model", None)
+                if _model is not None:
+                    synchronize()
+                    # the widest row's column count, so the dump reads the bucket that RAN
+                    _cols = max(
+                        b - a
+                        for a, b in zip(plan.token_indptr[:-1], plan.token_indptr[1:])
+                    )
+                    _model.dump_step(f"step{self._prefill_steps}", columns=_cols)
         drafts, accepted = runner.speculation()
         graph_counts = runner.graph_counts()
         after_overlap = getattr(local, "overlap_stats", (0, 0))
@@ -495,6 +553,15 @@ class _Stepper:
                 )
             ),
         }
+        if _bd:
+            _t2 = time.perf_counter()
+            gap = (_t0 - getattr(self, "_last_t2", _t0)) * 1e3
+            print(
+                f"[stepbrk] gap {gap:.2f} engine {(_t1 - _t0) * 1e3:.2f} "
+                f"post {(_t2 - _t1) * 1e3:.2f} total {elapsed * 1e3:.2f} phase {plan.phase}",
+                flush=True,
+            )
+            self._last_t2 = _t2
         return measured if defer_reduce else self.reduce(measured)
 
 
@@ -544,8 +611,7 @@ def run_sweep(
     cases: Iterable[BenchCase],
     *,
     runner: BenchmarkRunner,
-    prompt_tokens: Sequence[int],
-    workloads: Sequence[TextWorkload] = (),
+    workloads: Sequence[TextWorkload],
     warmup_steps: int = 5,
     measure_steps: int = 20,
     gpu_count: int = 1,
@@ -559,10 +625,17 @@ def run_sweep(
 ) -> list[dict]:
     """Measure prefill cohorts or a steady decode window on an existing Engine.
 
+    Every point measures REAL TEXT: each ``(case, workload)`` pair submits the
+    workload's passages (``TextWorkload``), a distinct passage a row, with the
+    workload's own sampling. There is no synthetic prompt -- a seeded random
+    token sequence is not a text, and a drafter's acceptance on it says nothing
+    about its acceptance on prose or code.
     batch_size counts requests per attention-DP replica. Prefill finishes whole
     cohorts, so its actual step count can exceed the requested minimum when
-    scheduling chunks. Decode records exactly the requested number of steps;
-    its context grows naturally during warmup and measurement. All DP drivers
+    scheduling chunks. Decode records exactly the workload's ``steps`` measured
+    steps after ``warmup_steps``; its context grows naturally, and a row whose
+    request stops starts the next passage (its prefill runs between the timed
+    steps). All DP drivers
     call together with distributed_reducer; records contain global token counts
     and the slowest driver's completion interval. Overlapped decode defers these
     reductions until the continuous measurement window ends. The caller retains
@@ -594,8 +667,10 @@ def run_sweep(
         raise ValueError("gpu_count must be divisible by attn_dp")
     if attn_dp > 1 and reduce_step is None:
         raise ValueError("attention-DP benchmarks require a step reducer")
-    if not len(prompt_tokens):
-        raise ValueError("prompt_tokens must not be empty")
+    if not workloads:
+        raise ValueError(
+            "run_sweep measures real text: give a TextWorkload (--prompt-file)"
+        )
     local = getattr(engine, "local", engine)
     overlap = bool(getattr(local, "overlap", False)) and callable(
         getattr(runner.runner, "enqueue", None)
@@ -624,19 +699,15 @@ def run_sweep(
     if local.has_work():
         raise ValueError("benchmark engine must not have active requests")
     stepper = _Stepper(engine, runner, synchronize=synchronize, reduce_step=reduce_step)
-    reduce, step = stepper.reduce, stepper
+    step = stepper
     records = []
 
-    pairs = [(case, workload) for case in cases for workload in (workloads or (None,))]
+    pairs = [(case, workload) for case in cases for workload in workloads]
     for case, workload in pairs:
         if case.batch_size > local.max_running_requests:
             raise ValueError("batch_size exceeds the engine request capacity")
         if case.context_length >= local.context_length:
             raise ValueError("context_length leaves no space for generated tokens")
-        tokens = (
-            list(prompt_tokens)
-            * ((case.context_length + len(prompt_tokens) - 1) // len(prompt_tokens))
-        )[: case.context_length]
         leases = []
         samples = []
         prefill_seconds = []
@@ -648,8 +719,8 @@ def run_sweep(
         shared = case.shared_prefix_tokens
 
         def submit_passage(max_output_tokens):
+            """The workload's next passage, as a request of its own (row ``nonce``)."""
             nonlocal nonce
-            assert workload is not None
             row = nonce
             nonce += 1
             lease = engine.submit(
@@ -659,42 +730,51 @@ def run_sweep(
             cached_tokens.append(lease.cached_tokens)
             return lease
 
+        def submit_shared(row, max_output_tokens):
+            """A shared-prefix request: the workload's first passage, with one private token at
+            ``shared`` (``row``), so the rows fork real pages after the shared checkpoint."""
+            if row >= runner.vocab_size:
+                raise ValueError("shared-prefix sweep exhausted distinct private tokens")
+            request_tokens = list(workload.prompts(0, case.context_length))
+            request_tokens[shared] = row
+            lease = engine.submit(
+                request_tokens,
+                sampling_params=workload.params(row, max_output_tokens),
+            )
+            cached_tokens.append(lease.cached_tokens)
+            if lease.cached_tokens != shared:
+                # the lease never reaches `leases`: cancel it here or the request outlives the failure
+                engine.cancel(lease)
+                raise ValueError(
+                    f"shared prefix reuse differs from requested checkpoint: "
+                    f"requested={shared}, cached={lease.cached_tokens}"
+                )
+            return lease
+
         def admit(max_output_tokens):
             nonlocal nonce
             if not shared:
                 local.clear_prefix_cache()
             leases.clear()
-            if workload is not None:
+            if not shared:
                 nonce = 0
                 leases.extend(
                     submit_passage(max_output_tokens) for _ in range(case.batch_size)
                 )
                 return
             for _ in range(case.batch_size):
-                request_tokens = tokens
-                if shared:
-                    if nonce >= runner.vocab_size:
-                        raise ValueError(
-                            "shared-prefix sweep exhausted distinct private tokens"
-                        )
-                    request_tokens = tokens.copy()
-                    request_tokens[shared] = nonce
-                    nonce += 1
-                lease = engine.submit(
-                    request_tokens,
-                    sampling_params=SamplingParams(
-                        max_output_tokens=max_output_tokens,
-                        stop_token_ids=[],
-                        temperature=0.0,
-                    ),
-                )
-                leases.append(lease)
-                cached_tokens.append(lease.cached_tokens)
-                if lease.cached_tokens != shared:
-                    raise ValueError(
-                        f"shared prefix reuse differs from requested checkpoint: "
-                        f"requested={shared}, cached={lease.cached_tokens}"
-                    )
+                leases.append(submit_shared(nonce, max_output_tokens))
+                nonce += 1
+
+        def resubmit(max_output_tokens):
+            """A fresh request for a row whose request ended: the next passage, or the next
+            private token of the shared-prefix prompt."""
+            nonlocal nonce
+            if shared:
+                lease = submit_shared(nonce, max_output_tokens)
+                nonce += 1
+                return lease
+            return submit_passage(max_output_tokens)
 
         host_before = host_snapshot()
         try:
@@ -706,7 +786,7 @@ def run_sweep(
                     )
                 leases.append(
                     engine.submit(
-                        tokens[:shared],
+                        list(workload.prompts(0, case.context_length))[:shared],
                         sampling_params=SamplingParams(
                             max_output_tokens=1, stop_token_ids=[], temperature=0.0
                         ),
@@ -732,7 +812,7 @@ def run_sweep(
                             prefill_seconds.append(cohort_seconds)
                         if not measured:
                             warmed = count
-            elif workload is not None:
+            else:
                 if case.context_length + workload.output_tokens > local.context_length:
                     raise ValueError("engine context cannot fit the text output")
                 admit(workload.output_tokens)
@@ -740,55 +820,21 @@ def run_sweep(
                 samples, warmed, replaced = _text_window(
                     stepper,
                     leases,
-                    lambda row: submit_passage(workload.output_tokens),
+                    lambda row: resubmit(workload.output_tokens),
                     steps=workload.steps,
                     warmup_steps=warmup_steps,
                 )
-            else:
-                maximum = decode_output_budget(
-                    warmup_steps=warmup_steps,
-                    measure_steps=measure_steps,
-                    draft_tokens=runner.draft_tokens,
-                    overlap=overlap,
-                    trace_passes=trace_passes,
-                    cache_write_lookahead_tokens=getattr(
-                        getattr(runner, "runner_config", None),
-                        "cache_write_lookahead_tokens",
-                        0,
-                    ),
-                )
-                if case.context_length + maximum > local.context_length:
-                    raise ValueError("engine context cannot fit the full decode window")
-                admit(maximum)
-                while local.next_phase() == BatchPhase.PREFILL:
-                    step()
-                for index in range(warmup_steps + measure_steps):
-                    measuring = index >= warmup_steps
-                    if overlap and measuring and warmup_steps == 0 and index == 0:
-                        stepper.previous_completion = None
-                    result = step(defer_reduce=overlap)
-                    if runner.observation["phase"] != "decode":
-                        raise RuntimeError("decode benchmark did not execute decode")
-                    expected = case.batch_size * (1 if overlap else attn_dp)
-                    if result["sequences"] != expected:
+                expected = case.batch_size * attn_dp
+                for sample in samples:
+                    if sample["sequences"] != expected:
+                        result = sample
                         raise RuntimeError(
                             "decode batch was not fully scheduled: "
-                            f"scheduled_global={result['sequences']}, "
-                            f"expected_global={case.batch_size * attn_dp}, "
-                            f"scheduled_local={runner.observation['sequences']}, "
+                            f"scheduled_global={sample['sequences']}, "
+                            f"expected_global={expected}, "
                             f"expected_per_replica={case.batch_size}, "
                             f"context_length={case.context_length}, phase={case.phase}"
                         )
-                    if any(lease.done for lease in leases):
-                        raise RuntimeError("decode cohort retired during measurement")
-                    if measuring:
-                        samples.append(result)
-                if overlap:
-                    # A per-step reduction or CUDA synchronization lets future
-                    # GPU work run outside the timer. Reduce only after the
-                    # continuous completion window has finished.
-                    samples = [reduce(sample) for sample in samples]
-                warmed = warmup_steps
             seconds = [sample["seconds"] for sample in samples]
             inputs = (
                 sum(s["input_tokens"] for s in samples)
@@ -796,6 +842,7 @@ def run_sweep(
                 else 0
             )
             drafts = sum(s["drafts"] for s in samples)
+            counts = draft_counts(samples)
             records.append(
                 {
                     "schema_version": 1,
@@ -818,8 +865,16 @@ def run_sweep(
                     "prefill_tokens": inputs / len(samples),
                     "input_tokens": inputs,
                     "draft_tokens": runner.draft_tokens,
-                    "accepted_drafts": runner.accepted_drafts,
-                    "measured_accept_rate": sum(s["accepted"] for s in samples) / drafts
+                    # THE MEASURED COUNTS, so `measured_accept_rate` has its own inputs in the same record.
+                    # `accepted_drafts` used to hold the OVERRIDE (`runner.accepted_drafts`) here, which is null
+                    # unless `--accepted-drafts` was given -- a derived rate with absent inputs, and the reason
+                    # `0.3333` took a derivation to reconcile with `committed_tokens`.
+                    "accepted_drafts": counts["accepted_total"],
+                    "drafts_total": counts["drafts_total"],
+                    "verify_steps": counts["verify_steps"],
+                    # the override, under the crate's own name for it (`SpeculativeStats.benchmark_accepted_drafts`)
+                    "benchmark_accepted_drafts": runner.accepted_drafts,
+                    "measured_accept_rate": counts["accepted_total"] / drafts
                     if drafts
                     else None,
                     "balanced_experts": runner.balanced_experts,
@@ -842,31 +897,26 @@ def run_sweep(
                     "window_seconds": sum(seconds),
                     **stall_fields(seconds),
                     "committed_tokens": sum(s["committed_tokens"] for s in samples),
-                    "measured_context_start_min": (
-                        min(s["context_start_min"] for s in samples)
-                        if workload is not None
-                        else samples[0]["context_start_min"]
+                    "measured_context_start_min": min(
+                        s["context_start_min"] for s in samples
                     ),
                     "measured_context_start_max": samples[0]["context_start_max"],
                     "measured_context_end_min": samples[-1]["context_end_min"],
-                    "measured_context_end_max": (
-                        max(s["context_end_max"] for s in samples)
-                        if workload is not None
-                        else samples[-1]["context_end_max"]
+                    "measured_context_end_max": max(
+                        s["context_end_max"] for s in samples
                     ),
-                    **(
-                        {
-                            "workload": workload.name,
-                            "sampling": workload.sampling,
-                            "replaced_requests": replaced,
-                            "sample_tokens": stepper.sample_tokens[:256],
-                        }
-                        if workload is not None
-                        else {}
-                    ),
+                    "workload": workload.name,
+                    "sampling": workload.sampling,
+                    "replaced_requests": replaced,
+                    "sample_tokens": stepper.sample_tokens[:256],
                     **(
                         {"compiles_after_start": runner.runner.compiles_after_start}
                         if hasattr(runner.runner, "compiles_after_start")
+                        else {}
+                    ),
+                    **(
+                        {"cp4_rounds": runner.runner.cp4_rounds}
+                        if hasattr(runner.runner, "cp4_rounds")
                         else {}
                     ),
                     "graph_counts": {
@@ -1071,7 +1121,12 @@ class Chunking:
         )
 
     def fresh(self, length: int) -> list[tuple[int, int]]:
-        """The chunks of a prompt of ``length`` tokens that the prefix cache does not hold."""
+        """The chunks of a prompt of ``length`` tokens that the prefix cache does not hold.
+
+        `planning.rs::schedule_ready_prefix`'s rule, including the two cases the merge added: a row that
+        FINISHES the prompt is not rounded down to a checkpoint (`proposed < length`), unless it is the FIRST
+        row (`start == 0`) -- a prompt that fits one chunk keeps its rounded checkpoint, which is the only one
+        a repeat can hit."""
         chunks, start = [], 0
         while start < length:
             count = min(length - start, self.chunk, self.budget or self.chunk)
@@ -1079,7 +1134,7 @@ class Chunking:
                 proposed = start + count
                 restorable = max(0, length - max(self.replay, 1))
                 end = min(proposed, restorable) // self.alignment * self.alignment
-                if start < end < proposed:
+                if start < end < proposed and (proposed < length or start == 0):
                     count = end - start
             chunks.append((start, start + count))
             start += count
@@ -1219,7 +1274,12 @@ def run_grid(
         "shared_prefix_tokens": 0,
         "gpu_count": gpu_count,
         "attn_dp": 1,
+        # THE COUNTS, not just the rate: a grid cell used to carry `measured_accept_rate` and a null
+        # `accepted_drafts` placeholder, i.e. the ratio with neither of its numbers. A prefill cell drafts
+        # nothing, so all three are null there; a decode cell overrides them from `draft_counts`.
         "accepted_drafts": None,
+        "drafts_total": None,
+        "verify_steps": None,
         "balanced_experts": False,
         "balanced_experts_scope": None,
     }
@@ -1270,6 +1330,11 @@ def run_grid(
             **(
                 {"compiles_after_start": runner.runner.compiles_after_start}
                 if hasattr(runner.runner, "compiles_after_start")
+                else {}
+            ),
+            **(
+                {"cp4_rounds": runner.runner.cp4_rounds}
+                if hasattr(runner.runner, "cp4_rounds")
                 else {}
             ),
             "graph_counts": {},
@@ -1328,6 +1393,7 @@ def run_grid(
                         engine.cancel(lease)
         seconds = [sample["seconds"] for sample in samples]
         drafts = sum(s["drafts"] for s in samples)
+        counts = draft_counts(samples)
         names = [config.name, *(c.name for c in stands_for)]
         return {
             **common,
@@ -1347,9 +1413,11 @@ def run_grid(
             "draft_config": config.name,
             "configs": names,
             "drafting": config.drafts(streams),
-            "measured_accept_rate": sum(s["accepted"] for s in samples) / drafts
-            if drafts
-            else None,
+            # THE COUNTS THE RATE IS A RATIO OF, in the same cell as the rate
+            "accepted_drafts": counts["accepted_total"],
+            "drafts_total": counts["drafts_total"],
+            "verify_steps": counts["verify_steps"],
+            "measured_accept_rate": counts["accepted_total"] / drafts if drafts else None,
             "grown": grown == streams,
             "grown_rows": grown,
             "resident": resident,
@@ -1376,6 +1444,11 @@ def run_grid(
             **(
                 {"compiles_after_start": runner.runner.compiles_after_start}
                 if hasattr(runner.runner, "compiles_after_start")
+                else {}
+            ),
+            **(
+                {"cp4_rounds": runner.runner.cp4_rounds}
+                if hasattr(runner.runner, "cp4_rounds")
                 else {}
             ),
             "graph_counts": {

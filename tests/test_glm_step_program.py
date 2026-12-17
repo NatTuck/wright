@@ -36,6 +36,9 @@ class Library:
         self.calls.append(("launch", [recipe, *self.binds]))
         return 0
 
+    # NO GATE: the per-collective wait is gone (it cost 13.6 ms of a 19.9 ms bs1 decode step), so neither
+    # fake appends anything after a collective -- the Library (the glue the program's Rust stream records
+    # through) and the Device (the reference's Python path) must still agree on the contract.
     def rg_ccl_allgather(self, send: int, recv: int, count: int, dtype: int) -> int:
         self.calls.append(("allgather", [send, recv, count, dtype]))
         return 0

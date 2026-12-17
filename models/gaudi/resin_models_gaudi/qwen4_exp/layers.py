@@ -1101,11 +1101,15 @@ def _paged_experts(lg, m16, m32, ids, wts, sh, lgt, W12, S12, W3, S3, y, addsh) 
     cntm = lg.tensor((El, 24), I32)
     lg.node("rg_moe_cnt_f32", [ids, meta], [cntm], struct.pack("ii", d.expert_lo, K))
     po, pe = lg.tensor((El,), I32), lg.tensor((P,), I32)
-    lg.node("rg_moe_pages_f32", [cntm], [po, pe], struct.pack("i", psh))
+    tot = lg.tensor((El,), I32)  # each expert's pair count, from rg_moe_pages_scan to pages/asg
+    lg.node("rg_moe_pages_scan_f32", [cntm], [tot])
+    lg.node("rg_moe_pages_f32", [tot], [po, pe], struct.pack("i", psh))
     gidx, bm = lg.tensor((PS * P,), I32), lg.tensor((64, T), I32)
+    cur = lg.tensor((El, 24), I32)  # rg_moe_asg_scan: member j's prefix over blocks < j, column j
+    lg.node("rg_moe_asg_scan_f32", [cntm], [cur])
     lg.node(
         "rg_moe_asg_f32",
-        [ids, meta, cntm, po, pe],
+        [ids, meta, po, pe, tot, cur],
         [gidx, bm],
         struct.pack("iii", d.expert_lo, K, psh),
     )

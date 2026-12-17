@@ -3,7 +3,10 @@
 
 use std::collections::HashMap;
 
-use numpy::{PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadwriteArray1, PyUntypedArrayMethods};
+use numpy::{
+    PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray1,
+    PyUntypedArrayMethods,
+};
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -33,10 +36,11 @@ where
     value.extract().map_err(Into::into)
 }
 
-/// (token_map, pad_id, multipliers (layers x n), n, heads, layers) of the Engram hash.
+/// (token_map, pad_id, pad_token, multipliers (layers x n), n, heads, layers) of the Engram hash.
 type EngramArgs = (
     Vec<i64>,
     i64,
+    i64, // the raw pad token id: a position inside an image span hashes as this
     Vec<i64>,
     usize,
     usize,
@@ -44,11 +48,44 @@ type EngramArgs = (
     Vec<i64>,
     Vec<i64>,
 );
-/// A fill's model, its shapes' tables by (columns, prefill), and the rotation tables.
+/// Bind the host Engram tables readonly for a fill call. The returned guards must outlive the
+/// `ds41::HostTable` slices borrowed from them (both live to the end of the calling fill).
+pub(crate) fn engram_host_guards<'py>(
+    py: Python<'py>,
+    tables: &[(Py<PyArray2<u8>>, Py<PyArray2<u8>>)],
+) -> Vec<(PyReadonlyArray2<'py, u8>, PyReadonlyArray2<'py, u8>)> {
+    tables
+        .iter()
+        .map(|(w, s)| (w.bind(py).readonly(), s.bind(py).readonly()))
+        .collect()
+}
+
+/// Borrow the host Engram tables' bytes from their readonly guards (contiguous, as the mmap views are).
+pub(crate) fn engram_host_slices<'a>(
+    guards: &'a [(PyReadonlyArray2<'_, u8>, PyReadonlyArray2<'_, u8>)],
+) -> PyResult<Vec<ds41::HostTable<'a>>> {
+    guards
+        .iter()
+        .map(|(w, s)| {
+            Ok(ds41::HostTable {
+                weight: w
+                    .as_slice()
+                    .map_err(|_| PyValueError::new_err("engram_host weight must be contiguous"))?,
+                scale: s
+                    .as_slice()
+                    .map_err(|_| PyValueError::new_err("engram_host scale must be contiguous"))?,
+            })
+        })
+        .collect()
+}
+
+/// A fill's model, its shapes' tables by (columns, prefill), the rotation tables, and the host
+/// Engram tables (per layer: (weight (rows,256) u8, scale (rows,8) u8) mmap views; empty in card mode).
 pub(crate) type Ds41Parts = (
     ds41::Model,
     HashMap<(usize, bool), ds41::Tables>,
     [Py<PyArray2<f32>>; 2],
+    Vec<(Py<PyArray2<u8>>, Py<PyArray2<u8>>)>,
 );
 /// (sparse, cand, ixc, radix1, radix2, ix1, ix2, pf1, pf2, dense1, dense2)
 type Ds41Counts = (
@@ -59,8 +96,8 @@ type Ds41Counts = (
     bool,
     usize,
     usize,
-    bool,
-    bool,
+    usize,
+    usize,
     bool,
     bool,
 );
@@ -73,15 +110,23 @@ pub(crate) struct Ds41Fill {
     /// by (columns, prefill)
     shapes: HashMap<(usize, bool), ds41::Tables>,
     cs: [Py<PyArray2<f32>>; 2],
+    /// host Engram lookup tables, per Engram layer index: (weight (rows,256) u8, scale (rows,8) u8),
+    /// numpy views over the shared mmap, held alive like cs. Empty in card mode.
+    engram_host: Vec<(Py<PyArray2<u8>>, Py<PyArray2<u8>>)>,
 }
 
 impl Ds41Fill {
-    /// The fill's model, every shape's tables and the rotation tables (for the native executor).
+    /// The fill's model, every shape's tables, the rotation tables and the host Engram tables (for
+    /// the native executor).
     pub(crate) fn parts(&self, py: Python<'_>) -> Ds41Parts {
         (
             self.model.clone(),
             self.shapes.clone(),
             [self.cs[0].clone_ref(py), self.cs[1].clone_ref(py)],
+            self.engram_host
+                .iter()
+                .map(|(w, s)| (w.clone_ref(py), s.clone_ref(py)))
+                .collect(),
         )
     }
 
@@ -96,7 +141,7 @@ impl Ds41Fill {
 #[pymethods]
 impl Ds41Fill {
     #[new]
-    #[pyo3(signature = (*, heads, index_heads, sliding_window, layer_rows, owners, pending, pages, kmax, kc, candidate, engram, cs0, cs1, radix_min, prefilter, dense_keys, geometry))]
+    #[pyo3(signature = (*, heads, index_heads, sliding_window, layer_rows, owners, pending, pages, kmax, kc, candidate, engram, cs0, cs1, radix_min, prefilter, dense_keys, geometry, engram_host=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         heads: i64,
@@ -116,6 +161,7 @@ impl Ds41Fill {
         prefilter: (i64, i64),
         dense_keys: i64,
         geometry: (i64, i64, i64, i64, i64, i64),
+        engram_host: Option<Vec<(Bound<'_, PyArray2<u8>>, Bound<'_, PyArray2<u8>>)>>,
     ) -> PyResult<Self> {
         // the cache geometry the Python side uses: (page tokens, history tokens, page rows, index rows, index
         // keys, pending slots)
@@ -143,7 +189,7 @@ impl Ds41Fill {
             return Err(PyValueError::new_err("pending owners index the owners"));
         }
         let engram = match engram {
-            Some((token_map, pad_id, multipliers, n, heads, layers, primes, offsets)) => {
+            Some((token_map, pad_id, pad_token, multipliers, n, heads, layers, primes, offsets)) => {
                 if n < 2
                     || multipliers.len() != layers * n
                     || primes.len() != layers * (n - 1) * heads
@@ -156,6 +202,7 @@ impl Ds41Fill {
                 Some(ds41::Engram {
                     token_map,
                     pad_id,
+                    pad_token,
                     multipliers,
                     n,
                     heads,
@@ -165,6 +212,33 @@ impl Ds41Fill {
                 })
             }
             None => None,
+        };
+        let engram_host = match engram_host {
+            None => Vec::new(),
+            Some(tables) => {
+                if engram.is_none() {
+                    return Err(PyValueError::new_err(
+                        "engram_host needs the engram hash parameters",
+                    ));
+                }
+                let mut held = Vec::with_capacity(tables.len());
+                for (w, s) in tables {
+                    let (ws, ss) = (w.shape(), s.shape());
+                    if ws.len() != 2 || ws[1] != 256 || ss.len() != 2 || ss[1] != 8 || ws[0] != ss[0]
+                    {
+                        return Err(PyValueError::new_err(
+                            "engram_host needs (weight (rows,256) u8, scale (rows,8) u8) per layer",
+                        ));
+                    }
+                    if !w.is_c_contiguous() || !s.is_c_contiguous() {
+                        return Err(PyValueError::new_err(
+                            "engram_host weight and scale must be C-contiguous",
+                        ));
+                    }
+                    held.push((w.unbind(), s.unbind()));
+                }
+                held
+            }
         };
         Ok(Self {
             model: ds41::Model {
@@ -193,7 +267,45 @@ impl Ds41Fill {
             },
             shapes: HashMap::new(),
             cs: [cs0.unbind(), cs1.unbind()],
+            engram_host,
         })
+    }
+
+    /// The host Engram dequant LUT (256,256) f32: `LUT[scale, code] = OCP[code] * 2^(scale-127)`.
+    /// A verification surface for the host-gather oracle tests; not used in the step path.
+    #[staticmethod]
+    fn _engram_lut(py: Python<'_>) -> Bound<'_, PyArray2<f32>> {
+        let rows: Vec<Vec<f32>> = ds41::engram_lut().iter().map(|r| r.to_vec()).collect();
+        PyArray2::from_vec2(py, &rows).unwrap()
+    }
+
+    /// Gather + dequantize global row `ids` from host Engram table `layer` (verification surface for
+    /// the oracle gate; the step path uses the same `engram_gather_into` core). Returns `(n, 256)` f32.
+    fn _engram_gather<'py>(
+        &self,
+        py: Python<'py>,
+        layer: usize,
+        ids: PyReadonlyArray1<i64>,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let (w, s) = self
+            .engram_host
+            .get(layer)
+            .ok_or_else(|| PyValueError::new_err("no such host Engram layer"))?;
+        let wg = w.bind(py).readonly();
+        let sg = s.bind(py).readonly();
+        let weight = wg
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("engram_host weight must be contiguous"))?;
+        let scale = sg
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("engram_host scale must be contiguous"))?;
+        let ids = ids
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("ids must be contiguous"))?;
+        let mut out = vec![0f32; ids.len() * 256];
+        ds41::engram_gather_into(weight, scale, ids, &mut out).map_err(PyValueError::new_err)?;
+        let rows: Vec<Vec<f32>> = out.chunks(256).map(|c| c.to_vec()).collect();
+        Ok(PyArray2::from_vec2(py, &rows).unwrap())
     }
 
     /// Byte offsets of a shape's tables: a dict of the `Tables` fields.
@@ -207,14 +319,27 @@ impl Ds41Fill {
             groups2: item(layout, "groups2")?,
             ix_visb2: item(layout, "ix_visb2")?,
             engram_ids: item(layout, "engram_ids")?,
+            engram_emb: match layout.get_item("engram_emb")? {
+                Some(value) => value.extract()?,
+                None => Vec::new(),
+            },
             cslots: item::<Option<(usize, usize)>>(layout, "cslots")?.map(Into::into),
             cmp_lat: item(layout, "cmp_lat")?,
             draft: item(layout, "draft")?,
             ix_slots: item(layout, "ix_slots")?,
+            ix_slot_stride: item(layout, "ix_slot_stride")?,
+            ix_tp: item(layout, "ix_tp")?,
+            ix_lpg: item(layout, "ix_lpg")?,
+            ix_chain_g: item(layout, "ix_chain_g")?,
+            ix_rows: item(layout, "ix_rows")?,
+            blk: item::<(usize, usize)>(layout, "blk")?.into(),
+            ix_rec: item::<(usize, usize)>(layout, "ix_rec")?.into(),
+            ix_gb: item::<(usize, usize)>(layout, "ix_gb")?.into(),
             nbytes: item(layout, "nbytes")?,
             zero: item(layout, "zero")?,
             tok: item(layout, "tok")?,
             meta: item(layout, "meta")?,
+            head_cols: item(layout, "head_cols")?,
             cs: item::<(usize, usize)>(layout, "cs")?.into(),
             cs_inv: item::<(usize, usize)>(layout, "cs_inv")?.into(),
             cs_g2: item(layout, "cs_g2")?,
@@ -225,13 +350,16 @@ impl Ds41Fill {
             slots: item(layout, "slots")?,
             rows: item(layout, "rows")?,
             lat: item(layout, "lat")?,
+            wslots: item(layout, "wslots")?,
+            win_pos: item(layout, "win_pos")?,
             ix_visb: item(layout, "ix_visb")?,
             ix_visc: item(layout, "ix_visc")?,
-            ixc: item(layout, "ixc")?,
+            ixsc_rec: item(layout, "ixsc_rec")?,
+            sparse_batch: item(layout, "sparse_batch")?,
+            ixsc_batches: item(layout, "ixsc_batches")?,
+            ixc_per_batch: item(layout, "ixc_per_batch")?,
             ix_vis: item::<(usize, usize)>(layout, "ix_vis")?.into(),
             cmp_blocks: item::<(usize, usize)>(layout, "cmp_blocks")?.into(),
-            ix: item::<(Vec<usize>, Vec<usize>)>(layout, "ix")?.into(),
-            ix_owner: item::<(Vec<Vec<usize>>, Vec<Vec<usize>>)>(layout, "ix_owner")?.into(),
             engram: item(layout, "engram")?,
         };
         let layers = self.model.layer_rows.len();
@@ -256,9 +384,8 @@ impl Ds41Fill {
     }
 
     /// Write step `t`'s tables (`prefill`: a prefill shape) into `host` (`with_tokens`: also the tokens and their
-    /// Engram rows; `floor`: no window reaches before that position); returns (sparse, cand, ixc, radix1, radix2,
-    /// ix1, ix2, pf1, pf2, dense1, dense2).
-    #[pyo3(signature = (t, host, column, pos0, real, window_first, window_indptr, window, window_ids, history_indptr, history, before_indptr, before, positions, tokens=None, with_tokens=true, prefill=false, floor=None))]
+    /// Engram rows); returns (sparse, cand, ixc, radix1, radix2, ix1, ix2, pf1, pf2, dense1, dense2).
+    #[pyo3(signature = (t, host, column, pos0, real, window_first, window_indptr, window, window_ids, history_indptr, history, before_indptr, before, positions, tokens=None, with_tokens=true, prefill=false))]
     #[allow(clippy::too_many_arguments)]
     fn fill(
         &self,
@@ -280,7 +407,6 @@ impl Ds41Fill {
         tokens: Option<PyReadonlyArray1<'_, i64>>,
         with_tokens: bool,
         prefill: bool,
-        floor: Option<i64>,
     ) -> PyResult<Ds41Counts> {
         let tables = self.shape(t, prefill)?;
         let cs0 = self.cs[0].bind(py).readonly();
@@ -313,6 +439,8 @@ impl Ds41Fill {
             .as_slice_mut()
             .map_err(|_| PyValueError::new_err("host must be a contiguous uint8 array"))?;
         let model = &self.model;
+        let host_guards = engram_host_guards(py, &self.engram_host);
+        let host_tables = engram_host_slices(&host_guards)?;
         let counts = py
             .detach(|| {
                 ds41::fill(
@@ -323,8 +451,10 @@ impl Ds41Fill {
                     positions,
                     tokens,
                     with_tokens,
-                    floor,
                     cs_all,
+                    &host_tables,
+                    // no image in this step
+                    &[],
                 )
             })
             .map_err(PyValueError::new_err)?;
@@ -332,8 +462,8 @@ impl Ds41Fill {
             counts.sparse,
             counts.cand,
             counts.ixc,
-            counts.radix[0],
-            counts.radix[1],
+            counts.pfsel[0],
+            counts.pfsel[1],
             counts.ix[0],
             counts.ix[1],
             counts.pf[0],
@@ -341,6 +471,13 @@ impl Ds41Fill {
             counts.dense[0],
             counts.dense[1],
         ))
+    }
+
+    /// The model's window-page offsets: rows from a WINDOW block's first row to each layer's (and DSpark
+    /// stage's) 129-row latent page (``CacheGeometry.layer_offset``).
+    #[getter]
+    fn layer_rows(&self) -> Vec<i64> {
+        self.model.layer_rows.clone()
     }
 
     /// Write the tables of step `t` (`prefill`) that need its `n` tokens into `host`: the tokens (None: the
@@ -389,13 +526,15 @@ impl Ds41Fill {
             .as_slice_mut()
             .map_err(|_| PyValueError::new_err("host must be a contiguous uint8 array"))?;
         let model = &self.model;
-        py.detach(|| ds41::fill_tokens(model, tables, host, &rows, n, tokens))
+        let host_guards = engram_host_guards(py, &self.engram_host);
+        let host_tables = engram_host_slices(&host_guards)?;
+        py.detach(|| ds41::fill_tokens(model, tables, host, &rows, n, tokens, &host_tables, &[]))
             .map_err(PyValueError::new_err)
     }
 
     /// Write decode shape `t`'s draft-step tables into `host` (`_fill_draft`): `anchors` per row, DSpark blocks of
     /// `block` tokens with `noise` after the anchor, through the last `stages` layers.
-    #[pyo3(signature = (t, host, pos0, window_first, window_indptr, window, anchors, block, noise, stages))]
+    #[pyo3(signature = (t, host, pos0, window_first, window_indptr, window, anchors, block, noise, stages, media=None))]
     #[allow(clippy::too_many_arguments)]
     fn fill_draft(
         &self,
@@ -410,6 +549,13 @@ impl Ds41Fill {
         block: usize,
         noise: i64,
         stages: usize,
+        // THE IMAGE SPANS `(row, first, last)` TRIPLES, ACCEPTED AND DELIBERATELY UNUSED: a draft step is
+        // media-INDEPENDENT. The Engram launches exist only at the backbone's `engram_layers` (1 and 14) and the
+        // DSpark stages (n_layers .. n_layers+stages-1) are not among them, so no draft-stage graph reads the
+        // Engram tables and no draft step hashes anything -- there is nothing for a mask to align. The argument
+        // stays so a mask can be applied the day a draft stage gains an Engram layer, and so a HOST test can
+        // assert the draft image is media-independent (`test_a_draft_step_is_media_INDEPENDENT`).
+        media: Option<PyReadonlyArray1<'_, i64>>,
     ) -> PyResult<()> {
         let tables = self.shape(t, false)?;
         let pos0 = slice("pos0", &pos0)?;
@@ -448,7 +594,15 @@ impl Ds41Fill {
             noise,
             stages,
         };
-        py.detach(|| ds41::fill_draft(model, tables, host, &rows, anchors, draft, cs_all))
+        let spans: Vec<(usize, i64, i64)> = match media.as_ref() {
+            Some(a) => a
+                .as_slice()?
+                .chunks_exact(3)
+                .map(|c| (c[0] as usize, c[1], c[2]))
+                .collect(),
+            None => Vec::new(),
+        };
+        py.detach(|| ds41::fill_draft(model, tables, host, &rows, anchors, draft, cs_all, &spans))
             .map_err(PyValueError::new_err)
     }
 }
@@ -461,10 +615,19 @@ pub(crate) struct Ds41Context {
 
 #[pymethods]
 impl Ds41Context {
+    /// `vocabulary`: (the Engram map's token count, its pad token) -- a record holds only tokens the map holds,
+    /// and a token outside it is recorded as the pad token -- or `None` for a context that hashes no Engram, which
+    /// records the tokens it is given. Required, not defaulted: a context that hashes must say which map it hashes
+    /// against, and `None` is the statement that it hashes none. (A context built `None` for a model WITH Engram
+    /// layers would record unguarded tokens; the runner states the map at construction for exactly that reason.)
     #[new]
-    fn new(n: usize, window_blocks: usize) -> PyResult<Self> {
+    fn new(n: usize, window_blocks: usize, vocabulary: Option<(usize, i64)>) -> PyResult<Self> {
+        let vocabulary = match vocabulary {
+            Some((tokens, pad_token)) => ds41::context::Vocabulary::engram(tokens, pad_token),
+            None => ds41::context::Vocabulary::Unhashed,
+        };
         Ok(Self {
-            context: ds41::context::Context::new(n, window_blocks)
+            context: ds41::context::Context::new(n, window_blocks, vocabulary)
                 .map_err(PyValueError::new_err)?,
         })
     }
@@ -1288,6 +1451,28 @@ impl GaudiGlue {
             glue: glue::Glue::open(path).map_err(PyValueError::new_err)?,
         })
     }
+
+    /// The rank's running count of collectives issued (all-reduce and all-gather), in issue
+    /// order. Every rank of a group issues the same collectives in the same order when they
+    /// agree, so two ranks' counts at the same point compare directly.
+    fn ccl_count(&self) -> i64 {
+        self.glue.ccl_count()
+    }
+
+    /// How many steps the runtime's step ring has recorded in all.
+    fn step_ring_count(&self) -> i64 {
+        self.glue.step_ring_count()
+    }
+
+    /// The last ``tail`` steps this rank ran, oldest first, as text lines
+    /// ``programs=P collectives=C kind=K at=NS``. This is the hang discriminator on demand: ask
+    /// every rank and compare the collective counts of the last entries -- equal, the device is
+    /// wedged; different, the ranks diverged. Recorded on the step path with no log (a per-step
+    /// line would be ~12 M lines a day per rank); formatted only when asked.
+    #[pyo3(signature = (tail=16))]
+    fn step_ring(&self, tail: usize) -> String {
+        self.glue.step_ring(tail, "\n").0
+    }
 }
 
 /// An operand from Python: an int, or (base, register, scale) for `base + registers[register] * scale`.
@@ -1312,12 +1497,12 @@ impl From<OperandArg> for step::Operand {
 
 /// A section by its number or its name.
 #[derive(FromPyObject)]
-enum SectionArg {
+pub(crate) enum SectionArg {
     Index(usize),
     Name(String),
 }
 
-fn section_of(program: &step::Program, section: &SectionArg) -> PyResult<usize> {
+pub(crate) fn section_of(program: &step::Program, section: &SectionArg) -> PyResult<usize> {
     match section {
         SectionArg::Index(index) if *index < program.sections().len() => Ok(*index),
         SectionArg::Index(index) => Err(PyValueError::new_err(format!(
@@ -1358,6 +1543,19 @@ fn step_call(call: step::Call) -> StepCall {
             count,
             bf16,
         } => ("allreduce", vec![address, count, u64::from(bf16)]),
+        Call::ReduceScatter {
+            send,
+            recv,
+            count,
+            bf16,
+        } => ("reduce_scatter", vec![send, recv, count, u64::from(bf16)]),
+        Call::Broadcast {
+            send,
+            recv,
+            count,
+            bf16,
+            root,
+        } => ("broadcast", vec![send, recv, count, u64::from(bf16), u64::from(root)]),
         Call::Copy { dst, src, bytes } => ("copy", vec![dst, src, bytes]),
         Call::CopyMulti { src, bytes, dst } => (
             "copy_multi",
@@ -1406,7 +1604,7 @@ impl GaudiProgram {
         }
     }
 
-    fn built(&self) -> PyResult<Arc<step::Program>> {
+    pub(crate) fn built(&self) -> PyResult<Arc<step::Program>> {
         match &self.stage {
             Stage::Built(program) => Ok(Arc::clone(program)),
             Stage::Building(_) => Err(PyValueError::new_err("the program is not finished")),
@@ -1495,6 +1693,44 @@ impl GaudiProgram {
         })
     }
 
+    /// `4 * count` values in `send`, `count` summed values out in `recv`: rank r's `count`-value block of the
+    /// sum lands in `recv`. The CP4 prefill's one ownership exchange after the global routed MoE.
+    #[pyo3(signature = (send, recv, count, bf16=false))]
+    fn reduce_scatter(
+        &mut self,
+        send: OperandArg,
+        recv: OperandArg,
+        count: OperandArg,
+        bf16: bool,
+    ) -> PyResult<()> {
+        self.push(step::Op::ReduceScatter {
+            send: send.into(),
+            recv: recv.into(),
+            count: count.into(),
+            bf16,
+        })
+    }
+
+    /// Rank `root`'s `count` values to every rank's `recv` (in place when `send == recv`). The CP4 prefill's
+    /// ratio-2 compressor state comes from the rank that owns the round's tail.
+    #[pyo3(signature = (send, recv, count, bf16=false, root=0))]
+    fn broadcast(
+        &mut self,
+        send: OperandArg,
+        recv: OperandArg,
+        count: OperandArg,
+        bf16: bool,
+        root: u32,
+    ) -> PyResult<()> {
+        self.push(step::Op::Broadcast {
+            send: send.into(),
+            recv: recv.into(),
+            count: count.into(),
+            bf16,
+            root,
+        })
+    }
+
     fn copy(&mut self, dst: OperandArg, src: OperandArg, bytes: OperandArg) -> PyResult<()> {
         self.push(step::Op::Copy {
             dst: dst.into(),
@@ -1503,8 +1739,17 @@ impl GaudiProgram {
         })
     }
 
-    fn copy_multi(&mut self, src: Vec<u64>, bytes: Vec<u64>, dst: Vec<u64>) -> PyResult<()> {
-        self.push(step::Op::CopyMulti { src, bytes, dst })
+    fn copy_multi(
+        &mut self,
+        src: Vec<OperandArg>,
+        bytes: Vec<OperandArg>,
+        dst: Vec<OperandArg>,
+    ) -> PyResult<()> {
+        self.push(step::Op::CopyMulti {
+            src: src.into_iter().map(Into::into).collect(),
+            bytes: bytes.into_iter().map(Into::into).collect(),
+            dst: dst.into_iter().map(Into::into).collect(),
+        })
     }
 
     /// From pinned host memory, which must stay alive until the stream has passed the copy.
@@ -1878,12 +2123,15 @@ impl GlmFill {
 #[pyclass(module = "resin._resin")]
 pub(crate) struct GlmDraftPolicy {
     choice: draft_choice::DraftChoice,
+    /// `verified` queues and `speculate` drains, exactly as the executors do -- the policy's acceptance can only
+    /// advance at a decision, and the Python side keeps the same surface it always had.
+    pending: resin_gaudi::draft_choice::Pending,
 }
 
 #[pymethods]
 impl GlmDraftPolicy {
     #[new]
-    #[pyo3(signature = (k, costs, *, max_rows, prior, buckets, shared, mode))]
+    #[pyo3(signature = (k, costs, *, max_rows, prior, buckets, mode))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         k: usize,
@@ -1891,7 +2139,6 @@ impl GlmDraftPolicy {
         max_rows: usize,
         prior: f64,
         buckets: Vec<usize>,
-        shared: bool,
         mode: &str,
     ) -> PyResult<Self> {
         let costs = draft_choice::StepCosts {
@@ -1904,18 +2151,14 @@ impl GlmDraftPolicy {
         };
         let mode = draft_choice::Mode::of(mode).map_err(PyValueError::new_err)?;
         Ok(Self {
-            choice: draft_choice::DraftChoice::new(
-                k, costs, max_rows, prior, &buckets, shared, mode,
-            ),
+            choice: draft_choice::DraftChoice::new(k, costs, max_rows, prior, &buckets, mode),
+            pending: Vec::new(),
         })
     }
 
     fn speculate(&mut self, sequences: Vec<u64>) -> bool {
-        self.choice.speculate(&sequences)
-    }
-
-    fn sync_due(&self) -> bool {
-        self.choice.sync_due()
+        let settled = self.choice.apply(&mut self.pending, &sequences);
+        self.choice.speculate(&settled)
     }
 
     fn table(&self) -> HashMap<(String, usize), f64> {
@@ -1927,17 +2170,6 @@ impl GlmDraftPolicy {
             .collect()
     }
 
-    fn set_shared(&mut self, table: HashMap<(String, usize), f64>) {
-        self.choice.set_shared(
-            table
-                .into_iter()
-                .filter_map(|((kind, bucket), ms)| {
-                    draft_choice::Kind::of(&kind).map(|k| ((k, bucket), ms))
-                })
-                .collect(),
-        );
-    }
-
     fn measured(&mut self, kind: &str, rows: usize, ms: f64) -> PyResult<()> {
         let kind = draft_choice::Kind::of(kind)
             .ok_or_else(|| PyValueError::new_err(format!("no step kind {kind}")))?;
@@ -1947,20 +2179,14 @@ impl GlmDraftPolicy {
 
     #[pyo3(signature = (sequences, accepted, own=None))]
     fn verified(&mut self, sequences: Vec<u64>, accepted: Vec<i64>, own: Option<Vec<bool>>) {
-        self.choice.verified(&sequences, &accepted, own.as_deref());
+        self.pending.push((sequences, accepted, own));
     }
 
     fn forget(&mut self, sequences: Vec<u64>) {
         self.choice.forget(&sequences);
     }
 
-    fn ms(&self, kind: &str, rows: usize) -> PyResult<f64> {
-        let kind = draft_choice::Kind::of(kind)
-            .ok_or_else(|| PyValueError::new_err(format!("no step kind {kind}")))?;
-        Ok(self.choice.ms(kind, rows))
-    }
-
     fn expected(&self, sequence: u64) -> f64 {
-        self.choice.acceptance.expected(sequence)
+        self.choice.acceptance().expected(sequence)
     }
 }

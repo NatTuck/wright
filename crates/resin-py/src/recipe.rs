@@ -317,6 +317,15 @@ pub(crate) fn finish(
         .map_err(recipe_error)
 }
 
+/// Anomalies the grammar worked around while parsing the model's output. The response is already
+/// being produced; the caller logs these against the request.
+pub(crate) fn take_warnings(parser: &SharedParser) -> Vec<String> {
+    parser
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take_warnings()
+}
+
 fn parse_finish_reason(reason: &str) -> PyResult<FinishReason> {
     match reason {
         "stop" => Ok(FinishReason::Stop),

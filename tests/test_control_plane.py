@@ -105,9 +105,17 @@ def _control_worker(rank, rendezvous, output):
         (True, None),
         (False, None),
     ]
-    assert worker._drivers(
-        "phase", ("decode" if rank == 0 else "prefill", None, rank == 0, True)
-    ) == [("decode", None, True, True), ("prefill", None, False, True)]
+    # The phase record carries each rank's own stop request, so that a serving loop shuts the
+    # ranks down through the step gate rather than through a vote of its own; the engine takes
+    # `any` of them.
+    phases = worker._drivers(
+        "phase", ("decode" if rank == 0 else "prefill", None, rank == 0, True, rank == 1)
+    )
+    assert phases == [
+        ("decode", None, True, True, False),
+        ("prefill", None, False, True, True),
+    ], phases
+    assert any(item[4] for item in phases)
     assert worker._drivers("prepare", (rank + 1, rank + 5, None, True, False)) == [
         (1, 5, None, True, False),
         (2, 6, None, True, False),
@@ -123,7 +131,7 @@ def _control_worker(rank, rendezvous, output):
     ]
     with pytest.raises(DistributedExecutionError, match="different orders"):
         if rank == 0:
-            worker._drivers("phase", ("decode", None, True, True))
+            worker._drivers("phase", ("decode", None, True, True, False))
         else:
             worker._drivers("http output", {"rank": rank})
     assert transport.objects == 3  # No opaque payload exchange after mismatch.

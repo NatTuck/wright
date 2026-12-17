@@ -1,0 +1,228 @@
+{
+ "suites": {
+  "3k": {
+   "prompts": {
+    "p3k_up": {
+     "file": "/data/nat/Models/GGUF/reference/prompts-3k.json",
+     "key": "p3k_up"
+    },
+    "p3k_down": {
+     "file": "/data/nat/Models/GGUF/reference/prompts-3k.json",
+     "key": "p3k_down"
+    }
+   },
+   "reference": "/data/nat/Models/GGUF/reference/reference-broad.json"
+  },
+  "20k": {
+   "prompts": {
+    "p20k_up": {
+     "file": "/data/nat/Models/GGUF/reference/prompts-20k.json",
+     "key": "p20k_up"
+    },
+    "p20k_down": {
+     "file": "/data/nat/Models/GGUF/reference/prompts-20k.json",
+     "key": "p20k_down"
+    }
+   },
+   "reference": "/data/nat/Models/GGUF/reference/reference-20k.json"
+  },
+  "broad": {
+   "prompts": {
+    "p20k_code": {
+     "file": "/data/nat/Models/GGUF/reference/prompts-20k-broad.json",
+     "key": "p20k_code"
+    },
+    "p20k_needle": {
+     "file": "/data/nat/Models/GGUF/reference/prompts-20k-broad.json",
+     "key": "p20k_needle",
+     "key_text": "ZQ7X-4412",
+     "expect_ids": [
+      [
+       60,
+       51,
+       25,
+       58,
+       15,
+       21873,
+       20
+      ],
+      [
+       1653,
+       51,
+       25,
+       58,
+       15,
+       21873,
+       20
+      ]
+     ]
+    }
+   },
+   "reference": "/data/nat/Models/GGUF/reference/reference-broad.json"
+  }
+ },
+ "requests": [
+  {
+   "label": "3k_A_cold",
+   "suite": "3k",
+   "prompt": "p3k_up",
+   "clear": true,
+   "kind": "cold"
+  },
+  {
+   "label": "3k_A_warm",
+   "suite": "3k",
+   "prompt": "p3k_up",
+   "clear": false,
+   "kind": "warm",
+   "compare_with": "3k_A_cold",
+   "expect_hit_min": 2816
+  },
+  {
+   "label": "3k_B_shared",
+   "suite": "3k",
+   "prompt": "p3k_down",
+   "clear": false,
+   "kind": "shared",
+   "compare_with": "3k_B_cold",
+   "expect_hit_min": 2816
+  },
+  {
+   "label": "3k_mixed",
+   "suite": "broad",
+   "prompt": "p20k_code",
+   "clear": false,
+   "kind": "single"
+  },
+  {
+   "label": "3k_A_after_mixed",
+   "suite": "3k",
+   "prompt": "p3k_up",
+   "clear": false,
+   "kind": "mixed",
+   "compare_with": "3k_A_cold",
+   "expect_hit_min": 2816
+  },
+  {
+   "label": "3k_A_after_mixed_cleared",
+   "suite": "3k",
+   "prompt": "p3k_up",
+   "clear": true,
+   "kind": "mixed_cleared",
+   "compare_with": "3k_A_cold",
+   "expect_hit_min": 2816
+  },
+  {
+   "label": "3k_B_cold",
+   "suite": "3k",
+   "prompt": "p3k_down",
+   "clear": true,
+   "kind": "cold"
+  },
+  {
+   "label": "20k_A_cold",
+   "suite": "20k",
+   "prompt": "p20k_up",
+   "clear": true,
+   "kind": "cold"
+  },
+  {
+   "label": "20k_A_warm",
+   "suite": "20k",
+   "prompt": "p20k_up",
+   "clear": false,
+   "kind": "warm",
+   "compare_with": "20k_A_cold",
+   "expect_hit_min": 20224
+  },
+  {
+   "label": "20k_B_shared",
+   "suite": "20k",
+   "prompt": "p20k_down",
+   "clear": false,
+   "kind": "shared",
+   "compare_with": "20k_B_cold",
+   "expect_hit_min": 20224
+  },
+  {
+   "label": "20k_mixed",
+   "suite": "broad",
+   "prompt": "p20k_needle",
+   "clear": false,
+   "kind": "single"
+  },
+  {
+   "label": "20k_A_after_mixed",
+   "suite": "20k",
+   "prompt": "p20k_up",
+   "clear": false,
+   "kind": "mixed",
+   "compare_with": "20k_A_cold",
+   "expect_hit_min": 20224
+  },
+  {
+   "label": "20k_A_after_mixed_cleared",
+   "suite": "20k",
+   "prompt": "p20k_up",
+   "clear": true,
+   "kind": "mixed_cleared",
+   "compare_with": "20k_A_cold",
+   "expect_hit_min": 20224
+  },
+  {
+   "label": "20k_AB_warm_batch",
+   "suite": "20k",
+   "batch": [
+    "p20k_up",
+    "p20k_down"
+   ],
+   "clear": false,
+   "kind": "batch_warm",
+   "compare_with_map": {
+    "p20k_up": "20k_A_cold",
+    "p20k_down": "20k_B_cold"
+   },
+   "expect_hit_min": 20224
+  },
+  {
+   "label": "20k_B_cold",
+   "suite": "20k",
+   "prompt": "p20k_down",
+   "clear": true,
+   "kind": "cold"
+  },
+  {
+   "label": "broad_code_cold",
+   "suite": "broad",
+   "prompt": "p20k_code",
+   "clear": true,
+   "kind": "cold"
+  },
+  {
+   "label": "broad_code_warm",
+   "suite": "broad",
+   "prompt": "p20k_code",
+   "clear": false,
+   "kind": "warm",
+   "compare_with": "broad_code_cold",
+   "expect_hit_min": 20224
+  },
+  {
+   "label": "broad_needle_cold",
+   "suite": "broad",
+   "prompt": "p20k_needle",
+   "clear": true,
+   "kind": "cold"
+  },
+  {
+   "label": "broad_needle_warm",
+   "suite": "broad",
+   "prompt": "p20k_needle",
+   "clear": false,
+   "kind": "warm",
+   "compare_with": "broad_needle_cold",
+   "expect_hit_min": 20224
+  }
+ ],
+ "_note": "BOOT 1 plan: three suites in ONE loaded engine. expect_hit_min is the block floor of the prefix the arm must actually reuse (a same-prompt warm arm: the whole prompt; a shared arm: the common prefix with the earlier request), because a 256-token hit on a 20,480-token prompt is a hit that proves almost nothing. Cleared mixed controls are COLD identity controls."
+}

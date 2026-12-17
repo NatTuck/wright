@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from bench_helpers import text_workload
 from output_helpers import forward_output
 
 from resin import (
@@ -26,6 +27,8 @@ from resin.bench import (
 
 class Runner:
     vocab_size = 1024
+    # Optional counter probed by BenchmarkRunner via hasattr; only set on runners that take the CP4 path.
+    cp4_rounds: int
 
     def __init__(self, *, chunked=False, drafts=0):
         self.runner_config = RunnerConfig(
@@ -107,7 +110,7 @@ def test_prefill_measures_actual_chunked_inputs_and_keeps_engine_resident():
         engine,
         [BenchCase(phase="prefill", context_length=7, batch_size=2)],
         runner=runner,
-        prompt_tokens=[1, 2, 3],
+        workloads=[text_workload(steps=1, output_tokens=1, prompt=(1, 2, 3))],
         warmup_steps=1,
         measure_steps=1,
         metadata={"model": "test"},
@@ -133,6 +136,36 @@ def test_prefill_measures_actual_chunked_inputs_and_keeps_engine_resident():
     )
 
 
+def test_a_runner_that_counts_cp4_rounds_reports_them_in_the_record():
+    """`cp4_rounds` beside `compiles_after_start`, because they answer different questions: a graph count says
+    whether anything compiled after warmup, a round count says whether the prefill actually took the CP4 path. A
+    runner with no counter (every non-CP4 model) has no such field, rather than a misleading zero."""
+    raw = Runner(chunked=True)
+    raw.cp4_rounds = 5
+    runner = BenchmarkRunner(raw)
+    engine = Engine(runner, max_running_requests=1, context_length=64)
+    record = run_sweep(
+        engine,
+        [BenchCase(phase="prefill", context_length=7, batch_size=1)],
+        runner=runner,
+        workloads=[text_workload(steps=1, output_tokens=1, prompt=(1, 2, 3))],
+        warmup_steps=1,
+        measure_steps=1,
+    )[0]
+    assert record["cp4_rounds"] == 5
+    plain = BenchmarkRunner(Runner(chunked=True))
+    engine = Engine(plain, max_running_requests=1, context_length=64)
+    other = run_sweep(
+        engine,
+        [BenchCase(phase="prefill", context_length=7, batch_size=1)],
+        runner=plain,
+        workloads=[text_workload(steps=1, output_tokens=1, prompt=(1, 2, 3))],
+        warmup_steps=1,
+        measure_steps=1,
+    )[0]
+    assert "cp4_rounds" not in other
+
+
 def test_decode_counts_real_steps_and_keeps_cohort_until_window_completes():
     runner = BenchmarkRunner(Runner())
     engine = Engine(runner, max_running_requests=2, context_length=64)
@@ -140,7 +173,7 @@ def test_decode_counts_real_steps_and_keeps_cohort_until_window_completes():
         engine,
         [BenchCase(phase="decode", context_length=4, batch_size=2)],
         runner=runner,
-        prompt_tokens=[1],
+        workloads=[text_workload(steps=3, output_tokens=decode_output_budget(warmup_steps=2, measure_steps=3, draft_tokens=0, overlap=False))],
         warmup_steps=2,
         measure_steps=3,
     )[0]
@@ -197,7 +230,7 @@ def test_overlap_benchmark_defers_reduction_and_observes_harvested_positions():
             engine,
             [BenchCase(phase="decode", context_length=4, batch_size=2)],
             runner=runner,
-            prompt_tokens=[1],
+            workloads=[text_workload(steps=3, output_tokens=decode_output_budget(warmup_steps=1, measure_steps=3, draft_tokens=2, overlap=True))],
             warmup_steps=1,
             measure_steps=3,
             synchronize=lambda: synchronizations.append(raw.harvested),
@@ -270,7 +303,7 @@ def test_decode_trace_uses_live_full_cohort_without_changing_measurements(
             engine,
             [case],
             runner=runner,
-            prompt_tokens=[1],
+            workloads=[text_workload(steps=2, output_tokens=decode_output_budget(warmup_steps=1, measure_steps=2, draft_tokens=4, overlap=False, trace_passes=2 if traced else 0))],
             warmup_steps=1,
             measure_steps=2,
             trace_step=trace if traced else None,
@@ -325,7 +358,7 @@ def test_prefill_trace_runs_two_fresh_complete_cohorts_outside_measurements(
             engine,
             [case],
             runner=runner,
-            prompt_tokens=[1],
+            workloads=[text_workload(steps=1, output_tokens=1)],
             warmup_steps=1,
             measure_steps=1,
             trace_step=trace if traced else None,
@@ -367,7 +400,7 @@ def test_overlap_trace_has_two_full_completions_without_metric_collectives():
             engine,
             [BenchCase(phase="decode", context_length=4, batch_size=2)],
             runner=runner,
-            prompt_tokens=[1],
+            workloads=[text_workload(steps=2, output_tokens=decode_output_budget(warmup_steps=1, measure_steps=2, draft_tokens=2, overlap=True, trace_passes=3))],
             warmup_steps=1,
             measure_steps=2,
             trace_step=trace,
@@ -463,7 +496,7 @@ def test_decode_trace_submits_two_fresh_forwards_with_exact_context_headroom(
                 engine,
                 [BenchCase(phase="decode", context_length=context, batch_size=2)],
                 runner=runner,
-                prompt_tokens=[1],
+                workloads=[text_workload(steps=2, output_tokens=headroom)],
                 warmup_steps=warmup,
                 measure_steps=2,
                 trace_step=trace if traced else None,
@@ -497,7 +530,7 @@ def test_zero_measure_steps_fail_before_any_work_or_tracing(traced):
                 engine,
                 [BenchCase(phase="decode", context_length=4, batch_size=1)],
                 runner=runner,
-                prompt_tokens=[1],
+                workloads=[text_workload(steps=0, output_tokens=8)],
                 warmup_steps=0,
                 measure_steps=0,
                 trace_step=(lambda *args: traces.append(args)) if traced else None,
@@ -525,7 +558,7 @@ def test_trace_failure_cleans_up_requests(phase):
             engine,
             [BenchCase(phase=phase, context_length=4, batch_size=2)],
             runner=runner,
-            prompt_tokens=[1],
+            workloads=[text_workload(steps=1, output_tokens=decode_output_budget(warmup_steps=0, measure_steps=1, draft_tokens=4, overlap=True))],
             warmup_steps=0,
             measure_steps=1,
             trace_step=failing_trace,
@@ -545,12 +578,22 @@ def test_fixed_acceptance_changes_engine_commit_and_model_rollback_depth(accepte
         engine,
         [BenchCase(phase="decode", context_length=4, batch_size=2)],
         runner=runner,
-        prompt_tokens=[1],
+        workloads=[text_workload(steps=2, output_tokens=decode_output_budget(warmup_steps=1, measure_steps=2, draft_tokens=4, overlap=True))],
         warmup_steps=1,
         measure_steps=2,
     )[0]
     assert record["committed_tokens"] == 2 * 2 * (accepted + 1)
     assert record["measured_accept_rate"] == accepted / 4
+    # THE RECORD CARRIES THE COUNTS ITS RATE IS A RATIO OF, so the rate can be re-derived from the same record
+    # rather than reconstructed by hand: 2 rows a step over 2 measured steps, each step drafting the full width
+    # of 4 and accepting `accepted` of them.
+    assert record["accepted_drafts"] == accepted * 2 * 2, "the measured count, not the override"
+    assert record["drafts_total"] == 4 * 2 * 2
+    assert record["verify_steps"] == 2
+    assert record["benchmark_accepted_drafts"] == accepted, "the override, under the crate's own name"
+    assert record["measured_accept_rate"] == (
+        record["accepted_drafts"] / record["drafts_total"]
+    )
     assert record["measured_context_start_min"] == 4 + accepted + 1
     assert record["measured_context_end_max"] == 4 + 3 * (accepted + 1)
     assert raw.processed_counts == [[accepted + 1] * 2] * 3
@@ -558,6 +601,51 @@ def test_fixed_acceptance_changes_engine_commit_and_model_rollback_depth(accepte
     assert [list(p.context_lengths) for p in decode] == [
         [4 + step * (accepted + 1)] * 2 for step in range(3)
     ]
+
+
+def test_the_accept_rate_is_checkable_from_the_counts_in_the_same_record():
+    """A DERIVED NUMBER WITH ABSENT INPUTS IS NOT A NUMBER. The record carried `measured_accept_rate` and
+    `draft_tokens` (the CONFIGURATION, 3) while `accepted_drafts` held the benchmark's override, which is null
+    unless `--accepted-drafts` was given. So `measured_accept_rate 0.3333` beside `committed_tokens 375` over
+    `measure_steps 300` had to be reconciled by hand -- `accepted = 375 - 300 = 75`, `drafts = 3v`,
+    `75/(3v) = 1/3`, `v = 75` verify steps -- which is a derivation a reader must trust, not a check they can
+    run. `draft_counts` is what makes it a check.
+
+    THE IDENTITY IS PINNED ON THE SHAPE IT HOLDS FOR and its boundary is pinned too: a plain step commits one
+    token a row, a verify step one plus its accepted drafts, so `accepted == committed - rows` where every row
+    commits -- and it is FALSE where a row commits nothing, because a terminal or refused row is still a row and
+    commits zero. Asserting the general case would be the false generality this project keeps paying for.
+    """
+    from resin.bench import draft_counts
+
+    # 75 verify steps of 3 drafts each, each accepting exactly 1, plus 225 plain steps: the shape that produced
+    # `measured_accept_rate 0.3333` and `committed_tokens 375 / 300 steps` in the record that started this.
+    samples = [
+        {"drafts": 3, "accepted": 1, "committed_tokens": 2, "sequences": 1}
+        for _ in range(75)
+    ] + [
+        {"drafts": 0, "accepted": 0, "committed_tokens": 1, "sequences": 1}
+        for _ in range(225)
+    ]
+    counts = draft_counts(samples)
+    assert counts == {"drafts_total": 225, "accepted_total": 75, "verify_steps": 75}
+    # the rate reproduces from the counts alone, which is the whole point
+    assert counts["accepted_total"] / counts["drafts_total"] == pytest.approx(1 / 3)
+    # and the identity, on this shape: every row commits -- 75 verify steps of 2 tokens plus 225 plain of 1
+    committed = sum(s["committed_tokens"] for s in samples)
+    rows = sum(s["sequences"] for s in samples)
+    assert committed == 375 and rows == 300
+    assert counts["accepted_total"] == committed - rows == 75
+    # IT DOES NOT HOLD WHERE A ROW COMMITS NOTHING: a terminal row is still a row and commits zero, so the
+    # identity would read `accepted = -1`. Pinned so nobody asserts the general case later.
+    terminal = [{"drafts": 0, "accepted": 0, "committed_tokens": 0, "sequences": 1}]
+    assert (
+        sum(s["committed_tokens"] for s in terminal)
+        - sum(s["sequences"] for s in terminal)
+        == -1
+    )
+    # a step that drafted nothing is not a verify step, and 0/0 stays undefined rather than becoming a rate
+    assert draft_counts([]) == {"drafts_total": 0, "accepted_total": 0, "verify_steps": 0}
 
 
 def test_graph_counters_exclude_prefill_and_decode_warmup():
@@ -588,7 +676,7 @@ def test_graph_counters_exclude_prefill_and_decode_warmup():
         Engine(runner, context_length=64),
         [BenchCase(phase="decode", context_length=4, batch_size=1)],
         runner=runner,
-        prompt_tokens=[1],
+        workloads=[text_workload(steps=3, output_tokens=decode_output_budget(warmup_steps=2, measure_steps=3, draft_tokens=0, overlap=True))],
         warmup_steps=2,
         measure_steps=3,
     )[0]
@@ -629,7 +717,7 @@ def test_benchmark_graph_counts_avoid_diagnostic_catalogs():
         Engine(runner, context_length=64),
         [BenchCase(phase="decode", context_length=4, batch_size=1)],
         runner=runner,
-        prompt_tokens=[1],
+        workloads=[text_workload(steps=3, output_tokens=decode_output_budget(warmup_steps=2, measure_steps=3, draft_tokens=0, overlap=True))],
         warmup_steps=2,
         measure_steps=3,
     )[0]
@@ -661,7 +749,7 @@ def test_partial_admission_is_canceled_on_failure():
             engine,
             [BenchCase(phase="prefill", context_length=4, batch_size=2)],
             runner=runner,
-            prompt_tokens=[1],
+            workloads=[text_workload(steps=1, output_tokens=1)],
             warmup_steps=0,
             measure_steps=1,
         )
@@ -690,19 +778,19 @@ def test_rejects_unsupported_or_incomplete_measurements():
     runner = BenchmarkRunner(Runner())
     engine = Engine(runner, max_running_requests=1, context_length=16)
     case = BenchCase(phase="decode", context_length=10, batch_size=1)
-    with pytest.raises(ValueError, match="full decode window"):
-        run_sweep(engine, [case], runner=runner, prompt_tokens=[1])
+    with pytest.raises(ValueError, match="cannot fit the text output"):
+        run_sweep(engine, [case], runner=runner, workloads=[text_workload(steps=20, output_tokens=27)])
     assert not engine.has_work()
     with pytest.raises(ValueError, match="reducer"):
         run_sweep(
-            engine, [case], runner=runner, prompt_tokens=[1], gpu_count=2, attn_dp=2
+            engine, [case], runner=runner, workloads=[text_workload(steps=20, output_tokens=27)], gpu_count=2, attn_dp=2
         )
     with pytest.raises(RuntimeError, match="BenchmarkRunner"):
         run_sweep(
             Engine(Runner(), context_length=64),
             [case],
             runner=runner,
-            prompt_tokens=[1],
+            workloads=[text_workload(steps=1, output_tokens=8)],
             warmup_steps=0,
             measure_steps=1,
         )
@@ -809,7 +897,7 @@ def test_completed_case_is_saved_before_later_failure_and_requests_are_cleaned(
                 BenchCase(phase="prefill", context_length=8, batch_size=2),
             ],
             runner=runner,
-            prompt_tokens=[1],
+            workloads=[text_workload(steps=2, output_tokens=decode_output_budget(warmup_steps=0, measure_steps=2, draft_tokens=0, overlap=True))],
             warmup_steps=0,
             measure_steps=2,
             on_result=on_result,
@@ -839,7 +927,7 @@ def test_decode_reports_when_cache_admission_only_fits_part_of_the_cohort(capsys
             engine,
             [BenchCase(phase="decode", context_length=4, batch_size=4)],
             runner=runner,
-            prompt_tokens=[1],
+            workloads=[text_workload(steps=1, output_tokens=decode_output_budget(warmup_steps=0, measure_steps=1, draft_tokens=0, overlap=True))],
             warmup_steps=0,
             measure_steps=1,
         )
@@ -877,7 +965,7 @@ def test_shared_prefix_is_seeded_once_and_forks_real_pages_for_private_work(phas
             )
         ],
         runner=runner,
-        prompt_tokens=[10],
+        workloads=[text_workload(steps=1, output_tokens=decode_output_budget(warmup_steps=1, measure_steps=1, draft_tokens=0, overlap=True), prompt=(10,))],
         warmup_steps=1,
         measure_steps=1,
     )[0]
@@ -925,7 +1013,7 @@ def test_shared_prefix_requires_real_enabled_cache_and_exact_checkpoint_reuse():
                 engine,
                 [case],
                 runner=runner,
-                prompt_tokens=[1],
+                workloads=[text_workload(steps=1, output_tokens=1)],
                 warmup_steps=0,
                 measure_steps=1,
             )

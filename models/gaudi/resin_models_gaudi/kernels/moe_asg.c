@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright Aaron Botsis
-// Prefill MoE, pass 3: rows for the pairs. Pooled rows r = PS p + i (page p, row i; PS = 2^psh). Token block j
+// Prefill MoE, pass 3b: rows for the pairs. Pooled rows r = PS p + i (page p, row i; PS = 2^psh). Token block j
 // continues each expert's running row from po[e] * PS + (pairs of earlier blocks), so the rows of an
 // expert are in token order. gidx[r] = token (unused rows: T, the zero column); bm[k, t] = r, or -1
 // when the expert is not local or its pages were not allocated (overflow), and for every route of a padding column. Unused rows are filled by member e % NW
 // (padding of expert e's last page) and by all members (unallocated pages, split by rows).
-// tensors: 0 ids (64,T) i32  1 meta i32  2 cntm (E, NW) i32  3 po (E,) i32  4 pe (P,) i32
-//        | 5 gidx (PS P,) i32  6 bm (64, T) i32
+// tensors: 0 ids (64,T) i32  1 meta i32  2 po (E,) i32  3 pe (P,) i32
+//        | 4 tot (E,) i32 (from rg_moe_pages_scan: each expert's pair count over all blocks)
+//        | 5 cur (E, NW) i32 (from rg_moe_asg_scan: member j's prefix sum over blocks < j, column j)
+//        | 6 gidx (PS P,) i32  7 bm (64, T) i32
 // params: lo, K, psh. index space: [NW]
 #include "common.h"
 
@@ -32,36 +34,36 @@ static void fill_rows(tensor gidx, int a, int b, int v)
     }
 }
 
-void main(tensor ids, tensor meta, tensor cntm, tensor po, tensor pe, tensor gidx, tensor bm, int lo, int K, int psh)
+void main(tensor ids, tensor meta, tensor po, tensor pe, tensor tot, tensor cur, tensor gidx, tensor bm,
+          int lo, int K, int psh)
 {
     const int5 off = get_index_space_offset();
     const int5 end = off + get_index_space_size();
-    const int T = get_dim_size(ids, 1), E = get_dim_size(cntm, 0), P = get_dim_size(pe, 0);
+    const int T = get_dim_size(ids, 1), E = get_dim_size(tot, 0), P = get_dim_size(pe, 0);
     const int PS = 1 << psh, R = PS * P;
     scalar_cache_reset();
     const int n_real = meta_i32(meta, 1);
-    // per-expert state
-    int cur[MAXE], lim[MAXE], tot[MAXE];
+    // per-expert state (tot and cur come from the two scan kernels: the values are identical to what the
+    // old in-kernel scan computed, without the 9 216 scalar loads every member used to redo)
+    int curm[MAXE], lim[MAXE], totm[MAXE];
     for (int j = off[0]; j < end[0]; j++) {
-        for (int e = 0; e < E; e++) { tot[e] = 0; cur[e] = 0; }
-        for (int jj = 0; jj < NW; jj++)
-            for (int e = 0; e < E; e++) {
-                int5 c = {e, jj, 0, 0, 0};
-                const int v = s_i32_ld_g(gen_addr(c, cntm));
-                tot[e] += v;
-                cur[e] += jj < j ? v : 0;
-            }
+        for (int e = 0; e < E; e++) {
+            int5 cc = {e, j, 0, 0, 0};
+            curm[e] = s_i32_ld_g(gen_addr(cc, cur));
+            int5 oc = {e, 0, 0, 0, 0};
+            totm[e] = s_i32_ld_g(gen_addr(oc, tot));
+        }
         int used = 0;                                   // pages in use (= first unallocated page)
         for (int e = 0; e < E; e++) {
             int5 oc = {e, 0, 0, 0, 0};
             const int p0 = s_i32_ld_g(gen_addr(oc, po));
-            int last = p0 + ((tot[e] + PS - 1) >> psh);         // one past expert e's last allocated page
+            int last = p0 + ((totm[e] + PS - 1) >> psh);        // one past expert e's last allocated page
             last = last < P ? last : P;
             used = last > used ? last : used;
-            cur[e] += PS * p0;
+            curm[e] += PS * p0;
             lim[e] = PS * last;                         // rows of expert e: [PS p0, lim)
             if (e % NW == j)                            // padding rows of expert e's last page
-                fill_rows(gidx, PS * p0 + tot[e], PS * last, T);
+                fill_rows(gidx, PS * p0 + totm[e], PS * last, T);
         }
         // unallocated pages: rows [PS used, R) split over the members
         const int r0 = PS * used + (R - PS * used) * j / NW, r1 = PS * used + (R - PS * used) * (j + 1) / NW;
@@ -82,7 +84,7 @@ void main(tensor ids, tensor meta, tensor cntm, tensor po, tensor pe, tensor gid
                 const int e = s_i32_ld_g(gen_addr(ic, ids)) - lo;
                 if (e < 0 || e >= E)
                     continue;
-                const int r = cur[e]++;
+                const int r = curm[e]++;
                 if (r < lim[e]) {
                     int5 gc = {r, 0, 0, 0, 0};
                     s_i32_st_g(gen_addr(gc, gidx), t);

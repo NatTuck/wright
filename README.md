@@ -155,7 +155,7 @@ Wright has these features:
 
 Wright has these limits:
 
-- Wright has no vision tower. It does not accept images or video.
+- The vision tower is untested except on Qwen3.8-27B. Other models do not accept images or video.
 - The Qwen3.5 models run on one card. Qwen3.8-27B runs on 1, 2, 4 or 8 cards, and on 1 card only with `-f oldqwen`.
 - The full Mistral-Large-4 model needs 8 cards. On 4 cards, its weights do not fit in card memory.
 - GLM-5.3-Flash needs 4 or 8 cards.
@@ -413,10 +413,9 @@ These results are from 2026-11-15, on 8 cards, with no drafts and with DSpark-3.
 - The values are tok/s. DSpark runs only on decode steps of 2 sequences or fewer. Thus, with 8 requests, DSpark-3
   decodes with no drafts.
 - With one request, DSpark-3 gives 1.1 to 1.3 times the rate of no drafts on prose and 1.5 to 1.6 times on code.
-- Prefill is 7,800 tok/s or more from 8K to 64K. The server computes layers 20 to 39 only for the last 256
-  positions of each prompt (bounded replay). The other positions get their keys for these layers from layer 20.
-  This is an approximation of the full model. To compute all positions in all layers, set `RESIN_DS41_REPLAY=0`
-  before you start the server.
+- Prefill figures in this section were measured with the retired bounded-replay approximation, so they are not
+  full-layer rates. DeepSeek-V4.1-Flash now executes every layer for every prompt token; `RESIN_DS41_REPLAY`
+  must be unset or `0`, and any nonzero value is refused at startup.
 
 #### Server check
 
@@ -744,11 +743,12 @@ On GLM-5.3-Flash and DeepSeek-V4.1-Flash, a verify step and a plain step can giv
 a near tie. The kind of step depends on the other requests in the batch and, on GLM-5.3-Flash, on the measured
 step times. Thus, with drafts, two runs of the same greedy request can give different output.
 
-### DeepSeek-V4.1-Flash approximates long prompts
+### DeepSeek-V4.1-Flash runs full-layer prefill
 
-DeepSeek-V4.1-Flash computes layers 20 to 39 only for the last 256 positions of each prompt (bounded replay).
-This is an approximation of the full model. To compute all positions in all layers, set `RESIN_DS41_REPLAY=0`
-before you start the server. Refer to [DeepSeek-V4.1-Flash](#deepseek-v41-flash).
+DeepSeek-V4.1-Flash executes every backbone layer for every prompt token. Bounded replay has been removed: it
+did not compute complete per-layer window state, so it was an approximation of the model rather than a valid
+serving configuration. `RESIN_DS41_REPLAY` is accepted only when unset or `0`; a nonzero value is refused at
+startup. Refer to [DeepSeek-V4.1-Flash](#deepseek-v41-flash).
 
 ### Mistral-Large-4 was not tested again
 
@@ -1467,6 +1467,14 @@ separated by commas), `CC`, and `CXX`.
 blocks (default `200`, `0` to block at once). A flag overrides its
 variable, and a variable overrides the default. The server shows the values at startup.
 
+`RESIN_SCRATCH_DIR` names the directory for temporary build output and worker failure reports. If it is
+unset, `TMPDIR` is used when set (and is created if it does not exist); otherwise Wright tries user state,
+user cache, and the configured Resin cache directory before the system temporary directory. A configured
+directory that exists but is not writable is skipped, so a read-only `TMPDIR` does not stop a build.
+Old build-staging directories are swept after a day. Directories owned by a running server (rank
+failure reports, progress boards, step sockets) are never swept; a SIGKILLed server can therefore
+leave a handful of those behind per boot.
+
 A variable that Synapse reads for its graph compiler changes the recipes. The next start then compiles
 again.
 
@@ -1531,8 +1539,10 @@ load, `systemctl status wright` shows the step and its progress.
 - `/health` tells you that the server is running. The server only listens after its weights load.
 - `/v1/models` gives the model ID, the context and output token limits, and the capabilities of
   the model: tool calls, reasoning, the `reasoning_effort` values that the model takes
-  (`thinking_levels`), prompt caching, vision, and the input and output modalities. A client can
-  use this data to configure itself.
+  (`thinking_levels`), prompt caching, vision, and the input and output modalities. The context
+  limit is published as both `max_context_tokens` and `max_model_len`, the second being the name
+  vLLM uses and the one OpenAI-compatible clients already probe for. A client can use this data
+  to configure itself.
 - `/metrics` gives Prometheus metrics, which include the draft accept rate. Read
   [`docs/metrics.md`](docs/metrics.md).
 
@@ -1580,19 +1590,25 @@ The results in [Performance](#performance) come from `scripts/bench.py`.
 [`docs/performance.md`](docs/performance.md) has its commands. To measure a server over HTTP, use `scripts/sweep.py`,
 as [`docs/performance-0.2.0.md`](docs/performance-0.2.0.md) shows.
 
-To measure the engine without the HTTP server, run the benchmark on a free card:
+To measure the engine without the HTTP server, fetch the real text with
+`scripts/fetch_bench_corpus.py --output bench/corpus` and run the benchmark on a free card:
 
 ```bash
 uv run --no-default-groups --group gaudi scripts/bench.py \
   --model qwen3_5-gaudi2 \
   --checkpoint ~/models/Qwen3.8-27B-FP8 \
+  --prompt-file english=bench/corpus/english.jsonl \
+  --prompt-file code=bench/corpus/coding.jsonl \
   --prefill-context-lengths 4096,8192,16384 \
   --decode-context-lengths 8192 \
   --decode-batch-sizes 1,8,32 \
   --draft-tokens 2
 ```
 
-To measure the grid of the 0.3.0 results in one load, give `--grid cross` and real text. The grid decodes
+The benchmark measures real text only: every point decodes (or prefills) passages of the `--prompt-file`
+files, with their own sampling, and `--prompt-file` is required.
+
+To measure the grid of the 0.3.0 results in one load, give `--grid cross`. The grid decodes
 contexts 2K to 64K at 1 and 8 streams, and 1 to 64 streams at 4K and 64K context. It grows its prompts from
 context to context and decodes some of them in each cell, so it needs much less prefill.
 [The cross grid](docs/performance.md#the-cross-grid) tells how it works and lists its flags:
@@ -1615,6 +1631,8 @@ uv run --no-default-groups --group gaudi scripts/bench.py \
   --model mistral_large4-gaudi2 \
   --checkpoint ~/models/Mistral-Large-4-1T-A52B-GGUF \
   --tokenizer-checkpoint ~/models/Mistral-Large-4-tokenizer \
+  --prompt-file english=bench/corpus/english.jsonl \
+  --prompt-file code=bench/corpus/coding.jsonl \
   --prefill-context-lengths 4096,8192,16384 \
   --decode-context-lengths 2048,8192,32768 \
   --decode-batch-sizes 1,4,8 \

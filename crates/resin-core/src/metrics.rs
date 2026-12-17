@@ -276,6 +276,11 @@ impl EngineMetricsState {
     pub(crate) fn abort(&mut self) {
         self.values.aborted_requests += 1;
     }
+
+    /// `abort` for `n` requests at once (a runner refused their rows together).
+    pub(crate) fn abort_n(&mut self, n: usize) {
+        self.values.aborted_requests += n as u64;
+    }
 }
 
 #[cfg(test)]

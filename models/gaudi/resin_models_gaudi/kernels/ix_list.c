@@ -12,7 +12,22 @@
 // tie; -1: none).
 // (qcol0 = H c: query block 1; qpos0 = KS: every listed key is visible; key0 = 0).
 // tensors: 0 score (K, T) f32  1 vis (T) i32  2 thr (64, T) i32  3 cnt (K / 64, T) i32
-//          4 gsum (K / 4096, T) i32 (ix_bcnt) | 5 list (KS, T) i32  6 slots (8, T) i32
+//          4 gsum (K / 4096, T) i32 (ix_bcnt)  5 cbase (IX_SLOT_STRIDE, S) i32
+//          | 6 list (KS, T) i32  7 slots (8, T) i32
+//
+// THE TENSOR ORDER IS INPUTS FIRST, THEN OUTPUTS -- Synapse binds a node's inputs to the kernel's first
+// parameters and its outputs to the rest, so `cbase` (an input) must come BEFORE `list` and `slots` (the two
+// outputs). It used to come after them, which bound `list` to the caller's `ix_cbase` table (a 256-byte
+// constant for a CP4 round: the listing was written 1 MB past it), `slots` to `ix_list` (so the listing
+// buffer held slot records) and `cbase` to `ix_lslots` (never written, so `cb` read 0). Every listed
+// gather then read records as positions with a count of 0, i.e. the compressed attention contributed nothing
+// on BOTH arms -- measured as an `ix_list` whose first eight words were `[0, 0, 512, 0, 512, 0, 0, 511]`
+// (a slot record) with `ix_lslots` all zeros.
+//
+// cbase: the slot record of this launch's FIRST column; lane 5 is that column's absolute index. A whole-step
+// launch binds a table whose slot 0 lane 5 is 0, so the record is unchanged there; the chunked rows arm binds
+// the CHUNK's first block, so the record's lanes 1 and 5 (qcol0 = H c, qtok0 = c) carry the ABSOLUTE column
+// the consumer indexes with.
 // params: NM (members per column), KS, H. index space: [NM, T]
 #include "common.h"
 
@@ -23,11 +38,10 @@ static inline uint64 mkey(float64 v)
 }
 
 // entries [a, b) of the list vector whose first entry is vb, from lanes [a - vb, b - vb) of v (keyed values)
-#ifdef MAP
-#define DECODE(v) (((v) ^ (int64)BIAS) & (int64)0x3FFFF)
-#else
+// A key is the entry's position, biased into a signed int so that one min or max finds both ends. The position
+// takes the whole word: a ratio-1 layer's positions reach 524287 at a 512k context, so there is no room beside
+// it for the compact row index, which only ever ordered the key (cpos is monotone in the row index).
 #define DECODE(v) ((v) ^ (int64)BIAS)
-#endif
 #define FLUSH(vb, a, b, v) \
     { \
         int5 co_ = {(a), c, 0, 0, 0}; \
@@ -54,10 +68,12 @@ static inline uchar256 ctl_of(int64 e)
 }
 
 #ifdef MAP
-void main(tensor score, tensor vis, tensor thr, tensor cnt, tensor gsum, tensor cpos, tensor list, tensor slots,
+void main(tensor score, tensor vis, tensor thr, tensor cnt, tensor gsum, tensor cpos, tensor cbase,
+          tensor list, tensor slots,
           int NM, int KS, int H)
 #else
-void main(tensor score, tensor vis, tensor thr, tensor cnt, tensor gsum, tensor list, tensor slots,
+void main(tensor score, tensor vis, tensor thr, tensor cnt, tensor gsum, tensor cbase,
+          tensor list, tensor slots,
           int NM, int KS, int H)
 #endif
 {
@@ -67,6 +83,9 @@ void main(tensor score, tensor vis, tensor thr, tensor cnt, tensor gsum, tensor 
     const int64 e16 = lane & 15;
     const uchar256 BF1 = ctl_of(e16 ^ 1), BF2 = ctl_of(e16 ^ 2), BF4 = ctl_of(e16 ^ 4), BF8 = ctl_of(e16 ^ 8);
     scalar_cache_reset();
+    // the chunk's first column, from lane 5 of the slot record this launch is bound to (0 for a whole step)
+    int5 cbc = {5, 0, 0, 0, 0};
+    const int cb = s_i32_ld_g(gen_addr(cbc, cbase));
     for (int c = off[1]; c < end[1]; c++) {
         int5 vc = {c, 0, 0, 0, 0};
         const int lim = s_i32_ld_g(gen_addr(vc, vis));
@@ -99,10 +118,12 @@ void main(tensor score, tensor vis, tensor thr, tensor cnt, tensor gsum, tensor 
                 const int count = st + tt < KS ? st + tt : KS;
                 int64 rec = 0;
                 rec = v_i32_sel_eq_i32_b(lane, (int64)0, (int64)(lim > 0 ? 0 : -1), rec);
-                rec = v_i32_sel_eq_i32_b(lane, (int64)1, (int64)(H * c), rec);
+                // the ABSOLUTE column: `c` is this launch's slab column, `cb` the chunk's first column
+                const int cabs = cb + c;
+                rec = v_i32_sel_eq_i32_b(lane, (int64)1, (int64)(H * cabs), rec);
                 rec = v_i32_sel_eq_i32_b(lane, (int64)2, (int64)KS, rec);
                 rec = v_i32_sel_eq_i32_b(lane, (int64)4, (int64)count, rec);
-                rec = v_i32_sel_eq_i32_b(lane, (int64)5, (int64)c, rec);
+                rec = v_i32_sel_eq_i32_b(lane, (int64)5, (int64)cabs, rec);
                 int5 rc = {0, c, 0, 0, 0};
                 v_i32_st_tnsr_partial(rc, slots, rec, 7, 0);
             }
@@ -125,7 +146,8 @@ void main(tensor score, tensor vis, tensor thr, tensor cnt, tensor gsum, tensor 
                     const uint64 k = mkey(v_f32_ld_tnsr_b(sc, score));
                     const int64 pos = lane + (int64)(b * 64);
 #ifdef MAP
-                    const int64 key = ((pos << 18) | v_i32_ld_tnsr_b(sc, cpos)) ^ (int64)BIAS;
+                    // the position of the compact entry in this row (cpos), not its row index: pos is the row
+                    const int64 key = v_i32_ld_tnsr_b(sc, cpos) ^ (int64)BIAS;
 #else
                     const int64 key = pos ^ (int64)BIAS;
 #endif

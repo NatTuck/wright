@@ -1,21 +1,25 @@
-//! Shared request lifecycle for local serving and routed attention-DP drivers.
-use crate::http_distributed::{HttpEvents, HttpIngress};
+//! The HTTP side of a request's lifecycle: rendering, the parser, stops, scores and the
+//! client's channel. The engine side is [`crate::inference`], and the two meet at
+//! [`crate::inference::Admit`] and [`crate::inference::Report`]: this module turns a job into an
+//! admission and a report into protocol events, and never names an engine request id.
+use crate::CompletionReason;
 use crate::http_logprobs::Vocabulary;
 use crate::http_output::OutputScores;
 use crate::http_stop::StopFilter;
+use crate::inference::{Admit, Media, Report, Sampling};
 use crate::logging::HTTP;
 use crate::recipe::{self, NativeRecipe, NativeResponseParser, RenderedPrompt, SharedParser};
 use crate::recipe_events;
 use crate::recipe_types::{Message, RenderOptions, Tool};
-use crate::{CompletionReason, Engine, RequestLease, SamplingParams, TokenEvent};
 use pyo3::{
     exceptions::{PyAttributeError, PyRuntimeError, PyValueError},
     prelude::*,
     types::PyDict,
 };
-use pythonize::pythonize;
 use resin_core::Phase;
-use resin_core::engine::StepReport;
+use resin_core::engine::{
+    StepReport, TokenEvent as EngineTokenEvent, TokenLogprobs as EngineLogprobs,
+};
 use resin_http::{
     EVENT_QUEUE_CAPACITY, FinishReason, GeneratedTokenLogprob, GenerationEvent, GenerationJob,
     PromptProgress,
@@ -76,6 +80,15 @@ impl Parser {
         }
     }
 
+    /// Anomalies the grammar worked around. They never reach the client; the caller logs them
+    /// against the request so a model misbehaving is still visible in the logs.
+    fn take_warnings(&self) -> Vec<String> {
+        match self {
+            Self::Native(parser) => recipe::take_warnings(parser),
+            Self::Python { .. } => Vec::new(),
+        }
+    }
+
     fn finish(&self, reason: ParserFinishReason) -> PyResult<Vec<AttributedEvent>> {
         match self {
             Self::Native(parser) => recipe::finish(parser, reason),
@@ -132,36 +145,26 @@ impl StreamOutput {
             || self.events.len() >= EVENT_QUEUE_CAPACITY / 2
     }
 
-    fn flush(&mut self, sender: &mpsc::Sender<GenerationEvent>) -> bool {
-        if self.events.is_empty() && self.scores.is_empty() {
-            return true;
-        }
+    /// Move what is ready into the round's events, in order.
+    fn flush(&mut self, out: &mut Vec<GenerationEvent>) {
         let has_output = self.has_output();
-        let delivered = self
-            .events
-            .drain(..)
-            .all(|event| sender.try_send(event).is_ok())
-            && (self.scores.is_empty()
-                || sender
-                    .try_send(GenerationEvent::Logprobs(std::mem::take(&mut self.scores)))
-                    .is_ok());
-        self.sent_output |= has_output && delivered;
+        out.append(&mut self.events);
+        if !self.scores.is_empty() {
+            out.push(GenerationEvent::Logprobs(std::mem::take(&mut self.scores)));
+        }
+        self.sent_output |= has_output;
         self.tokens = 0;
-        delivered
     }
 }
 
 struct ActiveRequest {
-    http_id: String,
     /// The request's name in the log: the client's request id, else `http_id`.
     log_id: String,
-    lease: Py<RequestLease>,
     parser: Parser,
     stops: StopFilter,
     scores: Option<OutputScores>,
     prompt_logprobs: bool,
     prompt_ids: Vec<u32>,
-    events: mpsc::Sender<GenerationEvent>,
     started: Instant,
     first_token_at: Option<Instant>,
     input_tokens: usize,
@@ -182,32 +185,30 @@ struct ActiveRequest {
     progress_sent: usize,
     /// The prompt tokens in the KV cache after this pass's newest prefill step, not yet sent.
     progress_pending: Option<usize>,
+    /// The engine's step id as of the last report that gave this request tokens; named on the
+    /// first-token-EOS warning so a set of such turns can be lined up with the step log.
+    step_id: Option<u64>,
+    /// The engine sampled EOS as this request's first generated token and ended the turn on
+    /// it. Set from the token event itself, not inferred from the finish: a one-token budget
+    /// ending at `length` is a client setting, not the model ending the turn.
+    first_token_was_eos: bool,
 }
 
-/// Event queue slots a progress event leaves free: progress is dropped before it can delay
-/// output or make a client look slow.
-const PROGRESS_RESERVE: usize = 8;
-
 impl ActiveRequest {
-    /// Send a `PromptProgress` event for `processed` prompt tokens. The count never goes back
+    /// Queue a `PromptProgress` event for `processed` prompt tokens. The count never goes back
     /// (a prefix restore can recompute some cached tokens) and stops after the first token.
-    fn send_progress(&mut self, processed: usize) {
-        if !self.return_progress
-            || self.first_token_at.is_some()
-            || self.events.capacity() <= PROGRESS_RESERVE
-        {
+    fn send_progress(&mut self, processed: usize, out: &mut Vec<GenerationEvent>) {
+        if !self.return_progress || self.first_token_at.is_some() {
             return;
         }
         let processed = processed.max(self.progress_sent).min(self.input_tokens);
         self.progress_sent = processed;
-        let _ = self
-            .events
-            .try_send(GenerationEvent::PromptProgress(PromptProgress {
-                total: self.input_tokens,
-                cache: self.cached_tokens,
-                processed,
-                time_ms: self.admitted_at.elapsed().as_millis() as u64,
-            }));
+        out.push(GenerationEvent::PromptProgress(PromptProgress {
+            total: self.input_tokens,
+            cache: self.cached_tokens,
+            processed,
+            time_ms: self.admitted_at.elapsed().as_millis() as u64,
+        }));
     }
 
     fn log_prefill_done(&mut self) {
@@ -261,10 +262,37 @@ impl ActiveRequest {
         );
     }
 
+    /// The turn ended at its very first token. Log only: the response is produced as the
+    /// model made it, and nothing on the wire changes. But an empty answer from a model that
+    /// should have spoken is the symptom we are hunting (identical greedy runs of one prompt
+    /// disagree on whether the turn is empty), and the prompt/cache figures belong on the line
+    /// because the condition correlates with cache state. One line per response, at WARN so it
+    /// is grep-distinct from the `finished` INFO line beside it.
+    fn log_first_token_eos(&self) {
+        log::warn!(
+            target: HTTP,
+            "{}: ended the turn at its first token (empty response): prompt {} tokens, {} cached, step {}",
+            self.log_id,
+            self.input_tokens,
+            self.cached_tokens,
+            self.step_id.map_or_else(|| "?".to_owned(), |step| step.to_string())
+        );
+    }
+
     fn log_cancelled(&self, why: &str) {
         log::info!(
             target: HTTP,
             "{}: cancelled after {} tokens: {why}",
+            self.log_id,
+            self.output_tokens
+        );
+    }
+    /// A request the engine failed (a runner refused its row): logged as a failure, not a cancellation,
+    /// with the tokens the client did get.
+    fn log_failed(&self, why: &str) {
+        log::error!(
+            target: HTTP,
+            "{}: failed after {} tokens: {why}",
             self.log_id,
             self.output_tokens
         );
@@ -325,8 +353,13 @@ fn describe_rate(rate: f64) -> String {
 /// Take the committed steps' reports: the per-request prefill and decode figures the
 /// lifecycle lines report, `PromptProgress` events for the requests that asked for them, and
 /// (with `log`) one line per step naming the requests it ran. The reports come from host data
-/// the Engine keeps at each commit, so none of this touches the step loop.
-fn apply_steps(active: &mut HashMap<u64, ActiveRequest>, reports: Vec<StepReport>, log: bool) {
+/// the engine keeps at each commit, so none of this touches the step loop.
+fn apply_steps(
+    active: &mut HashMap<u64, ActiveRequest>,
+    reports: Vec<StepReport>,
+    log: bool,
+    progress_out: &mut Vec<(u64, GenerationEvent)>,
+) {
     let mut progress = false;
     for report in reports {
         let seconds = report.elapsed.as_secs_f64();
@@ -370,6 +403,7 @@ fn apply_steps(active: &mut HashMap<u64, ActiveRequest>, reports: Vec<StepReport
                     request.prefill_tokens += row.scheduled_tokens;
                     request.prefill_seconds +=
                         seconds * f64::from(row.scheduled_tokens) / f64::from(tokens);
+                    request.step_id = Some(report.step);
                     if request.return_progress {
                         request.progress_pending =
                             Some((row.token_start + row.scheduled_tokens) as usize);
@@ -407,6 +441,24 @@ fn apply_steps(active: &mut HashMap<u64, ActiveRequest>, reports: Vec<StepReport
                         describe_rate(rate(f64::from(tokens), seconds)),
                     );
                 }
+                // The engine's step number and the rows' request ids, so a debug line the runner emits
+                // for the same step (`resin::ds41`) pairs with this one: the runner's host breakdown is
+                // what a step that is too slow has to be attributed with, and the log ids do not name
+                // the same thing the plan does.
+                if log && log::log_enabled!(log::Level::Debug) {
+                    log::debug!(
+                        target: HTTP,
+                        "step {} decode: request ids [{}], elapsed {:.1} ms",
+                        report.step,
+                        report
+                            .rows
+                            .iter()
+                            .map(|row| row.request_id.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        seconds * 1e3,
+                    );
+                }
                 for row in &report.rows {
                     if row.sampled_tokens == 0 || seconds <= 0.0 {
                         continue;
@@ -415,6 +467,7 @@ fn apply_steps(active: &mut HashMap<u64, ActiveRequest>, reports: Vec<StepReport
                         request
                             .step_rates
                             .push(f64::from(row.sampled_tokens) / seconds);
+                        request.step_id = Some(report.step);
                     }
                 }
             }
@@ -422,32 +475,44 @@ fn apply_steps(active: &mut HashMap<u64, ActiveRequest>, reports: Vec<StepReport
     }
     // One event per request for this pass: its newest step.
     if progress {
-        for request in active.values_mut() {
+        for (client_id, request) in active.iter_mut() {
             if let Some(processed) = request.progress_pending.take() {
-                request.send_progress(processed);
+                let mut out = Vec::new();
+                request.send_progress(processed, &mut out);
+                for event in out {
+                    progress_out.push((*client_id, event));
+                }
             }
         }
     }
 }
 
+/// One frontend's view of the requests it is serving: their prompts, their parsers, their
+/// stop sequences, their scores and their clients' channels.
 pub(crate) struct Session {
-    engine: Py<Engine>,
     recipe: Py<PyAny>,
     stop_token_ids: Vec<u32>,
     vocabulary: Vocabulary,
     active: HashMap<u64, ActiveRequest>,
     stream_interval: u32,
     pub(crate) metrics: Option<resin_http::MetricsEndpoint>,
-    emit_first_token: bool,
+    pub(crate) emit_first_token: bool,
     /// With [`Session::render_aside`]: the thread that renders admitted jobs.
     renderer: Option<Renderer>,
+    /// Rendered requests the caller has not handed to an engine yet.
+    pending: Vec<Admit>,
+    /// This round's protocol events, in order, for the caller to deliver.
+    outbox: Vec<(u64, GenerationEvent)>,
+    /// Each client's channel. It outlives the request, so that the request's last events --
+    /// its terminal one above all -- reach a client whose request has just ended.
+    sinks: HashMap<u64, mpsc::Sender<GenerationEvent>>,
 }
 
 /// A thread that renders a session's jobs, so that a long prompt's tokenization does not hold the
 /// Engine's loop: the loop submits what it has rendered
 /// ([`Session::poll_rendered`]).
 struct Renderer {
-    jobs: std::sync::mpsc::Sender<GenerationJob>,
+    jobs: std::sync::mpsc::Sender<(u64, bool, GenerationJob)>,
     // (a Mutex: a replica's session lives in a pyclass, which must be Sync)
     done: Mutex<std::sync::mpsc::Receiver<Rendered>>,
     pending: usize,
@@ -455,20 +520,20 @@ struct Renderer {
 
 impl Renderer {
     fn new(py: Python<'_>, recipe: &Py<PyAny>, stop_token_ids: &[u32]) -> PyResult<Self> {
-        let (jobs, inbox) = std::sync::mpsc::channel::<GenerationJob>();
+        let (jobs, inbox) = std::sync::mpsc::channel::<(u64, bool, GenerationJob)>();
         let (outbox, done) = std::sync::mpsc::channel::<Rendered>();
         let recipe = recipe.clone_ref(py);
         let stops = stop_token_ids.to_vec();
         std::thread::Builder::new()
             .name("wright-render".into())
             .spawn(move || {
-                for job in inbox {
-                    let rendered = if job.events.is_closed() {
-                        Ok(None)
+                for (client_id, owned, job) in inbox {
+                    let rendered = if owned && job.events.is_closed() {
+                        Ok((None, None))
                     } else {
                         Python::attach(|py| render(py, &recipe, &stops, &job))
                     };
-                    if outbox.send((job, rendered)).is_err() {
+                    if outbox.send((client_id, owned, job, rendered)).is_err() {
                         break; // the session is gone
                     }
                 }
@@ -485,25 +550,12 @@ impl Renderer {
 }
 
 impl Session {
-    pub fn new(
-        py: Python<'_>,
-        engine: Py<Engine>,
-        recipe: Py<PyAny>,
-        stream_interval: u32,
-    ) -> PyResult<Self> {
+    pub fn new(py: Python<'_>, recipe: Py<PyAny>, stream_interval: u32) -> PyResult<Self> {
         if stream_interval == 0 {
             return Err(PyValueError::new_err(
                 "stream_interval must be a positive integer",
             ));
         }
-        let mut state = engine.bind(py).borrow_mut();
-        if state.closed() || state.poisoned() {
-            return Err(PyRuntimeError::new_err(
-                "the inference engine is closed or poisoned",
-            ));
-        }
-        state.enable_step_reports();
-        drop(state);
         let vocabulary = Vocabulary::from_recipe(py, &recipe)?;
         let stop_token_ids = if let Ok(native) = recipe.bind(py).cast::<NativeRecipe>() {
             native.borrow().resolved_stop_token_ids()?.to_vec()
@@ -511,7 +563,6 @@ impl Session {
             recipe.bind(py).getattr("stop_token_ids")?.extract()?
         };
         Ok(Self {
-            engine,
             recipe,
             stop_token_ids,
             vocabulary,
@@ -520,15 +571,19 @@ impl Session {
             metrics: None,
             renderer: None,
             emit_first_token: false,
+            pending: Vec::new(),
+            outbox: Vec::new(),
+            sinks: HashMap::new(),
         })
     }
-    /// Requests in the session: in the Engine, and admitted but still rendering.
+    /// Requests in the session: admitted, and admitted but still rendering.
     pub fn active_count(&self) -> usize {
         self.active.len() + self.rendering()
     }
-    /// Requests in the Engine.
-    pub fn submitted_count(&self) -> usize {
-        self.active.len()
+    /// Rendered admissions the caller has not handed to an engine yet: work the loop must
+    /// take, or it would wait for a request that is already here.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
     }
     /// Admitted jobs that the render thread has not given back yet.
     pub fn rendering(&self) -> usize {
@@ -542,130 +597,303 @@ impl Session {
         }
         Ok(())
     }
-    /// Submit every job that the render thread has rendered.
-    pub fn poll_rendered(&mut self) {
+    /// Take the admissions of every job that the render thread has rendered.
+    pub fn poll_rendered(&mut self, py: Python<'_>) {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        let done = renderer
-            .done
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner());
-        while let Ok(rendered) = done.try_recv() {
-            renderer.pending -= 1;
-            submit(&self.engine, rendered, &mut self.active);
+        let mut ready = Vec::new();
+        {
+            let done = renderer
+                .done
+                .get_mut()
+                .unwrap_or_else(|error| error.into_inner());
+            while let Ok(rendered) = done.try_recv() {
+                renderer.pending -= 1;
+                ready.push(rendered);
+            }
+        }
+        for rendered in ready {
+            self.admitted(py, rendered);
         }
     }
-    pub fn admit(&mut self, job: GenerationJob) {
+    /// Admit a job under the frontend's `client_id`: render it, then queue its admission.
+    pub fn admit(&mut self, py: Python<'_>, client_id: u64, job: GenerationJob) {
+        self.admit_owned(py, client_id, job, true);
+    }
+
+    /// Admit a job whose client's channel belongs to another process -- the replica router's.
+    ///
+    /// This session keeps no sink for it, so nothing is delivered here: the events leave
+    /// through [`Session::take_events`] and the router's dispatcher decides how they reach the
+    /// client. That is the whole difference between a frontend that owns its clients and a
+    /// replica that only owns their requests.
+    pub fn admit_detached(&mut self, py: Python<'_>, client_id: u64, job: GenerationJob) {
+        self.admit_owned(py, client_id, job, false);
+    }
+
+    fn admit_owned(&mut self, py: Python<'_>, client_id: u64, job: GenerationJob, owned: bool) {
         if let Some(metrics) = &self.metrics {
             metrics.observe_queue_time(job.enqueued_at.elapsed().as_secs_f64());
         }
         if let Some(renderer) = self.renderer.as_mut() {
-            if job.events.is_closed() {
+            if owned && job.events.is_closed() {
                 return;
             }
-            match renderer.jobs.send(job) {
+            match renderer.jobs.send((client_id, owned, job)) {
                 Ok(()) => {
                     renderer.pending += 1;
                     return;
                 }
                 // the render thread stopped (it does not, but render here then)
-                Err(std::sync::mpsc::SendError(job)) => {
+                Err(std::sync::mpsc::SendError((client_id, owned, job))) => {
                     self.renderer = None;
-                    return self.admit(job);
+                    return self.admit_owned(py, client_id, job, owned);
                 }
             }
         }
-        admit(
-            &self.engine,
-            &self.recipe,
-            &self.stop_token_ids,
-            job,
-            &mut self.active,
+        let rendered = Python::attach(|py| render(py, &self.recipe, &self.stop_token_ids, &job));
+        self.admitted(py, (client_id, owned, job, rendered));
+    }
+    /// The admissions this frontend has rendered and not yet handed to an engine.
+    pub fn take_admits(&mut self) -> Vec<Admit> {
+        std::mem::take(&mut self.pending)
+    }
+    /// Register a rendered job's request, or tell its client why it was refused.
+    fn admitted(&mut self, py: Python<'_>, (client_id, owned, job, rendered): Rendered) {
+        let (prepared, tokenized) = match rendered {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                refused(py, client_id, owned, &job, error, &mut self.outbox);
+                return;
+            }
+        };
+        if let Some(token_ids) = tokenized {
+            let event = GenerationEvent::Tokenized { token_ids };
+            if owned {
+                let _ = job.events.try_send(event);
+            } else {
+                // This session does not own the client's channel: the answer leaves with the
+                // round's events, like every other one.
+                self.outbox.push((client_id, event));
+            }
+            return;
+        }
+        let Some(prepared) = prepared else {
+            return;
+        };
+        let Prepared {
+            prompt,
+            media,
+            parser,
+            scores,
+            stops,
+            sampling,
+            return_progress,
+            prompt_logprobs,
+        } = prepared;
+        let input_tokens = prompt.len();
+        let prompt_ids = prompt.clone();
+        if owned {
+            self.sinks.insert(client_id, job.events);
+        }
+        self.pending.push(Admit {
+            client_id,
+            prompt,
+            sampling,
+            media,
+        });
+        self.active.insert(
+            client_id,
+            ActiveRequest {
+                log_id: job.request.log_id().to_owned(),
+                parser,
+                stops,
+                scores,
+                prompt_logprobs,
+                prompt_ids,
+                started: job.enqueued_at,
+                first_token_at: None,
+                input_tokens,
+                cached_tokens: 0,
+                output_tokens: 0,
+                last_source: 0,
+                stream: StreamOutput::default(),
+                admitted_at: Instant::now(),
+                prefill_tokens: 0,
+                prefill_seconds: 0.0,
+                prefill_logged: false,
+                step_rates: Vec::new(),
+                return_progress,
+                progress_sent: 0,
+                progress_pending: None,
+                step_id: None,
+                first_token_was_eos: false,
+            },
         );
     }
-    pub fn cancel_disconnected(&mut self) -> Result<(), String> {
-        cancel_disconnected(&self.engine, &mut self.active)
-    }
-    pub fn process(&mut self, tokens: Vec<TokenEvent>) -> Result<(), String> {
-        let reports = Python::attach(|py| self.engine.bind(py).borrow_mut().take_step_reports());
-        if !reports.is_empty() {
-            let log = log::log_enabled!(target: HTTP, log::Level::Info);
-            apply_steps(&mut self.active, reports, log);
-        }
-        process(
-            &self.engine,
-            &self.vocabulary,
-            &mut self.active,
-            self.stream_interval,
-            self.metrics.as_ref(),
-            self.emit_first_token,
-            tokens,
-        )
-    }
-    pub fn cancel(&mut self, ids: &[String]) -> PyResult<()> {
-        let remove = self
-            .active
-            .iter()
-            .filter_map(|(&id, request)| ids.contains(&request.http_id).then_some(id))
-            .collect::<Vec<_>>();
-        for id in remove {
-            let request = self.active.remove(&id).expect("active id");
-            request.log_cancelled("by the frontend");
-            Python::attach(|py| {
-                self.engine
-                    .bind(py)
-                    .borrow_mut()
-                    .cancel(py, request.lease.bind(py).borrow())
-            })?;
-        }
-        Ok(())
-    }
-    pub fn close(&mut self) -> PyResult<()> {
-        let ids = self
-            .active
-            .values()
-            .map(|request| request.http_id.clone())
-            .collect::<Vec<_>>();
-        self.cancel(&ids)
-    }
-}
-fn process(
-    engine: &Py<Engine>,
-    vocabulary: &Vocabulary,
-    active: &mut HashMap<u64, ActiveRequest>,
-    stream_interval: u32,
-    metrics: Option<&resin_http::MetricsEndpoint>,
-    emit_first_token: bool,
-    token_events: Vec<TokenEvent>,
-) -> Result<(), String> {
-    let mut grouped = HashMap::<u64, Vec<crate::TokenEvent>>::new();
-    for event in token_events {
-        grouped.entry(event.request_id).or_default().push(event);
-    }
-    Python::attach(|py| {
-        for (&id, request) in active.iter() {
-            if request.lease.bind(py).borrow().done() {
-                grouped.entry(id).or_default();
+
+    /// Turn one round's reports into protocol events. Returns the clients whose streams are over
+    /// as far as the engine is concerned: the caller cancels them.
+    pub fn process(&mut self, reports: Vec<Report>) -> Vec<u64> {
+        let mut steps = Vec::new();
+        let mut rest = Vec::with_capacity(reports.len());
+        // Two reports must precede the round's tokens, and they are taken here rather than
+        // relying on their order in the batch:
+        //
+        // - an admission, whose `Started` and first progress event come before the step the same
+        //   round ran for it;
+        // - the prompt's logprobs, which belong *before* the finish and must survive a request
+        //   that ends in the same round as its prefill scoring (`max_output_tokens: 0`). A
+        //   terminal report removes the request from `active`, so a `PromptLogprobs` handled
+        //   after one would be dropped for the client that asked for it.
+        for report in reports {
+            match report {
+                Report::Steps(rows) => steps.extend(rows),
+                Report::Admitted {
+                    client_id,
+                    input_tokens,
+                    cached_tokens,
+                } => self.admitted_client(client_id, input_tokens, cached_tokens),
+                Report::PromptLogprobs { client_id, scores } => {
+                    self.prompt_logprobs(client_id, scores)
+                }
+                other => rest.push(other),
             }
         }
-    });
-    if grouped.is_empty() {
-        return Ok(());
+        if !steps.is_empty() {
+            let log = log::log_enabled!(target: HTTP, log::Level::Info);
+            let mut progress = Vec::new();
+            apply_steps(&mut self.active, steps, log, &mut progress);
+            self.outbox.extend(progress);
+        }
+        let mut cancel = Vec::new();
+        for report in rest {
+            match report {
+                Report::Steps(_) | Report::Admitted { .. } | Report::Metrics(_) => {}
+                Report::Refused {
+                    client_id,
+                    message,
+                    invalid,
+                } => {
+                    let Some(request) = self.active.remove(&client_id) else {
+                        continue;
+                    };
+                    let message = format!("request admission failed: {message}");
+                    if invalid {
+                        log::info!(target: HTTP, "{}: {message}", request.log_id);
+                    } else {
+                        log::error!(target: HTTP, "{}: {message}", request.log_id);
+                    }
+                    self.outbox.push((
+                        client_id,
+                        if invalid {
+                            GenerationEvent::Rejected { message }
+                        } else {
+                            GenerationEvent::Error { message }
+                        },
+                    ));
+                }
+                Report::Tokens(tokens) => {
+                    if let Some(&client_id) = tokens.first().map(|token| &token.request_id)
+                        && let Some(over) = self.deliver(client_id, tokens, false)
+                    {
+                        cancel.push(over);
+                    }
+                }
+                Report::Ended { client_id } => {
+                    if let Some(over) = self.deliver(client_id, Vec::new(), true) {
+                        cancel.push(over);
+                    }
+                }
+                Report::Failed { client_id, message } => {
+                    let Some(request) = self.active.remove(&client_id) else {
+                        continue;
+                    };
+                    if let Some(metrics) = &self.metrics {
+                        metrics.observe_completed(request.started.elapsed().as_secs_f64());
+                    }
+                    request.log_failed("the engine refused its row");
+                    self.outbox
+                        .push((client_id, GenerationEvent::Error { message }));
+                }
+                Report::PromptLogprobs { .. } => {
+                    unreachable!("the prompt's scores are taken in the pre-pass")
+                }
+            }
+        }
+        cancel
     }
-    for (request_id, tokens) in grouped {
-        let Some(request) = active.get_mut(&request_id) else {
-            continue;
+
+    /// The prompt's scores, for a client that asked for them: the first entry is `None` (the
+    /// first token has no predecessor), then one per prompt token.
+    fn prompt_logprobs(&mut self, client_id: u64, scores: Vec<Option<EngineLogprobs>>) {
+        let vocabulary = &self.vocabulary;
+        let Some(request) = self.active.get_mut(&client_id) else {
+            return;
         };
+        if !request.prompt_logprobs {
+            return;
+        }
+        let scores = scores
+            .into_iter()
+            .zip(&request.prompt_ids)
+            .map(|(score, &id)| score.map(|score| vocabulary.token(id, score.logprob)))
+            .collect();
+        self.outbox
+            .push((client_id, GenerationEvent::PromptLogprobs(scores)));
+    }
+
+    /// The engine took a request: tell its client, and report the prompt cache.
+    fn admitted_client(&mut self, client_id: u64, input_tokens: u32, cached_tokens: u32) {
+        let Some(request) = self.active.get_mut(&client_id) else {
+            return;
+        };
+        request.cached_tokens = cached_tokens as usize;
+        log::info!(
+            target: HTTP,
+            "{}: admitted as client #{client_id} after {:.1} ms queued: {input_tokens} prompt tokens, {cached_tokens} cached",
+            request.log_id,
+            request.started.elapsed().as_secs_f64() * 1e3,
+        );
+        self.outbox.push((
+            client_id,
+            GenerationEvent::Started {
+                input_tokens: input_tokens as usize,
+            },
+        ));
+        let mut out = Vec::new();
+        request.send_progress(cached_tokens as usize, &mut out);
+        for event in out {
+            self.outbox.push((client_id, event));
+        }
+    }
+
+    /// Feed one request's tokens to its parser, stops and scores; finish it when it ends.
+    /// Returns the client when the engine must cancel it.
+    fn deliver(
+        &mut self,
+        client_id: u64,
+        tokens: Vec<EngineTokenEvent>,
+        ended: bool,
+    ) -> Option<u64> {
+        let vocabulary = &self.vocabulary;
+        let metrics = self.metrics.as_ref();
+        let stream_interval = self.stream_interval;
+        let emit_first_token = self.emit_first_token;
+        let mut first_token = false;
+        let mut finished = ended.then_some(CompletionReason::Length);
+        let mut cancel = false;
+        let mut queued: Vec<GenerationEvent> = Vec::new();
+        let request = self.active.get_mut(&client_id)?;
         if !tokens.is_empty() && request.first_token_at.is_none() {
             request.first_token_at = Some(Instant::now());
             if let Some(metrics) = metrics {
                 metrics.observe_first_token(request.started.elapsed().as_secs_f64());
             } else if emit_first_token {
-                let _ = request.events.try_send(GenerationEvent::FirstToken);
+                first_token = true;
             }
         }
-        let mut finished = tokens.is_empty().then_some(CompletionReason::Length);
         let mut scores = std::mem::take(&mut request.stream.scores);
         let parsed = (|| -> PyResult<Vec<GenerationEvent>> {
             let mut output = std::mem::take(&mut request.stream.events);
@@ -678,6 +906,10 @@ fn process(
             for token in tokens {
                 request.output_tokens += 1;
                 request.stream.tokens = request.stream.tokens.saturating_add(1);
+                if token.finish_reason == Some(CompletionReason::Stop) && request.output_tokens == 1
+                {
+                    request.first_token_was_eos = true;
+                }
                 let channel = if token.logprobs.is_none() {
                     None
                 } else {
@@ -686,8 +918,13 @@ fn process(
                 if let Some(logprobs) = &token.logprobs {
                     let score =
                         vocabulary.generated(token.token_id, token.index, channel, logprobs);
+                    // Every token with vocabulary bytes is queued, control tokens included:
+                    // the join only releases a score to text that covers it, and the turn's
+                    // finish reports the trailing ones nothing claimed -- an EOS that ends the
+                    // turn has no text to join, and its score must still reach the client.
+                    // Reasoning and tool channels are reported by their own raw events.
                     if score.token.bytes.is_some()
-                        && !matches!(channel, Some("control" | "reasoning" | "tool"))
+                        && !matches!(channel, Some("reasoning" | "tool"))
                         && let Some(output_scores) = &mut request.scores
                     {
                         output_scores.insert(score.clone());
@@ -703,12 +940,9 @@ fn process(
                 }
                 if request.stops.stopped() {
                     finished = Some(CompletionReason::Stop);
-                    Python::attach(|py| {
-                        engine
-                            .bind(py)
-                            .borrow_mut()
-                            .cancel(py, request.lease.bind(py).borrow())
-                    })?;
+                    // The engine keeps generating until it hears otherwise; it is told to stop
+                    // in the next round, and any token it produced meanwhile is dropped here.
+                    cancel = true;
                     break;
                 }
                 if let Some(reason) = token.finish_reason {
@@ -735,52 +969,41 @@ fn process(
             }
             Ok(output)
         })();
+        // The parser never fails on what the model emitted; it records what it had to work around.
+        // Log it against the request, then carry on: the client still gets a response.
+        for warning in request.parser.take_warnings() {
+            log::warn!(target: HTTP, "{}: {warning}", request.log_id);
+        }
         let delivered = match parsed {
             Ok(events) => {
                 request.stream.events = events;
                 request.stream.scores = scores;
-                !request.stream.ready(stream_interval, finished.is_some())
-                    || request.stream.flush(&request.events)
+                if request.stream.ready(stream_interval, finished.is_some()) {
+                    request.stream.flush(&mut queued);
+                }
+                true
             }
             Err(error) => {
                 let message = format_python_error("response parser failed", error);
                 log::warn!(target: HTTP, "{}: {message}", request.log_id);
-                let _ = request.events.try_send(GenerationEvent::Error { message });
+                queued.push(GenerationEvent::Error { message });
                 false
             }
         };
+        if first_token {
+            queued.push(GenerationEvent::FirstToken);
+        }
         if !delivered {
-            // A full output queue belongs to this client only. Never wait
-            // for it from the one inference actor and stall every request.
-            request.log_cancelled("the client is not reading its output");
-            Python::attach(|py| {
-                engine
-                    .bind(py)
-                    .borrow_mut()
-                    .cancel(py, request.lease.bind(py).borrow())
-            })
-            .map_err(|error| format_python_error("request cancellation failed", error))?;
-            active.remove(&request_id);
-            continue;
+            // The parser failed: this client's stream ends here, and only its own.
+            request.log_cancelled("the response parser failed");
+            self.outbox
+                .extend(queued.into_iter().map(|event| (client_id, event)));
+            self.active.remove(&client_id);
+            return Some(client_id);
         }
         if let Some(reason) = finished {
             if let Some(sequence) = request.stops.matched() {
-                let _ = request
-                    .events
-                    .try_send(GenerationEvent::StopSequence(sequence.to_owned()));
-            }
-            if request.prompt_logprobs {
-                let scores = Python::attach(|py| request.lease.bind(py).borrow().prompt_logprobs())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .zip(&request.prompt_ids)
-                    .map(|(score, &id)| {
-                        score.map(|score| vocabulary.token(id, score.inner.logprob))
-                    })
-                    .collect();
-                let _ = request
-                    .events
-                    .try_send(GenerationEvent::PromptLogprobs(scores));
+                queued.push(GenerationEvent::StopSequence(sequence.to_owned()));
             }
             let reason = match reason {
                 CompletionReason::Stop => FinishReason::Stop,
@@ -792,7 +1015,10 @@ fn process(
             if log::log_enabled!(target: HTTP, log::Level::Info) {
                 request.log_finished(reason, request.stops.matched());
             }
-            let _ = request.events.try_send(GenerationEvent::Finished {
+            if request.first_token_was_eos {
+                request.log_first_token_eos();
+            }
+            queued.push(GenerationEvent::Finished {
                 reason,
                 input_tokens: request.input_tokens,
                 cached_tokens: request.cached_tokens,
@@ -805,38 +1031,113 @@ fn process(
                     first.duration_since(request.started).as_secs_f64() * 1000.0
                 }),
             });
-            active.remove(&request_id);
+            self.active.remove(&client_id);
+        }
+        self.outbox
+            .extend(queued.into_iter().map(|event| (client_id, event)));
+        cancel.then_some(client_id)
+    }
+
+    /// The clients whose frontend channel closed: the caller cancels their requests.
+    pub fn take_disconnected(&mut self) -> Vec<u64> {
+        let gone: Vec<u64> = self
+            .sinks
+            .iter()
+            .filter_map(|(&client_id, sink)| sink.is_closed().then_some(client_id))
+            .collect();
+        for client_id in &gone {
+            if let Some(request) = self.active.remove(client_id) {
+                request.log_cancelled("the client disconnected");
+            }
+        }
+        gone
+    }
+    /// This round's protocol events, in order, for a caller that delivers them itself.
+    pub fn take_events(&mut self) -> Vec<(u64, GenerationEvent)> {
+        std::mem::take(&mut self.outbox)
+    }
+    /// Forget these clients; the caller cancels their requests on the engine.
+    pub fn cancel(&mut self, client_ids: &[u64]) {
+        for client_id in client_ids {
+            self.sinks.remove(client_id);
+            if let Some(request) = self.active.remove(client_id) {
+                request.log_cancelled("by the frontend");
+            }
         }
     }
-    Ok(())
+    /// The round could not run: every client is told why, and no request is left to serve.
+    pub fn fail_all(&mut self, message: &str) {
+        for (client_id, _) in self.active.drain() {
+            self.outbox.push((
+                client_id,
+                GenerationEvent::Error {
+                    message: message.to_owned(),
+                },
+            ));
+        }
+        self.pending.clear();
+    }
+    pub fn close(&mut self) {
+        self.active.clear();
+        self.pending.clear();
+        self.sinks.clear();
+        self.outbox.clear();
+    }
 }
 
-/// A request rendered for the Engine: everything that its admission needs before `engine.submit`.
+/// A request rendered for the engine: everything its admission needs before `engine.submit`.
 struct Prepared {
-    token_ids: Vec<u32>,
-    media: Option<Py<PyAny>>,
+    prompt: Vec<u32>,
+    media: Option<Media>,
     parser: Parser,
     scores: Option<OutputScores>,
     stops: StopFilter,
-    sampling_params: Py<SamplingParams>,
+    sampling: Sampling,
+    return_progress: bool,
+    prompt_logprobs: bool,
 }
 
 /// A rendered job: None when nothing is to be submitted (a tokenize-only request, answered here, or a
 /// client gone before its render).
-type Rendered = (GenerationJob, PyResult<Option<Prepared>>);
+type Rendered = (
+    u64,
+    bool,
+    GenerationJob,
+    PyResult<(Option<Prepared>, Option<Vec<u32>>)>,
+);
 
-fn admit(
-    engine: &Py<Engine>,
-    recipe: &Py<PyAny>,
-    stop_token_ids: &[u32],
-    job: GenerationJob,
-    active: &mut HashMap<u64, ActiveRequest>,
+/// Tell a client why its request was not admitted. Invalid request content (rendering) is the
+/// client's error; anything else is the server's.
+///
+/// A session that does not own the client's channel (a replica's) hands the event to its
+/// outbox instead: writing to a channel whose receiver is in another process loses the refusal,
+/// and the client then waits for an answer that cannot come.
+fn refused(
+    py: Python<'_>,
+    client_id: u64,
+    owned: bool,
+    job: &GenerationJob,
+    error: PyErr,
+    outbox: &mut Vec<(u64, GenerationEvent)>,
 ) {
-    if job.events.is_closed() {
-        return;
+    let rejected = error.is_instance_of::<PyValueError>(py)
+        || error.is_instance_of::<pyo3::exceptions::PyTypeError>(py);
+    let message = format_python_error("request admission failed", error);
+    if rejected {
+        log::info!(target: HTTP, "{}: {message}", job.request.log_id());
+    } else {
+        log::error!(target: HTTP, "{}: {message}", job.request.log_id());
     }
-    let rendered = Python::attach(|py| render(py, recipe, stop_token_ids, &job));
-    submit(engine, (job, rendered), active);
+    let event = if rejected {
+        GenerationEvent::Rejected { message }
+    } else {
+        GenerationEvent::Error { message }
+    };
+    if owned {
+        let _ = job.events.try_send(event);
+    } else {
+        outbox.push((client_id, event));
+    }
 }
 
 /// The recipe's prompt, parser and sampling parameters of `job` (any thread: a native recipe tokenizes
@@ -846,423 +1147,116 @@ fn render(
     recipe: &Py<PyAny>,
     stop_token_ids: &[u32],
     job: &GenerationJob,
-) -> PyResult<Option<Prepared>> {
-    {
-        // JSON is an HTTP concern; both native and custom recipes receive the
-        // same typed conversation. Native recipes stay inside Rust here.
-        let messages = job
+) -> PyResult<(Option<Prepared>, Option<Vec<u32>>)> {
+    // JSON is an HTTP concern; both native and custom recipes receive the
+    // same typed conversation. Native recipes stay inside Rust here.
+    let messages = job
+        .request
+        .messages
+        .iter()
+        .map(|value| {
+            let message = if let Ok(native) = recipe.bind(py).cast::<NativeRecipe>() {
+                native.borrow().message_from_wire(py, value)?
+            } else {
+                Message::from_wire(py, value)?
+            };
+            Py::new(py, message)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let tools = job
+        .request
+        .tools
+        .iter()
+        .map(|value| Py::new(py, Tool::from_wire(value)?))
+        .collect::<PyResult<Vec<_>>>()?;
+    let options = RenderOptions::from_wire(&serde_json::json!({
+        "reasoning_effort": job.request.reasoning_effort,
+        "extra": job.request.extra,
+    }))?;
+    let (token_ids, media, parser) = if let Ok(native) = recipe.bind(py).cast::<NativeRecipe>() {
+        let native = native.borrow();
+        let rendered = native.render(py, messages, tools, Some(&options))?;
+        let parser = Py::new(py, native.create_parser(py, &rendered)?)?.into_any();
+        (rendered.token_ids, rendered.media, parser)
+    } else {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("tools", tools)?;
+        kwargs.set_item("options", Py::new(py, options)?)?;
+        let rendered = recipe
+            .bind(py)
+            .call_method("render", (messages,), Some(&kwargs))?;
+        let parser = recipe
+            .bind(py)
+            .call_method1("create_parser", (&rendered,))?
+            .unbind();
+        let prompt = rendered.cast::<RenderedPrompt>()?.borrow();
+        // Custom recipes also return the native prompt container, so media
+        // and token ownership cross one well-defined admission boundary.
+        (
+            prompt.token_ids.clone(),
+            prompt.media.as_ref().map(|value| value.clone_ref(py)),
+            parser,
+        )
+    };
+    if token_ids.is_empty() {
+        return Err(PyValueError::new_err(
+            "recipe.render returned an empty token_ids sequence",
+        ));
+    }
+    if job.request.tokenize_only {
+        log::info!(
+            target: HTTP,
+            "{}: tokenized: {} tokens",
+            job.request.log_id(),
+            token_ids.len()
+        );
+        // The answer is not a stream: the caller delivers it, because only it knows whether
+        // this process owns the client's channel.
+        return Ok((None, Some(token_ids)));
+    }
+    let parser = Parser::new(py, parser)?;
+    let scores = job.request.logprobs.then(OutputScores::default);
+    let extra = serde_json::to_string(&job.request.extra).map_err(|error| {
+        PyValueError::new_err(format!("request options are not serializable: {error}"))
+    })?;
+    let stops = StopFilter::new(job.request.stop.clone())?;
+    // The media payload travels as the tensors it is: the rank that runs the request rebuilds
+    // them. Nothing here waits for an engine, so a prompt renders beside the loop.
+    let media = match &media {
+        Some(media) => Some(Media::from_python(py, media.bind(py))?),
+        None => None,
+    };
+    let sampling = Sampling {
+        max_output_tokens: job
             .request
-            .messages
-            .iter()
-            .map(|value| {
-                let message = if let Ok(native) = recipe.bind(py).cast::<NativeRecipe>() {
-                    native.borrow().message_from_wire(py, value)?
-                } else {
-                    Message::from_wire(py, value)?
-                };
-                Py::new(py, message)
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        let tools = job
-            .request
-            .tools
-            .iter()
-            .map(|value| Py::new(py, Tool::from_wire(value)?))
-            .collect::<PyResult<Vec<_>>>()?;
-        let options = RenderOptions::from_wire(&serde_json::json!({
-            "reasoning_effort": job.request.reasoning_effort,
-            "extra": job.request.extra,
-        }))?;
-        let (token_ids, media, parser) = if let Ok(native) = recipe.bind(py).cast::<NativeRecipe>()
-        {
-            let native = native.borrow();
-            let rendered = native.render(py, messages, tools, Some(&options))?;
-            let parser = Py::new(py, native.create_parser(py, &rendered)?)?.into_any();
-            (rendered.token_ids, rendered.media, parser)
-        } else {
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("tools", tools)?;
-            kwargs.set_item("options", Py::new(py, options)?)?;
-            let rendered = recipe
-                .bind(py)
-                .call_method("render", (messages,), Some(&kwargs))?;
-            let parser = recipe
-                .bind(py)
-                .call_method1("create_parser", (&rendered,))?
-                .unbind();
-            let prompt = rendered.cast::<RenderedPrompt>()?.borrow();
-            // Custom recipes also return the native prompt container, so media
-            // and token ownership cross one well-defined admission boundary.
-            (
-                prompt.token_ids.clone(),
-                prompt.media.as_ref().map(|value| value.clone_ref(py)),
-                parser,
-            )
-        };
-        if token_ids.is_empty() {
-            return Err(PyValueError::new_err(
-                "recipe.render returned an empty token_ids sequence",
-            ));
-        }
-        if job.request.tokenize_only {
-            log::info!(
-                target: HTTP,
-                "{}: tokenized: {} tokens",
-                job.request.log_id(),
-                token_ids.len()
-            );
-            let _ = job
-                .events
-                .try_send(GenerationEvent::Tokenized { token_ids });
-            return Ok(None);
-        }
-        let parser = Parser::new(py, parser)?;
-        let scores = job.request.logprobs.then(OutputScores::default);
-        let extra = pythonize(py, &job.request.extra)?.unbind();
-        let stops = StopFilter::new(job.request.stop.clone())?;
-        let sampling_params = Py::new(
-            py,
-            SamplingParams::new(
-                job.request
-                    .max_output_tokens
-                    .map(u32::try_from)
-                    .transpose()
-                    .map_err(|_| PyValueError::new_err("max_output_tokens must fit in a uint32"))?,
-                stop_token_ids.to_vec(),
-                job.request.temperature,
-                job.request.top_p,
-                job.request.top_k,
-                job.request.seed,
-                job.request.logprobs,
-                job.request.top_logprobs,
-                job.request.prompt_logprobs,
-                0,
-                Some(extra),
-            )?,
-        )?;
-        Ok(Some(Prepared {
-            token_ids,
+            .max_output_tokens
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| PyValueError::new_err("max_output_tokens must fit in a uint32"))?,
+        stop_token_ids: stop_token_ids.to_vec(),
+        temperature: job.request.temperature,
+        top_p: job.request.top_p,
+        top_k: job.request.top_k,
+        seed: job.request.seed,
+        logprobs: job.request.logprobs,
+        top_logprobs: job.request.top_logprobs,
+        prompt_logprobs: job.request.prompt_logprobs,
+        prompt_top_logprobs: 0,
+        extra: Some(extra),
+    };
+    Ok((
+        Some(Prepared {
+            prompt: token_ids,
             media,
             parser,
             scores,
             stops,
-            sampling_params,
-        }))
-    }
-}
-
-/// Submit a rendered job to the Engine and track it (on the Engine's thread).
-fn submit(
-    engine: &Py<Engine>,
-    (job, rendered): Rendered,
-    active: &mut HashMap<u64, ActiveRequest>,
-) {
-    if job.events.is_closed() {
-        return;
-    }
-    let result = rendered.and_then(|prepared| {
-        let Some(prepared) = prepared else {
-            return Ok(None);
-        };
-        Python::attach(|py| {
-            let Prepared {
-                token_ids,
-                media,
-                parser,
-                scores,
-                stops,
-                sampling_params,
-            } = prepared;
-            let prompt_ids = token_ids.clone();
-            let input_tokens = token_ids.len();
-            let lease = engine.bind(py).borrow_mut().submit(
-                py,
-                Some(token_ids),
-                0,
-                None,
-                Some(sampling_params),
-                media,
-                None,
-            )?;
-            let lease_ref = lease.bind(py).borrow();
-            let request_id = lease_ref.request_id();
-            let cached_tokens = lease_ref.cached_tokens() as usize;
-            drop(lease_ref);
-            Ok::<_, PyErr>(Some((
-                request_id,
-                lease,
-                parser,
-                scores,
-                stops,
-                prompt_ids,
-                input_tokens,
-                cached_tokens,
-            )))
-        })
-    });
-    match result {
-        Ok(None) => {}
-        Ok(Some((
-            request_id,
-            lease,
-            parser,
-            scores,
-            stops,
-            prompt_ids,
-            input_tokens,
-            cached_tokens,
-        ))) => {
-            let _ = job
-                .events
-                .try_send(GenerationEvent::Started { input_tokens });
-            log::info!(
-                target: HTTP,
-                "{}: admitted as engine request #{request_id} after {:.1} ms queued: {input_tokens} prompt tokens, {cached_tokens} cached",
-                job.request.log_id(),
-                job.enqueued_at.elapsed().as_secs_f64() * 1e3,
-            );
-            active.insert(
-                request_id,
-                ActiveRequest {
-                    http_id: job.request.id.clone(),
-                    log_id: job.request.log_id().to_owned(),
-                    lease,
-                    parser,
-                    stops,
-                    scores,
-                    prompt_logprobs: job.request.prompt_logprobs,
-                    prompt_ids,
-                    events: job.events,
-                    started: job.enqueued_at,
-                    first_token_at: None,
-                    input_tokens,
-                    cached_tokens,
-                    output_tokens: 0,
-                    last_source: 0,
-                    stream: StreamOutput::default(),
-                    admitted_at: Instant::now(),
-                    prefill_tokens: 0,
-                    prefill_seconds: 0.0,
-                    prefill_logged: false,
-                    step_rates: Vec::new(),
-                    return_progress: job.request.return_progress,
-                    progress_sent: 0,
-                    progress_pending: None,
-                },
-            );
-            if let Some(request) = active.get_mut(&request_id) {
-                request.send_progress(cached_tokens);
-            }
-        }
-        Err(error) => {
-            // invalid request content (rendering or engine validation) is the client's error
-            let rejected = Python::attach(|py| {
-                error.is_instance_of::<PyValueError>(py)
-                    || error.is_instance_of::<pyo3::exceptions::PyTypeError>(py)
-            });
-            let message = format_python_error("request admission failed", error);
-            if rejected {
-                log::info!(target: HTTP, "{}: {message}", job.request.log_id());
-            } else {
-                log::error!(target: HTTP, "{}: {message}", job.request.log_id());
-            }
-            let _ = job.events.try_send(if rejected {
-                GenerationEvent::Rejected { message }
-            } else {
-                GenerationEvent::Error { message }
-            });
-        }
-    }
-}
-
-fn cancel_disconnected(
-    engine: &Py<Engine>,
-    active: &mut HashMap<u64, ActiveRequest>,
-) -> Result<(), String> {
-    let disconnected = active
-        .iter()
-        .filter_map(|(request_id, request)| request.events.is_closed().then_some(*request_id))
-        .collect::<Vec<_>>();
-    for request_id in disconnected {
-        let request = active
-            .remove(&request_id)
-            .expect("request id came from the active map");
-        request.log_cancelled("the client disconnected");
-        Python::attach(|py| {
-            engine
-                .bind(py)
-                .borrow_mut()
-                .cancel(py, request.lease.bind(py).borrow())
-        })
-        .map_err(|error| format_python_error("request cancellation failed", error))?;
-    }
-    Ok(())
-}
-
-/// A session whose events are collected per step instead of streamed to HTTP clients: the
-/// core of a DP driver's session and of a replica's (`http_replicas`).
-pub(crate) struct SessionCore {
-    session: Session,
-    outputs: HashMap<String, mpsc::Receiver<GenerationEvent>>,
-}
-
-impl SessionCore {
-    pub(crate) fn new(
-        py: Python<'_>,
-        engine: Py<Engine>,
-        recipe: Py<PyAny>,
-        stream_interval: u32,
-        emit_first_token: bool,
-    ) -> PyResult<Self> {
-        let mut session = Session::new(py, engine, recipe, stream_interval)?;
-        session.emit_first_token = emit_first_token;
-        Ok(Self {
-            session,
-            outputs: HashMap::new(),
-        })
-    }
-
-    /// Admit the requests of `ingress` routed to `rank`, then cancel its cancelled ones.
-    pub(crate) fn admit(&mut self, ingress: &HttpIngress, rank: usize) -> PyResult<()> {
-        for request in ingress
-            .requests
-            .iter()
-            .filter(|request| request.routed_dp_rank.unwrap_or(0) == rank)
-        {
-            if self.outputs.contains_key(&request.id) {
-                return Err(PyValueError::new_err("duplicate HTTP request id"));
-            }
-            let (events, receiver) = mpsc::channel(EVENT_QUEUE_CAPACITY);
-            self.outputs.insert(request.id.clone(), receiver);
-            self.session.admit(GenerationJob {
-                request: request.clone(),
-                events,
-                enqueued_at: Instant::now(),
-            });
-        }
-        self.cancel(&ingress.canceled)
-    }
-
-    pub(crate) fn cancel(&mut self, ids: &[String]) -> PyResult<()> {
-        self.session.cancel(ids)?;
-        for id in ids {
-            self.outputs.remove(id);
-        }
-        Ok(())
-    }
-
-    /// Process one step's token events; return every request's events since the last call.
-    pub(crate) fn process(&mut self, events: Vec<TokenEvent>) -> Result<HttpEvents, String> {
-        self.session.process(events)?;
-        let mut output = Vec::new();
-        self.outputs.retain(|id, receiver| {
-            let mut finished = false;
-            while let Ok(event) = receiver.try_recv() {
-                finished |= matches!(
-                    event,
-                    GenerationEvent::Finished { .. } | GenerationEvent::Error { .. }
-                );
-                output.push((id.clone(), event));
-            }
-            if !finished && receiver.is_closed() {
-                // A verified block can exceed the bounded per-request queue.
-                // The session cancels that lease; expose the same terminal
-                // failure as an ordinary HTTP receiver reaching EOF.
-                output.push((
-                    id.clone(),
-                    GenerationEvent::Error {
-                        message: "the inference stream ended before completion".to_owned(),
-                    },
-                ));
-                finished = true;
-            }
-            !finished
-        });
-        Ok(HttpEvents {
-            events: output,
-            ..HttpEvents::default()
-        })
-    }
-
-    pub(crate) fn close(&mut self) -> PyResult<()> {
-        self.session.close()?;
-        self.outputs.clear();
-        Ok(())
-    }
-
-    pub(crate) fn active_count(&self) -> usize {
-        self.session.active_count()
-    }
-
-    /// See [`Session::render_aside`].
-    pub(crate) fn render_aside(&mut self, py: Python<'_>) -> PyResult<()> {
-        self.session.render_aside(py)
-    }
-
-    /// See [`Session::poll_rendered`].
-    pub(crate) fn poll_rendered(&mut self) {
-        self.session.poll_rendered()
-    }
-
-    /// See [`Session::rendering`].
-    pub(crate) fn rendering(&self) -> usize {
-        self.session.rendering()
-    }
-}
-
-/// The same native lifecycle used by the ordinary actor, attached to one DP driver.
-#[pyclass(name = "_HttpSession", module = "resin._resin")]
-pub(crate) struct NativeHttpSession {
-    inner: Mutex<SessionCore>,
-}
-#[pymethods]
-impl NativeHttpSession {
-    #[new]
-    #[pyo3(signature = (engine, recipe: "Recipe", *, stream_interval = 1, emit_first_token = false))]
-    fn new(
-        py: Python<'_>,
-        engine: Py<Engine>,
-        recipe: Py<PyAny>,
-        stream_interval: u32,
-        emit_first_token: bool,
-    ) -> PyResult<Self> {
-        Ok(Self {
-            inner: Mutex::new(SessionCore::new(
-                py,
-                engine,
-                recipe,
-                stream_interval,
-                emit_first_token,
-            )?),
-        })
-    }
-    #[pyo3(signature = (ingress, *, rank = 0))]
-    fn admit(&self, ingress: &HttpIngress, rank: usize) -> PyResult<()> {
-        self.core().admit(ingress, rank)
-    }
-    fn cancel(&self, ids: Vec<String>) -> PyResult<()> {
-        self.core().cancel(&ids)
-    }
-    fn process(&self, py: Python<'_>, events: Vec<Py<TokenEvent>>) -> PyResult<HttpEvents> {
-        let events = events
-            .into_iter()
-            .map(|event| event.bind(py).borrow().clone())
-            .collect();
-        self.core().process(events).map_err(PyRuntimeError::new_err)
-    }
-    fn close(&self) -> PyResult<()> {
-        self.core().close()
-    }
-    #[getter]
-    fn active_count(&self) -> usize {
-        self.core().active_count()
-    }
-}
-
-impl NativeHttpSession {
-    fn core(&self) -> std::sync::MutexGuard<'_, SessionCore> {
-        self.inner.lock().unwrap_or_else(|error| error.into_inner())
-    }
+            sampling,
+            return_progress: job.request.return_progress,
+            prompt_logprobs: job.request.prompt_logprobs,
+        }),
+        None,
+    ))
 }
 
 fn format_python_error(context: &str, error: PyErr) -> String {

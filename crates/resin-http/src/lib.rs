@@ -21,6 +21,7 @@ use axum::{
     extract::DefaultBodyLimit,
     http::{HeaderMap, StatusCode},
     routing::{get, post},
+    serve::ListenerExt,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -31,7 +32,7 @@ pub use metrics::{
 pub use metrics_encoder::{MetricsEncodeError, MetricsEncoder};
 pub use protocol::{
     ConversationRequest, FinishReason, GeneratedTokenLogprob, GenerationEvent, GenerationJob,
-    PromptProgress, TokenLogprob,
+    PromptProgress, ReasoningEffort, TokenLogprob,
 };
 
 pub const EVENT_QUEUE_CAPACITY: usize = 64;
@@ -64,6 +65,16 @@ pub struct ModelMetadata {
     /// The maximum number of prompt and generated tokens in one request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_context_tokens: Option<NonZeroU32>,
+    /// The same limit as `max_context_tokens`, under vLLM's name for it.
+    ///
+    /// Clients do not agree on what to call this. `nest` probes `max_model_len`, then
+    /// `context_length`, then `context_window`, then `olla.max_context_length`, then
+    /// `meta.n_ctx`/`n_ctx_train`, and falls back to 128 000 when it finds none of them. `olla`
+    /// reads `max_model_len` from its upstream for both its vLLM and OpenAI-compatible profiles.
+    /// Publishing the name they already look for is what makes the limit visible, and it is cheaper
+    /// than asking every client to learn a field that only this server emits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_model_len: Option<NonZeroU32>,
     /// The maximum number of generated tokens in one request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<NonZeroU32>,
@@ -367,6 +378,16 @@ pub async fn serve_models_with_drain(
     shutdown: impl Future<Output = Duration>,
 ) -> std::io::Result<()> {
     let (stop, stopped) = oneshot::channel::<()>();
+    // Streaming responses write one small SSE frame at a time. With Nagle on (the default)
+    // the kernel holds each of those writes until the previous one is acknowledged, which
+    // turns a steady token stream into bursts ~40 ms apart and hands every downstream
+    // reader -- a proxy, a client -- that jitter for free. Disable it per accepted
+    // connection; axum leaves this opt-in.
+    let listener = listener.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            log::warn!("failed to set TCP_NODELAY on an incoming connection: {error}");
+        }
+    });
     let server = axum::serve(listener, router_for(models, routes, metrics))
         .with_graceful_shutdown(async {
             let _ = stopped.await;

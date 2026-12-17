@@ -1,0 +1,53 @@
+{
+ "suites": {
+  "217k": {
+   "prompts": {
+    "p217k_needle": {
+     "file": "/data/nat/Models/GGUF/reference/prompt-217k.json",
+     "key": "p217k_needle",
+     "key_text": "QW93-ZT81",
+     "retrieval_label": "construction",
+     "expect_ids": [
+      [
+       123318,
+       6420,
+       22765,
+       54,
+       5929
+      ],
+      [
+       1646,
+       57,
+       6420,
+       22765,
+       54,
+       5929
+      ]
+     ]
+    }
+   },
+   "reference": null
+  }
+ },
+ "requests": [
+  {
+   "label": "217k_cold",
+   "suite": "217k",
+   "prompt": "p217k_needle",
+   "clear": true,
+   "kind": "cold",
+   "n": 32
+  },
+  {
+   "label": "217k_warm",
+   "suite": "217k",
+   "prompt": "p217k_needle",
+   "clear": false,
+   "kind": "warm",
+   "n": 32,
+   "compare_with": "217k_cold",
+   "expect_hit_min": 216832
+  }
+ ],
+ "_note": "THE FIX VERIFICATION: two requests only. The cold one records the 217k prefix (which the CP4 rounds must now tail-record through record_rows); the warm one resumes at 216832 with a 168-token row that falls back to the ORDINARY path, whose first action is before->restore. Before the fix that raised 'starts at position 216832 after a block with no recorded tokens'. After it, the resume must succeed and the ids must match the cold run."
+}

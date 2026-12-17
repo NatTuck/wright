@@ -89,7 +89,7 @@ fn pinned_hf_template_matches_reasoning_tools_and_media_slots() {
 #[test]
 fn defaults_and_request_options_are_consistent_and_unknown_options_fail() {
     let recipe = Glm53FlashRecipe::new(Glm53FlashRecipeParams {
-        reasoning_effort: Some("low".into()),
+        reasoning_effort: Some(resin_recipe::ReasoningEffort::Name("low".into())),
         ..Default::default()
     });
     let request = json!({"messages":[{"role":"user","content":"hi"}]});
@@ -249,4 +249,42 @@ fn all_released_stop_markers_end_generation() {
         )
         .is_err()
     );
+}
+
+/// A numeric budget is a real thing on the wire now (DSv4.1 takes one), so this template
+/// must say so rather than map the number onto a named level. Before the wire carried
+/// numbers this could not be reached; the fallback to Max would have been silent.
+#[test]
+fn a_numeric_reasoning_effort_is_refused_rather_than_mapped_to_a_level() {
+    let recipe = Glm53FlashRecipe::default();
+    let error = recipe
+        .render(&json!({"messages":[{"role":"user","content":"hi"}],"reasoning_effort": 50}))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "GLM-5.3-Flash reasoning_effort must be a level name (low, high, or max)"
+    );
+    // An unrecognised *name* still selects Max, which is the documented behaviour.
+    assert!(
+        recipe
+            .render(
+                &json!({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium"})
+            )
+            .unwrap()
+            .rendered_text()
+            .contains("Reasoning Effort: Max")
+    );
+    // And the named levels are untouched.
+    for (name, level) in [("low", "Low"), ("high", "High"), ("max", "Max")] {
+        assert!(
+            recipe
+                .render(
+                    &json!({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":name})
+                )
+                .unwrap()
+                .rendered_text()
+                .contains(&format!("Reasoning Effort: {level}")),
+            "{name}"
+        );
+    }
 }

@@ -31,6 +31,21 @@
       dc_[0] = 256;                                                                          \
       v_f8_st_tnsr(dc_, arena, __builtin_bit_cast(minifloat256, (hi))); }
 
+// The row max, guarded exactly as mla_store.c's window store guards its own (see mla_store.c:28-35). An
+// inf max makes the SCALE itself non-finite -- and this scale is an f32 written into a page that every
+// later reader multiplies by (kv_gather8: value = fp8 * scale), so it is a cross-request poison vector,
+// the same defect the window store and ds_store_f4 were fixed for. A NaN max would instead make `inv`
+// enormous and let a finite product overflow past CLIP8's intent.
+static inline float64 finite_max(float64 amax)
+{
+    const float64 nan = v_f32_sel_eq_f32_b(amax, amax, amax, 0.0f);      // NaN -> 0
+    return v_f32_sel_less_f32_b(nan, 1.0e30f, nan, 1.0e30f);             // inf -> 1e30
+}
+
+// CLIP8 bounds the product to +-FP8_MAX, and it holds for a non-finite row too: `v_f32_min_b` is
+// `x <= y ? x : y`, so min(NaN, FP8_MAX) is FP8_MAX and max(FP8_MAX, -FP8_MAX) keeps it -- a NaN lane
+// encodes to 240, never to 0x7F. That is why the guard above is about the SCALE and not the codes; it is
+// pinned by test_kv_store8_codes_stay_finite_for_a_non_finite_row so it cannot regress silently.
 #define CLIP8(x) v_f32_max_b(v_f32_min_b((x) * inv_, FP8_MAX), -FP8_MAX)
 
 #define STORE8(unit, slot, lo, hi)                                                           \
@@ -39,7 +54,7 @@
       float64 amax_ = v_f32_max_b(v_f32_max_b(v_f32_abs_b(a_.v1), v_f32_abs_b(a_.v2)),       \
                                   v_f32_max_b(v_f32_abs_b(b_.v1), v_f32_abs_b(b_.v2)));      \
       NL_REDUCE_MAX(amax_, IDX, amax_);                                                      \
-      const float64 s0_ = v_f32_max_b(amax_, 1e-30f) * (1.0f / FP8_MAX);                    \
+      const float64 s0_ = v_f32_max_b(finite_max(amax_), 1e-30f) * (1.0f / FP8_MAX);                    \
       const float64 s_ = as_float64((as_uint64(s0_) + (uint64)0xFFFFu) & (uint64)0xFFFF0000u); \
       const float64 inv_ = nl_recip(s_);                                                     \
       int5 dc_ = {((unit) & 1) * 256, ROW((unit) >> 1), 0, 0};                               \

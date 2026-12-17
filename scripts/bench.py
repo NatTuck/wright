@@ -24,7 +24,6 @@ from typing import Any, Literal
 # Direct script execution must also make the repository packages importable.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import torch
 import torch.distributed as dist
 
 import resin
@@ -37,12 +36,41 @@ from deploy.models import (
     get_model,
     require_checkpoint,
 )
+from deploy.production import check_production
 from resin import Engine, Parallelism, SchedulerConfig
 from resin.backend.distributed import DistributedEngine, DistributedWorker
 from resin.backend.topology import ParallelGroups
 from resin.bench import decode_output_budget
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def apply_log_level(name: str) -> None:
+    """Set the NATIVE crates' log level for this process, from a Python level name.
+
+    WHY THIS EXISTS. `crates/resin-py/src/logging.rs::install()` installs the logger and then sets
+    `log::set_max_level(LevelFilter::Off)` -- "off until a level is set" -- and `set_log_level` is the only
+    thing that raises it. The serving path calls it (`deploy/logs.py:78`, from each rank's
+    `setup_logging(rank)`), so the server sees native warnings; the bench never did, so EVERY native
+    `log::warn!` / `log::info!` on a bench run was silently dropped. That is how a drafter that produced
+    nothing for ~130 verify steps went unnoticed: the warning at `gaudi_ds41.rs:3261` fires at 32 consecutive
+    zero-accept steps and prints the column it is about, and the bench had muted it.
+
+    IT IS PROCESS-GLOBAL IN THE RUST CRATE, so it must be called in the PARENT (for anything the parent logs)
+    AND IN EACH RANK PROCESS. `resin.process.spawn` uses the `spawn` start method, which does not inherit a Rust
+    global: a parent-only call gives a bench log that still shows nothing, which is the worst outcome because it
+    looks fixed. `_rank` calls this at the top of the rank's process for exactly that reason.
+
+    The level is the crate's own scale -- a Python logging level int, which `set_log_level` maps to a Rust
+    filter (`10` debug, `20` info, `30` warn, `40` error, anything above error OFF). `CRITICAL` (50) therefore
+    SILENCES native records; it does not mean "critical only".
+    """
+    import logging
+
+    level = getattr(logging, name, None)
+    if not isinstance(level, int):
+        raise ValueError(f"log level {name!r} is not a Python logging level name")
+    resin.set_log_level(level)
 
 
 def _synapse_trace(*args, **kwargs):
@@ -68,6 +96,167 @@ def _runner(
         assistant_checkpoint=options.get("assistant_checkpoint"),
         cache_types=options.get("cache_types"),
     )
+
+
+def _dump_arrivals(raw) -> None:
+    """Print this rank's gate arrivals (`CCLSKEW` lines) before it leaves. Every exit path calls it: a follower
+    leaves from `worker.serve()`, not from the end of `_run_rank`, and the skew needs all four rings."""
+    dump = getattr(getattr(raw, "device", None), "ccl_dump_arrivals", None)
+    if dump is None:
+        return
+    try:
+        dump()
+    except Exception:  # noqa: BLE001 - a diagnostic must never decide the run's fate
+        pass
+
+
+def _say(line: str) -> None:
+    """Print a diagnostic line and swallow EVERYTHING, including a broken stream.
+
+    `print` raises `BrokenPipeError` when the launcher is gone, and that is the realistic case for an exit-path dump:
+    on the follower path it lands immediately before `os._exit(0)`, so an unguarded print turns a clean exit into a
+    traceback and a nonzero status, and on the driver path it propagates after the report is written. A diagnostic
+    that can decide the run's fate is not a diagnostic.
+    """
+    try:
+        print(line, flush=True)
+    except Exception:  # noqa: BLE001 - see above: the dump must never decide the run's fate
+        pass
+
+
+def _dump_draft_times(raw) -> None:
+    """Print the draft policy's own measured step times as one `DRAFTTIMES {json}` line per rank.
+
+    WHY IT IS DUMPED AT ALL. `Ds41Executor.draft_step_times` is `{(kind, bucket): (ms, samples)}` from the policy's
+    own `StepTimes` -- the same numbers `DraftChoice::rates` compares when it decides whether a step drafts. A
+    property nobody prints is not an instrument, and the question it answers cannot be answered from a step-time
+    histogram: `wedge3`'s decode steps were 12.1-13.2 ms, which is the PLAIN step at that shape, so a median over the
+    boot says nothing about either population -- and only the table's `kind` separates "drafted and was rejected"
+    from "never drafted". `('verify', *)` absent means drafting never happened.
+
+    WHAT THE NUMBERS ARE, AND ARE NOT. The span `measured_step` records is **submission to the read of the samples**,
+    so under overlap it includes the engine's work between the two calls, and with `engram="card"` a plain step's
+    span covers two calls. These are the POLICY's decision inputs, not the step costs: a comparison of two buckets
+    here is biased by that span, and the bias runs against drafting -- so `('plain', N)` is the honest comparison for
+    a verify bucket of the same COLUMNS (`rows * (draft_tokens + 1)`), read with that caveat and against the step
+    times from the TIMINGS lines, not in place of them.
+
+    ENV-GATED (`RESIN_DS41_DRAFT_TIMES=1`; `"0"` is OFF, as everywhere else in this tree) and the gate is first, so
+    an unset boot pays nothing. Called on the same two exit paths as `_dump_arrivals`: a follower leaves from
+    `worker.serve()`, and the table must be printed there too, not only at the end of `_run_rank`. NOTE the driver's
+    dump sits AFTER the `finally`, so a driver whose run raised prints no DRAFTTIMES at all: an artifact with a failed
+    driver and empty follower lines means the RUN failed, not that the instrument broke.
+    """
+    if os.environ.get("RESIN_DS41_DRAFT_TIMES") in (None, "", "0"):
+        return
+    try:
+        table = getattr(getattr(raw, "executor", None), "draft_step_times", None)
+        if table is None:
+            # NOT an empty table: no accessor is a stale binary or a non-DS41 model, and a follower's genuine empty
+            # table prints `DRAFTTIMES {}`. Three different causes must not read the same.
+            _say(f"DRAFTTIMES unavailable: no draft_step_times on {type(raw).__name__}")
+            return
+        flat = {f"{kind}:{bucket}": [round(ms, 3), count] for (kind, bucket), (ms, count) in dict(table).items()}
+        _say(f"DRAFTTIMES {json.dumps(flat, sort_keys=True)}")
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must never decide the run's fate
+        _say(f"DRAFTTIMES unavailable: {exc}")
+
+
+def _asked_cards() -> list[int] | None:
+    """`RESIN_CARD_MAP` as a list, or None when unset -- the pin the run was ASKED for.
+
+    Read through the one parser the launcher uses (`runtime.card_map`), so a malformed map fails here with
+    the same message it fails with at the claim. Recorded beside what the device gave: `card_map` is the
+    request, `module`/`accel` are the fact.
+    """
+    from resin_models_gaudi.synapse.runtime import card_map
+
+    mapping = card_map()
+    return None if mapping is None else list(mapping)
+
+
+def _card_metadata(card) -> dict[str, Any]:
+    """The card fields of a rank's metadata: which card this rank ran on, and which map it was asked for.
+
+    `module` is read from the DEVICE -- the card this rank actually holds -- and not from the environment:
+    a pin that could silently degrade to "first accepted" is worse than no pin, and the only way to know it
+    did not is to record what the device gave. `card_map` is what was ASKED (`RESIN_CARD_MAP`, None when
+    unset), beside `step_transport` and `native_log_level` for the same reason: a run whose cards are not
+    recorded cannot be compared to one whose are.
+    """
+    return {
+        "card_map": _asked_cards(),
+        "module": None if card is None else card.module,
+        "accel": None if card is None else card.accel,
+        "pci": None if card is None else card.pci,
+    }
+
+
+def _card_identity(output, rank: int) -> dict[str, Any] | None:
+    """`(module, accel, pci)` of the card rank `rank` held, from the file it wrote before it ran.
+
+    One file a rank, like `binding-{rank}.json`, and for the same reason: a rank that exits from the
+    dispatch, or never claimed a card, leaves no file, and a missing file is a fact about the run rather
+    than an error in the reader. All three fields are recorded because they are three different
+    numberings of one card: the module is the identity, the accel index is the `/sys/class/accel` path
+    `rg_init` is given, and the PCI address is what the NUMA binding and `hl-smi` name. A reader that has
+    only one of them has to convert, and converting between these is what `03-porting.md` §3.7 forbids.
+    """
+    path = Path(output).with_name(f"card-{rank}.json")
+    if not path.exists():
+        return None
+    try:
+        found = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(found, dict):
+        return None
+    return {key: found.get(key) for key in ("module", "accel", "pci")}
+
+
+def hl_smi_map(timeout: float = 10.0) -> dict[str, int] | None:
+    """The vendor tool's own `index -> module_id`, MEASURED once, or None when it cannot be read.
+
+    WHY THE LAUNCHER RECORDS IT. The module id is the identity, but every dump we compare a run against
+    (`hl-smi`, an operator's screenshot, a stall report) names cards by `hl-smi`'s **index**, which is a
+    host index in a different numbering: on this box `hl-smi -Q index,module_id` reads `0->6, 1->7, 2->4,
+    3->5`, so a rank pinned to module 4 is the card `hl-smi` calls index **2**. A `.meta` that does not
+    say that cannot be read beside an `hl-smi` dump without the reader converting -- which is the class of
+    mistake this exists to remove.
+
+    It is a `-Q` read-out and not a memory read, taken ONCE in the parent before any rank claims a card,
+    so it cannot land in a startup or teardown window; it is best effort and never fatal, and a run that
+    could not read it records `null` rather than a guess. The index numbering is NOT stable across a
+    reboot and the module ids are (`03-porting.md` §3.7), which is exactly why the measured map is
+    recorded with the run instead of being assumed from a document.
+    """
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["hl-smi", "-Q", "index,module_id", "-f", "csv"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    # STRING KEYS: the record is JSON, where an object's keys are strings, so a map that came back as
+    # `{0: 6}` would compare unequal to the same map after a round trip through the file -- and a record
+    # that changes shape when it is written down is a record two readers disagree about.
+    mapping: dict[str, int] = {}
+    for line in out.stdout.splitlines()[1:]:  # the first line is the header
+        fields = [field.strip() for field in line.split(",")]
+        if len(fields) < 2:
+            continue
+        try:
+            mapping[fields[0]] = int(fields[1])
+        except ValueError:
+            continue
+    return mapping or None
 
 
 def _result_callback(report_path):
@@ -115,6 +304,47 @@ def _context_capacity(cases, options):
     if options.get("trace_dir") and any(case.phase == "decode" for case in cases):
         headroom = max(headroom, _decode_budget(options))
     return max(case.context_length for case in cases) + headroom
+
+
+def _engine_capacity(cases, options) -> int:
+    """The Engine's ``context_length``: the cases' own capacity, or the stated ``--context-capacity`` when larger.
+
+    TWO QUANTITIES, TWO NAMES. A case's ``context_length`` is a PROMPT LENGTH -- the harness builds and prefills a
+    prompt that long -- while the Engine's capacity is how much context the KV arena and the scheduler admit. They
+    are equal in a sweep that walks up to its capacity, and they are NOT equal when the point of the run is to
+    admit the shipping 512k capacity without spending four minutes prefilling 512k tokens: a correctness boot at
+    512k capacity with 3k and 20k prompts states the capacity and leaves the prompts small.
+
+    It may never be SMALLER than the cases need: a capacity below the longest prompt plus its generated positions
+    is a run the Engine would refuse at admission (or worse, admit and overrun), so it is refused here, by name.
+    """
+    derived = _context_capacity(cases, options)
+    stated = options.get("context_capacity")
+    if stated is None:
+        return derived
+    if stated < derived:
+        raise ValueError(
+            f"--context-capacity {stated} is below what these cases need ({derived} = the longest prompt "
+            f"{max(case.context_length for case in cases)} + {derived - max(case.context_length for case in cases)}"
+            " generated positions)"
+        )
+    return stated
+
+
+def _resolved_prefix_cache(cases, options) -> bool:
+    """The Engine's `prefix_cache` option, resolved once, so the production gate and the Engine cannot disagree.
+
+    ONE EXPRESSION, ONE PLACE: an omitted `--prefix-cache` is not a cache-less run -- the grid keeps its prompts in
+    the cache, and a case that shares a prefix needs it -- so a gate reading the raw flag would refuse a run that
+    the Engine then serves WITH a cache, and a gate reading anything else would pass a run the Engine serves
+    without one. The production gate calls this at all three places it runs (the parent's
+    `_validate_configuration`, and `_rank` before it claims a card) and so does the Engine's own option.
+    """
+    return (
+        bool(options.get("prefix_cache"))
+        or bool(options.get("grid"))
+        or any(case.shared_prefix_tokens for case in cases)
+    )
 
 
 def _cache_preflight(raw, cases, options, groups=None):
@@ -383,6 +613,21 @@ def draft_name(spec, draft_tokens: int, assistant) -> str:
     return f"{kind}{draft_tokens}"
 
 
+def _empty_report(path) -> None:
+    """Write the empty result file a follower rank leaves behind -- and never let THIS be the traceback.
+
+    A rank that dies takes the harness's temp directory with it, so the `finally` block's write raised
+    `FileNotFoundError: .../results.json` on every surviving rank and printed a second traceback after the real
+    one. Two tracebacks where the second is a cleanup artifact is how a harness failure gets read as the
+    verdict; recreate the directory and swallow only that.
+    """
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text("[]")
+    except OSError:
+        pass
+
+
 def _rank(
     rank,
     port,
@@ -393,9 +638,38 @@ def _rank(
     topology,
     options,
 ):
-    """A rank's process. It takes a free visible card first, then binds to its node."""
+    """A rank's process: it refuses a non-production configuration first, then takes a free visible card and
+    binds to its node."""
+    # THE NATIVE LOG LEVEL, IN THIS PROCESS. `spawn` does not inherit a Rust global, so a parent-only call
+    # leaves the ranks blind -- which is the state this whole change exists to end. Before anything can log.
+    apply_log_level(options.get("native_log_level") or "WARNING")
     run = (rank, port, report_path, model, checkpoint, case_values, topology, options)
+    from resin.bench import BenchCase
+
+    # THE PRODUCTION INVARIANTS, IN THE PROCESS THAT CLAIMS THE CARD AND BEFORE THE CLAIM -- nothing above or
+    # below this line may take a card first. `run_benchmark` refuses a violating configuration in the parent,
+    # before it spawns any rank (`_validate_configuration`), so this call cannot be the first refusal; what it
+    # adds is the ordering where the card is actually taken, and it is the same guarantee for a caller that
+    # drives this rank directly. Capacity comes from the cases and the prefix cache is resolved exactly as the
+    # Engine resolves it; the verdict is handed to `_run_rank`, so the refusal here and the artifact's
+    # `production_check` metadata are ONE decision rather than two computations that could disagree.
+    cases = [BenchCase(**case) for case in case_values]
+    context_capacity = _engine_capacity(cases, options)
+    production_check = check_production(
+        get_model(model),
+        draft_tokens=options["draft_tokens"],
+        context_capacity=context_capacity,
+        prefix_cache=_resolved_prefix_cache(cases, options),
+    )
     from resin_models_gaudi.synapse.runtime import claim_card
+
+    if options.get("trace_dir"):
+        # BEFORE claim_card: it opens the device, and Synapse loads its profiler plugin only when
+        # HABANA_PROFILE is set at the first Synapse call. Enabled later, the plugin is never loaded
+        # and synProfilerStart returns status=18 (synUnsupported) from libSynapse's stub.
+        from resin_models_gaudi.synapse.trace import enable_profiler
+
+        enable_profiler(Path(tempfile.mkdtemp(prefix="resin-synapse-profiler-")))
 
     with claim_card(rank, numa=options["numa"]) as claim:
         if claim is None:
@@ -403,7 +677,26 @@ def _rank(
         Path(report_path).with_name(f"binding-{rank}.json").write_text(
             json.dumps(None if claim.binding is None else asdict(claim.binding))
         )
-        return _run_rank(*run, device=f"hpu:{claim.card.accel}")
+        # THE CARD THIS RANK GOT, WHICH IS A DIFFERENT FACT FROM THE ONE IT ASKED FOR. `card-{rank}.json` is
+        # per rank like `binding-{rank}.json`, and the parent reads them all into one `cards` field: without
+        # it a run records its rank and not its module, so it cannot be compared to a run whose cards are
+        # known -- which is every card-versus-code-path question we have.
+        Path(report_path).with_name(f"card-{rank}.json").write_text(
+            json.dumps(
+                {
+                    "module": claim.card.module,
+                    "accel": claim.card.accel,
+                    "pci": claim.card.pci,
+                }
+            )
+        )
+        return _run_rank(
+            *run,
+            device=f"hpu:{claim.card.accel}",
+            context_capacity=context_capacity,
+            production_check=production_check,
+            card=claim.card,
+        )
 
 
 def _run_rank(
@@ -416,7 +709,14 @@ def _run_rank(
     topology,
     options,
     device,
+    *,
+    context_capacity,
+    production_check,
+    card=None,
 ):
+    """A rank's work, on its claimed card. `context_capacity` and `production_check` come from `_rank`, which ran
+    the production gate BEFORE it claimed the card: the capacity the gate judged is the capacity the Engine is
+    built for, and the verdict is what the artifact records."""
     from resin.bench import (
         BenchCase,
         BenchmarkRunner,
@@ -425,11 +725,6 @@ def _run_rank(
     )
 
     spec = get_model(model)
-    if options.get("trace_dir"):
-        from resin_models_gaudi.synapse.trace import enable_profiler
-
-        # The profiler is configured before the device opens and armed per trace.
-        enable_profiler(Path(tempfile.mkdtemp(prefix="resin-synapse-profiler-")))
     groups = native = None
     if topology.world_size > 1 and options.get("step_transport") == "native":
         from resin._resin import GaudiRanks
@@ -454,9 +749,9 @@ def _run_rank(
     prefill_budget = (
         max(case.batch_size for case in cases) * options["prefill_chunk_size"]
     )
-    # Reserve real generated positions, including draft write lookahead. Context
-    # lengths on the charts remain the prompt lengths recorded by the harness.
-    capacity = _context_capacity(cases, options)
+    # `capacity` is `_rank`'s: the value the production gate judged is the value the Engine is built for, so the
+    # two cannot drift. `production_check` is that gate's verdict, which goes into the artifact's metadata.
+    capacity = context_capacity
     if rank == 0:
         print(f"[bench] loading {model} over {topology.world_size} cards", flush=True)
     started = time.perf_counter()
@@ -470,6 +765,14 @@ def _run_rank(
         context_capacity=capacity,
         native_ranks=native,
     )
+    # THE EVIDENCE A FOLLOWER OTHERWISE NEVER WRITES. `_capture_diag` runs only when a STEP returns an error, and
+    # a rank blocked in `receive()` never returns one -- so a wedge used to leave the blocked ranks with nothing
+    # written (one wedge produced one capture out of four ranks). The launcher already signals the survivors
+    # (`ProcessContext._reap`: SIGTERM, a grace, SIGKILL); this is the receiver. Registered here because the
+    # device exists from this point, and every state worth capturing is after it.
+    from resin.process import capture_on_terminate
+
+    capture_on_terminate(raw.device.diag_capture)
     # A batch is a cohort per attention replica; never exceed the runner's
     # supported flattened row count when prefill spans several requests.
     prefill_budget = min(prefill_budget, raw.runner_config.max_batch_tokens)
@@ -497,9 +800,19 @@ def _run_rank(
         "load_seconds": loaded_seconds,
         "overlap": overlap,
         "timing": "continuous_completions" if overlap else "synchronized_steps",
+        # WHICH TRANSPORT THIS NUMBER WAS MEASURED ON, in the artifact and not only in the command line. The
+        # bench's default was Gloo while the server's was socket, so a result whose transport was not written
+        # down is a result that silently answered a different question. `step_transport` is what was ASKED for
+        # (possibly "auto"); `step_transport_resolved` is set below, from the object that was built.
+        "step_transport": options.get("step_transport"),
+        # THE NATIVE LOG LEVEL THIS RUN RAN AT. A run whose native warnings were silenced must say so, for the
+        # same reason the transport is recorded: a number measured with the diagnostics off is a different
+        # question answered, and `CRITICAL` silences them entirely.
+        "native_log_level": options.get("native_log_level"),
         "prefill_chunk_size": options["prefill_chunk_size"],
         "context_capacity": capacity,
         "max_batch_tokens": prefill_budget,
+        **_card_metadata(card),
     }
     if options.get("grid"):
         metadata["grid"] = {
@@ -510,8 +823,7 @@ def _run_rank(
         max_running_requests=max(case.batch_size for case in cases),
         context_length=capacity,
         # the grid keeps its prompts in the prefix cache
-        prefix_cache=bool(options.get("grid"))
-        or any(case.shared_prefix_tokens for case in cases),
+        prefix_cache=_resolved_prefix_cache(cases, options),
         enable_overlap=options.get("overlap", True),
         scheduler_config=SchedulerConfig(
             max_batch_tokens=prefill_budget,
@@ -521,16 +833,165 @@ def _run_rank(
     if native is not None and rank > 0:
         raw.serve()  # rank 0's native executor sends every runner call
         os._exit(0)
-    worker = None if groups is None else DistributedWorker(observed, groups)
+    # THE STEP TRANSPORT, INCLUDING THE ONE PRODUCTION SHIPS. `DistributedWorker(observed, groups)` with no
+    # transport makes a `GlooStepTransport` itself, and that was the bench's only non-native option -- so every
+    # decode number this harness produced was measured on Gloo while `deploy/serving.py` defaults to `auto`, which
+    # `create_step_transport` resolves to SOCKET on a one-host, attention-DP-1 replica (the 4-card preset). One
+    # factory call here, so `auto`/`socket`/`gloo` all reach the same construction the server uses.
+    transport = None
+    if groups is not None and options.get("step_transport") in ("auto", "gloo", "socket"):
+        from resin.backend.step_transport import create_step_transport
+
+        transport = create_step_transport(
+            groups, options["step_transport"], timeout=3600.0
+        )
+    # The resolved transport, BY NAME, for every mode. `auto` is a request, not an answer, and the artifact has to
+    # say which of the two it got -- so this is set from the thing that was actually built, not from the option.
+    # `native` has no `StepTransport` (rank 0's native executor sends every runner call), which is why it is named
+    # here rather than left to `None`: `None` means one card with no distributed worker at all, and a `native` run
+    # answering `None` would say "nothing was transported" about a run that transported every call.
+    metadata["step_transport_resolved"] = (
+        "native" if native is not None else (None if transport is None else type(transport).__name__)
+    )
+    worker = (
+        None
+        if groups is None
+        else DistributedWorker(observed, groups, transport=transport)
+    )
     if groups is not None and worker is not None and not groups.is_driver:
         worker.serve()
+        _dump_arrivals(raw)  # a follower leaves here, so its ring must be printed here
+        _dump_draft_times(raw)
         os._exit(0)
+    metadata["production_check"] = production_check
     engine = (
         Engine(observed, **engine_options)
         if worker is None
         else DistributedEngine(worker, **engine_options)
     )
     try:
+        # THE CP4 TAIL BOUNDARY, same shape and same reason as the needle gate below: it is a gate whose two
+        # arms are two PROCESSES (the CP4 switch is an environment variable), so it needs the harness that
+        # already owns the ranks, the model load and the card claim.
+        # THE INDEPENDENT-ORACLE GATE: llama.cpp's greedy ids against Wright's, five short prompts. Same shape
+        # as the two modes below, and for the same reason -- it needs the ranks, the model load and the card
+        # claim, which only this harness owns.
+        # TEACHER-FORCING: the reference's continuation walked as a growing prefill, one token a step. Cheaper
+        # than the oracle gate (no decode loop) and it separates a path-independent defect from an
+        # indifference-band flip without needing the reference's margins.
+        if os.environ.get("RESIN_TF_N") or os.environ.get("RESIN_TF_OUT"):
+            from scripts.oracle_mode import run_teacher_force
+
+            if groups is not None and not groups.is_driver:
+                _empty_report(report_path)
+                raise SystemExit(0)
+            try:
+                if rank == 0:
+                    run_teacher_force(engine, raw, spec, checkpoint, options)
+            finally:
+                _empty_report(report_path)
+            raise SystemExit(0)
+        if os.environ.get("RESIN_ORACLE_REFERENCE") or os.environ.get("RESIN_ORACLE_DUMP_NEEDLE"):
+            from scripts.oracle_mode import run_oracle
+
+            if groups is not None and not groups.is_driver:
+                _empty_report(report_path)
+                raise SystemExit(0)
+            try:
+                if rank == 0:
+                    run_oracle(engine, raw, spec, checkpoint, options)
+            finally:
+                _empty_report(report_path)
+            raise SystemExit(0)
+        if os.environ.get("RESIN_TAIL_BOUNDARY_ARM"):
+            from scripts.tail_boundary import run_tail_boundary
+
+            arm = os.environ["RESIN_TAIL_BOUNDARY_ARM"]
+            if groups is not None and not groups.is_driver:
+                _empty_report(report_path)
+                raise SystemExit(0)
+            try:
+                if rank == 0:
+                    run_tail_boundary(engine, raw, spec, checkpoint, options, arm)
+            finally:
+                _empty_report(report_path)
+            raise SystemExit(0)
+        # THE SEQUENCE GATE: many requests, one loaded engine, no reboots -- cold/warm/shared-prefix/mixed/batch
+        # arms and multi-suite runs (3k ordinary path, 20k CP4, 217k integration). Env-switched like the modes
+        # below, and it needs this harness for the ranks, the model load and the card claim.
+        if os.environ.get("RESIN_PREFILL_SEQ"):
+            from scripts.prefill_seq import run_prefill_seq
+
+            if groups is not None and not groups.is_driver:
+                _empty_report(report_path)
+                raise SystemExit(0)
+            try:
+                if rank == 0:
+                    run_prefill_seq(engine, raw, spec, checkpoint, options)
+            finally:
+                _empty_report(report_path)
+            raise SystemExit(0)
+        # THE 20k PREFILL GATE: solo vs batch-2 on the SAME request, plus the oracle's first token. Env-switched
+        # for the same reason as the modes below (an option is dropped through three signatures), and it needs
+        # this harness for the ranks, the model load and the card claim.
+        if os.environ.get("RESIN_PREFILL_GATE"):
+            from scripts.prefill_gate import run_prefill_gate
+
+            if groups is not None and not groups.is_driver:
+                _empty_report(report_path)
+                raise SystemExit(0)
+            try:
+                if rank == 0:
+                    run_prefill_gate(engine, raw, spec, checkpoint, options)
+            finally:
+                _empty_report(report_path)
+            raise SystemExit(0)
+        # THE CP4 POOL PROBE: one boot that both confirms the restored-prefix pool seed (a cache-hit prefill on
+        # a dirtied pool, with a seed-off negative control) and samples the intermittent decode flip
+        # (cold vs cache-hit arms, six repeats, the control prompt and the batch cohort). See
+        # scripts/cp4_pool_probe.py.
+        if os.environ.get("RESIN_CP4_POOL_PROBE"):
+            from scripts.cp4_pool_probe import run_cp4_pool_probe
+
+            if groups is not None and not groups.is_driver:
+                _empty_report(report_path)
+                raise SystemExit(0)
+            try:
+                if rank == 0:
+                    run_cp4_pool_probe(engine, raw, spec, checkpoint, options)
+            finally:
+                _empty_report(report_path)
+            raise SystemExit(0)
+        # THE MIXED-LENGTH PREFILTER GATE: one long row turns pfsel on while one short row keeps sparse off,
+        # gating c01edf0's per-column ix_visc on device (see scripts/mixed_prefilter_gate.py).
+        if os.environ.get("RESIN_MIXED_PREFILTER_GATE"):
+            from scripts.mixed_prefilter_gate import run_mixed_prefilter_gate
+
+            if groups is not None and not groups.is_driver:
+                _empty_report(report_path)
+                raise SystemExit(0)
+            try:
+                if rank == 0:
+                    run_mixed_prefilter_gate(engine, raw, spec, checkpoint, options)
+            finally:
+                _empty_report(report_path)
+            raise SystemExit(0)
+        # the needle gate is switched by an ENVIRONMENT variable, not an option: `run_benchmark` forwards the
+        # options through three signatures and a dict, and one of them drops a key it does not know
+        if os.environ.get("RESIN_NEEDLE_DEPTHS"):
+            from scripts.needle_mode import run_needle
+
+            # the followers serve the driver's requests and must not fall through to the sweep; every rank
+            # leaves the harness's result file behind, because the driver reads it after the spawn
+            if groups is not None and not groups.is_driver:
+                _empty_report(report_path)
+                raise SystemExit(0)
+            try:
+                if rank == 0:
+                    run_needle(engine, raw, spec, checkpoint, options)
+            finally:
+                _empty_report(report_path)
+            raise SystemExit(0)
         if options.get("grid"):
             _run_grid(
                 engine,
@@ -548,18 +1009,20 @@ def _run_rank(
                 budget=prefill_budget,
             )
         else:
-            # A seeded synthetic prompt avoids tokenization overhead and special
-            # token stops. Every replica has distinct, reproducible input tokens.
-            generator = torch.Generator().manual_seed(41 + rank)
-            prompt = torch.randint(
-                1000, min(30_000, raw.vocab_size), (capacity,), generator=generator
-            ).tolist()
+            # REAL TEXT ONLY: the sweep measures the workload's passages, with the workload's
+            # sampling. There is no synthetic prompt -- a seeded random token sequence is not a
+            # text, and a drafter's acceptance on it says nothing about prose or code.
+            workloads = _text_workloads(raw, spec, checkpoint, options)
+            if not workloads:
+                raise ValueError(
+                    "the benchmark measures real text: give --prompt-file NAME=PATH "
+                    "(scripts/fetch_bench_corpus.py --output bench/corpus)"
+                )
             run_sweep(
                 engine,
                 cases,
                 runner=observed,
-                prompt_tokens=prompt,
-                workloads=_text_workloads(raw, spec, checkpoint, options),
+                workloads=workloads,
                 warmup_steps=options["warmup_steps"],
                 measure_steps=options["measure_steps"],
                 gpu_count=topology.world_size,
@@ -589,6 +1052,10 @@ def _run_rank(
         except Exception:
             if not failed:
                 raise
+    # THE SKEW, before this rank goes: its last 128 gate arrivals, so the four ranks' logs can be compared index by
+    # index. A collective completes only when every rank has issued it, and no single rank's counters can show that.
+    _dump_arrivals(raw)
+    _dump_draft_times(raw)
     # Every rank exits together, so the runners release their cards together.
     if native is not None:
         raw.close()  # the followers stop serving
@@ -664,6 +1131,26 @@ def _run_grid(
     )
 
 
+# the env-switched gates: they bring their own prompts and do not run the sweep
+DIAGNOSTIC_MODES = (
+    "RESIN_TF_N",
+    "RESIN_TF_OUT",
+    "RESIN_ORACLE_REFERENCE",
+    "RESIN_ORACLE_DUMP_NEEDLE",
+    "RESIN_TAIL_BOUNDARY_ARM",
+    "RESIN_PREFILL_SEQ",
+    "RESIN_PREFILL_GATE",
+    "RESIN_CP4_POOL_PROBE",
+    "RESIN_MIXED_PREFILTER_GATE",
+    "RESIN_NEEDLE_DEPTHS",
+)
+
+
+def _diagnostic_mode() -> bool:
+    """Whether this run is one of the env-switched gates rather than a sweep."""
+    return any(os.environ.get(name) for name in DIAGNOSTIC_MODES)
+
+
 def _validate_configuration(model, cases, topology, options):
     from resin.bench import BenchCase
 
@@ -683,8 +1170,16 @@ def _validate_configuration(model, cases, topology, options):
             raise ValueError(f"{name} must be an integer >= {minimum}")
     if accepted_drafts is not None and type(accepted_drafts) is not int:
         raise ValueError("accepted_drafts must be an integer or None")
+    stated = options.get("context_capacity")
+    if stated is not None and (type(stated) is not int or stated < 1):
+        raise ValueError("context_capacity must be an integer >= 1, or omitted")
     if not 0 < options["gpu_memory_utilization"] < 1:
         raise ValueError("gpu_memory_utilization must be between zero and one")
+    if options.get("native_log_level") not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+        raise ValueError(
+            "native_log_level must be one of DEBUG, INFO, WARNING, ERROR, CRITICAL, not "
+            f"{options.get('native_log_level')!r}"
+        )
     check_cache_types(spec, options.get("cache_types"))
     if topology.world_size != spec.world_size:
         raise ValueError(f"{model} runs on {spec.world_size} Gaudi cards")
@@ -697,14 +1192,37 @@ def _validate_configuration(model, cases, topology, options):
         raise ValueError("numa must be 'auto', 'off', or 'required'")
     if not cases:
         raise ValueError("the benchmark needs at least one case")
-    for values in cases:
-        BenchCase(**values)
+    parsed = [BenchCase(**values) for values in cases]
     if (
         draft_tokens < 0
         or accepted_drafts is not None
         and not 0 <= accepted_drafts <= draft_tokens
     ):
         raise ValueError("accepted drafts must be between zero and draft tokens")
+    # THE PRODUCTION INVARIANTS, IN THE PARENT PROCESS, BEFORE A RANK EXISTS. `run_benchmark` calls this before
+    # `resin.process.spawn`, and a rank claims a card before it loads a weight (`_rank` -> `claim_card` ->
+    # `_run_rank` -> `_runner`), so a violating configuration is refused here at no cost: no card, no load, no
+    # artifact. The capacity comes from the cases and the prefix cache as the Engine will resolve it -- the raw
+    # `--prefix-cache` flag is NOT that value (see `_resolved_prefix_cache`), and capacity is NOT the case's
+    # context length (the harness reserves generated positions on top).
+    #
+    # `text` holds the knobs `run_benchmark` merges into the option names flat (`prompt_files`,
+    # `text_output_tokens`), and the CLI path calls this before that merge; `_context_capacity` reads them flat, so
+    # merge here too or the capacity the gate sees would differ from the capacity the runner is built for.
+    # THE CAPACITY THE ENGINE WILL ACTUALLY HAVE, which is not always the cases' own: `--context-capacity`
+    # states it on its own, and the gate must judge the value the Engine is built for, not the prompts'.
+    resolved = {**(options.get("text") or {}), **options}
+    if not resolved.get("prompt_files") and not _diagnostic_mode():
+        raise ValueError(
+            "the benchmark measures real text: give --prompt-file NAME=PATH "
+            "(scripts/fetch_bench_corpus.py --output bench/corpus)"
+        )
+    check_production(
+        spec,
+        draft_tokens=draft_tokens,
+        context_capacity=_engine_capacity(parsed, resolved),
+        prefix_cache=_resolved_prefix_cache(parsed, options),
+    )
 
 
 def run_benchmark(
@@ -726,9 +1244,12 @@ def run_benchmark(
     assistant_checkpoint: str | Path | None = None,
     progress_path: str | Path | None = None,
     text: dict | None = None,
-    step_transport: Literal["gloo", "native"] = "gloo",
+    step_transport: Literal["auto", "gloo", "socket", "native"] = "auto",
+    native_log_level: str = "WARNING",
     cache_types: tuple[str | None, str | None] | None = None,
     grid: dict | None = None,
+    prefix_cache: bool | None = None,
+    context_capacity: int | None = None,
 ) -> list[dict]:
     """One load and graph catalog for all compatible points in this sweep.
 
@@ -759,7 +1280,10 @@ def run_benchmark(
         numa=numa,
         trace_dir=trace_dir,
         step_transport=step_transport,
+        native_log_level=native_log_level,
         grid=grid,
+        prefix_cache=prefix_cache,
+        context_capacity=context_capacity,
         assistant_checkpoint=None
         if assistant_checkpoint is None
         else str(assistant_checkpoint),
@@ -800,17 +1324,52 @@ def run_benchmark(
             numa="off",
         )
         records = json.loads(output.read_text())
+        def _binding(rank: int):
+            """One rank's card binding, or None when it never wrote one.
+
+            A DIAGNOSTIC MODE EXITS FROM THE DISPATCH, and a rank that exits there still wrote its binding --
+            except when the mode's own work ended the process a different way. Reading unconditionally then
+            raised `FileNotFoundError: binding-0.json` AFTER a complete, valid gate report had been written, and
+            turned a passing run into exit code 1: the verdict and the harness's bookkeeping are different
+            facts and must not share an exit status.
+            """
+            path = output.with_name(f"binding-{rank}.json")
+            if not path.exists():
+                return None
+            try:
+                return json.loads(path.read_text())
+            except (OSError, ValueError):
+                return None
+
         placement = {
             "mode": numa,
-            "bindings": [
-                json.loads(output.with_name(f"binding-{rank}.json").read_text())
-                for rank in range(topology.world_size)
-            ],
+            "bindings": [_binding(rank) for rank in range(topology.world_size)],
         }
         for rank in range(topology.world_size):
             output.with_name(f"binding-{rank}.json").unlink(missing_ok=True)
+        # WHICH MODULE EACH RANK GOT, in one field: `map` is what was asked, `modules` what the device gave,
+        # rank by rank. Read the same way the bindings are -- one file a rank, written before the run and
+        # removed after it -- so a rank that never claimed a card reads None here instead of moving a column.
+        # A run whose cards are not recorded cannot be compared to one whose are.
+        devices = [
+            _card_identity(output, rank) for rank in range(topology.world_size)
+        ]
+        cards = {
+            "map": _asked_cards(),
+            "modules": [None if device is None else device["module"] for device in devices],
+            # THE FULL IDENTITY A RANK, so no reader has to convert between numberings: the module (the
+            # identity), the accel index `rg_init` was given, and the PCI address the NUMA binding and
+            # `hl-smi` name.
+            "devices": devices,
+            # THE VENDOR TOOL'S OWN NUMBERING, measured once: `{hl-smi index: module id}`. A dump names
+            # cards by that index, so a run recorded only in modules cannot be read beside one.
+            "hl_smi": hl_smi_map(),
+        }
+        for rank in range(topology.world_size):
+            output.with_name(f"card-{rank}.json").unlink(missing_ok=True)
         for record in records:
             record["numa"] = placement
+            record["cards"] = cards
         if progress_path is not None:
             pending = output.with_suffix(output.suffix + ".tmp")
             pending.write_text(json.dumps(records))
@@ -930,6 +1489,15 @@ def argument_parser() -> argparse.ArgumentParser:
         help="initial decode context lengths (default: 8192)",
     )
     parser.add_argument(
+        "--context-capacity",
+        type=int,
+        metavar="TOKENS",
+        help="the Engine's context capacity, stated on its own (default: derived from the longest prompt plus "
+        "the generated positions the harness reserves). A case's --context-lengths is a PROMPT LENGTH and the "
+        "harness prefills it; the capacity is how much context the KV arena and the scheduler admit. Use this "
+        "to measure the shipping 512k capacity without prefilling 512k tokens",
+    )
+    parser.add_argument(
         "--batch-sizes",
         type=_integers,
         help="requests per attention-DP replica for both phases; phase-specific options take precedence",
@@ -944,6 +1512,15 @@ def argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--shared-prefix-tokens", type=int, default=0)
     parser.add_argument(
+        "--prefix-cache",
+        action="store_true",
+        default=None,
+        help="force the prefix cache on (the shipping server's default). Otherwise it is on only "
+        "for a --grid run or a nonzero --shared-prefix-tokens, which is the historical behaviour; "
+        "the flag matters because the cache also sets the checkpoint alignment the prefill chunker "
+        "rounds to",
+    )
+    parser.add_argument(
         "--draft-tokens",
         type=_draft_list,
         help="draft positions; defaults to model configuration. With --grid, 0,K measures "
@@ -953,6 +1530,16 @@ def argument_parser() -> argparse.ArgumentParser:
         "--accepted-drafts",
         type=int,
         help="force this many accepted drafts per step; omit for natural acceptance",
+    )
+    parser.add_argument(
+        "--needle-depths",
+        default=None,
+        help="run the needle gate instead of a timing sweep: comma-separated context depths",
+    )
+    parser.add_argument("--needle-seeds", type=int, default=8, help="needle cases a depth")
+    parser.add_argument("--seed-base", type=int, default=0, help="first needle seed")
+    parser.add_argument(
+        "--answer-tokens", type=int, default=16, help="greedy tokens a needle answer may take"
     )
     parser.add_argument("--warmup-steps", type=int, default=5)
     parser.add_argument("--measure-steps", type=int, default=20)
@@ -969,7 +1556,7 @@ def argument_parser() -> argparse.ArgumentParser:
             help=f"type of the {kind.upper()} cache pages (default: the model's)",
         )
     text = parser.add_argument_group(
-        "real text", "decode real passages in place of the synthetic prompt"
+        "real text", "the passages the sweep and the grid measure (--prompt-file is required)"
     )
     text.add_argument(
         "--prompt-file",
@@ -1051,11 +1638,29 @@ def argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--numa", choices=("auto", "off", "required"), default="auto")
     parser.add_argument(
-        "--step-transport",
-        choices=("gloo", "native"),
-        default="gloo",
-        help="how a multi-card model's ranks exchange each step: Gloo (the Python DistributedWorker), or native: "
-        "rank 0's native executor sends each runner call to the others (Qwen3.5/3.8, DeepSeek-V4.1 and GLM-5.3-Flash)",
+        "--step-transport",        choices=("auto", "gloo", "socket", "native"),
+        default="auto",
+        help="how a multi-card model's ranks exchange each step: auto (the SERVER's default, and now this bench's: "
+        "socket when every rank of a replica is on one Linux host with attention DP 1, else Gloo), socket (the "
+        "host shared-memory transport, which is what production picks on a one-host box), gloo (the Python "
+        "DistributedWorker over torch Gloo), or native (rank 0's native executor sends each runner call to the "
+        "others; Qwen3.5/3.8, DeepSeek-V4.1 and GLM-5.3-Flash). This defaulted to gloo, so a run with no flag "
+        "measured the Gloo control plane while the server ships socket on this box -- a slower path, though the "
+        "size of the gap is not settled (the two arms that exist are on different commits). The resolved "
+        "transport is recorded in the artifact's metadata",
+    )
+    parser.add_argument(
+        "--native-log-level",
+        dest="native_log_level",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
+        default="WARNING",
+        help="the NATIVE crates' log level (the Python logging name; the crate maps it to a Rust filter). "
+        "Not to be confused with --log-level, which is Synapse's own integer level. The bench used to set no "
+        "level at all, and the crate defaults to Off, so every native warning was silently dropped on every "
+        "run -- a drafter producing nothing for 130 verify steps warned and the warning went nowhere. WARNING "
+        "shows those; INFO also shows the per-step native diagnostics; CRITICAL SILENCES native records "
+        "entirely (the crate maps anything above error to Off). The resolved level is recorded in the "
+        "artifact's metadata",
     )
     parser.add_argument(
         "--trace-dir",
@@ -1063,6 +1668,13 @@ def argument_parser() -> argparse.ArgumentParser:
         help="capture two untimed passes per case, then merge driver-rank Perfetto traces",
     )
     parser.add_argument("--output", type=Path, default=Path("bench/results.jsonl"))
+    parser.add_argument(
+        "--progress-path",
+        type=Path,
+        help="retain the completed cases here, as a JSON array, so a run that fails late still keeps the "
+        "cases it finished (run_benchmark's `progress_path`). The parameter has existed with no way to reach "
+        "it from the command line, which made the capability unusable; the file must be new",
+    )
     parser.add_argument(
         "--plot", action="store_true", help="plot measured results after writing JSONL"
     )
@@ -1173,6 +1785,8 @@ def _configuration(args):
     options = dict(
         draft_tokens=max(drafts),
         grid=grid,
+        prefix_cache=args.prefix_cache,
+        context_capacity=args.context_capacity,
         accepted_drafts=args.accepted_drafts,
         warmup_steps=args.warmup_steps,
         measure_steps=args.measure_steps,
@@ -1182,7 +1796,13 @@ def _configuration(args):
         else args.gpu_memory_utilization,
         overlap=args.overlap,
         numa=args.numa,
+
         step_transport=args.step_transport,
+        native_log_level=args.native_log_level,
+        # THE FLAG THAT DID NOT EXIST. `run_benchmark` has taken `progress_path` since it was written, with the
+        # docstring "retains a JSON array of completed cases even if a later case or worker fails", and nothing
+        # in `add_argument` reached it -- a capability nobody could invoke from the command line.
+        progress_path=args.progress_path,
         cache_types=(args.cache_type_k, args.cache_type_v),
         text=dict(
             tokenizer_checkpoint=None
@@ -1199,6 +1819,13 @@ def _configuration(args):
             render_options=args.render_options,
             skip_unfit=args.skip_unfit or grid is not None,
             phases=phases,
+            # the needle gate travels inside `text`, which `run_benchmark` already forwards verbatim
+            needle_depths=None
+            if args.needle_depths is None
+            else [int(v) for v in str(args.needle_depths).split(",") if v.strip()],
+            needle_seeds=args.needle_seeds,
+            seed_base=args.seed_base,
+            answer_tokens=args.answer_tokens,
         ),
     )
     _validate_configuration(spec.name, cases, parallelism, options)
@@ -1215,6 +1842,10 @@ def main(argv=None) -> None:
         spec, cases, topology, options = _configuration(args)
     except (ValueError, TypeError) as error:
         parser.error(str(error))
+    # THE PARENT SETS IT TOO, before any rank spawns: it covers anything the parent itself logs natively, and it
+    # is the one place a caller can see the level resolved. The RANKS need their own call (`_rank`) -- `spawn`
+    # does not inherit a Rust global -- so this line alone would still leave a blind bench log.
+    apply_log_level(options["native_log_level"])
     options["metadata"] = source_metadata()
     checkpoint = require_checkpoint(
         spec,

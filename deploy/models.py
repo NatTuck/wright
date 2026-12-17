@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,9 +19,44 @@ from deploy.checkpoint_cache import (
     checkpoint_is_complete,
     publish_checkpoint,
 )
+from deploy.production import check_production
 
 GLM53_ZAI_REVISION = "46a050bec13002ad29ee795c16e61cf4fa3c4a9c"
 ML4_GGUF_QUANT = "UD-Q4_K_XL"  # the GGUF quantization the Gaudi lq GEMVs run
+# THE CP4 ROUND: `4 * cp4.TP` = 4,096 tokens at the shipped 1,024 tokens per rank. A literal, because this module
+# is shared with CUDA deployments where the Gaudi package is not installed; `cp4.TP` is the one shipped width and
+# `test_the_preset_chunk_is_the_cp4_round` pins this equal to it, so the two cannot drift.
+CP4_TP = 1024
+CP4_ROUND = 4 * CP4_TP
+
+
+def _ds41_prefill_unit(spec: "ModelSpec") -> int:
+    """The DSv4.1 prefill row width this preset is built for, in tokens.
+
+    On the FOUR-card shipping shape CP4 is the DEFAULT prefill and a round is `4 * tp` = 4,096 tokens, so the
+    chunk must be a multiple of 4,096. Every other shape (the eight-card preset, or a 1-card diagnostic) serves
+    the ordinary full-layer path and its row is the largest ordinary bucket, 2,048 -- as does a four-card run
+    whose debug switch `DEBUG_DISABLE_RESIN_DS41_CP4` turned CP4 off. The Gaudi package is absent on CUDA hosts,
+    where the static answer stands.
+    """
+    try:
+        from resin_models_gaudi.deepseek_v41 import cp4 as C4
+
+        return C4.row_tokens(C4.TP) if C4.enabled(spec.world_size) else 2048
+    except Exception:  # noqa: BLE001 - shared with deployments that do not install the Gaudi package
+        return CP4_ROUND if spec.world_size == 4 else 2048
+
+
+# The API-facing model name a family serves under when no --alias is given. The DeepSeek-V4.1 checkpoints are
+# versioned (1017, 1214) while the served model is one family with one stable name, so a client does not have
+# to know which checkpoint is mounted.
+SERVED_FAMILY_NAMES = {"deepseek_v41": "deepseek-ai/deepseek-flash"}
+
+
+def default_served_name(spec: "ModelSpec | str") -> str:
+    """The served name for ``spec`` (a preset or its name) when no ``--alias`` was given."""
+    spec = get_model(spec)
+    return SERVED_FAMILY_NAMES.get(spec.family, spec.repo_id)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -80,6 +116,12 @@ class ModelSpec:
     recipe: str | None = None
     # Defaults for the chat recipe, as (name, value) pairs.
     recipe_options: tuple[tuple[str, Any], ...] = ()
+    # DeepSeek-V4.1 Engram: "card" shards the lookup tables across the cards; "host" keeps them in
+    # host RAM (a shared mmap of the checkpoint shards) and gathers/dequantizes the rows per step in
+    # the native fill. "host" is what fits the tables on 4 cards at 512k context.
+    engram: str = "card"
+    engram_gather: str = "auto"
+    engram_prewarm: bool = False
 
     @property
     def repo_id(self) -> str:
@@ -120,13 +162,15 @@ MODEL_SPECS = {
             repo_id="Qwen/Qwen3.8-27B-FP8",
             revision="017b9c7af6b5689d5dd426a76e0bc077eb5ca20a",
             directory="",
+            # The MTP weights are listed in the safetensor index, as `mtp.safetensors` in the
+            # official release or inside a numbered shard in a compressed-tensors export, so the
+            # index check below covers them. check_gaudi_drafts decides whether drafts can run.
             required_files=(
                 "config.json",
                 "generation_config.json",
                 "tokenizer.json",
                 "tokenizer_config.json",
                 "preprocessor_config.json",
-                "mtp.safetensors",
             ),
             patterns=(
                 "*.json",
@@ -143,7 +187,11 @@ MODEL_SPECS = {
         context_length=32_768,
         max_batch_size=64,
         draft_tokens=2,
-        media=False,
+        # Qwen3.8-27B's vision tower runs on the card and answers the accuracy set 19/19
+        # (docs/vision.md). `image_warmup` compiles and loads the image path at startup, so
+        # the first image request does not pay a compile. The dense presets below have none.
+        media=True,
+        image_warmup=True,
     ),
     # The smaller dense Qwen3.5 models, in FP8 from a third party, with no MTP weights.
     **{
@@ -271,7 +319,12 @@ MODEL_SPECS = {
         )
         for name, ranks in (("qwen4_exp-gaudi2", 8), ("qwen4_exp-gaudi2-tp4", 4))
     },
-    # Text only: no vision tower. 8 cards; DSpark drafting with --draft-tokens 1..5.
+    # 8 cards; DSpark drafting with --draft-tokens 1..5. `media=False`: vision is on the 4-card
+    # preset only. Turning it on here needs the same four pieces the 4-card preset has - the
+    # splicing embed graph for this model's chunk buckets (it is per-bucket, so eight more recipes
+    # compile), `img`/`img_span` in its io (42 MB a rank), the runner's `_prepare_media` wired to
+    # this preset's executor, and the tower's recipe cache sized for it - plus a gate run on eight
+    # cards, which has not been done. See docs/dsv41-vision.md.
     "deepseek_v41-gaudi2": ModelSpec(
         name="deepseek_v41-gaudi2",
         family="deepseek_v41",
@@ -294,6 +347,112 @@ MODEL_SPECS = {
         draft_tokens=0,
         prefill_chunk_size=2048,
         media=False,
+    ),
+    # 4 cards, 512k context, batch 1-8: the 188.8 GiB Engram tables do not fit on 4 cards (47.2 GiB/card
+    # of table crowds out the KV arena), so they stay in host RAM (a shared mmap of the checkpoint
+    # shards) and the native fill gathers/dequantizes the rows per step. Host-only; prewarm makes the
+    # gather RAM-resident. This preset carries the vision tower (`media=True`): an image prompt's
+    # prefill chunk runs the tower and splices its span into the embedding stream.
+    "deepseek_v41-gaudi2-tp4": ModelSpec(
+        name="deepseek_v41-gaudi2-tp4",
+        family="deepseek_v41",
+        accelerator="gaudi2",
+        checkpoint=Checkpoint(
+            repo_id="deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            revision="1bae0e1088993b9b82de08f59de5be5a34e42170",
+            directory="",
+            required_files=("config.json", "tokenizer.json", "tokenizer_config.json"),
+            patterns=("*.json", "model*.safetensors"),
+        ),
+        model_mount="/models/deepseek-v41-flash-1017",
+        model_volume="resin-deepseek-v41-flash-1017-models-v1",
+        gpu="HL-225",
+        label="deepseek_v41-gaudi2-tp4",
+        world_size=4,
+        attn_tp=4,
+        context_length=512_000,
+        max_batch_size=8,
+        # DSPARK IS THE PRODUCTION DECODE, and 3 with media=True is safe because a draft step is
+        # media-INDEPENDENT -- `fill_draft` applies NO image mask, and it must not. The Engram launches exist only
+        # at the backbone's `engram_layers` (1 and 14), and the DSpark stages (n_layers .. n_layers+stages-1) are
+        # not among them, so no draft-stage graph reads the Engram tables and no draft step hashes anything;
+        # `fill_impl` masks `tok` because `tok` feeds the Engram hash, while the draft's `tok` feeds the draft
+        # attention's own inputs, so masking it would CHANGE what the drafter conditions on rather than align it.
+        # An earlier version of this comment claimed the opposite (a masked anchor written as PAD); that mechanism
+        # never existed, and `test_a_draft_step_is_media_INDEPENDENT` is the guard that keeps it from coming back.
+        draft_tokens=3,
+        # A MULTIPLE OF A CP4 ROUND (`PREFILL_CHUNK_SIZE = CP4_WRITE` = 4096 at TP=1024). 2048 satisfied that
+        # invariant only while CP4 was OFF: with CP4 on the runner refuses it with "prefills in
+        # multiples of 4096-token chunks", so the production preset could not boot the path it exists to serve.
+        prefill_chunk_size=4096,
+        media=True,
+        engram="host",
+        engram_gather="mmap",
+        engram_prewarm=True,
+    ),
+    # The same 4-card 512k box as `-tp4` WITHOUT the vision tower. Everything else is identical (host Engram,
+    # mmap gather, prewarm, TP4, 512k, the CP4 round), so a run on this preset against a run on `-tp4` differs in
+    # the vision tower and nothing else -- which is what it is for: it is the only way to measure what media costs.
+    #
+    # IT IS NOT AN ADMISSION WORKAROUND, and this comment said it was. The claim was that CP4 admission refuses
+    # media by name (the tower's grid beyond the shared recipe-workspace slot) and admits text with 1.54 GiB to
+    # spare. The production boot at 512k capacity with media ON refused nothing: every rank printed
+    # `CP4 admission: available 10.30 GiB, needed 10.00 GiB -> fits` and the replication gate passed 40 layers
+    # byte-for-byte (arena 5.7063 GiB). Whatever the tower's workspace costs, it is inside the 0.30 GiB the
+    # ledger leaves, and a preset chosen to dodge a refusal that does not happen would have been a text-only
+    # arm masquerading as the product.
+    #
+    # AND THE MEDIA COST THIS PRESET WAS BUILT TO MEASURE IS NOT DETECTABLE. The first pair on it -- 2026-12-13,
+    # 16k, batch 1, DSpark off, on a build whose step was 34.5 ms -- read 34.5 ms/step here against 38.0 ms/step
+    # with media, +3.5 ms, ~10 %, and that figure has been carried forward since as "what media costs". At
+    # `99acaf3` it is not there. The two runs are the SAME COMMIT, same day, same transport (socket), same
+    # `load_seconds` (221.4 s): media-OFF 20:29-20:37 UTC, media-ON 20:56-21:12 UTC, 19 minutes apart. That is
+    # about as close to a paired A/B as two boots get, and it is stronger than "two runs on different days" -- the
+    # first version of this paragraph said the latter, and it was wrong.
+    #
+    # LIKE FOR LIKE, means on both sides (`median` and `mean` were mixed in the first version, which made the
+    # percentages reproduce from neither column): batch 1, 13.77 ms with media against 13.67 ms without,
+    # +0.10 ms / +0.73 %; batch 2, 18.22 against 18.58, -0.36 ms / -1.9 %. The medians agree (13.80 vs 13.70,
+    # +0.73 %; 18.34 vs 18.81, -2.5 %). A 3.5 ms cost on today's 13.8 ms step would be a quarter of it; what is
+    # measured is 0.1 ms, under one percent.
+    #
+    # AND THE SPREAD BETWEEN RUNS OF ONE BUILD IS ~16 %, so 0.1 ms is well inside it. The honest statement is "no
+    # media cost is detectable at this build", not "media is free". A true interleaved A/B -- A,B,A,B, at least 3
+    # reps each, reporting the spread -- has not been run, and until it is, no media-cost figure should be quoted
+    # from this preset.
+    "deepseek_v41-gaudi2-tp4-text": ModelSpec(
+        name="deepseek_v41-gaudi2-tp4-text",
+        family="deepseek_v41",
+        accelerator="gaudi2",
+        checkpoint=Checkpoint(
+            repo_id="deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            revision="1bae0e1088993b9b82de08f59de5be5a34e42170",
+            directory="",
+            required_files=("config.json", "tokenizer.json", "tokenizer_config.json"),
+            patterns=("*.json", "model*.safetensors"),
+        ),
+        model_mount="/models/deepseek-v41-flash-1017",
+        model_volume="resin-deepseek-v41-flash-1017-models-v1",
+        gpu="HL-225",
+        label="deepseek_v41-gaudi2-tp4-text",
+        world_size=4,
+        attn_tp=4,
+        context_length=512_000,
+        max_batch_size=8,
+        # DSpark on here too, so a diagnostic run cannot report a decode number that is silently
+        # non-speculative. This preset stays TEXT-ONLY (`media=False`) and is not the production one.
+        draft_tokens=3,
+        # One CP4 round a step: a round is `4 * cp4.TP` = 4,096 tokens, so the Engine hands the runner the
+        # round's whole span and the ORDINARY arm splits it into its own 2048-token chunks internally. Both arms
+        # therefore see the same prompt in one Engine step, which is what makes the paired comparison a paired
+        # one. `CP4_ROUND` is the same number in this process and in the engine, and neither reads an
+        # environment variable for it (`cp4.TP` is the one shipped width; the pinning test is
+        # `test_the_preset_chunk_is_the_cp4_round`).
+        prefill_chunk_size=CP4_ROUND,
+        media=False,
+        engram="host",
+        engram_gather="mmap",
+        engram_prewarm=True,
     ),
     # Text only: the GGUF has no Pixtral tower; the tokenizer and chat template come from
     # the official release (its vocabulary equals the GGUF's, id for id).
@@ -372,6 +531,9 @@ def download_checkpoint(model: str | ModelSpec, *, metadata_only: bool = False) 
     The caller owns Modal volume reload/commit, so this also works on local paths.
     """
     spec = get_model(model)
+    # BEFORE ANY CARD IS CLAIMED: the production invariants this call site can see (media, drafts, capacity).
+    # The prefix cache is an Engine option and is checked where it is resolved.
+    reject_debug_only(spec)
     started, inventory, cache_hit = time.perf_counter(), {}, True
     for checkpoint, path in checkpoint_parts(spec):
         try:
@@ -462,7 +624,13 @@ def require_checkpoint(
 
 def warm_engine(engine, recipe, spec: ModelSpec, rank: int = 0) -> None:
     """Run a short greedy request (and an image one on presets that warm their media
-    tower) through a fresh engine before it serves."""
+    tower) through a fresh engine before it serves.
+
+    The text warmup failing is fatal - something is broken and the server must not come up
+    pretending otherwise. The image warmup failing is not: a bad checkpoint, a missing
+    preprocessor config or a grid that will not compile should cost the image feature, not
+    the whole server, so it warns and continues.
+    """
     import numpy as np
 
     from resin import SamplingParams
@@ -470,7 +638,8 @@ def warm_engine(engine, recipe, spec: ModelSpec, rank: int = 0) -> None:
 
     # Exercise several decode steps, rather than ending after a one-word reply.
     content = [Text("Count from 1 to 100.")]
-    for image_input in (False, True) if spec.image_warmup else (False,):
+
+    def warm_one(image_input: bool) -> None:
         lease = None
         # This function runs only on attention replica drivers. Warm each
         # replica's image tower; round-robin or sticky HTTP routing may use any
@@ -503,6 +672,18 @@ def warm_engine(engine, recipe, spec: ModelSpec, rank: int = 0) -> None:
         if lease is not None:
             lease.take_result()
 
+    for image_input in (False, True) if spec.image_warmup else (False,):
+        try:
+            warm_one(image_input)
+        except Exception as error:  # noqa: BLE001 - a warmup must not decide the server's fate
+            if not image_input:
+                raise
+            warnings.warn(
+                f"image warmup failed, so this server will serve text only: {error!r}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
 
 # the families whose ranks can exchange their steps natively (``--step-transport native``: no Gloo after the start)
 NATIVE_RANK_FAMILIES = ("qwen3_5", "deepseek_v41", "glm5_3_flash")
@@ -533,6 +714,40 @@ def check_cache_types(
     return (k or kinds[0], v or kinds[0])
 
 
+DEBUG_ONLY_ENV = "ENABLE_DEBUG_ONLY_CONFIGS"
+
+
+def reject_debug_only(spec: "ModelSpec") -> None:
+    """Refuse a DEBUG-ONLY DSv4.1 configuration unless the environment says it is deliberate.
+
+    THE PRODUCTION CONFIGURATION IS THE MEDIA PRESET WITH DSPARK. A text-only preset (`media=False`) or
+    `draft_tokens=0` is not a cheaper production: it is a different pipeline (no vision tower, non-speculative
+    decode), and this campaign has already paid for the confusion twice -- a whole cold artifact whose decode
+    column was non-speculative because the preset defaulted to 0, and a CP4 arm that was text-only while the
+    product carries the vision tower. CP4 prefill correctness NEVER required media off.
+
+    The refusal names which condition tripped, because "debug-only" alone would hide the difference between a
+    text-only preset and a DSpark-off one. It runs BEFORE any card is claimed or model loaded, so a wrong
+    configuration costs nothing.
+    """
+    if spec.family != "deepseek_v41":
+        return
+    if os.environ.get(DEBUG_ONLY_ENV, "").strip().lower() in ("1", "true", "yes", "on"):
+        return
+    problems = []
+    if not spec.media:
+        problems.append("media=False (text-only: no vision tower)")
+    if not spec.draft_tokens:
+        problems.append("draft_tokens=0 (DSpark off: non-speculative decode)")
+    if problems:
+        raise ValueError(
+            f"{spec.name} is a DEBUG-ONLY configuration for the DSv4.1 production family: "
+            + "; ".join(problems)
+            + f". Set {DEBUG_ONLY_ENV}=1 to run it deliberately. A debug configuration may never be used for "
+            "CP4 correctness or production claims."
+        )
+
+
 def create_runner(
     model: str | ModelSpec,
     checkpoint: str | Path | None = None,
@@ -549,13 +764,20 @@ def create_runner(
     defer_cache: bool = False,
     native_ranks=None,
     cache_types: tuple[str | None, str | None] | None = None,
+    engram: str | None = None,
+    engram_gather: str | None = None,
+    engram_prewarm: bool | None = None,
 ):
     """Construct one runner with model-specific cache geometry and draft support.
     ``defer_cache``: load the weights only, for a card that several models share (the runner's
     ``attach`` gives it the shared cache arena). ``native_ranks``: a Qwen3.5/3.8 rank's
     ``resin._resin.GaudiRanks`` (``--step-transport native``), in place of ``groups``.
-    ``cache_types``: the types of the K and V cache pages (``kv_cache_types``; None: the model's)."""
+    ``cache_types``: the types of the K and V cache pages (``kv_cache_types``; None: the model's).
+    ``engram``/``engram_gather``/``engram_prewarm``: DeepSeek-V4.1 Engram overrides (None: the preset's)."""
     spec = get_model(model)
+    # BEFORE ANY CARD IS CLAIMED: a debug-only configuration must cost nothing.
+    reject_debug_only(spec)
+    check_production(spec, draft_tokens=draft_tokens, context_capacity=context_length)
     checkpoint = spec.path if checkpoint is None else Path(checkpoint)
     return _create_gaudi_runner(
         spec,
@@ -576,6 +798,9 @@ def create_runner(
         defer_cache=defer_cache,
         native_ranks=native_ranks,
         cache_types=check_cache_types(spec, cache_types),
+        engram=engram,
+        engram_gather=engram_gather,
+        engram_prewarm=engram_prewarm,
     )
 
 
@@ -595,6 +820,9 @@ def _create_gaudi_runner(
     defer_cache: bool = False,
     native_ranks=None,
     cache_types: tuple[str, str] = ("bf16", "bf16"),
+    engram: str | None = None,
+    engram_gather: str | None = None,
+    engram_prewarm: bool | None = None,
 ):
     """One Gaudi card per rank, selected by ``hpu:N`` (its accel index) or the first free one.
     ``cache_types``: checked by ``check_cache_types``; only Qwen3.5/3.8 has a choice."""
@@ -602,6 +830,18 @@ def _create_gaudi_runner(
         raise ValueError(f"{spec.name} does not share a card with other models yet")
     if native_ranks is not None and spec.family not in NATIVE_RANK_FAMILIES:
         raise ValueError(f"{spec.name} has no native rank dispatch")
+    # Engram flags are DeepSeek-V4.1-only; resolve overrides against the preset.
+    if (engram is not None or engram_gather is not None or engram_prewarm is not None) and (
+        spec.family != "deepseek_v41"
+    ):
+        raise ValueError(f"{spec.name} has no Engram tables (--engram/--engram-gather/--engram-prewarm)")
+    engram = spec.engram if engram is None else engram
+    engram_gather = spec.engram_gather if engram_gather is None else engram_gather
+    engram_prewarm = spec.engram_prewarm if engram_prewarm is None else engram_prewarm
+    if engram not in ("card", "host"):
+        raise ValueError(f"engram {engram!r}: 'card' or 'host'")
+    if engram_gather not in ("pooled", "mmap", "auto"):
+        raise ValueError(f"engram_gather {engram_gather!r}: 'pooled', 'mmap' or 'auto'")
     if spec.family == "glm5_3_flash":
         from resin_models_gaudi.glm5_3_flash.runner import (
             PREFILL_CHUNK_SIZES,
@@ -632,13 +872,13 @@ def _create_gaudi_runner(
         )
     if spec.family == "deepseek_v41":
         from resin_models_gaudi.deepseek_v41.runner import (
-            PREFILL_CHUNK_SIZE,
             DeepSeekV41GaudiRunner,
         )
 
-        if prefill_chunk_size != PREFILL_CHUNK_SIZE:
+        unit = _ds41_prefill_unit(spec)
+        if prefill_chunk_size <= 0 or prefill_chunk_size % unit != 0:
             raise ValueError(
-                f"{spec.name} prefills in {PREFILL_CHUNK_SIZE}-token chunks"
+                f"{spec.name} prefills in multiples of {unit}-token chunks"
             )
         return DeepSeekV41GaudiRunner(
             str(checkpoint),
@@ -650,6 +890,10 @@ def _create_gaudi_runner(
             num_layers=num_layers,
             draft_tokens=draft_tokens,
             defer_cache=defer_cache,
+            engram=engram,
+            engram_prewarm=engram_prewarm,
+            prefill_chunk_size=prefill_chunk_size,
+            media=spec.media,
         )
     if spec.family == "qwen4_exp":
         from resin_models_gaudi.qwen4_exp.runner import (
@@ -722,6 +966,8 @@ def _create_gaudi_runner(
         groups=groups,
         native_ranks=native_ranks,
         cache_types=cache_types,
+        # the preset decides: a text-only deployment does not compile the media embed graph
+        media=spec.media,
     )
 
 
@@ -836,6 +1082,19 @@ def checkpoint_weight_bytes(spec: ModelSpec, checkpoint: Path) -> int:
     )
 
 
+def engram_table_bytes(spec: ModelSpec, checkpoint: Path) -> int:
+    """The Engram lookup tables' file bytes — ``sum(engram_num_embeddings) * 264`` (256 E4M3 codes +
+    8 E8M0 scale bytes per row). Host-Engram keeps these in host RAM, not on the cards, so the fit
+    check subtracts them from the card weight share. 0 for families without Engram tables."""
+    if spec.family != "deepseek_v41":
+        return 0
+    import json
+
+    cfg = json.loads((checkpoint / "config.json").read_text())
+    text = cfg.get("text_config", cfg)
+    return sum(text.get("engram_num_embeddings", [])) * 264
+
+
 def validate_gaudi_options(
     spec: ModelSpec,
     *,
@@ -858,9 +1117,9 @@ def validate_gaudi_options(
         if assistant is not None:  # up to the drafts the drafter's block makes
             drafts = range(default_draft_tokens(spec, assistant) + 1)
     elif spec.family == "deepseek_v41":
-        from resin_models_gaudi.deepseek_v41.runner import MAX_BATCH, PREFILL_CHUNK_SIZE
+        from resin_models_gaudi.deepseek_v41.runner import MAX_BATCH
 
-        drafts, chunks = range(6), (PREFILL_CHUNK_SIZE,)  # DSpark drafts blocks of 5
+        drafts, chunks = range(6), (_ds41_prefill_unit(spec),)  # DSpark drafts blocks of 5
     elif spec.family == "mistral_large4":
         from resin_models_gaudi.mistral_large4.dspark import DEPTH
         from resin_models_gaudi.mistral_large4.runner import MAX_BATCH
@@ -885,10 +1144,12 @@ def validate_gaudi_options(
         raise ValueError(
             f"{spec.name} takes --draft-tokens {', '.join(map(str, drafts))}, got {draft_tokens}"
         )
-    if chunks is not None and prefill_chunk_size not in chunks:
+    if chunks is not None and (
+        prefill_chunk_size <= 0 or prefill_chunk_size % min(chunks) != 0
+    ):
         raise ValueError(
-            f"{spec.name} takes --prefill-chunk-size {', '.join(map(str, chunks))}, "
-            f"got {prefill_chunk_size}"
+            f"{spec.name} takes a --prefill-chunk-size that is a multiple of "
+            f"{', '.join(map(str, chunks))}, got {prefill_chunk_size}"
         )
 
 
@@ -1019,6 +1280,51 @@ def model_capabilities(
     )
 
 
+class StillImageRecipe:
+    """A media recipe whose runner serves one still image per prompt.
+
+    Multiple images and video are refused at render time: a media request the
+    runner cannot place has no per-request error channel - an exception inside
+    ``runner.forward`` kills the inference actor and the server with it, where a
+    render error is an ordinary bad request.
+    """
+
+    def __init__(self, recipe) -> None:
+        self._recipe = recipe
+
+    @property
+    def stop_token_ids(self):
+        return self._recipe.stop_token_ids
+
+    @property
+    def tokenizer(self):
+        return self._recipe.tokenizer
+
+    @property
+    def reasoning_efforts(self):
+        # `model_capabilities` (below) reports the recipe's reasoning_effort levels, and it is called on
+        # the served path (`serving.py:903,1059,1071,1338,1507,1919`), so a media recipe must answer it
+        # like `TextOnlyRecipe` does (its `reasoning_efforts` property, above).
+        return self._recipe.reasoning_efforts
+
+    def render(self, messages, *, tools=(), options=None):
+        prompt = self._recipe.render(messages, tools=tools, options=options)
+        media = prompt.media
+        if media is not None:
+            import numpy as np
+
+            grids = np.asarray(media.image_grid_thw)
+            if grids.shape[0] != 1 or int(grids[0, 0]) != 1:
+                raise ValueError(
+                    "this preset serves one still image per prompt; "
+                    "multiple images and video are not supported yet"
+                )
+        return prompt
+
+    def create_parser(self, prompt):
+        return self._recipe.create_parser(prompt)
+
+
 def create_recipe(
     model: str | ModelSpec,
     checkpoint: str | Path | None = None,
@@ -1045,6 +1351,27 @@ def create_recipe(
             get_native_recipe(
                 name,
                 Tokenizer.from_file(str(path / "tokenizer.json")),
+                **dict(spec.recipe_options),
+            )
+        )
+    if spec.family == "qwen3_5":
+        # The vision tower needs no AutoProcessor. `media::qwen::Config` on the Rust side is
+        # exactly the checkpoint's own preprocessor_config.json - both structs are
+        # #[serde(default)], so absent keys take their defaults and the processor_class keys
+        # are ignored - so the file goes straight in as media_config. Keeping transformers
+        # out of this path is what lets the gaudi group serve images at all.
+        from tokenizers import Tokenizer
+
+        preprocessor = path / "preprocessor_config.json"
+        if not preprocessor.exists():
+            raise FileNotFoundError(
+                f"{preprocessor}: the vision tower takes its image processor config from here"
+            )
+        return StillImageRecipe(
+            get_native_recipe(
+                name,
+                Tokenizer.from_file(str(path / "tokenizer.json")),
+                media_config=json.loads(preprocessor.read_text()),
                 **dict(spec.recipe_options),
             )
         )

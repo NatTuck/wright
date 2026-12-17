@@ -1,12 +1,16 @@
 """The native draft policy (``resin._resin.GlmDraftPolicy``, ``resin_gaudi::draft_choice``) against
 ``draft_choice.DraftChoice``: the same random traces of decode steps (rows joining and leaving, acceptance, step
-times with spikes, shared tables) give the same decision at every step, in every mode, with and without sharing.
-And the policy as the executor builds it: a native rank group's driver decides with the step times it measures, and
-ranks without one with the first rank's."""
+times with spikes) give the same decision at every step, in every mode.
+
+And the property both of them now have to have: THE DECISION READS NO MEASUREMENT. The policy used to decide with
+each rank's own measured step times, and on a tensor-parallel model that is a rank-local input to a rank-global
+decision -- the ranks issued different numbers of collectives and the group deadlocked (a four-card boot wedged
+with a 74-collective gap between rank 0 and the rest, and a trace caught one rank deciding ``true`` where three
+decided ``false``). Step times are still recorded and reported; they must not move a decision, and the tests here
+are what say so.
+"""
 
 from __future__ import annotations
-
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -22,35 +26,25 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def pair(K: int, nranks: int, drafter: bool, group: int, mode: str, shared: bool):
+def pair(K: int, nranks: int, drafter: bool, group: int, mode: str):
     max_rows = 16 // (K + 1)
-    share = (lambda table: dict(table)) if shared else None
     python = DraftChoice(
         K, step_costs(nranks, K, drafter, group), max_rows=max_rows, prior=0.4 * K, buckets=DECODE_BUCKETS,
-        share=share, mode=mode,
+        mode=mode,
     )  # fmt: skip
     native = _resin.GlmDraftPolicy(
         K, step_cost_terms(nranks, K, drafter, group), max_rows=max_rows, prior=0.4 * K,
-        buckets=list(DECODE_BUCKETS), shared=shared, mode=mode,
+        buckets=list(DECODE_BUCKETS), mode=mode,
     )  # fmt: skip
     return python, native
 
 
-def step(python, native, rows: list[int]) -> tuple[bool, bool]:
-    """One decode step's decision on both, the native side sharing its own table at its sync steps (as the first
-    rank does)."""
-    if native.sync_due():
-        native.set_shared(native.table())
-    return python.speculate(rows), native.speculate(rows)
-
-
 @pytest.mark.parametrize("mode", ["auto", "always", "never"])
 @pytest.mark.parametrize(("K", "nranks", "drafter"), [(1, 4, False), (3, 4, False), (3, 8, False), (7, 4, True)])
-@pytest.mark.parametrize("shared", [False, True])
-def test_the_native_policy_decides_as_python(mode: str, K: int, nranks: int, drafter: bool, shared: bool) -> None:
-    rng = np.random.default_rng(K * 100 + nranks + shared)
+def test_the_native_policy_decides_as_python(mode: str, K: int, nranks: int, drafter: bool) -> None:
+    rng = np.random.default_rng(K * 100 + nranks)
     group = 2 if drafter else 16 // (K + 1)
-    python, native = pair(K, nranks, drafter, group, mode, shared)
+    python, native = pair(K, nranks, drafter, group, mode)
     live = list(range(4))
     next_id = 4
     mismatches = []
@@ -63,7 +57,7 @@ def test_the_native_policy_decides_as_python(mode: str, K: int, nranks: int, dra
             python.forget([gone])
             native.forget([gone])
         rows = live[: int(rng.integers(1, len(live) + 1))]
-        a, b = step(python, native, rows)
+        a, b = python.speculate(rows), native.speculate(rows)
         if a != b:
             mismatches.append(i)
             continue
@@ -81,50 +75,55 @@ def test_the_native_policy_decides_as_python(mode: str, K: int, nranks: int, dra
             python.verified(rows, accepted, own)
             native.verified(rows, accepted.tolist(), own.tolist())
     assert not mismatches, f"decisions differ at steps {mismatches[:10]}"
+    # THE NATIVE POLICY APPLIES A QUEUED RECORD AT ITS NEXT DECISION, so its acceptance is one record behind
+    # until one comes. That is the design -- the drain is the mutation point -- and it means the state is only
+    # comparable AT a decision. One more step on BOTH keeps the two in step and drains the queue.
+    last = live[:1]
+    python.speculate(last)
+    native.speculate(last)
     for s in live:
         assert python.acceptance.expected(s) == pytest.approx(native.expected(s), rel=1e-12)
 
 
-def policy_as_built(runner):
-    """The policy of ``runner``'s executor, as ``native.build_executor`` and ``GlmExecutor`` make it: it shares
-    the first rank's times when the executor has a share (``native._share``), and decides with its own otherwise.
-    After 200 decode steps of one row each, verify steps measured at 60 ms (three times the fit) and plain steps
-    at 10 ms."""
-    share = native._share(runner)
-    policy = _resin.GlmDraftPolicy(
-        runner.K, step_cost_terms(runner.nranks, runner.K, False, 4), max_rows=4, prior=0.4 * runner.K,
-        buckets=list(DECODE_BUCKETS), shared=share is not None, mode="auto",
+def as_built(K: int = 3, nranks: int = 4):
+    """The policy as ``native.build_executor`` and ``GlmExecutor`` make it, with the shape the four-card preset
+    uses: 3 drafts a row, 4 rows a step, the ``0.4 * K`` prior."""
+    return _resin.GlmDraftPolicy(
+        K, step_cost_terms(nranks, K, False, 4), max_rows=4, prior=0.4 * K,
+        buckets=list(DECODE_BUCKETS), mode="auto",
     )  # fmt: skip
+
+
+def test_no_measurement_moves_a_decision() -> None:
+    """Two policies as the executor builds them, the same acceptance, and step times that disagree by 6x.
+
+    This is the property the ranks need and the one whose absence wedged a boot: on the pre-fix code the first
+    policy (a verify step measured at six times a plain one) stops drafting at bucket 1 while the second (the
+    reverse) keeps drafting, so the first assertion fails. A gate that cannot fail on the unfixed code is
+    decoration, so this one is written to be the exact negative of the defect.
+    """
+    quiet = as_built()
+    loud = as_built()
     for _ in range(200):
-        policy.measured("verify", 1, 60.0)
-        policy.measured("plain", 1, 10.0)
-    return share, policy
-
-
-def test_a_native_rank_group_driver_decides_with_its_measured_times() -> None:
-    """With a native rank group the driver decides for every rank (the followers take its decision with the step):
-    its executor gets no share, and its policy decides with the step times it measures. A row at the prior (1.2
-    drafts) then decodes plainly: 2.2 tokens in 60 ms lose to 1 token in 10 ms (the fits, 19.1 ms and 10.33 ms,
-    would verify)."""
-    group = SimpleNamespace(rank=0, size=4)
-    share, policy = policy_as_built(SimpleNamespace(nranks=4, K=3, groups=None, native_ranks=group))
-    assert share is None
-    assert not policy.sync_due()
-    assert (policy.ms("verify", 1), policy.ms("plain", 1)) == (60.0, 10.0)
-    assert not policy.speculate([7])
-
-
-def test_without_a_native_rank_group_the_ranks_decide_with_the_first_ranks_times() -> None:
-    """Without a native rank group every rank decides: until the first sync step all of them use the fits, and from
-    it the first rank's times, which the share gives every rank."""
-    share, policy = policy_as_built(SimpleNamespace(nranks=4, K=3, groups=None, native_ranks=None))
-    assert share is not None
-    assert policy.ms("verify", 1) == pytest.approx(19.1)
-    assert policy.ms("plain", 1) == pytest.approx(10.33)
+        loud.measured("verify", 1, 60.0)  # six times a plain step
+        loud.measured("plain", 1, 10.0)
     decisions = []
-    while not policy.sync_due():
-        decisions.append(policy.speculate([7]))
-    assert len(decisions) == 31 and all(decisions)
-    policy.set_shared(share(policy.table()))
-    assert (policy.ms("verify", 1), policy.ms("plain", 1)) == (60.0, 10.0)
-    assert not policy.speculate([7])
+    for step in range(300):
+        if step % 4 == 0:
+            quiet.verified([7], [1], None)
+            loud.verified([7], [1], None)
+        a, b = quiet.speculate([7]), loud.speculate([7])
+        assert a == b, f"a measurement moved the decision at step {step}"
+        decisions.append(a)
+    assert any(decisions), "neither policy ever drafted: the assertion above would pass on a dead policy"
+
+
+def test_there_is_no_way_to_share_a_table() -> None:
+    """The ranks used to align by sending the first rank's step times to the others (``native._share``,
+    ``DraftChoice.set_shared``). Nothing reads a shared table now, so nothing may offer one: a re-introduced
+    ``share`` would be plumbing that looks live and is not, which is what the deadlock cost us to find."""
+    assert not hasattr(native, "_share")
+    assert not hasattr(_resin.GlmDraftPolicy, "sync_due")
+    assert not hasattr(_resin.GlmDraftPolicy, "set_shared")
+    assert not hasattr(_resin.GlmDraftPolicy, "ms")
+    assert not hasattr(DraftChoice, "ms")

@@ -19,16 +19,24 @@ server. The sweep uses the [cross grid](#the-cross-grid): contexts from 2K to 64
   [Prefill](#prefill).
 - **Sampling:** the values in the `generation_config.json` of each checkpoint. The Qwen3.5 dense checkpoints have no
   `generation_config.json`, so they use temperature 1.0, top-p 0.95, and top-k 20, as Qwen3.8-27B does. The Qwen
-  models have thinking off. GLM-5.3-Flash and DeepSeek-V4.1-Flash use low reasoning.
+  models have thinking off. GLM-5.3-Flash uses low reasoning. DeepSeek-V4.1-Flash is measured in both arms:
+  thinking off (`--render-options '{"enable_thinking": false}'`, the prompt ends at the assistant turn and the
+  model continues the passage) and low reasoning (`--render-options '{"reasoning_effort": "low"}'`, which turns
+  thinking mode on and generates a reasoning preamble first). The tables below are the low-reasoning arm, as the
+  0.3.0 results were; the two arms generate different text and so have different draft acceptance.
 - **Cache:** the prefix cache is on, because the grid uses it to reuse the prompts.
 - **Runs:** one run for each text, with seed 1. A cell is valid when its stalls (steps that take more than 10
   times the median step and more than 0.1 s) take 1% of its time or less. A busy host can make stalls. The sweep
   measured the cells that were not valid again on a quiet host. A cell that still had stalls has a † mark.
 - **Cards:** the results of one model come from one set of cards, for all its configurations.
 - **Drafts:** the servers select drafts for each step with the default policy (`auto`). With a drafter, the decode
-  rate depends on the text. These tables use one passage for each text, so a drafter can give other values with
-  other passages. For example, DFlash 2 on code at 2K with 1 request gives 166 tok/s here, and it gave 199 tok/s
-  in an earlier sweep that took the median of 3 passages.
+  rate depends on the text and on the sampling: a draft is the drafter's argmax token, so acceptance is the
+  target's probability of that token (sampled) or its argmax agreement (greedy). On the corpus at 4 cards with
+  DSpark-3, acceptance is 0.26-0.48 for prose and 0.66-0.76 for code when sampled, and 0.26-0.64 for prose and
+  0.73-0.92 for code when greedy (`--text-modes greedy`); thinking-off prose is the low end of the prose range.
+  These tables use one passage for each text, so a drafter can give other values with other passages. For
+  example, DFlash 2 on code at 2K with 1 request gives 166 tok/s here, and it gave 199 tok/s in an earlier sweep
+  that took the median of 3 passages.
 - **Hardware:** HL-225 cards, Synapse 1.24.1, and the pinned checkpoints in
   [Checkpoints](../README.md#checkpoints). The results are from 2026-11-15, and
   GLM-5.3-Flash MTP-3 and DFlash 2 from 2026-11-16.
@@ -55,7 +63,9 @@ uv run --no-default-groups --group gaudi scripts/fetch_bench_corpus.py --output 
   directory, and `--draft-tokens 7` for DFlash 2 or `--draft-tokens 15` for DSpine.
 - **Other models:** use `--model glm5_3_flash-gaudi2-tp4` (with `--step-transport native`), `deepseek_v41-gaudi2`
   or `qwen3_5-9b-gaudi2` (and the other Qwen3.5 sizes). Use the sampling values of the checkpoint. For
-  GLM-5.3-Flash and DeepSeek-V4.1-Flash, use `--render-options '{"reasoning_effort": "low"}'` and no `--top-k`.
+  GLM-5.3-Flash, use `--render-options '{"reasoning_effort": "low"}'` and no `--top-k`. For DeepSeek-V4.1-Flash,
+  run both arms: `--render-options '{"reasoning_effort": "low"}'` and
+  `--render-options '{"enable_thinking": false}'`, with no `--top-k`.
 - **Cards:** give each run its own cards with `--gpu`.
 
 ## The cross grid
@@ -79,7 +89,7 @@ fresh cohort for each cell.
   only the tokens that the prefix cache does not hold from the previous context.
 - A cell decodes some of the sequences that have the context of the cell. The other sequences stay in the
   prefix cache and do not decode. Each request of a cell computes only the closing tokens again. For
-  DeepSeek-V4.1-Flash, it also computes the last 256 prompt tokens again (bounded replay).
+  DeepSeek-V4.1-Flash, a restored history publishes complete full-layer state, so there is no replay suffix.
 - When a cell needs more sequences than the grid has at that context, the benchmark prefills the new sequences
   once. The widest cell of each context runs first, so the narrower cells use its sequences.
 - A request that ends gets the same prompt again, with the next seed.
@@ -139,7 +149,8 @@ uv run --no-default-groups --group gaudi scripts/bench.py --model qwen3_5-gaudi2
   --output bench/qwen-mtp2.jsonl
 ```
 
-For DeepSeek-V4.1-Flash with no drafts and with DSpark-3 in one load:
+For DeepSeek-V4.1-Flash with no drafts and with DSpark-3 in one load, both thinking arms (the tables below are
+the low-reasoning arm; the continuation arm replaces `--render-options` with `'{"enable_thinking": false}'`):
 
 ```bash
 uv run --no-default-groups --group gaudi scripts/bench.py --model deepseek_v41-gaudi2 \
@@ -147,7 +158,14 @@ uv run --no-default-groups --group gaudi scripts/bench.py --model deepseek_v41-g
   --prompt-file english=bench/corpus/english.jsonl --prompt-file code=bench/corpus/coding.jsonl \
   --text-modes sampled --temperature 1.0 --top-p 1.0 --seeds 1 \
   --text-output-tokens 512 --text-steps 512 --render-options '{"reasoning_effort": "low"}' \
-  --output bench/deepseek.jsonl
+  --output bench/deepseek-low.jsonl
+
+uv run --no-default-groups --group gaudi scripts/bench.py --model deepseek_v41-gaudi2 \
+  --checkpoint ~/models/DeepSeek-V4.1-Flash-1017 --draft-tokens 0,3 --step-transport native --grid cross \
+  --prompt-file english=bench/corpus/english.jsonl --prompt-file code=bench/corpus/coding.jsonl \
+  --text-modes sampled --temperature 1.0 --top-p 1.0 --seeds 1 \
+  --text-output-tokens 512 --text-steps 512 --render-options '{"enable_thinking": false}' \
+  --output bench/deepseek-chat.jsonl
 ```
 
 ## Qwen3.8-27B, 1 card
@@ -280,7 +298,8 @@ on the same cards. With the DFlash 2 drafter, 64 requests at 4K and 16 requests 
 
 These results use `--step-transport native`. One load measured both configurations. DSpark makes drafts only
 on decode steps of 2 requests or fewer, so with more requests the DSpark-3 values are the values with no
-drafts.
+drafts. They are the low-reasoning arm (`--render-options '{"reasoning_effort": "low"}'`); the continuation arm
+(`--render-options '{"enable_thinking": false}'`) generates different text and has different draft acceptance.
 
 **Prefill, 1 request** (prose)
 

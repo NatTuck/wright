@@ -73,7 +73,9 @@ def step_cost_terms(nranks: int, K: int, drafter: bool, group: int) -> dict[str,
 
 
 def step_costs(nranks: int, K: int, drafter: bool, group: int) -> StepCosts:
-    """GLM-5.3-Flash decode step times (ms) by rows, which DraftChoice starts from before it measures steps: plain
+    """GLM-5.3-Flash decode step times (ms) by rows, WHICH ARE THE WHOLE DRAFT DECISION -- not a starting point
+    that a measurement later replaces: the policy reads nothing a rank measures for itself, because a rank-local
+    time in the rank-global choice deadlocked a four-card boot (``resin_gaudi::draft_choice``'s module doc). Plain
     steps, and verify steps of K drafts a row in launches of up to ``group`` rows (more rows run one launch after
     another), from fits at 2K to 3K tokens of context (``step_cost_terms``)."""
     c = step_cost_terms(nranks, K, drafter, group)

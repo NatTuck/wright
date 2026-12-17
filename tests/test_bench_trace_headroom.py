@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
+from bench_helpers import text_workload
 from output_helpers import forward_output
 
 from resin import BatchPhase, CacheGroupLayout, CacheLayout, Engine, RunnerConfig
@@ -54,7 +55,9 @@ class ImmediateDeviceRunner:
         return SimpleNamespace(feedback=next_feedback, result=lambda: output)
 
 
-def exercise(*, drafts, extra_write_row, warmup, passes, declared=True):
+def exercise(
+    *, drafts, extra_write_row, warmup, passes, declared=True, output_tokens=None
+):
     raw = ImmediateDeviceRunner(drafts, extra_write_row)
     observed = BenchmarkRunner(raw)
     # Exact public capacity from the admission helper, with no cache-page edge
@@ -67,6 +70,10 @@ def exercise(*, drafts, extra_write_row, warmup, passes, declared=True):
         trace_passes=passes,
         cache_write_lookahead_tokens=raw.runner_config.cache_write_lookahead_tokens,
     )
+    # the workload's output budget is the request's max_output_tokens: the same budget the engine
+    # reserves, unless a test asks for the historical (too small) one
+    if output_tokens is None:
+        output_tokens = budget
     engine = Engine(observed, context_length=64 + budget, max_running_requests=2)
     trace_stats = []
 
@@ -89,7 +96,7 @@ def exercise(*, drafts, extra_write_row, warmup, passes, declared=True):
             engine,
             [BenchCase(phase="decode", context_length=64, batch_size=2)],
             runner=observed,
-            prompt_tokens=[1],
+            workloads=[text_workload(steps=12, output_tokens=output_tokens)],
             warmup_steps=warmup,
             measure_steps=12,
             trace_step=trace,
@@ -128,11 +135,12 @@ def test_plain_trace_callback_defaults_to_three_overlap_completions():
     assert all(row["delta"] == (1, 1) for row in traced)
 
 
-def test_historical_trace_budget_reproduces_the_terminal_drain(monkeypatch):
-    # Independent negative control: the historical 19-token budget is adequate
+def test_historical_trace_budget_reproduces_the_terminal_drain():
+    # Independent negative control: the historical 19-token output budget is adequate
     # to finish three trace calls, but insufficient to keep them overlapped.
-    monkeypatch.setattr("resin.bench.decode_output_budget", lambda **kwargs: 19)
-    raw, record, traced = exercise(drafts=0, extra_write_row=0, warmup=3, passes=3)
+    raw, record, traced = exercise(
+        drafts=0, extra_write_row=0, warmup=3, passes=3, output_tokens=19
+    )
     assert record["overlap_counts"] == {"enqueues": 12, "continuations": 12}
     assert [row["delta"] for row in traced] == [(1, 1), (0, 0), (0, 0)]
     assert [row["ready"] for row in traced] == [False, True, True]
@@ -158,7 +166,7 @@ def test_invalid_callback_count_fails_before_admission(passes):
                 engine,
                 [BenchCase(phase="decode", context_length=4, batch_size=1)],
                 runner=runner,
-                prompt_tokens=[1],
+                workloads=[text_workload(steps=20, output_tokens=32)],
                 trace_step=lambda case, step: None,
                 trace_decode_passes=passes,
             )
@@ -184,7 +192,7 @@ def test_callback_overrun_fails_before_an_unreserved_forward():
                 engine,
                 [BenchCase(phase="decode", context_length=4, batch_size=1)],
                 runner=runner,
-                prompt_tokens=[1],
+                workloads=[text_workload(steps=1, output_tokens=8)],
                 warmup_steps=0,
                 measure_steps=1,
                 trace_step=trace,
@@ -217,7 +225,7 @@ def test_advertised_callback_count_controls_reservation():
             engine,
             [BenchCase(phase="decode", context_length=4, batch_size=1)],
             runner=runner,
-            prompt_tokens=[1],
+            workloads=[text_workload(steps=1, output_tokens=10)],
             warmup_steps=0,
             measure_steps=1,
             trace_step=trace,
@@ -242,7 +250,7 @@ def test_explicit_count_cannot_override_a_different_advertised_count():
                 engine,
                 [BenchCase(phase="decode", context_length=4, batch_size=1)],
                 runner=runner,
-                prompt_tokens=[1],
+                workloads=[text_workload(steps=20, output_tokens=32)],
                 trace_step=trace,
                 trace_decode_passes=3,
             )

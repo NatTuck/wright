@@ -7,6 +7,7 @@ its existing step boundary; model runtimes own partitioning and device collectiv
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from time import perf_counter
 from types import SimpleNamespace
@@ -17,15 +18,31 @@ from resin._resin import _HistogramAccumulator
 from resin.backend.control_plane import ControlPlane
 from resin.backend.metrics import RunnerMetrics
 from resin.backend.plan_transport import PlanTransport
-from resin.backend.step_transport import GlooStepTransport, StepTransport
+from resin.backend.step_transport import (
+    GlooStepTransport,
+    Refusal,
+    StepTransport,
+    refused_message,
+)
 from resin.backend.step_transport import first_error as _first_error
 from resin.backend.topology import ParallelGroups, RankGroup
 
 
 class DistributedExecutionError(RuntimeError):
-    """A coordinated failure is fatal: another rank may have changed model state."""
+    """A coordinated failure is fatal: another rank may have changed model state.
+
+    A unanimous refusal carries the rows every rank refused (``_resin_failed_rows``) and no
+    ``_resin_post_accept``: the engine contains it to those requests. Every other failure is fatal.
+    """
 
     _resin_post_accept = True
+
+    def __init__(self, message: str | None, *, rows: list[int] | None = None) -> None:
+        super().__init__(message)
+        if rows is not None:
+            self._resin_failed_rows = rows
+            # a refusal is not post-accept: the runner promised no row's state changed
+            self._resin_post_accept = False
 
 
 def _message(error: BaseException | None) -> str | None:
@@ -272,7 +289,7 @@ class DistributedWorker:
         timed = metrics is not None and domain and self.groups.topology.attn_dp > 1
         started = perf_counter() if timed else 0.0
         try:
-            failure = gate(*args)
+            verdict = gate(*args)
         except KeyboardInterrupt:
             self.failure = self.failure or "interrupted"
             raise
@@ -283,8 +300,12 @@ class DistributedWorker:
             if timed:
                 assert metrics is not None
                 metrics.observe(perf_counter() - started)
-        if failure:
-            raise DistributedExecutionError(failure)
+        # a refusal every rank made of the same rows: contained, the rows out of band (the transport
+        # decided unanimity; the text plays no part). Anything else is fatal.
+        if isinstance(verdict, Refusal):
+            raise DistributedExecutionError(verdict.message, rows=verdict.rows)
+        if verdict:
+            raise DistributedExecutionError(verdict)
 
     @property
     def _driver_group(self) -> RankGroup:
@@ -308,11 +329,16 @@ class DistributedWorker:
             records, errors = self._vote(
                 group,
                 operation,
-                (phases.index(value[0]), int(value[2]), int(value[3])),
+                (
+                    phases.index(value[0]),
+                    int(value[2]),
+                    int(value[3]),
+                    int(value[4]),
+                ),
                 error=value[1],
             )
             return [
-                (phases[row[0]], error, bool(row[1]), bool(row[2]))
+                (phases[row[0]], error, bool(row[1]), bool(row[2]), bool(row[3]))
                 for row, error in zip(records, errors)
             ]
         if operation == "prepare":
@@ -326,10 +352,9 @@ class DistributedWorker:
                 (row[0], row[1], error, bool(row[2]), bool(row[3]))
                 for row, error in zip(records, errors)
             ]
-        # Startup configuration can carry arbitrary objects; serving rounds
-        # use driver_vote and opaque byte packets instead.
-        # Their fixed header must still match hot step votes before any rank
-        # enters a different collective or model callback.
+        # Startup configuration can carry arbitrary objects; a serving round's agreement
+        # rides the step gate's own vote. Their fixed header must still match hot step votes
+        # before any rank enters a different collective or model callback.
         self._vote(group, operation)
         results = self._gather(group, (operation, value))
         if any(kind != operation for kind, _ in results):
@@ -558,9 +583,31 @@ class DistributedWorker:
         except KeyboardInterrupt as exc:
             error, interrupt = "interrupted", exc
         except BaseException as exc:
-            error = _message(exc)
+            # the exception's message, not `Type: message`: a Python class name is not for a client
+            error = str(exc) or type(exc).__name__
+            # THE EVIDENCE, ON EVERY RANK THAT SEES THE FAILURE. The deadline path writes a diag only on the rank
+            # whose gate expires; the ranks that were merely ahead are killed by the launcher before their own
+            # deadlines fire, so a group stall produced ONE file and the error's own advice -- "compare the ranks'
+            # collective counts" -- could not be followed. This is best effort and must never mask the failure.
+            self._capture_diag(error)
+            # a refusal names its rows: the gate contains it only if every rank refused the same ones
+            rows = getattr(exc, "_resin_failed_rows", None)
+            if isinstance(rows, list) and rows:
+                error = refused_message(error, [int(row) for row in rows])
         self._step_gate(self._transport.finished, command["step_id"], error, interrupt)
         return result
+
+    def _capture_diag(self, reason: str) -> None:
+        """Write this rank's diag file for a step failure (best effort; never raises, never blocks)."""
+        device = getattr(self.runner, "device", None)
+        capture = getattr(device, "diag_capture", None)
+        if capture is None:
+            return
+        rank = getattr(self.groups, "rank", "?")
+        try:
+            capture(f"resin diag: step failure on rank {rank}: {reason}"[:400])
+        except Exception:  # noqa: BLE001 - a capture must never mask the failure it is documenting
+            pass
 
     def _step_gate(self, gate, step_id, error, interrupt):
         """A gate of a step. After Ctrl-C in this rank's step, the other ranks still learn at
@@ -600,6 +647,7 @@ class DistributedWorker:
                 else:
                     self._local_command(command)
             except DistributedExecutionError as exc:
+                self._capture_diag(str(exc))
                 self.failure = self.failure or str(exc)
 
 
@@ -615,6 +663,8 @@ class DistributedEngine:
         if not worker.groups.is_driver:
             raise ValueError("only replica drivers own a request engine")
         self.worker, self.closed = worker, False
+        # Any rank asked the serving loop to stop: every rank learned it at the step gate.
+        self.stopping = False
         self._step_id, self._last_phase = 0, None
         self._local: Engine | None = None
         error = None
@@ -687,9 +737,17 @@ class DistributedEngine:
             self._finish(failure)
         return any(work for work, _ in states)
 
-    def step(self, *, allow_overlap=True):
+    def step(self, *, allow_overlap=True, stopping=False):
+        """One coordinated step, or an empty one when no rank has work.
+
+        `stopping` asks every rank to stop after this step; `self.stopping` says whether any
+        rank did. The agreement rides this gate's own phase vote, so a serving loop needs no
+        collective of its own to shut the ranks down.
+        """
         if self.closed:
             raise RuntimeError("distributed engine is closed")
+        _bd = os.environ.get("RESIN_STEP_BREAKDOWN") not in (None, "", "0")
+        _t0 = perf_counter() if _bd else 0.0
         proposal, error = None, self.worker.failure
         try:
             phase = self.local.next_phase()
@@ -707,8 +765,10 @@ class DistributedEngine:
                 error,
                 self.local.overlap_pending,
                 bool(allow_overlap and self.local.overlap and self.local.overlap_ready),
+                bool(stopping),
             ),
         )
+        self.stopping = any(item[4] for item in proposals)
         failure = _first_error(
             self.worker._driver_group, [item[1] for item in proposals]
         )
@@ -737,6 +797,7 @@ class DistributedEngine:
         )
         self.worker._entered = False
         events, error, interrupt = [], None, None
+        _t1 = perf_counter() if _bd else 0.0
         try:
             events = self.local.step(
                 phase=self.worker._phase, allow_overlap=allow_overlap
@@ -745,6 +806,7 @@ class DistributedEngine:
             error, interrupt = "interrupted", exc
         except BaseException as exc:
             error = _message(exc)
+        _t2 = perf_counter() if _bd else 0.0
         if not self.worker._entered:
             # Empty, mismatched, or rejected preparation still joins the vote.
             try:
@@ -766,6 +828,13 @@ class DistributedEngine:
                 pass
             raise interrupt
         self._finish(failure)
+        if _bd:
+            _t3 = perf_counter()
+            print(
+                f"[engbrk] phase_vote {(_t1 - _t0) * 1e3:.2f} local {(_t2 - _t1) * 1e3:.2f} "
+                f"commit_vote {(_t3 - _t2) * 1e3:.2f} phase {phase}",
+                flush=True,
+            )
         return events
 
     def close(self):

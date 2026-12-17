@@ -37,6 +37,7 @@ from resin_models_gaudi.loading.convert import (
 )
 from resin_models_gaudi.loading.shard import DenseShard, channels
 from resin_models_gaudi.loading.source import Safetensors
+from resin_models_gaudi.quant import scale_suffix
 
 
 class Qwen35Checkpoint:
@@ -90,7 +91,7 @@ class Qwen35Checkpoint:
         array, dtype = self.files.raw(name)
         if dtype != "F8_E4M3":
             raise ValueError(f"{name}: expected block FP8, got {dtype}")
-        scales = self._f32(name + "_scale_inv").copy()
+        scales = self._f32(scale_suffix(self.files, name)).copy()
         weight = np.asarray(array)
         if self._halve is None:  # OCP-range bytes (the original release)?
             self._halve = needs_halving(weight)

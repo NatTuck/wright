@@ -16,7 +16,7 @@ kernels. For the commands and the results, read the [root README](../../README.m
 | `resin_models_gaudi/qwen4_exp/` | The Qwen3.8-Flash-Next runner (in progress: 4 or 8 cards, dense attention within the QSA indexer's 2048-token budget), cache geometry, n-gram hashing, and checkpoint preparation |
 | `resin_models_gaudi/gguf/` | The GGUF reader and block formats |
 | `tests/` | The tests. Most need a card |
-| `tools/` | Reference models of the numerics, the references for the DSpark and DFlash 2 drafters, and DeepSeek-V4.1-Flash development tools |
+| `tools/` | Reference models of the numerics, the references for the DSpark and DFlash 2 drafters, DeepSeek-V4.1-Flash development tools, the Qwen3.8 image harnesses (HF tower reference, preprocessing comparison, accuracy set, single-kernel check), and the DeepSeek-V4.1 vision tower's reference diff and accuracy set |
 
 ## How it runs
 

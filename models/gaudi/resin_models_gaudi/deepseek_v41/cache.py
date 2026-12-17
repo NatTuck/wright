@@ -34,9 +34,10 @@ PAGE_TOKENS = 128
 HISTORY_TOKENS = 256
 ROW_BYTES = 512
 ARENA_BLOCK_ROWS = 1024
-PAGE_ROWS = 129
-INDEX_ROWS = 33
-PAIR_ROWS = PAGE_ROWS + INDEX_ROWS
+PAGE_ROWS = 129  # WINDOW latent page: 128 fp8 rows + 1 f32-scale row (unchanged)
+CMP_PAGE_ROWS = 80  # fp4 compressed latent page: 64 code rows (2 entries/row) + 16 scale rows (8/row)
+INDEX_ROWS = 17  # fp4 index page: 16 code rows (8 keys/row) + 1 e8m0-scale row
+PAIR_ROWS = CMP_PAGE_ROWS + INDEX_ROWS
 BLOCK_UNIT = 128
 WINDOW_GROUP, HISTORY_GROUP = 0, 1
 STATE_FLOATS = 1024
@@ -145,13 +146,13 @@ class CacheGeometry:
             * 4
         )
 
-    def layout(self, parent_capacity: int, replay: int = 0) -> CacheLayout:
-        """``replay``: bounded replay's kept span; a prefix hit then leaves at least that many prompt tokens to
-        compute (the layers after the cut have no windows before it)."""
+    def layout(self, parent_capacity: int) -> CacheLayout:
+        """The cache layout of full-layer prefill: complete per-layer window and compressed state is published
+        before a continuation, so a prefix hit has no replay suffix to rebuild."""
         read = self.window
         return CacheLayout(
             parent_capacity=parent_capacity,
-            replay_suffix_tokens=replay,
+            replay_suffix_tokens=0,
             groups=[
                 CacheGroupLayout(
                     PAGE_TOKENS,

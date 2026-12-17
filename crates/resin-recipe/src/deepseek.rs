@@ -609,6 +609,26 @@ mod tests {
                 .0
         );
         assert!(settings(&serde_json::json!({"reasoning_effort": "medium"})).is_err());
+        // The numeric form is the reason the HTTP layer carries numbers at all: the range is
+        // 1..=100 and it is rendered verbatim, so a client's budget reaches the prompt.
+        for (budget, expected) in [(1_u64, 1_u64), (50, 50), (100, 100)] {
+            let (thinking, effort) =
+                settings(&serde_json::json!({"reasoning_effort": budget})).unwrap();
+            assert!(thinking);
+            assert!(
+                effort.starts_with(&format!("Reasoning Effort: {expected} ")),
+                "{effort}"
+            );
+        }
+        // Out of range, non-integer and non-numeric forms are refused, not clamped.
+        for refused in [
+            serde_json::json!({"reasoning_effort": 0}),
+            serde_json::json!({"reasoning_effort": 101}),
+            serde_json::json!({"reasoning_effort": 3.5}),
+            serde_json::json!({"reasoning_effort": "50"}),
+        ] {
+            assert!(settings(&refused).is_err(), "{refused}");
+        }
         let recipe = DeepSeekV41Recipe::new(
             serde_json::from_value(serde_json::json!({"enable_thinking": true})).unwrap(),
         )

@@ -1019,6 +1019,16 @@ impl CachePool {
         self.occupied_blocks
     }
 
+    /// Pages whose writer lease is out: an engine holds one per in-flight step. A test of a
+    /// refusal's containment reads this to prove the lease did not return under a step that is
+    /// still running (`cache_free_parent_count` cannot: the pages are the step's either way).
+    pub fn writer_leased_pages(&self) -> usize {
+        self.parents
+            .iter()
+            .map(|parent| parent.slots.iter().filter(|slot| slot.writer_lease).count())
+            .sum()
+    }
+
     /// Inspect physical ownership only when publishing a metrics snapshot.
     /// This scans allocated metadata, never request token histories or the
     /// potentially shared prefix checkpoint chains.

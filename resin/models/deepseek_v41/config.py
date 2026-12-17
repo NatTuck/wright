@@ -150,6 +150,22 @@ class DeepSeekV41Config:
             raise ValueError("DeepSeek-V4.1 MLA requires one KV head")
         if self.expert_dtype != "fp4":
             raise ValueError("DeepSeek-V4.1 requires FP4 experts")
+        # THE COMBINE COLLECTS AT MOST 8 ROUTES A TOKEN. `ds_xcomb.c` declares `int rows[8], exps[8]` and fills
+        # them with `for (int k = 0; k < R && k < 8; k++)`, so a token with more routes stores the first eight and
+        # SILENTLY DROPS the rest -- no error, a sum that is merely short one expert, which is the worst shape a
+        # numerical fault can have. `R == 8` is fine (k runs 0..7, so all eight are stored), which is why this is
+        # `<= 8` and not `< 8`.
+        #
+        # CHECKED HERE, AT CONFIG CONSTRUCTION, because the hazard arrives as a CHECKPOINT and touches no code:
+        # `from_hugging_face` ends with `validate()`, and `runner.py` builds every load's config through it, so a
+        # 9-route checkpoint is refused before a card is claimed. A test over the kernel source cannot cover this
+        # -- it would compare the kernel's 8 against whatever number the test itself wrote down.
+        if self.num_experts_per_token > 8:
+            raise ValueError(
+                "DeepSeek-V4.1 routes at most 8 experts a token: ds_xcomb.c collects rows[8] with "
+                "`for (int k = 0; k < R && k < 8; k++)` and silently drops the rest "
+                f"(configured {self.num_experts_per_token})"
+            )
         if len(self.compress_ratios) < self.num_hidden_layers or any(
             r not in (0, 1, 2) for r in self.compress_ratios
         ):

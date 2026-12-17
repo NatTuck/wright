@@ -8,31 +8,31 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
 from resin_models_gaudi.deepseek_v41 import layers as L
 from resin_models_gaudi.deepseek_v41.cache import (
     HISTORY_TOKENS,
-    INDEX_ROWS,
-    PAGE_ROWS,
     PAGE_TOKENS,
     PAIR_ROWS,
 )
 from resin_models_gaudi.deepseek_v41.model import (
     _R_CAND,
+    _R_COLUMN,
     _R_DENSE,
     _R_IX,
     _R_IXC,
     _R_PF,
-    _R_RADIX,
+    _R_PFSEL,
     _R_SPARSE,
     DENSE_KEYS,
+    HEAD_COLS,
     INDEX_KEYS,
+    IX_CHAIN_G,
     PREFILTER_BLOCKS,
-    PREFILTER_MIN,
-    RADIX_MIN,
+    PREFILTER_MIN_CHUNKS,
     DeepSeekV41Gaudi,
     J,
     Row,
@@ -70,7 +70,7 @@ class Reference(_Model):
             self._run_layer(layer, ops, counts, s, ccl)
         if prog.inject is not None:  # the DSpark stages' window keys at the step's positions
             prog.inject.run(lib)
-        self._head(prog, logits, s.T, ccl)
+        self._head(prog, logits, s.T, ccl, s.prefill)
 
     def _run_layer(
         self, layer: int, ops: dict, counts: dict, s: Shape, ccl: bool
@@ -81,36 +81,53 @@ class Reference(_Model):
             if "eg_gather" in ops:
                 ops["eg_gather"].run(lib)
                 if ccl:
-                    dev.allreduce(self.io["eg_emb"], 256 * J * T)
+                    dev.allreduce(cast(int, self.io["eg_emb"]), 256 * J * T)
             ops["eg"].run(lib)
             if "eg_gate" in ops:
                 if ccl:
                     dev.allgather(
-                        self.io["eg_kv"], self.io["eg_kv_all"], self.eg_rows_r * T
+                        cast(int, self.io["eg_kv"]),
+                        cast(int, self.io["eg_kv_all"]),
+                        self.eg_rows_r * T,
                     )
                 ops["eg_gate"].run(lib)
         ratio = self.cfg.compress_ratios[layer]
         dense = counts.get(("dense", ratio), False)
         (ops["attn_dense"] if dense and "attn_dense" in ops else ops["attn"]).run(lib)
-        if "ix" in ops:
+        if "ixp" in ops:
             ratio = self.cfg.compress_ratios[layer]
-            sel = ops["sel"]
-            if counts["sparse"] and "ixc" in ops:
+            plain = ops["ixp"]
+            if counts["sparse"] and "ixsp" in ops:
                 # only the candidate entries
-                for op in ops["ixc"][: counts["ixc"]]:
+                for op in ops["ixsp"][: counts["ixc"]]:
                     op.run(lib)
-                sel["sparse"].run(lib)
+                for op in ops.get("ixsp_tail", []):
+                    op.run(lib)
+            elif counts["cand"]:
+                for op in ops["ixc2"][: counts["pf", ratio]]:
+                    op.run(lib)
+                for op in ops.get("ixc_tail", []):
+                    op.run(lib)
             else:
-                for op in ops["ix"][: counts[ratio]]:
+                for op in plain[: counts[ratio]]:
                     op.run(lib)
-                if counts["pf", ratio] and "pf" in sel:
-                    sel[
-                        "pf_all" if not counts["cand"] and "pf_all" in sel else "pf"
-                    ].run(lib)
-                elif not counts["cand"] and "all" in sel:
-                    sel["all"].run(lib)
+            # The rows arm's dense-index launches and its selection, transcribed from `_step_program.index`.
+            # `ixsel`/`ixpf` are one launch each, chosen by `Counts::pfsel` (`_R_PFSEL`). `ixdense` runs when the
+            # step is NOT dense: the program puts those launches in arm 0 of the `_R_DENSE` select and leaves arm 1
+            # empty, which is the opposite of `row_ops`'s docstring ("only a dense step launches them") and of the
+            # attention's own dense select -- see the PR report; transcribed as the program has it, because this
+            # loop's job is to make the same calls.
+            if ops.get("ixdense") and not dense:
+                for op in ops["ixdense"]:
+                    op.run(lib)
+            ixsel, ixpf = ops.get("ixsel"), ops.get("ixpf")
+            if ixsel is not None and ixpf:
+                if counts.get(("pfsel", ratio)):
+                    ixpf.run(lib)
                 else:
-                    sel[counts["radix", ratio]].run(lib)
+                    ixsel.run(lib)
+            elif ixsel is not None:
+                ixsel.run(lib)
         if "out" in ops:
             (ops["out_dense"] if dense and "out_dense" in ops else ops["out"]).run(lib)
         if ccl:
@@ -120,21 +137,45 @@ class Reference(_Model):
             self._reduce(ops["p_ffn"], s)
 
     def _head(
-        self, prog: _Program, logits: str | int | None, T: int, ccl: bool
+        self,
+        prog: _Program,
+        logits: str | int | None,
+        T: int,
+        ccl: bool,
+        prefill: bool,
     ) -> None:
         dev, d = self.device, self.d
         self._column = False
         if logits is None:
             return
+        if prefill and logits != "all":
+            assert prog.head_sel is not None
+            prog.head_sel.run(dev.lib)
+            if ccl:
+                dev.allgather(self.logits, self.logits_all, d.vocab * HEAD_COLS)
+            else:
+                dev.copy(self.logits_all, self.logits, 4 * d.vocab * HEAD_COLS)
+            return
         assert prog.head is not None
         prog.head.run(dev.lib)
-        if ccl and logits == "all":
+        if prefill:
+            # prompt logprobs: the full head, and the sampled last column gathered compact
+            column = int(self._registers[_R_COLUMN])
+            if ccl:
+                dev.allgather(
+                    self.logits + 4 * d.vocab * column, self.logits_all, d.vocab
+                )
+            else:
+                dev.copy(
+                    self.logits_all,
+                    self.logits + 4 * d.vocab * column,
+                    4 * d.vocab,
+                )
+            return
+        if ccl:
             dev.allgather(self.logits, self.logits_all, d.vocab * T)
-        elif ccl:  # one column, gathered as a one-column step's logits
-            dev.allgather(
-                self.logits + 4 * d.vocab * int(logits), self.logits_all, d.vocab
-            )
-            self._column = True
+        else:
+            dev.copy(self.logits_all, self.logits, 4 * d.vocab * T)
 
     def _reduce(self, partial: int, s: Shape) -> None:
         """Sum a sub-layer's partial over the ranks, or all-gather it for the next graph to sum."""
@@ -158,6 +199,8 @@ class Reference(_Model):
         prog["head"].run(lib)
         if ccl:
             dev.allgather(self.logits, self.logits_all, self.d.vocab * s.T)
+        else:
+            dev.copy(self.logits_all, self.logits, 4 * self.d.vocab * s.T)
         prog["markov"][B].run(lib)
 
     def _fill_draft(
@@ -226,11 +269,18 @@ class Reference(_Model):
             return cs_table(positions, self.freqs[r])
         return self._cs_all[r][positions]
 
-    def _sections(self, first: int, last: int, logits: str | int | None) -> tuple[int, ...]:
+    def _sections(
+        self, first: int, last: int, logits: str | int | None, prefill: bool = False
+    ) -> tuple[int, ...]:
         """The sections (``_step_program``) of layers ``first`` .. ``last`` - 1, with the embedding before them
         when ``first`` is 0 and the injection and the head for ``logits`` after them when ``last`` is the end."""
         n = self.n_layers
-        head = () if logits is None else (n + 3,) if self._one_column(logits) else (n + 2,)
+        if logits is None:
+            head = ()
+        elif prefill:
+            head = (n + 3,) if logits == "all" else (n + 2,)
+        else:
+            head = (n + 2,)
         embed = (0,) if first == 0 else ()
         after = (n + 1, *head) if last == n else ()
         return (*embed, *range(1 + first, 1 + last), *after)
@@ -246,7 +296,7 @@ class Reference(_Model):
         r[_R_CAND] = counts["cand"]
         r[_R_IXC] = counts.get("ixc", 0)
         for ratio in (1, 2):
-            r[_R_RADIX[ratio]] = counts["radix", ratio]
+            r[_R_PFSEL[ratio]] = counts["pfsel", ratio]
             r[_R_IX[ratio]] = counts.get(ratio, 0)
             r[_R_PF[ratio]] = counts.get(("pf", ratio), False)
             r[_R_DENSE[ratio]] = counts.get(("dense", ratio), False)
@@ -288,6 +338,7 @@ class Reference(_Model):
         for a, b in tb.zero:
             self.host[k][a:b] = 0
         v["meta"][:] = (int(positions[0]), n, 0, 0)
+        v["head_cols"][:] = (n - 1) if s.prefill and n else 0
         pos = np.zeros(T, np.int64)
         pos[:n] = positions
         for r in (0, 1):
@@ -318,6 +369,16 @@ class Reference(_Model):
         cols = np.flatnonzero(col_row >= 0)
         live = col_row >= 0
         cr, cp = col_row[cols], pos[cols]
+        # The bounded attention stream's window gather table, from its CONSUMERS' contract: wslots (T, 8)
+        # i32, lane 4 = the column's visible key count klen = pos + 1, because the causal window includes
+        # the column's own position (ds_gather_win_blk.c:6-8, layers.py:2247-2248: "field 4 = each
+        # column's visible key count"), and the gather bounds every window key by it (ds_gather_win_blk.c:
+        # 9-11,19-21: "pos >= the column's visible count klen ... is an INVALID key"; "field 4 = visible
+        # key count klen of step-column s"). The kernel's own test pins the same value:
+        # test_ds41_tile_stream.py:184-185 `wslots[:, 4] = pos + 1`. Lanes 0-3, 5-7 are unread (0), and a
+        # column with no row is bucket-tail padding, which keeps klen 0.
+        v["wslots"][:] = 0
+        v["wslots"][cols, 4] = pos[cols] + 1
         block = cp // PAGE_TOKENS - wfirst[cr]
         win = np.zeros(T, np.int64)
         win_id = np.zeros(T, np.int64)
@@ -352,6 +413,27 @@ class Reference(_Model):
         shift = np.zeros((T, 8), np.int64)
         shift[cols, 0] = shift[cols, 3] = 1
         np.add(rows0[None], shift[None] * off, out=v["rows"], casting="unsafe")
+        if s.prefill:
+            # Every layer's GLOBAL positional window page table, from its consumer's contract:
+            # ds_gather_win_blk.c:18-19 -- "lat_pages (WP,) i32 [lat_pages[pos>>7] = first latent row,
+            # -1 = zeros]" -- so entry pp is the first latent arena row of THIS layer's 129-row page
+            # holding absolute positions [128*pp .. +127], and -1 is a page the row does not hold (the
+            # gather reads zeros there, which is the cold state, not an error). Prefill only: the tile
+            # stream is prefill. A page past the row's own block list reads as the block's first row 0
+            # -- the fill's shared `padded(..., 0)` convention, which is why wrow is zero-padded.
+            pg_lo = max(0, positions[0] - (cfg.sliding_window - 1)) // PAGE_TOKENS
+            pg_hi = min(int(last[0]) // PAGE_TOKENS, self.pages - 1)
+            if pg_hi >= pg_lo:
+                pgs = np.arange(pg_lo, pg_hi + 1)
+                blk = pgs - wfirst[0]
+                ok = (blk >= 0) & (blk < wlen)
+                for layer, layer_off in enumerate(self._layer_rows):
+                    table = v[f"win_pos.{layer}"]
+                    table[:] = -1
+                    table[pgs[ok]] = wrow[0, blk[ok]] + layer_off
+            else:
+                for layer in range(len(self._layer_rows)):
+                    v[f"win_pos.{layer}"][:] = -1
         # compressor: ratio-2 groups (completed at odd positions) and pending tokens, ratio-1 entries
         odd = cols[cp % 2 == 1]
         gr = col_row[odd]
@@ -370,11 +452,17 @@ class Reference(_Model):
             stored = cols[cp % 2 == 0]
         for i, o in enumerate(geo.pending_owners):
             groups = v[f"cmp_groups.{o}"]
+            # EVERY group is written, not just the G2 this step completes: `ds_cpool.c`'s index space is
+            # [G] with G = groups2, so it reads all of them. The tail is the padded `[-1, 0, 0, 0]` -- the
+            # same one a CP4 round writes for its padded groups -- so a padded group never carries the
+            # previous step's column indices.
+            groups[:] = 0
             groups[:G2, 0] = np.where(inside, odd - 1, -1)
             groups[:G2, 1] = odd
             groups[:G2, 2] = np.where(
                 inside, 0, geo.pending_row(prev_id[gr], i, pos[odd] - 1)
             )
+            groups[G2:, 0] = -1
             pend = v[f"cmp_rows.{o}"]
             pend[:] = -1
             pend[stored] = geo.pending_row(win_id[stored], i, pos[stored])
@@ -394,33 +482,46 @@ class Reference(_Model):
             P = j // PAGE_TOKENS
             page = hist[er, P // op] + ooff + PAIR_ROWS * (P % op)
             e = j % PAGE_TOKENS
-            store[g, 0] = page + e
-            store[g, 2] = (
-                4 * (page + PAGE_ROWS) + e
-            )  # FP8 index key: unit e of the index page
-            store[g, 5] = page + PAGE_ROWS + INDEX_ROWS - 1  # its scale: row 32, f32 e
-            store[g, 6] = e
-            store[g, 3] = page + PAGE_TOKENS
-            store[g, 4] = e
-        # indexer: visible entries, compressed pages, index launches
-        counts = {"sparse": False, "cand": True}
-        lanes = np.arange(INDEX_KEYS // PAGE_TOKENS)
+            store[g, 0] = page
+            store[g, 1] = e  # fp4 store (ds_store_f4): lane 0 the latent page's first row, lane 1 the entry
+        # indexer: the tiled chain's launches and the O(T) tables the device builds its group tables from. The
+        # per-group tables themselves (slot records, group bases, visible rows, pins) are derived on the device
+        # (ds_ix_gslot, ix_gvis, ds_ix_bmax, ix_cmask, ds_ix_merge), so nothing here is per group.
+        counts = {"sparse": False, "cand": False}
+        np.arange(INDEX_KEYS // PAGE_TOKENS)
+        _tp, _lpg = self.ix_tp(s), self.ix_lpg(s)
         for ratio in (1, 2):
             v[f"ix_vis{ratio}"][:] = np.where(live, (pos + 1) // ratio, 0)
-            counts["radix", ratio] = (
-                not s.prefill and int(v[f"ix_vis{ratio}"].max()) > RADIX_MIN
-            )
             vis = v[f"ix_vis{ratio}"]
-            counts["pf", ratio] = bool(
-                s.prefill
-                and PREFILTER_BLOCKS
-                and np.all(vis[live] > max(PREFILTER_MIN, 8 * PREFILTER_BLOCKS))
+            # each query block: its row, first column, position and visible keys (its last column's)
+            nblk = s.T // s.qb
+            # THE WHOLE TABLE, before this step's own blocks: `ds_ix_gslot` bakes `nblk` into the recipe
+            # and reads every block, deriving each slot's `len` from its record's `seen`, so a block this
+            # step does not cover must hold the padding record (`seen = 0`) rather than the previous
+            # step's. The fill zeroes `blk` for the same reason (`ds41/mod.rs`).
+            v[f"blk{ratio}"][:] = 0
+            blk: list = [None] * nblk
+            for k, r in enumerate(rows):
+                seen_all = (r.pos0 + r.real) // ratio
+                for b0 in range(0, r.real, s.qb):
+                    q = r.pos0 + b0
+                    seen = min((q + s.qb) // ratio, seen_all)
+                    b = (r.column + b0) // s.qb
+                    blk[b] = (k, r.column + b0, q, seen)
+                    v[f"blk{ratio}"][b, 0] = q
+                    v[f"blk{ratio}"][b, 1] = seen
+            nb = -(-vis // 8)
+            v[self._visb(ratio)][:] = np.minimum(-(-nb // 64) * 64, self.kmax // 8)
+            # the candidate prefilter / sparse arm belong to the candidate source's ratio (prefill and decode)
+            candidate_ratio = (
+                cfg.candidate_source_layer < 0
+                or ratio == cfg.compress_ratios[cfg.candidate_source_layer]
             )
-            if counts["pf", ratio]:
-                # blocks of 8 entries, in whole groups of 64 for ix_thr; the packed entries
-                nb = -(-vis // 8)
-                v[self._visb(ratio)][:] = np.minimum(-(-nb // 64) * 64, self.kmax // 8)
-                v["ix_visc"][:] = np.where(live, 8 * PREFILTER_BLOCKS, 0)
+            if candidate_ratio:
+                counts["cand"] = bool(
+                    cfg.candidate_source_layer >= 0
+                    and int(vis.max()) > cfg.candidate_topk_blocks * 8
+                )
             counts["dense", ratio] = self.dense(s) and bool(
                 np.all(vis[live] <= DENSE_KEYS)
             )
@@ -450,38 +551,54 @@ class Reference(_Model):
                         + PAIR_ROWS * (pg % op),
                         -1,
                     )
-            if (
-                cfg.candidate_source_layer >= 0
-                and ratio == cfg.compress_ratios[cfg.candidate_source_layer]
-            ):
-                # candidate blocks of 8 entries, in whole groups of 64 for ix_thr
-                vis = v[f"ix_vis{ratio}"]
-                nb = -(-vis // 8)
-                v["ix_visb"][:] = np.minimum(-(-nb // 64) * 64, self.kmax // 8)
-                # every live column sees more than kc entries: index sources after the candidate source score
-                # only their columns' candidate entries
-                counts["cand"] = int(vis.max()) > cfg.candidate_topk_blocks * 8
-                sparse = self.ixc_launches(s) > 0 and bool(np.all(vis[live] > self.kc))
+            # every live column sees more than kc entries: index sources after the candidate source score
+            # only their columns' candidate entries (the candidate source's ratio only)
+            if candidate_ratio:
+                sparse = (
+                    self.ixc_launches(s) > 0
+                    and cfg.candidate_source_layer >= 0
+                    and bool(np.all(vis[live] > self.kc))
+                )
                 counts["sparse"] = sparse
+                if not sparse:
+                    # THE PACKED-ENTRY COUNT THE PREFILTERED SELECTION SCANS, per column: 8 entries a kept
+                    # block, clamped to the column's own blocks and capped at 8 * PREFILTER_BLOCKS. The
+                    # sparse arm writes `kc` below; a dead column 0. A mixed-length batch at long context is
+                    # the case this branch exists for: the long row turns `pfsel` on for the step while the
+                    # short row is not sparse (sparse needs EVERY column past `kc`), so the selection reads
+                    # this table for the short column too. It used to be the constant 8 * PREFILTER_BLOCKS
+                    # for every column, and a column with fewer visible entries than INDEX_TOP then had its
+                    # threshold fall to the -3e38 padding (`c01edf0`).
+                    v["ix_visc"][:] = np.where(
+                        live,
+                        np.minimum(8 * ((vis + 7) // 8), 8 * PREFILTER_BLOCKS),
+                        0,
+                    )
                 if sparse:
                     v["ix_visc"][:] = np.where(live, self.kc, 0)
-                    lc = np.flatnonzero(live)
                     chunks = self.kc // INDEX_KEYS
-                    rec = np.zeros((len(lc) * chunks, 8), np.int64)
-                    rec[:, 1] = L.INDEX_HEADS * np.repeat(lc, chunks)
-                    # query position kc - 1: every compact entry is visible to the slot
-                    rec[:, 2] = self.kc - 1
-                    rec[:, 3] = INDEX_KEYS * np.tile(np.arange(chunks), len(lc))
-                    rec[:, 4] = self.kc
-                    rec[:, 5] = np.repeat(lc, chunks)
-                    rec[:, 6] = 1
-                    n = self.ixc_launches(s)
-                    table = np.zeros((n * s.ix_slots, 8), np.int64)
+                    sb = self.sparse_batch(s)
+                    batches, per = self.ixsc_batches(s), self.ixc_launches(s)
+                    table = np.zeros((batches * per * s.ix_slots, 8), np.int64)
                     table[:, 0] = -1
-                    table[: len(rec)] = rec
-                    counts["ixc"] = -(-len(rec) // s.ix_slots)
-                    for j in range(n):
-                        v[f"ixc.{j}"][:] = table[j * s.ix_slots : (j + 1) * s.ix_slots]
+                    for b in range(batches):
+                        for rc in range(sb):
+                            c = b * sb + rc
+                            if c >= s.T or not live[c]:
+                                continue
+                            for chunk in range(chunks):
+                                ri = rc * chunks + chunk
+                                flat = (b * per + ri // s.ix_slots) * s.ix_slots + ri % s.ix_slots
+                                table[flat] = [
+                                    0, L.INDEX_HEADS * rc, self.kc - 1, INDEX_KEYS * chunk,
+                                    self.kc, rc, 1, 0,
+                                ]
+                    counts["ixc"] = batches * (per + 1)
+                    # the image's slot record is `IX_SLOT_STRIDE` (64) words wide and the fill writes
+                    # lanes 0..7 of each; lanes 8.. are left untouched by BOTH fills, so they compare
+                    # equal only because neither writes them. `[:] = table` was a shape error the oracle
+                    # had carried since the record grew its stride (8 -> 64).
+                    v["ixsc.rec"][:, : table.shape[1]] = table
             per = HISTORY_TOKENS // ratio // PAGE_TOKENS  # pages per HISTORY block
             pr = np.where(
                 hist[:, :, None] >= 0, hist[:, :, None] + PAIR_ROWS * np.arange(per), -1
@@ -492,61 +609,18 @@ class Reference(_Model):
                 blocks[cols] = pr.reshape(R, -1)[0, : self.pages]
             else:
                 blocks[cols] = pr.reshape(R, -1)[cr, : self.pages]
-            rec = []  # (row, b0, q0, key0, klen)
-            for k, r in enumerate(rows):
-                seen_all = (r.pos0 + r.real) // ratio
-                for b0 in range(0, r.real, s.qb):
-                    q = r.pos0 + b0
-                    seen = min((q + s.qb) // ratio, seen_all)
-                    rec.extend(
-                        (k, b0, q, key, seen_all) for key in range(0, seen, INDEX_KEYS)
-                    )
-            launches = -(-len(rec) // s.ix_slots)
-            if launches > self.ix_launches(s, ratio):
-                raise ValueError("a step's index launches exceed the table capacity")
-            counts[ratio] = launches
-            if not rec:
-                continue
-            rk, rb, rq, rkey, rlen = np.array(rec, np.int64).T
-            col = np.array([rows[k].column for k in rk], np.int64) + rb
-            table = np.zeros((launches * s.ix_slots, 8), np.int64)
-            table[:, 0] = -1
-            table[: len(rec)] = np.stack(
-                [
-                    np.zeros_like(rk),
-                    L.INDEX_HEADS * col,
-                    rq,
-                    rkey,
-                    rlen,
-                    col,
-                    np.full_like(rk, ratio),
-                    np.zeros_like(rk),
-                ],
-                1,
-            )
-            P = rkey[:, None] // PAGE_TOKENS + lanes
-            ok = (
-                lanes
-                < np.minimum(len(lanes), -(-(rlen - rkey) // PAGE_TOKENS))[:, None]
-            )
-            owners = [o for o in geo.owners if cfg.compress_ratios[o] == ratio]
-            for o in owners:
-                op, ooff = geo.owner_pages(o), geo.owner_offset(o)
-                pages_o = np.full((launches * s.ix_slots, len(lanes)), -1, np.int64)
-                pages_o[: len(rec)] = np.where(
-                    ok,
-                    hist[rk[:, None], np.where(ok, P // op, 0)]
-                    + ooff
-                    + PAIR_ROWS * (P % op)
-                    + PAGE_ROWS,
-                    -1,
-                )
-                for j in range(launches):
-                    v[f"ix{ratio}.{j}.{o}"][:] = pages_o[
-                        j * s.ix_slots : (j + 1) * s.ix_slots
-                    ]
-            for j in range(launches):
-                v[f"ix{ratio}.{j}"][:] = table[j * s.ix_slots : (j + 1) * s.ix_slots]
+            # the tiled chain: how many merge groups this step needs (each group's tables are the device's)
+            chunks = 0
+            for b in blk:
+                if b is not None:
+                    chunks = max(chunks, -(-b[3] // INDEX_KEYS))
+            used = -(-chunks // IX_CHAIN_G)
+            counts[ratio] = used
+            counts["pf", ratio] = used
+            # the fill's prefilter gate: the candidate-pruned selection pays only from PREFILTER_MIN_CHUNKS
+            # visible key tiles (32768 keys) up, and below that the plain one-pass selection is cheaper
+            # (`Counts::pfsel`, the step program's `_R_PFSEL`)
+            counts["pfsel", ratio] = chunks >= PREFILTER_MIN_CHUNKS
         return counts
 
     def _engram_ids(

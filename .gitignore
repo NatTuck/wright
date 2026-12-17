@@ -13,3 +13,12 @@ target/
 *.so
 artifacts/
 profiles/
+
+# crash dumps (a 735 MB ELF core was once committed)
+core
+core.*
+
+# the bench harness's own output: a run artifact, not a source file
+bench/results.jsonl
+# the real-text corpus: fetched by scripts/fetch_bench_corpus.py, never committed
+bench/corpus/

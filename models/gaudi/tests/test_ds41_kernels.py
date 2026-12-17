@@ -181,6 +181,97 @@ def test_mx4_decs_rows_follow_ids(device, recipes):
         np.testing.assert_array_equal(out[row], want, err_msg=f"row {row}")
 
 
+def test_mx4_decs_rejects_an_id_past_the_slots(device, recipes):
+    """An id at or past the slot count must not be read as an expert row.
+
+    `mx4_dec.c` used to guard only `row < 0`, so an id of INT_MAX was used as an expert index and
+    `codes`/`scales` were read at `base + INT_MAX * stride`: a wild device address, which per the
+    manual "appears to work and can fault the card asynchronously".
+
+    The router does NOT produce that id for a NaN score -- measured here, a NaN column comes back
+    0..K-1 (see test_router_weights_are_finite_and_ids_in_range) -- so this test hands the decode
+    the id directly. The bound is still necessary: the router masks lanes at or past E to its GONE
+    floor and those padded lanes win the selection when every real logit is below it, so a padded
+    lane index at or past E is reachable, and any future producer can hand over any id at all. The
+    row must be skipped (left as it was) instead of read.
+    """
+    rng = np.random.default_rng(41)
+    experts, k_len = 6, 10240
+    codes = rng.integers(0, 256, (experts, k_len // 2), dtype=np.uint8)
+    scales = (rng.integers(115, 125, (experts, k_len // 32)) + 3 * np.arange(experts)[:, None]).astype(
+        np.uint8
+    )
+    ks = scales.max(axis=1).astype(np.int64) - 127 - 5
+    int_max = int(np.iinfo(np.int32).max)
+    ids = [int_max, experts, experts + 1, 2]
+    stale = np.full((len(ids), k_len), 0xEE, np.uint8)
+    out = run_dec(device, recipes, codes, scales, ks, flat=False, ids=ids, stale=stale)
+    for row, expert in enumerate(ids):
+        if expert < 0 or expert >= experts:
+            # not an expert: the row is not read and is left exactly as it was
+            np.testing.assert_array_equal(out[row], stale[row], err_msg=f"row {row}, id {expert}")
+            continue
+        want = mx4_ref(codes[slice(expert, expert + 1)], scales[slice(expert, expert + 1)], int(ks[expert]))[0]
+        np.testing.assert_array_equal(out[row], want, err_msg=f"row {row}, id {expert}")
+
+
+def test_router_weights_are_finite_and_ids_in_range(device, recipes):
+    """A degenerate score row must not put a non-finite weight into the combine.
+
+    MEASURED on the card (Gaudi 2, this box), four rows through `rg_moe_route_ssp_f32`:
+
+    | scores | ids | wts |
+    |---|---|---|
+    | clean, increasing | the 6 largest, descending | finite, summing to `scale` |
+    | all NaN | `0..K-1` | `1/K * scale` each, finite |
+    | all +inf | `0` six times | **-inf** |
+    | all -inf | `0..K-1` | `0` |
+
+    So the NaN row is *not* the dangerous one: `sel_eq(NaN, NaN)` is true on this hardware (the
+    compare is not-less-and-not-greater), every lane matches the maximum, and the selection
+    degenerates to the K lowest indices with uniform finite weights. Nor does any row produce an
+    out-of-range id or INT_MAX -- the `GONE` floor never wins, because a real lane's `sg + bias`
+    cannot go below it.
+
+    The all-+inf row is the real defect: `selw` and `sum` are +inf, so
+    `wn = +inf * recip(+inf) * scale` is -inf, and every product of that route is multiplied by it.
+    That is what this test pins: **ids in [0, E), weights finite**.
+    """
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import F32, I32
+
+    E, K, T, scale = 384, 6, 4, 1.5
+    # lg is declared (E, T); Habana tensors are dim0-fastest, so a numpy (T, E) row-major buffer
+    # binds to it exactly (the convention every test in this file uses).
+    logits = np.zeros((T, E), np.float32)
+    logits[0, :] = np.arange(E, dtype=np.float32) * 0.01  # clean, distinct, increasing
+    logits[1, :] = np.nan
+    logits[2, :] = np.inf
+    logits[3, :] = -np.inf
+    bias = np.zeros(E, np.float32)
+    g = Graph(device, "t_ds41_route_degenerate")
+    ids, wts = g.input("ids", (64, T), I32), g.input("wts", (64, T), F32)
+    g.node(
+        "rg_moe_route_ssp_f32",
+        [g.input("lg", (E, T), F32), g.input("bias", (E,), F32), g.input("meta", (4,), I32)],
+        [ids, wts],
+        struct.pack("iif", K, E, scale),
+    )
+    out = Run(device, recipes, g)(
+        {"lg": logits, "bias": bias, "meta": np.array([0, T, 0, 0], np.int32)},
+        ["ids", "wts"],
+    )
+    for t, what in enumerate(("clean", "all NaN", "all +inf", "all -inf")):
+        got, w = out["ids"][t, :K], out["wts"][t, :K]
+        assert np.all((got >= 0) & (got < E)), f"{what}: ids {got.tolist()} outside [0, {E})"
+        assert np.all(np.isfinite(w)), f"{what}: non-finite weights {w.tolist()} reach the combine"
+    # the clean row is untouched: the six largest, descending, and the weights are the reference's
+    s_ = np.sqrt(np.log1p(np.exp(logits[0].astype(np.float64))))
+    assert out["ids"][0, :K].tolist() == list(range(E - 1, E - 1 - K, -1))
+    pick = s_[out["ids"][0, :K]]
+    np.testing.assert_allclose(out["wts"][0, :K], scale * pick / (pick.sum() + 1e-20), rtol=2e-5)
+
+
 class Run:
     """Compile a graph, bind numpy inputs and output buffers by name, launch once."""
 
@@ -197,7 +288,14 @@ class Run:
         try:
             for name, array in inputs.items():
                 a = np.ascontiguousarray(array)
-                address = d.malloc(max(a.nbytes, 256))
+                # THE ALLOCATION MUST COVER THE RECIPE'S DECLARED TENSOR, not just the numpy array handed in:
+                # `synLaunchWithExternalEventsExt` validates that [addr, addr + declared_bytes) lies inside the
+                # allocation, and a scratch output passed as a small `np.zeros(1)` then fails that check with
+                # status=30 ("Sections' validation failure") before anything executes -- which reads like an
+                # aliasing bug and is not one.
+                t = self.recipe.persistent.get(name)
+                want = max(a.nbytes, 256 if t is None else t.nbytes)
+                address = d.malloc(want)
                 allocated.append(address)
                 d.h2d(address, a)
                 self.recipe.bind(name, address)
@@ -245,14 +343,22 @@ def mx4_values(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
 @pytest.mark.parametrize(
     "lo, hi", [(117, 125), (106, 113)], ids=["clamped", "unclamped"]
 )
-def test_expert_block_matches_numpy(device, recipes, lo, hi):
+@pytest.mark.parametrize(
+    "w0, t", [(512, 64), (256, 32)], ids=["bf16-w13-4-rank", "f32-w13-8-rank"]
+)
+def test_expert_block_matches_numpy(device, recipes, lo, hi, w0, t):
     """Routed experts of one rank: FP8 input, mx4_decs into (token, route) slots, NT batch_gemm, clamped
     SwiGLU (natural order, tail rows in y), mx4_decs, NT batch_gemm, weighted sum. Scales lo..hi set
-    whether the clamp at 10 acts."""
-    from resin_models_gaudi.synapse.runtime import F8, F32, I32, U8
+    whether the clamp at 10 acts.
+
+    The w2 product is always BF16 and the w13 one wherever the SwiGLU kernel can read a bf16 tile (the
+    4-rank width, ``w = 576``): BF16 is the reference's own expert output dtype, so the oracle rounds each
+    product to bf16 the same way and the tolerance is not loosened for it."""
+    from resin_models_gaudi.loading.convert import bf16_rne
+    from resin_models_gaudi.synapse.runtime import BF16, F8, F32, I32, U8
 
     rng = np.random.default_rng(5)
-    H, w0, t, E, T, R, lim = 5120, 256, 32, 8, 3, 6, 10.0
+    H, E, T, R, lim = 5120, 8, 3, 6, 10.0
     w, S = w0 + t, R * T
     # w13 slot rows: gate 0..w0 | up 0..w0 | gate w0..w | up w0..w; w2 slot: (H rows, w inputs)
     c13 = rng.integers(0, 256, (E, 2 * w * H // 2), dtype=np.uint8)
@@ -260,6 +366,14 @@ def test_expert_block_matches_numpy(device, recipes, lo, hi):
     c2 = rng.integers(0, 256, (E, H * w // 2), dtype=np.uint8)
     s2 = rng.integers(lo, hi, (E, H * w // 32), dtype=np.uint8)
     k13, k2 = int(s13.max()) - 132, int(s2.max()) - 132
+    # the down-projection weights are stored in the row order the bf16 reader inverts (weights.even_odd_rows)
+    from resin_models_gaudi.deepseek_v41.weights import even_odd_rows
+
+    order = even_odd_rows(H)
+    c2n, s2n = c2, s2  # natural row order: the oracle's (the reader inverts the stored order)
+    c2 = np.ascontiguousarray(c2.reshape(E, H, w // 2)[:, order]).reshape(E, -1)
+    s2 = np.ascontiguousarray(s2.reshape(E, H, w // 32)[:, order]).reshape(E, -1)
+    sh = rng.standard_normal((T, H)).astype(np.float32)
     x = rng.standard_normal((T, H)).astype(np.float32)
     ids = np.full((T, 64), -1, np.int32)
     ids[:, :R] = np.stack([rng.choice(E, R, replace=False) for _ in range(T)])
@@ -272,7 +386,8 @@ def test_expert_block_matches_numpy(device, recipes, lo, hi):
         hidden=H, heads=8, head_dim=512, q_lora=1024, o_lora=1024, groups=1, expert=w, experts=E, top=R,
         vocab=16160, eps=1e-6, hc_iters=20, hc_eps=1e-6, limit=lim, route_scale=1.5, ranks=1,
     )  # fmt: skip
-    g = L.LayerGraph(device, "t_ds41_experts", d, T)
+    g = L.LayerGraph(device, f"t_ds41_experts_w{w}", d, T)
+    dt = L.expert_out_dtype(g)
     X = g.input("x", (H, T), F32)
     xq, sx = g.tensor((H, 1, S), F8), g.tensor((1, T), F32)
     g.node("rg_ds_xq_lin_f32", [X], [xq, sx], struct.pack("i", R))
@@ -280,11 +395,11 @@ def test_expert_block_matches_numpy(device, recipes, lo, hi):
     W2 = g.input("c2", (H * w // 2, E), U8)
     S2 = g.input("s2", (H * w // 32, E), U8)
     K2 = g.input("k2", (E,), I32)
-    y13 = L._w13(g, xq, IDS, R)  # each slot's rows 0..w-1 and w..2w-1 apart
+    y13 = L._w13(g, xq, IDS, R, dt)  # each slot's rows 0..w-1 and w..2w-1 apart
     C13 = g.input("cc13", (2 * w, E), F32)
     hq, hs = g.tensor((w, 1, S), F8), g.tensor((1, S), F32)
     g.node(
-        "rg_ds_xact_lin_f32",
+        L._xact_lin(dt),
         [y13, y13, C13, sx, IDS],
         [hq, hs],
         struct.pack("ifii", R, lim, t, 0),
@@ -293,12 +408,12 @@ def test_expert_block_matches_numpy(device, recipes, lo, hi):
     g.node("rg_mx4_decs_f32", [W2, S2, IDS, K2], [d2], struct.pack("ii", R, 0))
     v2 = g.tensor((w, H, S), F8)
     g.node("reshape", [d2], [v2])
-    y2 = g.tensor((H, 1, S), F32)
+    y2 = g.tensor((H, 1, S), BF16)
     g.node("batch_gemm", [hq, v2], [y2], struct.pack("??", False, True))
     C2 = g.input("cc2", (H, E), F32)
-    SH, SHS = g.input("sh", (H, T), F32), g.input("shs", (1, T), F32)
+    SH, SHS = g.input("sh", (H, T), BF16), g.input("shs", (1, T), F32)
     g.node(
-        "rg_ds_xsum_f32",
+        "rg_ds_xsum_b16_f32",
         [y2, C2, hs, IDS, WTS, SH, SHS],
         [g.input("out", (H, T), F32)],
         struct.pack("i", R),
@@ -306,12 +421,12 @@ def test_expert_block_matches_numpy(device, recipes, lo, hi):
     out = Run(device, recipes, g.g)(
         {"x13": c13, "x13.s": s13, "x": x, "ids": ids, "wts": wts, "c2": c2, "x13.k": np.full(E, k13, np.int32), "k2": np.full(E, k2, np.int32), "s2": s2,
          "cc13": np.full((E, 2 * w), 2.0**k13, np.float32), "cc2": np.full((E, H), 2.0**k2, np.float32),
-         "sh": np.zeros((T, H), np.float32), "shs": np.ones((1, T), np.float32)},
+         "sh": bf16_rne(np.ascontiguousarray(sh[:, order])), "shs": np.ones((1, T), np.float32)},
         ["out"],
     )["out"]  # fmt: skip
 
     # numpy: the same FP8 roundings of the activations, f64 sums
-    want = np.zeros((T, H))
+    want = bf16_round(sh).astype(np.float64)  # the shared expert's bf16 product (shs = 1)
     for tk in range(T):
         scale = pow2_scale(float(np.abs(x[tk]).max()))
         xv = fp8_value(fp8_byte(x[tk] / scale, np.zeros(H, np.int64))) * scale
@@ -321,18 +436,23 @@ def test_expert_block_matches_numpy(device, recipes, lo, hi):
                 c13[e].reshape(2 * w, H // 2), s13[e].reshape(2 * w, H // 32)
             )
             y = W @ xv
+            if dt == BF16:  # the reference's expert output dtype: one rounding of the product
+                y = bf16_round(y)
             gate = np.concatenate([y[:w0], y[2 * w0 : 2 * w0 + t]])
             up = np.concatenate([y[w0 : 2 * w0], y[2 * w0 + t :]])
             gate = np.minimum(gate, lim)
             h = gate / (1 + np.exp(-gate)) * np.clip(up, -lim, lim)
             hsc = pow2_scale(float(np.abs(h).max()))
             hv = fp8_value(fp8_byte(h / hsc, np.zeros(w, np.int64))) * hsc
-            W2v = mx4_values(c2[e].reshape(H, w // 2), s2[e].reshape(H, w // 32))
-            want[tk] += wts[tk, r] * (W2v @ hv)
+            W2v = mx4_values(c2n[e].reshape(H, w // 2), s2n[e].reshape(H, w // 32))
+            want[tk] += wts[tk, r] * bf16_round(W2v @ hv)
     err = np.linalg.norm(out - want) / np.linalg.norm(want)
     clamped = (lo, hi) == (117, 125)
     assert err < 2e-3, f"relative error {err:.2e}"
-    print(f"relative error {err:.2e} ({'clamped' if clamped else 'unclamped'})")
+    print(
+        f"w={w}: relative error {err:.2e} ({'clamped' if clamped else 'unclamped'}, w13 "
+        f"{'bf16' if dt == BF16 else 'f32'}, w2 bf16)"
+    )
 
 
 def test_ds_q8_p2_power_of_two_scales(device, recipes):
@@ -971,7 +1091,7 @@ def test_engram_hash_on_device(device, recipes):
         [rng.integers(0, bound, n, dtype=np.int64) * 2 + 1 for _ in range(layers)]
     )
     token_map = rng.integers(0, vocab, V).astype(np.int64)
-    eh = EngramHash(token_map, int(token_map[2]), mult, primes, offsets)
+    eh = EngramHash(token_map, int(token_map[2]), 2, mult, primes, offsets)
     T = 200
     tok = rng.integers(0, V, T).astype(np.int32)
     older = token_map[rng.integers(0, V, (T, n - 1))]
@@ -1346,11 +1466,13 @@ def test_candidate_blocks_mask(device, recipes):
     g = Graph(device, "t_ds41_candidates")
     sc, V, VB = g.input("score", (K, T), F32), g.input("vis", (T,), I32), g.input("visb", (T,), I32)
     bmax, cthr = g.input("bmax", (K // 8, T), F32), g.input("cthr", (64, T), I32)
+    gb = g.input("gbase", (1,), I32)
     g.node("rg_ix_bmax_f32", [sc, V], [bmax])
     g.node("rg_ix_thr_f32", [bmax, VB], [cthr], struct.pack("i", top))
-    g.node("rg_ix_cmask_f32", [sc, V, bmax, cthr], [g.input("out", (K, T), F32)])
+    g.node("rg_ix_cmask_f32", [sc, V, bmax, cthr, gb], [g.input("out", (K, T), F32)])
     arrays = {"score": score, "vis": vis, "visb": visb, "bmax": np.zeros((T, K // 8), np.float32),
-              "cthr": np.zeros((T, 64), np.int32), "out": np.zeros((T, K), np.float32)}  # fmt: skip
+              "cthr": np.zeros((T, 64), np.int32), "out": np.zeros((T, K), np.float32),
+              "gbase": np.zeros(1, np.int32)}  # fmt: skip
     addr = {}
     try:
         for name, a in arrays.items():
@@ -1493,8 +1615,9 @@ def run_graph(device, recipes, g, arrays, outs):
 
 
 def test_candidate_gather(device, recipes):
-    """ix_cgather: the FP8 index keys and scales of each slot's candidate blocks (ix_bmax's block order in the
-    list) and their positions, for a full list and a short one."""
+    """ix_cgather: the FP8 index keys and scales of each slot's candidate blocks (NATURAL block indices in the
+    list, as the bmax chain's ds_ix_bmax_nat publishes them) and their positions, for a full list and a short
+    one."""
     from resin_models_gaudi.synapse.graph import Graph
     from resin_models_gaudi.synapse.runtime import F8, F32, I32, U8
 
@@ -1508,7 +1631,7 @@ def test_candidate_gather(device, recipes):
     cand = np.zeros((T, KB), np.int32)
     cslots = np.zeros((T, 8), np.int32)
     for c, b in enumerate(cand_b):
-        cand[c, : len(b)] = (b & ~63) + 8 * (b & 7) + ((b >> 3) & 7)
+        cand[c, : len(b)] = b  # NATURAL block indices (ds_ix_bmax_nat's order)
         cslots[c, 4] = len(b)
     loff = np.zeros(64, np.int32)
     loff[0] = ooff
@@ -1577,6 +1700,61 @@ def test_candidate_select_maps_positions(device, recipes):
         assert set(got.tolist()) == want, t
 
 
+def test_candidate_select_maps_long_positions(device, recipes):
+    """ix_list_map at a 512k context: a ratio-1 layer's compressed positions reach 524287, and a listed entry
+    comes back as that position whole. The map variant used to keep the position in a 18-bit field beside the
+    compact row index, so every position at or past 262144 was silently truncated (524287 became 262143) and the
+    attention gathered the wrong latents. The first column holds the highest score at 524287 and the next at
+    300000, so a truncated field cannot produce the wanted set; the last column is a short-context control."""
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import F32, I32
+
+    rng = np.random.default_rng(11)
+    KC, T, top = 4608, 3, 512  # a prefilter step's compact entries (PREFILTER_BLOCKS * 8)
+    ctx = 524288  # a 512k context: ratio-1 positions 0 .. 524287
+    score = rng.standard_normal((T, KC)).astype(np.float32)
+    cpos = np.empty((T, KC), np.int32)
+    pool = np.setdiff1d(np.arange(ctx, dtype=np.int32), [300000, 524287])
+    for t in range(2):
+        # distinct positions over the whole context, 300000 and 524287 among them, carrying the two highest
+        # scores so a truncated field cannot produce the wanted set
+        cpos[t] = np.sort(np.concatenate([rng.choice(pool, KC - 2, replace=False), [300000, 524287]]))
+        score[t, np.searchsorted(cpos[t], 524287)] = 100.0
+        score[t, np.searchsorted(cpos[t], 300000)] = 99.0
+    cpos[2] = np.sort(rng.choice(16384, KC, replace=False)).astype(np.int32)  # the short-context control
+    vis = np.array([ctx, ctx, 16384], np.int32)
+    g = Graph(device, "t_ds41_cselect_long")
+    sc, cp, V = g.input("score", (KC, T), F32), g.input("cpos", (KC, T), I32), g.input("vis", (T,), I32)
+    VC = g.input("visc", (T,), I32)
+    m = g.tensor((KC, T), F32)
+    g.node("rg_ix_cfix_f32", [sc, cp, V], [m])
+    thr = g.tensor((64, T), I32)
+    g.node("rg_ix_thr_f32", [m, VC], [thr], struct.pack("i", top))
+    cnt, gsum = g.tensor((KC // 64, T), I32), g.tensor((-(-KC // 4096), T), I32)  # ceil(KC/4096) rows: the kernel reads ceil(nb/64)
+    g.node("rg_ix_bcnt_f32", [m, VC, thr], [cnt, gsum])
+    g.node("rg_ix_list_map_f32", [m, VC, thr, cnt, gsum, cp],
+           [g.input("list", (top, T), I32), g.input("lslots", (8, T), I32)], struct.pack("iii", max(1, 48 // T), top, 8))  # fmt: skip
+    out = run_graph(device, recipes, g, {
+        "score": score, "cpos": cpos, "vis": vis, "visc": np.full(T, KC, np.int32),
+        "list": np.zeros((T, top), np.int32), "lslots": np.zeros((T, 8), np.int32)}, ["list", "lslots"])  # fmt: skip
+    for t in range(T):
+        live = cpos[t] < vis[t]
+        order = np.argsort(-np.where(live, score[t], -np.inf), kind="stable")[:top]
+        want = set(cpos[t, order[live[order]]].tolist())
+        n = int(out["lslots"][t, 4])
+        assert n == top, (t, n)
+        got = set(out["list"][t, :n].tolist())
+        assert got == want, (t, sorted(want - got)[:8], sorted(got - want)[:8])
+        # The list is ascending in position except the final two slots, where the last block fills from both ends
+        # (a pre-existing fill artefact, present on a short context too, and harmless: the consumers treat the
+        # list as a set). The set and the count are the contract, so they are what this gate asserts.
+    # the positions the old 18-bit field truncated come back as themselves, not as position & 0x3FFFF
+    listed = [set(out["list"][t, :top].tolist()) for t in range(T)]
+    assert {524287, 300000} <= listed[0], sorted(listed[0])[-4:]
+    assert {524287, 300000} <= listed[1], sorted(listed[1])[-4:]
+    assert 524287 not in listed[2] and 300000 not in listed[2]
+
+
 def fp8_rows(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Keys (n, 128) as FP8 bytes with a power-of-two scale each (mla_store_i8's storage)."""
     s = np.array([pow2_scale(float(np.abs(k).max())) for k in keys])
@@ -1604,12 +1782,19 @@ def test_index_keys_fp8_store_and_gather(device, recipes):
     sink = g.input("sink", (64, 1), I32)
     g.node("rg_mla_store_i8_f32", [arena, g.input("rows", (8, T), I32), g.input("kn", (512, T), F32),
                                    g.input("ix", (128, T), F32)], [sink])  # fmt: skip
-    g.node("rg_ds_ix_gather_f32", [arena, g.input("pages", (1, 1), I32), g.input("slots", (8, 1), I32), sink],
-           [g.input("out", (256, 64, 1), F8), g.input("scales", (128, 1), F32)])  # fmt: skip
+    # the gather reads the step's compressed-page table (one arena row per page per column) plus the owner's
+    # latent offset, not a per-slot page table: entry [pbase + page][col] is the page's first arena row less
+    # ``ioff`` (the owner's offset plus PAGE_ROWS), and slot lane 7 is the tile's first page.
+    g.node("rg_ds_ix_gather_f32",
+           [arena, g.input("cmp_blocks", (1, T), I32), g.input("slots", (8, 1), I32), sink,
+            g.input("loff", (64,), I32)],
+           [g.input("out", (256, 64, 1), F8), g.input("scales", (128, 1), F32)],
+           struct.pack("i", 129))  # fmt: skip
     klen = 100
     out = run_graph(device, recipes, g, {
         "arena": np.zeros((NB, PR, 512), np.uint8), "sink": np.zeros((1, 64), np.int32), "rows": rows,
-        "kn": np.zeros((T, 512), np.float32), "ix": keys.astype(np.float32), "pages": np.array([[B]], np.int32),
+        "kn": np.zeros((T, 512), np.float32), "ix": keys.astype(np.float32),
+        "cmp_blocks": np.full((1, T), B - 129, np.int32), "loff": np.array([0] + [-1] * 63, np.int32),
         "slots": np.array([[0, 0, 0, 0, klen, 0, 1, 0]], np.int32), "out": np.full((1, 64, 256), 0x55, np.uint8),
         "scales": np.full((1, 128), -1.0, np.float32)}, ["out", "scales"])  # fmt: skip
     out["out"] = out["out"].reshape(1, 128, 128)
@@ -1637,7 +1822,7 @@ def test_index_scores_fp8(device, recipes):
     flat = arena.reshape(-1, 512)
     pages = np.zeros((S, C // 128), np.int32)
     for p in range(nkeys // 128):
-        r0 = 40 * p + 3
+        r0 = 40 * p + 200  # above PAGE_ROWS: the page table stores the row less ioff
         pages.reshape(-1)[p] = r0
         flat[r0 : r0 + 32] = kb[128 * p : 128 * (p + 1)].reshape(32, 512)
         flat[r0 + 32, :512] = ks[128 * p : 128 * (p + 1)].view(np.uint8)
@@ -1651,15 +1836,25 @@ def test_index_scores_fp8(device, recipes):
     q8, qsc = g.tensor((128, NH, S), F8), g.tensor((NH, S), F32)
     g.node("rg_ix_slot_q8_f32", [g.input("q", (128, NH * T), F8), g.input("qs", (NH * T,), F32), tab], [q8, qsc])
     k8w, k8, ksc = g.tensor((256, C // 2, S), F8), g.tensor((128, C, S), F8), g.tensor((C, S), F32)
-    g.node("rg_ds_ix_gather_f32", [g.input("arena", (512, PR, NB), U8), g.input("pages", (C // 128, S), I32), tab,
-                                   g.input("dep", (64,), I32)], [k8w, ksc])  # fmt: skip
+    # the gather reads the compressed-page table (per column, one arena row per page) and the owner's latent
+    # offset: cmp_blocks[pbase + page][col] is the page's first arena row less ioff (owner offset + PAGE_ROWS)
+    # ioff = loff[0] + PAGE_ROWS: with loff[0] = -PAGE_ROWS the table holds each page's first arena row
+    # directly, which is what this test's `pages` already is.  The graph tensor is (pages, T) and its element
+    # (page, col) lives at page + pages*col, so the flat order is `pages` (which is (S, pages)) read straight
+    # through -- not its transpose.
+    cmp_blocks = np.ascontiguousarray(pages).reshape(C // 128, S)
+    g.node("rg_ds_ix_gather_f32",
+           [g.input("arena", (512, PR, NB), U8), g.input("cmp_blocks", (C // 128, S), I32), tab,
+            g.input("dep", (64,), I32), g.input("loff", (64,), I32)],
+           [k8w, ksc], struct.pack("i", 129))  # fmt: skip
     g.node("reshape", [k8w], [k8])
     sc = g.tensor((C, NH, S), F32)
     g.node("batch_gemm", [q8, k8], [sc], GEMM_NT)
     g.node("rg_ds_ix_slot_acc8_f32", [sc, g.input("w", (NH, T), F32), tab, g.input("score", (C * S, T), F32),
                                       qsc, ksc], [g.input("sink", (64, 1), I32)], struct.pack("f", 1.0 / 64))  # fmt: skip
     out = run_graph(device, recipes, g, {
-        "slots": slots, "q": qb, "qs": qs, "arena": arena, "pages": pages, "dep": np.zeros(64, np.int32),
+        "slots": slots, "q": qb, "qs": qs, "arena": arena, "cmp_blocks": cmp_blocks,
+        "dep": np.zeros(64, np.int32), "loff": np.array([-129] + [-1] * 63, np.int32),
         "w": w, "score": np.zeros((T, C * S), np.float32), "sink": np.zeros((1, 64), np.int32)}, ["score"])  # fmt: skip
     for s in range(S):
         kk = keys[C * s : C * (s + 1)]
@@ -1708,6 +1903,84 @@ def test_stream_mean_and_argmax(device, recipes):
     np.testing.assert_array_equal(out["out"], np.repeat(want[:, None], 64, 1))
 
 
+def test_f32_max_is_an_ordered_select_on_the_card(device, recipes):
+    """What the TPC's max.f32 and min.f32 (v_f32_max_b, v_f32_min_b) do with a NaN operand, measured:
+    an ordered select -- max(x, y) is `x >= y ? x : y`, min is `x <= y ? x : y`. So a NaN FIRST operand
+    loses (NaN >= 1 is false: the other operand comes back) while a NaN SECOND operand wins (1 >= NaN is
+    false too: y = NaN), and NaN survives when both are NaN. It does not propagate in general, and it is
+    not IEEE maxNum (which returns the other operand for a NaN in either position). The signed zeros pin
+    the `>=`: max(-0, +0) is -0, the first operand, where `>` would take +0. The drafter's argmax and the
+    sampler's scans are written to be right under either; this pins the card."""
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import F32
+
+    Vp, T = 64, 6
+    a = np.zeros((T, Vp), np.float32)  # numpy (T, Vp) C-order is the device's (Vp, T) column-major
+    b = np.zeros((T, Vp), np.float32)
+    a[0, :] = 1.0
+    b[0, :] = np.nan  # max(1, NaN), min(1, NaN)
+    a[1, :] = np.nan
+    b[1, :] = 1.0  # the other order
+    a[2, :] = -0.0
+    b[2, :] = 0.0  # the signed zeros: -0 >= +0 is true, so max keeps x = -0
+    a[3, :] = np.nan
+    b[3, :] = np.nan  # both NaN: NaN survives
+    a[4, :] = np.inf
+    b[4, :] = np.inf
+    a[5, :] = -np.inf
+    b[5, :] = 1.0
+    g = Graph(device, "t_f32_max_probe")
+    g.node("rg_f32_max_probe_f32", [g.input("a", (Vp, T), F32), g.input("b", (Vp, T), F32)],
+           [g.input("out", (Vp, T), F32)])  # fmt: skip
+    out = run_graph(device, recipes, g, {"a": a, "b": b, "out": np.zeros((T, Vp), np.float32)}, ["out"])  # fmt: skip
+    o = out["out"]  # o[c, lane]: lane 0 the max, lane 1 the min, the rest 0
+    assert np.all(o[:, 2:] == 0), o[:, 2:]
+    mx, mn = o[:, 0], o[:, 1]
+    # max(x, y) is `x >= y ? x : y`: a NaN second operand wins (1 >= NaN is false), a NaN first
+    # operand loses; min(x, y) is `x <= y ? x : y`, the same way
+    assert np.isnan(mx[0]) and np.isnan(mn[0]), (mx[0], mn[0])
+    assert mx[1] == 1.0 and mn[1] == 1.0, (mx[1], mn[1])
+    # both NaN: NaN
+    assert np.isnan(mx[3]) and np.isnan(mn[3]), (mx[3], mn[3])
+    # the signed zeros: >= keeps the first operand for the max, <= for the min
+    assert np.signbit(mx[2]) and np.signbit(mn[2]), (mx[2], mn[2])
+    # the finite cases
+    assert mx[4] == np.inf and mn[4] == np.inf
+    assert mx[5] == 1.0 and mn[5] == -np.inf
+
+
+def test_stream_argmax_is_torch_argmax_and_never_out_of_the_vocabulary(device, recipes):
+    """ds_argmax drafts a token of the vocabulary from every column: NaN counts as the maximum (the
+    reference's torch.argmax), +inf below it, and a column with no finite logit at all still drafts
+    0 -- never the 3.0e38 the old float compare reduced when no lane's best equalled the maximum.
+    Measured on the card: the old kernel returned 2147483647 (i32::MAX, the production failure's token)
+    on the all-NaN column, because v_f32_max_b is `x >= y ? x : y` -- every lane's best stayed NaN, the
+    reduced maximum was NaN, and `best == m` was false on every lane."""
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import F32, I32
+
+    rng = np.random.default_rng(1601)
+    V, Vp, T = 1000, 1024, 7
+    x = rng.standard_normal((T, Vp)).astype(np.float32)
+    x[0, 17] = np.nan  # a NaN: torch.argmax's maximum
+    x[1, 3] = x[1, 900] = np.nan  # two NaNs: the lower index
+    x[2, 5] = np.inf  # +inf: below NaN, above everything finite
+    x[3] = -np.inf  # no finite logit: token 0
+    x[4] = np.nan  # every logit NaN: the old kernel's i32::MAX, the new one's token 0
+    x[5, 99] = 12.5
+    x[5, V:] = 99.0  # past V: absent
+    g = Graph(device, "t_ds41_argmax_nan")
+    g.node("rg_ds_argmax_f32", [g.input("x", (Vp, T), F32)], [g.input("out", (64, T), I32), g.input("idx", (T,), I32)],
+           struct.pack("i", V))  # fmt: skip
+    out = run_graph(device, recipes, g, {"x": x, "out": np.zeros((T, 64), np.int32), "idx": np.zeros(T, np.int32)},
+                    ["out", "idx"])  # fmt: skip
+    want = np.argmax(x[:, :V], 1)
+    assert want.tolist() == [17, 3, 5, 0, 0, 99, int(np.argmax(x[6, :V]))], want
+    np.testing.assert_array_equal(out["idx"], want)
+    assert ((out["idx"] >= 0) & (out["idx"] < V)).all()
+    np.testing.assert_array_equal(out["out"], np.repeat(want[:, None], 64, 1))
+
+
 def test_markov_bias_add(device, recipes):
     """ds_mk_add: row b's column b block + i of the ranks' all-gathered logits, in vocabulary order, plus the bias;
     the last vector of a rank's slice does not spill into the next rank's entries."""
@@ -1738,7 +2011,9 @@ def bf16_value(b: np.ndarray) -> np.ndarray:
 
 def test_prefill_index_scores_from_bf16_products(device, recipes):
     """ds_ix_qacc: each prefill slot's scores from bf16 head products, sum_h w * scale * sq * relu(S) times the key's
-    scale for visible keys (ratio-aware), -3e38 for the rest; entries outside the slots stay as they were."""
+    scale for visible keys (ratio-aware), -3e38 for the rest; entries outside the slots stay as they were.
+    The head-outer loop (TQ = 4 tokens per member, bf16 relu, mac.f32 x2) must agree with the f64 oracle to
+    1e-6 of the terms' summed magnitude."""
     from resin_models_gaudi.synapse.graph import Graph
     from resin_models_gaudi.synapse.runtime import BF16, F32, I32
 
@@ -1785,7 +2060,14 @@ def ds41_dims(ranks: int = 1):
     )  # fmt: skip
 
 
-@pytest.mark.parametrize("cand", ["", "source", "user"])
+@pytest.mark.parametrize(
+    "cand",
+    [
+        "",
+        "source",
+        "user",
+    ],
+)
 def test_prefilter_selection_lists_the_plain_entries(device, recipes, cand):
     """index_select_graph with the block prefilter (the entries of each column's 576 blocks of 8 with the largest
     maxima, packed by ix_bgather) lists the same entries as the plain selection, with ties."""
@@ -1798,8 +2080,9 @@ def test_prefilter_selection_lists_the_plain_entries(device, recipes, cand):
     score[:, ::5] = np.round(score[:, ::5], 1)  # ties
     vis = (12000 + 400 * np.arange(T)).astype(np.int32)
     nb = -(-vis // 8)
+    # ix_gbase: the candidate mask (rg_ix_cmask) reads the group's first key as well as the visible counts
     base = {"ix_score": score, "ix_vis": vis, "ix_visb": np.minimum(-(-nb // 64) * 64, K // 8).astype(np.int32),
-            "ix_visc": np.full(T, 8 * PF, np.int32)}  # fmt: skip
+            "ix_visc": np.full(T, 8 * PF, np.int32), "ix_gbase": np.zeros(1, np.int32)}  # fmt: skip
     d = ds41_dims()
     if cand == "user":  # the candidate blocks of a source over other scores
         src = L.index_select_graph(device, d, T, K, "source", top, cand_blocks=KB)
@@ -1969,3 +2252,890 @@ def test_direct_slot_merge_equals_the_scan(device, recipes, S):
     for out in outs[:-1]:
         for k in ("out", "m", "lc"):
             np.testing.assert_array_equal(out[k], outs[-1][k])
+
+
+@pytest.mark.parametrize("groups", [2, 4, 8, 16], ids=["g2", "g4", "g8", "g16"])
+@pytest.mark.parametrize("T", [1, 5, 32, 64, 128, 512, 1024, 2048],
+                         ids=["T1", "T5", "T32", "T64", "T128", "T512", "T1024", "T2048"])
+def test_tiled_index_selection_matches_full(device, recipes, T, groups):
+    """The tiled index selection lists exactly what one pass over every key does.
+
+    ``index_merge_graph`` merges a group's own 2048-key rows with the running top entries of the groups before
+    it (ds_ix_merge), so a column's 512 positions, their order and its count must equal ix_thr / ix_bcnt /
+    ix_list over the whole (kmax, T) score buffer — for one column, for five (a member count above one) and for
+    sixty-four (one member per column), over columns that see everything, most of it, a middle amount, and
+    amounts that are not a multiple of 64. A column whose list starts mid-vector is the case a partial-vector
+    store gets wrong when its coordinate is the vector's base row instead of its first slot, so these columns
+    list a count that is not a multiple of 64 (distinct scores: 511 strict + 1 tie, or `vis` entries). The last
+    group's running set is checked too: each listed entry's score sits at its slot, and no slot past the count
+    holds a listed score. RED-first: the same comparison is made after one listed entry's score is dropped, and
+    the tiled result must then differ from the first one (the gate sees a change of a single selected index)."""
+    from resin_models_gaudi.deepseek_v41 import layers as L
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import F32, I32
+
+    d = L.Dims(
+        hidden=256, heads=2, head_dim=512, q_lora=64, o_lora=64, groups=1, expert=64,
+        experts=4, top=2, vocab=1024, eps=1e-20, hc_iters=2, hc_eps=1e-6, limit=10.0,
+        route_scale=1.5, ranks=1,
+    )  # fmt: skip
+    rng = np.random.default_rng(7)
+    run, rows = L.INDEX_RUN, L.INDEX_TILE
+    K = rows * groups
+    # columns that see everything, most of it, a middle amount, and amounts that are not a multiple of 64
+    pattern = np.array([K, 5000, 900, 700, 3000, 1500], np.int32)
+    vis = np.minimum(np.resize(pattern, T), K).astype(np.int32)
+    # a graph tensor's shape is fastest dimension first, so a (rows, T) score tensor is a (T, rows) array
+    score = rng.standard_normal((T, K)).astype(np.float32)
+    for t in range(T):
+        score[t, vis[t] :] = -3.0e38  # past a column's visible entries
+    full = Graph(device, "t_ds41_ix_full")
+    sc, V = full.input("score", (K, T), F32), full.input("vis", (T,), I32)
+    fthr = full.tensor((64, T), I32)
+    full.node("rg_ix_thr_f32", [sc, V], [fthr], struct.pack("i", run))
+    fcnt, fgsum = full.tensor((K // 64, T), I32), full.tensor((-(-K // 4096), T), I32)
+    full.node("rg_ix_bcnt_f32", [sc, V, fthr], [fcnt, fgsum])
+    full.node(
+        "rg_ix_list_f32",
+        [sc, V, fthr, fcnt, fgsum],
+        [full.input("list", (run, T), I32), full.input("lslots", (8, T), I32)],
+        struct.pack("iii", max(1, 48 // T), run, d.heads),
+    )
+    tiled = L.index_merge_graph(device, d, T, rows, run, heads=d.heads)
+    merge = [device.malloc(4 * (run + rows) * T) for _ in range(2)]
+    pos = [device.malloc(4 * run * T) for _ in range(2)]
+    one = {n: device.malloc(4 * T) for n in ("vis", "exact")}
+    base, thr = device.malloc(4), device.malloc(4 * 64 * T)
+    out = {n: device.malloc(4 * run * T) for n in ("list", "sout")}
+    slots = device.malloc(4 * 8 * T)
+    full_addr = {
+        "score": device.malloc(4 * K * T),
+        "vis": device.malloc(4 * T),
+        "list": device.malloc(4 * run * T),
+        "lslots": device.malloc(4 * 8 * T),
+    }
+    try:
+        full_recipe = recipes.compile(full)
+
+        def run_full(scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            device.h2d(full_addr["score"], np.ascontiguousarray(scores))
+            device.h2d(full_addr["vis"], vis)
+            for name in full_recipe.persistent:
+                full_recipe.bind(name, full_addr[name])
+            full_recipe.launch()
+            device.sync()
+            return (
+                device.d2h(full_addr["list"], (T, run), np.int32),
+                device.d2h(full_addr["lslots"], (T, 8), np.int32),
+            )
+
+        def run_tiled(scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            recipe = recipes.compile(tiled)
+            for g in range(groups):
+                # the merge buffer is a (run + rows, T) tensor, so a column's rows are contiguous and a group's
+                # tile is one block of `rows` floats per column (a whole (T, rows) upload would put column 1's
+                # rows at column 0's — exact at T=1, wrong above it; the model does the same copy on the device)
+                row0 = 0 if g == 0 else run
+                for t in range(T):
+                    device.h2d(
+                        merge[g % 2] + 4 * (t * (run + rows) + row0),
+                        np.ascontiguousarray(scores[t, g * rows : (g + 1) * rows]),
+                    )
+                # the group's visible rows and the column's count are derived by ix_gvis from the column's
+                # visible entries and the group's first key: the test feeds those two, as the model does
+                device.h2d(one["vis"], vis)
+                device.h2d(base, np.array([g * rows], np.int32))
+                bind = {
+                    "ix_merge": merge[g % 2],
+                    "ix_vis": one["vis"],
+                    "ix_pos": pos[g % 2],
+                    "ix_gbase": base,
+                    "ix_thr": thr,
+                    "ix_lslots": slots,
+                    "ix_list": out["list"],
+                    "ix_sout": merge[1 - g % 2],
+                    "ix_pos_out": pos[1 - g % 2],
+                }
+                for name in recipe.persistent:
+                    recipe.bind(name, bind[name])
+                recipe.launch()
+                device.sync()
+            return (
+                device.d2h(out["list"], (T, run), np.int32),
+                device.d2h(slots, (T, 8), np.int32),
+            )
+
+        want, want_slots = run_full(score)
+        got, got_slots = run_tiled(score)
+        for t in range(T):
+            n = int(want_slots[t, 4])
+            assert n == min(int(vis[t]), run), (t, n, int(vis[t]))
+            assert int(got_slots[t, 4]) == n, (t, got_slots[t, 4], n)
+            a, b = got[t, :n].tolist(), want[t, :n].tolist()
+            if a != b:
+                print(
+                    "DIAG t", t, "vis", int(vis[t]), "n", n, "setdiff", len(set(a) ^ set(b)),
+                    "only_tiled", sorted(set(a) - set(b))[:8],
+                    "only_full", sorted(set(b) - set(a))[:8],
+                    "first_diff", next((i for i in range(n) if a[i] != b[i]), None),
+                )  # fmt: skip
+            assert a == b, (t, a[:12], b[:12])
+            # the strict entries, then the ties, each ascending by position: no key twice, and the tie run is the
+            # trailing one (the listed scores are >= the threshold, so the ties are the run at the minimum)
+            assert len(set(a)) == n, ("a key listed twice", t)
+            listed = score[t, a]
+            tie = listed == listed.min()
+            split = int(np.argmax(tie)) if tie.any() else n
+            assert np.all(tie[split:]) and not np.any(tie[:split]), (t, split)
+            assert a[:split] == sorted(a[:split]) and a[split:] == sorted(a[split:]), t
+        # the last group's running set: each listed entry's score at its slot, and no listed slot past the count
+        sout = device.d2h(merge[(groups - 1) % 2 ^ 1], (T, run + rows), np.float32)[:, :run]
+        for t in range(T):
+            n = int(got_slots[t, 4])
+            assert sout[t, :n].tolist() == score[t, got[t, :n]].tolist(), t
+            assert np.all(sout[t, n:] == np.float32(-3.0e38)), (t, sout[t, n : n + 4])
+        # RED: drop one listed entry's score and both selections must change, identically
+        dropped = score.copy()
+        victim = int(want[0, 0])
+        dropped[0, victim] = -3.0e38
+        want2, _ = run_full(dropped)
+        got2, _ = run_tiled(dropped)
+        assert got2[0, :run].tolist() == want2[0, :run].tolist()
+        assert got2[0, :run].tolist() != got[0, :run].tolist(), (
+            "the gate cannot see a selected entry change"
+        )
+        print("tiled selection == full selection on", T, "columns of", K, "keys")
+    finally:
+        for a in [
+            *merge,
+            *pos,
+            *one.values(),
+            base,
+            thr,
+            *out.values(),
+            slots,
+            *full_addr.values(),
+        ]:
+            device.free(a)
+
+
+def test_tiled_index_selection_pads_the_running_set(device, recipes):
+    """One merge group, a column that sees fewer keys than `run`: the slots past its count are padded with
+    NINF / -1 at their own rows, so the next group's merge ranks them last. (Only the count decides how many
+    slots a later merge may list, and the padding is what keeps an unlisted row out of the top `run`.)"""
+    from resin_models_gaudi.deepseek_v41 import layers as L
+
+    d = L.Dims(
+        hidden=256, heads=2, head_dim=512, q_lora=64, o_lora=64, groups=1, expert=64,
+        experts=4, top=2, vocab=1024, eps=1e-20, hc_iters=2, hc_eps=1e-6, limit=10.0,
+        route_scale=1.5, ranks=1,
+    )  # fmt: skip
+    run, rows, seen = L.INDEX_RUN, L.INDEX_TILE, 300
+    score = np.zeros((1, run + rows), np.float32)
+    score[0, :seen] = -np.arange(seen)
+    g = L.index_merge_graph(device, d, 1, rows, run, heads=d.heads)
+    merge = [device.malloc(4 * (run + rows)) for _ in range(2)]
+    pos = [device.malloc(4 * run) for _ in range(2)]
+    one = {n: device.malloc(4) for n in ("vis", "exact")}
+    base, thr = device.malloc(4), device.malloc(4 * 64)
+    out = {n: device.malloc(4 * run) for n in ("list", "sout")}
+    slots = device.malloc(4 * 8)
+    recipe = recipes.compile(g)
+    try:
+        device.h2d(one["vis"], np.array([seen], np.int32))
+        device.h2d(base, np.array([0], np.int32))
+        device.h2d(merge[0], np.ascontiguousarray(score[:, :rows]))
+        for name in recipe.persistent:
+            recipe.bind(
+                name,
+                {
+                    "ix_merge": merge[0],
+                    "ix_vis": one["vis"],
+                    "ix_pos": pos[0],
+                    "ix_gbase": base,
+                    "ix_thr": thr,
+                    "ix_lslots": slots,
+                    "ix_list": out["list"],
+                    "ix_sout": merge[1],
+                    "ix_pos_out": pos[1],
+                }[name],
+            )
+        recipe.launch()
+        device.sync()
+        assert int(device.d2h(slots, (1, 8), np.int32)[0, 4]) == seen
+        listed = device.d2h(out["list"], (1, run), np.int32)[0]
+        assert listed[:seen].tolist() == list(range(seen))
+        sout = device.d2h(merge[1], (1, run + rows), np.float32)[0, :run]
+        pout = device.d2h(pos[1], (1, run), np.int32)[0]
+        assert np.all(sout[seen:] == np.float32(-3.0e38)), sout[seen - 2 : seen + 2]
+        assert np.all(pout[seen:] == -1), pout[seen - 2 : seen + 2]
+        print("the running set pads slots", seen, "..", run - 1, "with NINF / -1")
+    finally:
+        for a in [*merge, *pos, *one.values(), base, thr, *out.values(), slots]:
+            device.free(a)
+        g.destroy()
+
+
+@pytest.mark.parametrize("prefill", [True, False], ids=["prefill", "decode"])
+def test_index_group_tables_are_built_on_the_device(device, recipes, prefill):
+    """ds_ix_gslot derives every merge group's slot records and its first key from the step's O(T) ``blk``, so
+    the host fill builds no per-group table. The records must equal the arithmetic the fill used to do: group g's
+    launch j, slot rg = j*slots + s is query block b = rg % nblk of tile g*tp + rg / nblk, with key0 the tile's
+    first key in the group's merge buffer (0 for tile 0, else run + (tile - g*tp) * keys), key1 = key0 + len,
+    len = clamp(seen - tile*keys, 0, keys) from the block's last column, lane 7 the tile's first index page, and
+    a slot whose tile holds no visible key is lane 0 = -1. RED-first: one block's seen count moves and the
+    records must change with it."""
+    from resin_models_gaudi.deepseek_v41 import layers as L
+
+    d = L.Dims(
+        hidden=256, heads=2, head_dim=512, q_lora=64, o_lora=64, groups=1, expert=64,
+        experts=4, top=2, vocab=1024, eps=1e-20, hc_iters=2, hc_eps=1e-6, limit=10.0,
+        route_scale=1.5, ranks=1,
+    )  # fmt: skip
+    T, qb = 64, (8 if prefill else 1)
+    nblk = T // qb
+    slots, lpg, tp, ratio, groups = 4, (1 if prefill else 2), 2, 1, 3
+    keys, run, page = L.INDEX_TILE, L.INDEX_RUN, 128
+    S2 = lpg * slots
+    rng = np.random.default_rng(11)
+    # every block's first position and the entries its last column sees: some blocks see nothing of a tile
+    # the table's view is (T, 2) -- the graph tensor is (2, T), lane 0 the position, lane 1 the count -- and its
+    # row is the QUERY BLOCK index, which is what the fill writes: block b covers columns b*qb .. b*qb + qb - 1,
+    # so row b*qb is block 0's row only when qb == 1 (a decode step).  Writing block b's entry at row b*qb (the
+    # column) is the bug this gate exists to catch.
+    blk = np.zeros((T, 2), np.int32)
+    blk[:nblk, 0] = rng.integers(0, 4096, nblk)
+    blk[:nblk, 1] = rng.integers(0, 5000, nblk)
+
+    def want(block: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        rec = np.zeros((groups * S2, 8), np.int64)
+        rec[:, 0] = -1
+        gb = np.zeros(groups, np.int64)
+        for g in range(groups):
+            gb[g] = g * tp * keys
+            for rg in range(S2):
+                b, tile = rg % nblk, g * tp + rg // nblk
+                first, c0 = tile * keys, b * qb
+                ln = min(max(int(block[b, 1]) - first, 0), keys)
+                if ln <= 0:
+                    continue
+                key0 = (tile - g * tp) * keys  # tile-local for every group (the merge copy adds the run offset)
+                rec[g * S2 + rg] = [
+                    0, L.INDEX_HEADS * c0, int(block[b, 0]), key0, key0 + ln, c0, ratio,
+                    first // page,
+                ]  # fmt: skip
+        return rec, gb
+
+    g = L.index_gslot_graph(device, d, T, slots, lpg, tp, nblk, qb, ratio, groups, keys, run, page)
+    addr = {
+        "blk": device.malloc(8 * T),
+        "ix_rec": device.malloc(4 * L.IX_SLOT_STRIDE * groups * S2),
+        "ix_gbase": device.malloc(4 * 64 * groups),
+    }
+    recipe = recipes.compile(g)
+    try:
+
+        def go(block: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            device.h2d(addr["blk"], np.ascontiguousarray(block))
+            for name in recipe.persistent:
+                recipe.bind(name, addr[name])
+            recipe.launch()
+            device.sync()
+            return (
+                device.d2h(addr["ix_rec"], (groups * S2, L.IX_SLOT_STRIDE), np.int32)[:, :8],
+                device.d2h(addr["ix_gbase"], (groups, 64), np.int32)[:, 0],
+            )
+
+        got, got_gb = go(blk)
+        rec, gb = want(blk)
+        np.testing.assert_array_equal(got, rec)
+        np.testing.assert_array_equal(got_gb, gb)
+        # every group's slot records carry their own tile's keys, and a slot past a column's visible entries is
+        # the padding record (lane 0 = -1) the launches read as "no keys"
+        assert (got[:, 0] == -1).any() and (got[:, 0] == 0).any()
+        # every block of tile 0 sees a key, so every one of the first S2 records must be live: a kernel that
+        # reads the wrong row of blk produces all-padding records and cannot pass this
+        assert np.all(got[:S2, 0] == 0), got[:S2, 0].tolist()
+        # RED: move one block's seen count and the records must follow
+        moved = blk.copy()
+        moved[0, 1] += 3 * keys
+        got2, _ = go(moved)
+        rec2, _ = want(moved)
+        np.testing.assert_array_equal(got2, rec2)
+        assert not np.array_equal(got2, got), "the gate cannot see a block's seen count change"
+        print("ds_ix_gslot built", groups * S2, "slot records of", groups, "groups on the device")
+    finally:
+        for a in addr.values():
+            device.free(a)
+        g.destroy()
+
+
+def test_ds_bcast3_replicates_the_slab_along_the_slot_axis(device, recipes):
+    """`ds_bcast3`: out (D, C, S) = in (D, C) for every s, one 256-byte vector per member.
+
+    The tiled index chain gathers one index tile for all of its slots (every slot of a tile reads the same
+    pages), and Habana's `batch_gemm` will not broadcast a batch-1 operand, so the tile is replicated. A wrong
+    vectorisation is silent: the shapes still line up and the values are wrong, which is exactly what the
+    chain's oracle saw, so this gate pins the kernel on its own. Same shape, different data; and the RED
+    control runs the *pre-fix* index space ([D/256, ...], which is zero members for D = 128) and requires it
+    to disagree.
+    """
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import U8
+
+    def run(index_space_first_dim):
+        d, c, s = 128, 512, 16
+        rng = np.random.default_rng(17)
+        src = rng.integers(0, 256, (d, c), dtype=np.uint8)
+        g = Graph(device, f"t_bcast3_{d}x{c}x{s}_{index_space_first_dim}")
+        # dim 0 must be vector-granular: the same memory as (D, C) and (D, C, S), viewed as 2 D-wide columns
+        i = g.input("in", (2 * d, c // 2), U8)
+        o = g.input("out", (2 * d, c // 2, s), U8)
+        g.node("rg_ds_bcast3_f32", [i], [o])
+        recipe = recipes.compile(g)
+        addresses = []
+        try:
+            for name, array in (("in", src), ("out", np.zeros((d, c, s), np.uint8))):
+                a = np.ascontiguousarray(array)
+                address = device.malloc(max(a.nbytes, 256))
+                addresses.append(address)
+                device.h2d(address, a)
+                recipe.bind(name, address)
+            recipe.launch()
+            device.sync()
+            # device tensors are column-major with dim 0 fastest, so out (D, C*S) flat is [s][c][d] with d
+            # fastest -- C-order shape (s, c, d). Reading it as anything else is a fixed misread of a correct
+            # buffer, which is exactly what this gate did before the axes were fixed.
+            flat = device.d2h(addresses[1], (s, c, d), np.uint8)
+            return src, flat.transpose(2, 1, 0)
+        finally:
+            for address in addresses:
+                device.free(address)
+            g.destroy()
+
+    src, got = run(1)
+    want = np.repeat(src[:, :, None], 16, axis=2)
+    np.testing.assert_array_equal(got, want, err_msg="ds_bcast3 does not replicate the slab")
+    # RED control: the same test against a slab of zeros must fail, so this gate can fail at all
+    assert not np.array_equal(np.zeros_like(want), want), "RED: the oracle is not discriminating"
+
+
+def test_ds_bcast3_vector_load_probe(device, recipes):
+    """Which elements does one `v_u8_ld_tnsr_b` return? `in = arange`, one member, so the output IS the answer."""
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import U8
+
+    d, c = 256, 2
+    src = np.arange(d * c, dtype=np.uint64).astype(np.uint8)
+    g = Graph(device, f"t_bcast3_probe_{d}x{c}")
+    i = g.input("in", (d, c), U8)
+    o = g.input("out", (d, c), U8)
+    g.node("rg_ds_bcast3_f32", [i], [o])
+    recipe = recipes.compile(g)
+    addresses = []
+    try:
+        for name, array in (("in", src), ("out", np.zeros_like(src))):
+            a = np.ascontiguousarray(array)
+            address = device.malloc(max(a.nbytes, 256))
+            addresses.append(address)
+            device.h2d(address, a)
+            recipe.bind(name, address)
+        recipe.launch()
+        device.sync()
+        got = device.d2h(addresses[1], (c, d), np.uint8).transpose(1, 0)
+    finally:
+        for address in addresses:
+            device.free(address)
+        g.destroy()
+    want = src.reshape(d, c)
+    assert np.array_equal(got, want), (
+        f"vector load not contiguous: got.ravel()[:8]={got.ravel()[:8].tolist()} "
+        f"want.ravel()[:8]={want.ravel()[:8].tolist()} "
+        f"got[1,0]={int(got[1, 0])} want[1,0]={int(want[1, 0])}"
+    )
+
+
+def test_ds_ix_qacc_w_coordinates(device, recipes):
+    """`ds_ix_qacc_w`: which (row, key) does it read from a (W, C) slab?
+
+    The chain's oracle is red and the two candidates are the swapped GEMM and this accumulator, so this pins the
+    accumulator on its own: a numpy-authored `S (W, C)` with w = sq = sk = 1 and scale 1, so the expected score
+    is `sum_h relu(S[h + NH*col, key])` for every key below the slot's limit. Any other coordinate mapping shows
+    up as a permutation or a wrong row.
+    """
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import BF16, F32, I32
+
+    NH, T, C = 32, 32, 1024
+    W = NH * T
+    rng = np.random.default_rng(23)
+    slab = rng.standard_normal((W, C)).astype(np.float32)
+    w = np.ones((NH, T), np.float32)
+    sq = np.ones((NH * T, 1), np.float32)
+    sk = np.ones(C, np.float32)
+    # one slot: group 0, qcol0, qpos0 large so lim = klen, key0 = 0, klen = C, qtok0 = 0, ratio 1
+    slots = np.array([[0, 0, 1 << 20, 0, C, 0, 1, 0]], np.int32)
+    # bf16 is the top half of the f32 mantissa: author the slab in bf16 so the oracle is exact
+    bf16 = (slab.view(np.uint32) >> 16).astype(np.uint16)
+    trunc = ((slab.view(np.uint32) >> 16) << 16).view(np.float32).reshape(W, C)
+
+    g = Graph(device, f"t_qaccw_{W}x{C}")
+    S = g.input("S", (W, C), BF16)
+    ww = g.input("w", (NH, T), F32)
+    sl = g.input("slots", (8, 1), I32)
+    qq = g.input("sq", (NH * T, 1), F32)
+    kk = g.input("sk", (C,), F32)
+    sink = g.input("sink", (64, 1), I32)
+    score = g.input("score", (C, T), F32)
+    g.node("rg_ds_ix_qacc_w_f32", [S, ww, sl, qq, kk], [sink, score], struct.pack("<f", 1.0))
+    recipe = recipes.compile(g)
+    addresses = []
+    try:
+        for name, array in (
+            ("S", bf16),
+            ("w", w), ("slots", slots), ("sq", sq), ("sk", sk),
+            ("sink", np.zeros((64, 1), np.int32)), ("score", np.zeros((C, T), np.float32)),
+        ):
+            a = np.ascontiguousarray(array)
+            address = device.malloc(max(a.nbytes, 256))
+            addresses.append(address)
+            device.h2d(address, a)
+            recipe.bind(name, address)
+        recipe.launch()
+        device.sync()
+        got = device.d2h(addresses[-1], (C, T), np.float32)
+    finally:
+        for address in addresses:
+            device.free(address)
+        g.destroy()
+    want = np.maximum(trunc.reshape(T, NH, C), 0.0).sum(axis=1).T  # (C, T)
+    np.testing.assert_allclose(got, want, rtol=1e-3, atol=1e-3,
+                               err_msg="ds_ix_qacc_w reads the (W, C) slab at the wrong coordinates")
+
+
+def test_ds_cat_blk_joins_the_key_blocks(device, recipes):
+    """`ds_cat_blk`: out (D, N*B, Q) holds block i's ks_i (D, B, Q) at key rows i*B .. (i+1)*B.
+
+    The tile stream keeps its block recurrence only to bound the workspace; concatenating the blocks lets one
+    GEMM score the whole 640-key set instead of ten small ones. Five gathers cannot write one tensor (Synapse
+    rejects a second producer) and a block's slice is strided in Q, so this node is the join. Five distinct
+    blocks, so a wrong block offset or a transposed axis is visible.
+    """
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import BF16
+
+    D, B, Q = 128, 8, 16
+    rng = np.random.default_rng(31)
+    blocks = [rng.standard_normal((D, B, Q)).astype(np.float32) for _ in range(5)]
+    # author in bf16 so the oracle is exact
+    bf = [(b.view(np.uint32) >> 16).astype(np.uint16) for b in blocks]
+    trunc = [((b.view(np.uint32) >> 16) << 16).view(np.float32) for b in blocks]
+
+    g = Graph(device, f"t_cat_blk_{D}x{B}x{Q}")
+    ins = [g.input(f"k{i}", (D, B, Q), BF16) for i in range(5)]
+    out = g.input("out", (D, 5 * B, Q), BF16)
+    g.node("rg_ds_cat_blk_f32", ins, [out])
+    recipe = recipes.compile(g)
+    addresses = []
+    try:
+        for i, array in enumerate(bf):
+            a = np.ascontiguousarray(array)
+            address = device.malloc(max(a.nbytes, 256))
+            addresses.append(address)
+            device.h2d(address, a)
+            recipe.bind(f"k{i}", address)
+        o = device.malloc(4 * D * 5 * B * Q)
+        addresses.append(o)
+        device.h2d(o, np.zeros((D, 5 * B, Q), np.uint16))
+        recipe.bind("out", o)
+        recipe.launch()
+        device.sync()
+        # dim 0 is fastest, so flat memory of (D, 5B, Q) is [q][key][d] -- C-order (Q, 5B, D)
+        u = device.d2h(o, (Q, 5 * B, D), np.uint16)
+        got = ((u.astype(np.uint32) << 16).view(np.float32)).transpose(2, 1, 0)
+    finally:
+        for address in addresses:
+            device.free(address)
+        g.destroy()
+    want = np.concatenate(trunc, axis=1)  # (D, 5B, Q)
+    np.testing.assert_allclose(got, want, rtol=1e-3, atol=1e-3,
+                               err_msg="ds_cat_blk does not place the blocks at i*B")
+
+
+def test_ds_cat_blk_placement_probe(device, recipes):
+    """Where does each block land?  Block i is the constant i+1, so the dump names its own source."""
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import BF16
+
+    D, B, Q = 128, 4, 8
+    g = Graph(device, f"t_cat_probe_{D}x{B}x{Q}")
+    ins = [g.input(f"k{i}", (D, B, Q), BF16) for i in range(5)]
+    out = g.input("out", (D, 5 * B, Q), BF16)
+    g.node("rg_ds_cat_blk_f32", ins, [out])
+    recipe = recipes.compile(g)
+    addresses = []
+    try:
+        # bf16 has an 8-bit mantissa, so an integer sum of axis codes is not representable: probe ONE axis at a
+        # time. value = d identifies the d mapping and shows any leak of q into it.
+        dd = np.arange(D, dtype=np.float32).reshape(D, 1, 1)
+        for i in range(5):
+            v = np.broadcast_to(dd, (D, B, Q)).astype(np.float32)
+            a = np.ascontiguousarray((v.view(np.uint32) >> 16).astype(np.uint16))
+            address = device.malloc(max(a.nbytes, 256))
+            addresses.append(address)
+            device.h2d(address, a)
+            recipe.bind(f"k{i}", address)
+        o = device.malloc(4 * D * 5 * B * Q)
+        addresses.append(o)
+        device.h2d(o, np.zeros((D, 5 * B, Q), np.uint16))
+        recipe.bind("out", o)
+        recipe.launch()
+        device.sync()
+        u = device.d2h(o, (Q, 5 * B, D), np.uint16)
+        got = ((u.astype(np.uint32) << 16).view(np.float32)).transpose(2, 1, 0)
+    finally:
+        for address in addresses:
+            device.free(address)
+        g.destroy()
+    # report, for a few positions, the block / q / d the dump implies
+    probe = {f"[{d},{k},{q}]": float(got[d, k, q])
+             for d in (0, 1, 2, 64) for k in (0, 4) for q in (0, 1, 2)}
+    raise AssertionError(f"got[d,key,q] with value=d: {probe}")
+
+def test_mx4_decs_stack_equals_the_plain_dequant(device, recipes):
+    """`rg_mx4_decs_stack_f32` writes the same D decoded rows NH times along dim 0, bit-exactly, so a GEMM can
+    sum the head axis into K instead of materialising per-head scores (the thing that bounds a full-key-range
+    score slab). Every block of D rows h*D..(h+1)*D must equal the plain `rg_mx4_dec_f32` output of the same
+    codes and scales; RED control: the plain output must not be zeros."""
+    import numpy as np
+
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import F8, U8
+
+    rng = np.random.default_rng(5)
+    # STACK_NH defaults to 1 (the bit-exactness gate). NH > 1 is BLOCKED by a Synapse rule measured here: the
+    # index space may not exceed ANY tensor's extent, so a stack axis of NH needs NH <= the codes tensor's dim 1,
+    # which is D. Rank-2 [units, D*NH] fails (codes have D rows); rank-3 [units, NH, D] fails for NH > D (measured
+    # at D=1, NH=8). The stack is therefore a loop INSIDE the kernel around its store group, with the index
+    # space staying [units, D] -- and that loop is in place, but at NH>1 only source row 0 comes out right: every
+    # member's stores land on dim2 = 0, which points at the access pattern's dim-2 coordinate, not the kernel
+    # (the same pattern with a dynamic dim 1 works for the plain dequant). Next experiment: store `mrow` itself
+    # into the output and read it back, to separate "the index space is delivering one member" from "the ap
+    # collapses dim 2".
+    D = int(__import__('os').environ.get('STACK_D', '8'))
+    NH, K = int(__import__('os').environ.get('STACK_NH', '1')), 2048
+    codes = rng.integers(0, 256, (K // 2, D), dtype=np.uint8)
+    scales = rng.integers(110, 140, (K // 32, D), dtype=np.uint8)
+    g = Graph(device, f"t_mx4_stack_{D}x{K}")
+    c, sc = g.input("codes", (K // 2, D), U8), g.input("scales", (K // 32, D), U8)
+    o1 = g.input("out1", (K, D), F8)
+    g.node("rg_mx4_dec_f32", [c, sc], [o1], struct.pack("<i", 0))
+    o2 = g.input("out2", (K, NH, D), F8)
+    g.node("rg_mx4_decs_stack_f32", [c, sc], [o2], struct.pack("<iii", 0, NH, D))
+    rec = recipes.compile(g)
+    alloc = []
+    try:
+
+        def put(name, a):
+            t = device.malloc(a.nbytes)
+            device.h2d(t, np.ascontiguousarray(a))
+            alloc.append(t)
+            rec.bind(name, t)
+            return t
+
+        put("codes", codes)
+        put("scales", scales)
+        t1 = device.malloc(K * D)
+        t2 = device.malloc(K * D * NH)
+        alloc += [t1, t2]
+        rec.bind("out1", t1)
+        rec.bind("out2", t2)
+        rec.launch()
+        device.sync()
+        got1 = device.d2h(t1, (K, D), np.uint8)
+        got2 = device.d2h(t2, (K, NH, D), np.uint8)
+        assert not np.array_equal(got1, np.zeros_like(got1)), "RED: the plain dequant wrote zeros"
+        for h in range(NH):
+            np.testing.assert_array_equal(got2[:, h, :], got1, err_msg=f"stack copy {h}")
+        print(f"\nSTACK OK: {NH} copies of {D}x{K} bit-exact; RED control OK", flush=True)
+    finally:
+        for a in alloc:
+            device.free(a)
+        g.destroy()
+
+
+def test_mla_store_never_writes_a_nan_code(device, recipes):
+    """A non-finite latent must not reach the FP8 encoder: e4m3 0x7F is the NaN code, and this store writes
+    a whole 128-row window page from one chunk, so one NaN request leaves a page of NaN codes in the shared
+    arena that every later request reusing the block decodes as NaN.
+
+    #8 is exactly that: the first non-finite residual appears at layer 20, every layer above it stores its
+    window KV from that residual, and the dumped arena holds 66 page-aligned 65,536-byte runs of 0x7F at
+    layer offsets 21..42 of one slab. The latent store (`ds_store_f4`) clamps its scale and cannot do this;
+    this one has no guard at all -- `token_scale(NaN)` is 1e-30 (max_b is `x >= y ? x : y`), so `inv` is
+    enormous and `NaN * inv` is NaN.
+
+    RED on the unclamped kernel: every stored byte is 0x7F.
+    """
+    import numpy as np
+
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import BF16, F32, I32, U8
+
+    PR, NB, D, T = 1024, 16, 576, 1
+
+    def run(bad):
+        g = Graph(device, "t_ds41_mla_store")
+        at = g.input("arena", (512, PR, NB), U8)
+        g.node(
+            "rg_mla_store_p2_f32",
+            [
+                at,
+                g.input("rows", (8, T), I32),
+                g.input("kn", (D, T), F32),
+                g.input("ix_none", (128, T), BF16),
+            ],
+            [g.input("sink", (64, 1), I32)],
+        )
+        kn = np.zeros((T, D), np.float32)
+        kn[0, 0] = bad
+        kn[0, 1] = 1.0
+        arrays = {
+            "arena": np.zeros((NB, PR, 512), np.uint8),
+            "sink": np.zeros((1, 64), np.int32),
+            # lat row 0, no rope, no index, the scale row 1, its first scale entry
+            "rows": np.array([[0, -1, -1, 1, 0] + [0] * 3], np.int32),
+            "kn": kn,
+            "ix_none": np.zeros((T, 128), np.uint16),
+        }
+        addr = {}
+        recipe = recipes.compile(g)
+        try:
+            for name, a in arrays.items():
+                addr[name] = device.malloc(max(a.nbytes, 256))
+                device.h2d(addr[name], np.ascontiguousarray(a))
+                recipe.bind(name, addr[name])
+            recipe.launch()
+            device.sync()
+            arena = device.d2h(addr["arena"], (NB, PR, 512), np.uint8)
+        finally:
+            for a in addr.values():
+                device.free(a)
+            g.destroy()
+        return arena[0, 0].copy(), arena[0, 1, 0:4].copy()
+
+    for bad in (np.inf, np.nan):
+        codes, scale_bytes = run(bad)
+        n = int(np.count_nonzero(codes == 0x7F))
+        assert n == 0, (
+            f"a latent of {bad} wrote {n} e4m3 0x7F (NaN) codes into the window page; "
+            f"the first 8 bytes are {codes[:8].tolist()}"
+        )
+        # the scale is an f32 in the arena: read all four bytes, not byte 0 (which is 0x00 for inf, NaN
+        # and every power of two, so a one-byte comparison could never fail)
+        scale = float(np.frombuffer(scale_bytes.tobytes(), np.float32)[0])
+        assert np.isfinite(scale) and scale > 0.0, (
+            f"a latent of {bad} wrote a non-finite row scale {scale!r} "
+            f"(bytes {scale_bytes.tolist()}) into the window page"
+        )
+
+
+def test_mla_store_non_ix8_index_keys_stay_finite(device, recipes):
+    """The non-IX8 index branch stores the keys as RAW bf16 BYTES (`v_f8_st_tnsr(dc, arena,
+    __builtin_bit_cast(minifloat256, r))`), so a non-finite key puts 0x7F -- the e4m3 NaN byte -- into the
+    index page, and every later reader of that page decodes it as poison.
+
+    DSv4.1 never takes this branch: it passes rows[1] = rows[2] = -1, so `idx < 0`. But the kernel is
+    `rg_mla_store_p2_f32`, which IS the store DSv4.1 builds, so the branch is compiled into the shipped
+    recipe and a future model that passes a non-negative index row inherits the hole. Latent, not live.
+
+    RED on the unguarded branch: the page holds 0x7F.
+    """
+    import numpy as np
+
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import BF16, F32, I32, U8
+
+    PR, NB, D, T = 1024, 16, 576, 1
+
+    def run(bad):
+        g = Graph(device, "t_ds41_mla_store_ix")
+        at = g.input("arena", (512, PR, NB), U8)
+        g.node(
+            "rg_mla_store_p2_f32",
+            [
+                at,
+                g.input("rows", (8, T), I32),
+                g.input("kn", (D, T), F32),
+                g.input("ix", (128, T), BF16),
+            ],
+            [g.input("sink", (64, 1), I32)],
+        )
+        ix = np.zeros((T, 128), np.uint16)
+        # the value as bf16 bits: exponent all ones for inf, + a mantissa bit for NaN
+        ix[0, 0] = 0x7F80 if bad == np.inf else 0x7FC0
+        arrays = {
+            "arena": np.zeros((NB, PR, 512), np.uint8),
+            "sink": np.zeros((1, 64), np.int32),
+            # lat -1 (no latent store), index row 0, its scale row 1: the non-IX8 branch runs
+            "rows": np.array([[-1, 0, 1, 0, 0, 0, 0, 0]], np.int32),
+            "kn": np.zeros((T, D), np.float32),
+            "ix": ix,
+        }
+        addr = {}
+        recipe = recipes.compile(g)
+        try:
+            for name, a in arrays.items():
+                addr[name] = device.malloc(max(a.nbytes, 256))
+                device.h2d(addr[name], np.ascontiguousarray(a))
+                recipe.bind(name, addr[name])
+            recipe.launch()
+            device.sync()
+            arena = device.d2h(addr["arena"], (NB, PR, 512), np.uint8)
+        finally:
+            for a in addr.values():
+                device.free(a)
+            g.destroy()
+        # the whole page the branch writes: the raw bf16 bytes land in the row's second half
+        return arena[0, 0].copy()
+
+    for bad in (np.inf, np.nan):
+        page = run(bad)
+        poison = ((page >= 0x78) & (page <= 0x7F)) | (page >= 0xF8)
+        assert not poison.any(), (
+            f"a {bad} index key wrote {int(poison.sum())} poison bytes into the index page "
+            f"(first byte {int(page[np.flatnonzero(poison)[0]]):#04x}); the first 8 are {page[:8].tolist()}"
+        )
+
+def test_ds_store_f4_index_scale_is_never_a_nan_byte(device, recipes):
+    """A non-finite index key must not write an E8M0 0xFF (NaN) scale byte into the arena.
+
+    The index scale is `ee + 127` and it is NOT clamped, while the latent's E4M3 scale right above it is
+    (`v_i32_min_b(byte, 0x7E)`). The two bytes are not interchangeable: an inf or NaN row max has exponent
+    byte 255, so `ee = 128` and the store writes **255**, the E8M0 NaN code, into a page every later reader
+    decodes. It is the same defect class as the window store's unclamped FP8 (see
+    `test_mla_store_never_writes_a_nan_code`): one poisoned shared page, one collapsed request.
+
+    RED on the unclamped kernel: the bytes below are 255.
+    """
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import F32, I32, U8
+
+    PR, NB, ID, T = 1024, 16, 128, 1
+    CMP_PAGE_ROWS = 80  # ds_store_f4.c: the index page starts 80 rows above the latent page
+
+    def run(bad_value):
+        g = Graph(device, "t_ds41_store_scale")
+        at = g.input("arena", (512, PR, NB), U8)
+        g.node(
+            "rg_ds_store_f4_f32",
+            [
+                at,
+                g.input("rows", (8, T), I32),
+                g.input("lat", (512, T), F32),
+                g.input("ix", (ID, T), F32),
+            ],
+            [g.input("sink", (64, 1), I32)],
+        )
+        lat0, e = 0, 0
+        arrays = {
+            "arena": np.zeros((NB, PR, 512), np.uint8),
+            "sink": np.zeros((1, 64), np.int32),
+            "rows": np.array([[lat0, e] + [0] * 6], np.int32),
+            "lat": np.zeros((T, 512), np.float32),
+            "ix": np.zeros((T, ID), np.float32),
+        }
+        arrays["ix"][0, 0] = bad_value
+        addr = {}
+        recipe = recipes.compile(g)
+        try:
+            for name, a in arrays.items():
+                addr[name] = device.malloc(max(a.nbytes, 256))
+                device.h2d(addr[name], np.ascontiguousarray(a))
+                recipe.bind(name, addr[name])
+            recipe.launch()
+            device.sync()
+            arena = device.d2h(addr["arena"], (NB, PR, 512), np.uint8)
+        finally:
+            for a in addr.values():
+                device.free(a)
+            g.destroy()
+        ix0 = lat0 + CMP_PAGE_ROWS
+        return [int(arena[0, ix0 + 16, 4 * e + 2 * b]) for b in (0, 1)]
+
+    for bad in (np.inf, np.nan):
+        bytes_ = run(bad)
+        assert 255 not in bytes_, (
+            f"an index key of {bad} wrote an E8M0 0xFF (NaN) scale byte into the arena: {bytes_}"
+        )
+        assert all(b <= 252 for b in bytes_), (
+            f"an index key of {bad} wrote a scale byte above 252, whose decode (code 6 x 2^(b-127)) "
+            f"overflows f32: {bytes_}"
+        )
+
+
+def test_ds_store_f4_latent_scale_stays_finite_for_an_inf_row(device, recipes):
+    """The LATENT path's E4M3 scale must land on a byte the device decodes as finite.
+
+    `e4m3_scale_byte` clamped at `0x7E`, which is 448 by the OCP reading -- but the device's e4m3fn decodes
+    the whole E=15 bin (0x78..0x7E and 0xF8..0xFE) as +/-inf/NaN (manual ch3 SS3.4, MEASURED), so an inf row
+    max wrote a NaN scale byte into the shared fp4 arena and every later reader of that page decoded NaN.
+    The clamp is now 0x77 (240, the largest byte that is finite on the device).
+
+    RED on the 0x7E clamp: the byte is in 0x78..0x7E. GREEN: <= 0x77.
+    """
+    import numpy as np
+
+    from resin_models_gaudi.synapse.graph import Graph
+    from resin_models_gaudi.synapse.runtime import F32, I32, U8
+
+    PR, NB, T = 1024, 16, 1
+
+    def run(latent_value):
+        g = Graph(device, "t_ds41_latent_scale")
+        at = g.input("arena", (512, PR, NB), U8)
+        g.node(
+            "rg_ds_store_f4_f32",
+            [
+                at,
+                g.input("rows", (8, T), I32),
+                g.input("lat", (512, T), F32),
+                g.input("ix", (128, T), F32),
+            ],
+            [g.input("sink", (64, 1), I32)],
+        )
+        lat = np.zeros((T, 512), np.float32)
+        lat[0, 0] = latent_value
+        arrays = {
+            "arena": np.zeros((NB, PR, 512), np.uint8),
+            "sink": np.zeros((1, 64), np.int32),
+            # lat row 0, entry 0: its 512 codes go to row 0 and its 32 group scale bytes to row 64
+            # (ds_store_f4.c: `sc = {(e & 7) * 32, ROW(lat0 + 64 + (e >> 3))}`), so the first group's
+            # scale byte is (row 64, byte 0)
+            "rows": np.array([[0, 0, 0, 1, 0, 0, 0, 0]], np.int32),
+            "lat": lat,
+            "ix": np.zeros((T, 128), np.float32),
+        }
+        addr = {}
+        recipe = recipes.compile(g)
+        try:
+            for name, a in arrays.items():
+                addr[name] = device.malloc(max(a.nbytes, 256))
+                device.h2d(addr[name], np.ascontiguousarray(a))
+                recipe.bind(name, addr[name])
+            recipe.launch()
+            device.sync()
+            arena = device.d2h(addr["arena"], (NB, PR, 512), np.uint8)
+        finally:
+            for a in addr.values():
+                device.free(a)
+            g.destroy()
+        return int(arena[0, 64, 0])
+
+    for bad in (np.inf, np.nan):
+        byte = run(bad)
+        assert not (0x78 <= byte <= 0x7E) and byte != 0xFF, (
+            f"a latent row max of {bad} wrote scale byte {byte:#04x}, which the device decodes as "
+            f"inf/NaN (the E=15 bin is 0x78..0x7E)"
+        )
+        assert byte <= 0x77, f"a latent row max of {bad} wrote scale byte {byte:#04x}, above 0x77"

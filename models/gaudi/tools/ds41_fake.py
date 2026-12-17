@@ -298,7 +298,7 @@ def run(
     rank: int, nranks: int, args, path: str | None = None, token: bytes | None = None
 ) -> dict:
     """Engine steps of the placeholder model through its runner and native executor: prompts of 37, 1051 and
-    2100 tokens (bounded replay as configured), then decode steps of 1, 8 and 64 rows (overlapped), and DSpark
+    2100 tokens, then decode steps of 1, 8 and 64 rows (overlapped), and DSpark
     steps of 1 and 2 rows. Returns each kind's median wall ms per Engine step and a digest of every token."""
     from tokenizers import Tokenizer
 
@@ -384,7 +384,9 @@ def main() -> None:
     parser.add_argument("--rank", type=int, default=0)
     parser.add_argument("--slabs", type=int, default=1024)
     parser.add_argument("--max-seq-len", type=int, default=16384)
-    parser.add_argument("--replay", type=int, default=256)
+    parser.add_argument(
+        "--replay", type=int, default=0, help="must be 0: bounded replay is retired"
+    )
     parser.add_argument(
         "--context", type=int, default=1024, help="decode rows' prompt length"
     )

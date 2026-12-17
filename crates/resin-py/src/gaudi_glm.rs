@@ -25,7 +25,7 @@ use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use resin_gaudi::draft_choice::{DraftChoice, Kind, Mode, StepCosts};
+use resin_gaudi::draft_choice::{DraftChoice, Kind, Mode, Pending, StepCosts};
 use resin_gaudi::qwen_draft::{
     self, BlockLayout, DraftRow, InjectLayout, Injected, StateGeometry, StateRow,
 };
@@ -445,8 +445,11 @@ pub(crate) struct GlmExecutor {
     commit: Option<Commit>,
     stats: speculative::Stats,
     choice: DraftChoice,
-    /// without a native rank group: the first rank's step times to every rank (`ranks.from_first_rank`)
-    share: Option<Py<PyAny>>,
+    /// Verify steps that have settled but whose counts are not yet in the policy's acceptance. `settle` QUEUES and
+    /// `speculating` DRAINS, so the acceptance advances at the decision and nowhere else. Without this, a draft run
+    /// on a transport that attaches no native rank group decided on a read point the host chose -- the same second
+    /// deadlock DS41 had, and reachable from the bench (`--draft-tokens 3` with the socket transport).
+    pending_acceptance: Pending,
     carried: HashMap<u64, Carried>,
     /// the last enqueued verify step, until a step that does not continue it settles it
     open: Option<Py<GlmVerification>>,
@@ -741,7 +744,9 @@ impl GlmExecutor {
                 .collect();
             // SAFETY: the Python builder bound device allocations, the pinned host images, staging buffers and
             // sampler tables that this executor keeps, and recipes and event slots of the loaded runtime.
-            let mut stream = unsafe { step::CardStream::new(&glue.glue) };
+            // Name this thread's waits (the step's, and every collective gate's) with the submit's recipe
+            // and run, so a deadline here says what it waited for rather than `recipe ?` and a stale run.
+            let mut stream = unsafe { step::CardStream::with_context(&glue.glue, name, self.native_steps) };
             step::run_sequence(&steps, &registers, &mut stream)
         })
         .map_err(|error| post_accept(py, format!("GLM step {name}: {}", error.message)))?;
@@ -954,27 +959,22 @@ impl GlmExecutor {
     }
 
     // ------------------------------------------------------------------ the draft policy
-    /// `_speculating`: whether this decode step verifies drafts, once a step (the policy's `speculate`); without a
-    /// native rank group the ranks first share the first rank's times at the policy's sync steps.
-    fn speculating(&mut self, py: Python<'_>, plan: &BatchPlan) -> PyResult<bool> {
+    /// `_speculating`: whether this decode step verifies drafts, once a step (the policy's `speculate`). The
+    /// policy reads no measurement, so every rank computes the same decision and there is nothing to share; a
+    /// follower takes the driver's (`forced`).
+    fn speculating(&mut self, plan: &BatchPlan) -> bool {
         if let Some(decision) = self.forced {
-            return Ok(decision); // a follower takes the driver's
+            return decision; // a follower takes the driver's
         }
-        if self.choice.sync_due()
-            && let Some(share) = self.share.as_ref().map(|s| s.clone_ref(py))
-        {
-            let table = PyDict::new(py);
-            for ((kind, bucket), ms) in self.choice.times.table() {
-                table.set_item((kind.name(), bucket), ms)?;
-            }
-            let shared: HashMap<(String, usize), f64> = share.call1(py, (table,))?.extract(py)?;
-            let shared = shared
-                .into_iter()
-                .filter_map(|((kind, bucket), ms)| Kind::of(&kind).map(|k| ((k, bucket), ms)))
-                .collect();
-            self.choice.set_shared(shared);
-        }
-        Ok(self.choice.speculate(&plan.sequence_ids))
+        // DRAIN, THEN DECIDE -- the same two calls DS41 makes, for the same reason. `settle` queues; `apply`
+        // records and hands back the snapshot the decision may use, so the mutation point and the read point are
+        // one event. This path needed it too: `attach_ranks` is called only when a native rank group is attached,
+        // and on the socket transport every rank decides locally, so a rank-local read point could make the ranks
+        // disagree exactly as it did on DS41. The shipped presets do not draft, but the bench can.
+        let settled = self
+            .choice
+            .apply(&mut self.pending_acceptance, &plan.sequence_ids);
+        self.choice.speculate(&settled)
     }
 
     /// `_time_step`: at this decode step's choice, the time since the last step's choice is the last step's time
@@ -1496,7 +1496,7 @@ impl GlmExecutor {
             Some(s) => s,
             None if decode => {
                 self.settle_open(py, None)?; // the last step's acceptance comes before this step's choice
-                self.speculating(py, plan)?
+                self.speculating(plan)
             }
             None => false,
         };
@@ -2047,10 +2047,9 @@ impl GlmExecutor {
     /// first event slot, (tok, lp, top_idx, top_lp, bytes) offsets); `sample`: (pinned sampler table, offset of
     /// its `last`); `geometry`: (slab rows, KV block rows, STATE block rows, STATE tokens); `model`: a dict of the
     /// model's numbers; `scoring`: the prompt logprobs' pinned buffers and event; `mtp`: the MTP layer's side
-    /// (`native._mtp_side`); `share`: the ranks' step times from the first rank (None: one card or a native rank
-    /// group).
+    /// (`native._mtp_side`).
     #[new]
-    #[pyo3(signature = (*, glue, fill, layout, steps, io, image, staging, sample, geometry, model, scoring=None, mtp=None, dflash=None, commit=None, share=None))]
+    #[pyo3(signature = (*, glue, fill, layout, steps, io, image, staging, sample, geometry, model, scoring=None, mtp=None, dflash=None, commit=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         glue: Py<GaudiGlue>,
@@ -2067,7 +2066,6 @@ impl GlmExecutor {
         mtp: Option<Bound<'_, PyDict>>,
         dflash: Option<Bound<'_, PyDict>>,
         commit: Option<Bound<'_, PyDict>>,
-        share: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
         let pinned = |d: &Bound<'_, PyDict>, name: &str| -> PyResult<Pinned> {
             let array = d
@@ -2195,7 +2193,6 @@ impl GlmExecutor {
             spec_rows,
             item(&model, "prior")?,
             &decode_buckets,
-            share.is_some(),
             mode,
         );
         let dflash = match dflash {
@@ -2296,7 +2293,7 @@ impl GlmExecutor {
             commit,
             stats: speculative::Stats::default(),
             choice,
-            share,
+            pending_acceptance: Vec::new(),
             carried: HashMap::new(),
             open: None,
             timed: None,
@@ -2407,7 +2404,7 @@ impl GlmExecutor {
     fn release(&mut self, py: Python<'_>, sequence_ids: Vec<u64>) -> PyResult<()> {
         if let Some(ranks) = self.ranks.as_ref() {
             self.timings.announce +=
-                ranks.announce(py, OP_RELEASE, None, false, false, &sequence_ids)?;
+                ranks.announce(py, OP_RELEASE, None, false, false, 0, &sequence_ids)?;
         }
         self.release_ids(py, &sequence_ids)
     }
@@ -2417,9 +2414,8 @@ impl GlmExecutor {
     fn attach_ranks(&mut self, py: Python<'_>, ranks: Py<GaudiRanks>) {
         self.ranks = Ranked::of(py, ranks);
         if let Some(ranks) = self.ranks.as_mut() {
-            // the driver decides for every rank, with the step times it measures
-            self.share = None;
-            self.choice.decide_alone();
+            // the driver decides for every rank, and every rank's policy reads the same inputs, so there is
+            // nothing to align here beyond sending the decision with the step
             ranks.fixed = self.stats.fixed;
         }
     }
@@ -2432,7 +2428,7 @@ impl GlmExecutor {
     /// The driver: tell the followers to stop serving.
     fn close(&mut self, py: Python<'_>) -> PyResult<()> {
         if let Some(ranks) = self.ranks.take() {
-            self.timings.announce += ranks.announce(py, OP_CLOSE, None, false, false, &[])?;
+            self.timings.announce += ranks.announce(py, OP_CLOSE, None, false, false, 0, &[])?;
         }
         Ok(())
     }
@@ -2510,7 +2506,9 @@ impl GlmExecutor {
     /// rank can run fails here, before the followers see it). The draft decision goes with the call's GO.
     fn lead(&mut self, py: Python<'_>, op: u8, plan: &BatchPlan, continues: bool) -> PyResult<()> {
         if let Some(ranks) = self.ranks.as_ref().filter(|r| r.driver) {
-            self.timings.announce += ranks.announce(py, op, Some(plan), continues, false, &[])?;
+            let lease = self.decode_lookahead(plan.sequence_ids.len());
+            self.timings.announce +=
+                ranks.announce(py, op, Some(plan), continues, false, lease, &[])?;
         }
         Ok(())
     }
@@ -2565,7 +2563,7 @@ impl GlmExecutor {
                 return Ok(None);
             }
             this.settle_open(py, None)?; // the last step's acceptance comes before this step's choice
-            Ok(Some(this.speculating(py, p)?))
+            Ok(Some(this.speculating(p)))
         });
         let mine = matches!(prepared, Ok(Some(true)));
         let (decoded, decision) = this.gated_decision(py, prepared, mine)?;
@@ -2630,7 +2628,7 @@ impl GlmExecutor {
                 None => None,
             };
             step_trace::mark("settled", 0);
-            let speculating = decode && this.speculating(py, p)?;
+            let speculating = decode && this.speculating(p);
             step_trace::mark("decided", i64::from(speculating));
             Ok((done, speculating))
         });
@@ -2786,7 +2784,7 @@ impl Replay for GlmExecutor {
     }
 
     /// The frame's decision is a placeholder (GLM's comes with GO); it stops the follower's own policy.
-    fn set_speculating(&mut self, decision: Option<bool>) {
+    fn set_frame(&mut self, decision: Option<bool>, _lease: Option<i64>) {
         self.forced = decision;
     }
 
@@ -3098,8 +3096,8 @@ impl GlmVerification {
             step_trace::mark("vcommit", 0);
             let sequences: Vec<u64> = v.rows.iter().map(|r| r.sequence).collect();
             executor
-                .choice
-                .verified(&sequences, &accepted, v.own.as_deref());
+                .pending_acceptance
+                .push((sequences.clone(), accepted.clone(), v.own.clone()));
             let k = executor.k;
             let positions: Vec<i64> = (0..b).map(|i| v.rows[i].start + accepted[i] + 1).collect();
             let anchors: Vec<i64> = emitted

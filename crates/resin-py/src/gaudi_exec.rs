@@ -21,6 +21,42 @@ pub(crate) fn post_accept(py: Python<'_>, message: String) -> PyErr {
     error
 }
 
+/// Wait for event `slot` (poll `spin_ns`, then to the runtime's hard deadline -- never an
+/// unbounded block: `RESIN_EVENT_WAIT_S`, 60 s by default, ~60x the worst observed step). The
+/// runtime's error names the recipe and the step. It is fatal for the step, as any error after
+/// the step's device work began is (the device state is unknown), so the in-flight requests get
+/// the named error and the process stops -- which is the prompt exit the old ten-minute blind
+/// window lacked. The runtime also counts consecutive deadlines; that count is on the line, so
+/// a run of them (a wedged device, not one slow step) is visible as such in the log.
+/// `programs` is the step's program-run count, so the line names the run on the host's side
+/// too (the runtime's message names the one its wait context holds).
+///
+/// On a deadline the Error line is self-contained: what was waited for, the program run, the
+/// runtime's message (recipe, run, the collective count AT THE STALL, and the step ring's tail
+/// -- the last steps' collective counts, formatted only now), and the run of consecutive
+/// deadlines. That is the cross-rank hang discriminator: every rank of a group issues the same
+/// collectives in the same order when they agree, so the Error lines of the ranks that timed
+/// out must carry equal counts. Equal -> the device wedged; different -> the ranks diverged.
+/// Nothing on the step path logs; the ring is read here, and by `step_ring()` on demand.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bounded_wait(
+    py: Python<'_>,
+    glue: &resin_gaudi::glue::Glue,
+    slot: i32,
+    spin_ns: i64,
+    what: &str,
+    programs: u64,
+) -> PyResult<()> {
+    py.detach(|| glue.wait(slot, spin_ns)).map_err(|error| {
+        let timeouts = py.detach(|| glue.wait_timeouts());
+        let message = format!(
+            "{what} (program run {programs}): {error} [deadline {timeouts} consecutive time(s)]"
+        );
+        log::error!(target: "resin::ds41", "{message}");
+        post_accept(py, message)
+    })
+}
+
 pub(crate) fn since(start: Instant) -> u64 {
     start.elapsed().as_nanos() as u64
 }
@@ -114,12 +150,17 @@ impl Images {
 
 /// Host nanoseconds of the native steps, cumulative: filling the tables (`fill`), submitting the programs'
 /// calls (`submit`), waiting for a host image to be free (`image_wait`) and for the outputs (`output_wait`).
+/// `output_wait` is the sample/stage drain (`wait_stage`); `draft_wait` is the waits of a speculative step's
+/// draft cycle (its two table-image waits and the draft block's D2H), split out so a verify call's
+/// `output_wait` names the previous verify pass's drain and `draft_wait` the draft's.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Timings {
     pub(crate) fill: u64,
     pub(crate) submit: u64,
     pub(crate) image_wait: u64,
     pub(crate) output_wait: u64,
+    /// the speculative draft cycle's waits: the table-image waits and the draft D2H
+    pub(crate) draft_wait: u64,
     /// at the gates: waiting until every rank is ready
     pub(crate) gate: u64,
     /// the driver sending each call to the followers
@@ -483,19 +524,20 @@ pub(crate) fn prompt_columns(
     }
 }
 
-pub(crate) const STEP_HEAD: usize = 16;
+pub(crate) const STEP_HEAD: usize = 20;
 /// The start of the error that a gate gives when another rank failed.
 pub(crate) const RANK_FAILED: &str = "a rank failed: ";
 pub(crate) const SAMPLE_BYTES: usize = 56;
 
 /// A STEP frame's payload: the call, whether it continues the last step, the driver's draft decision and fixed
-/// acceptance, the plan's
+/// acceptance, the KV lease the plan was built with, the plan's
 /// wire archive with each row's sampling inputs, and the sequences to release.
 pub(crate) fn encode_step(
     op: u8,
     continues: bool,
     speculating: bool,
     fixed: Option<usize>,
+    lease: u32,
     plan: Option<&BatchPlan>,
     ids: &[u64],
 ) -> PyResult<Vec<u8>> {
@@ -515,7 +557,7 @@ pub(crate) fn encode_step(
     let rows = plan.map_or(0, |p| p.sampling_params.len());
     let mut out = Vec::with_capacity(STEP_HEAD + wire.len() + rows * SAMPLE_BYTES + 8 * ids.len());
     out.extend_from_slice(&[op, u8::from(continues), u8::from(speculating), fixed]);
-    for value in [rows as u32, wire.len() as u32, ids.len() as u32] {
+    for value in [rows as u32, wire.len() as u32, ids.len() as u32, lease] {
         out.extend_from_slice(&value.to_le_bytes());
     }
     out.extend_from_slice(&wire);
@@ -550,6 +592,9 @@ pub(crate) struct StepFrame {
     pub(crate) speculating: bool,
     /// the driver's benchmark acceptance (`fixed_acceptance`), which every rank must accept alike
     pub(crate) fixed: Option<usize>,
+    /// the KV lease the plan was built with, past each row's token: the driver's
+    /// `decode_lookahead`, which the follower's cache check must use instead of its own switch
+    pub(crate) lease: u32,
     pub(crate) plan: Option<BatchPlan>,
     pub(crate) ids: Vec<u64>,
 }
@@ -562,6 +607,7 @@ pub(crate) fn decode_step(bytes: &[u8]) -> PyResult<StepFrame> {
     let word =
         |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes")) as usize;
     let (rows, wire, ids) = (word(4), word(8), word(12));
+    let lease = word(16) as u32;
     if bytes.len() != STEP_HEAD + wire + rows * SAMPLE_BYTES + 8 * ids {
         return Err(bad());
     }
@@ -606,6 +652,7 @@ pub(crate) fn decode_step(bytes: &[u8]) -> PyResult<StepFrame> {
         continues: bytes[1] != 0,
         speculating: bytes[2] != 0,
         fixed: bytes[3].checked_sub(1).map(usize::from),
+        lease,
         plan,
         ids,
     })
@@ -731,11 +778,17 @@ mod tests {
             prompt_top_logprobs: 2,
             ..crate::SamplingParams::default()
         }];
-        let bytes = encode_step(OP_ENQUEUE, true, true, Some(0), Some(&plan), &[]).unwrap();
+        let bytes = encode_step(OP_ENQUEUE, true, true, Some(0), 3, Some(&plan), &[]).unwrap();
         let frame = decode_step(&bytes).unwrap();
         assert_eq!(
-            (frame.op, frame.continues, frame.speculating, frame.fixed),
-            (OP_ENQUEUE, true, true, Some(0))
+            (
+                frame.op,
+                frame.continues,
+                frame.speculating,
+                frame.fixed,
+                frame.lease
+            ),
+            (OP_ENQUEUE, true, true, Some(0), 3)
         );
         let back = frame.plan.unwrap();
         assert_eq!(back.token_ids, plan.token_ids);
@@ -763,16 +816,19 @@ mod tests {
         assert_eq!(back.media.len(), 1);
         // no top-k
         plan.sampling_params[0].top_k = None;
-        let frame =
-            decode_step(&encode_step(OP_FORWARD, false, false, Some(7), Some(&plan), &[]).unwrap())
-                .unwrap();
+        let frame = decode_step(
+            &encode_step(OP_FORWARD, false, false, Some(7), 0, Some(&plan), &[]).unwrap(),
+        )
+        .unwrap();
         assert_eq!(frame.fixed, Some(7));
+        assert_eq!(frame.lease, 0, "a plain step's frame carries a lease of none");
         assert_eq!(frame.plan.unwrap().sampling_params[0].top_k, None);
-        assert!(encode_step(OP_FORWARD, false, false, Some(255), Some(&plan), &[]).is_err());
+        assert!(encode_step(OP_FORWARD, false, false, Some(255), 0, Some(&plan), &[]).is_err());
         // a release: ids, no plan
-        let frame =
-            decode_step(&encode_step(OP_RELEASE, false, false, None, None, &[4, 1 << 40]).unwrap())
-                .unwrap();
+        let frame = decode_step(
+            &encode_step(OP_RELEASE, false, false, None, 0, None, &[4, 1 << 40]).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             (frame.op, frame.ids, frame.fixed),
             (OP_RELEASE, vec![4, 1 << 40], None)
