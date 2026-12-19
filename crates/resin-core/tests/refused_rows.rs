@@ -363,7 +363,8 @@ fn a_refusal_in_a_continuing_step_fails_its_requests_and_keeps_the_lease() {
 /// completes normally, the lease stays with the successor exactly as the forward-time refusal
 /// above leaves it, and nothing is quarantined. If a decode row ever came to ask for scores, the
 /// gate would send that batch to quarantine rather than return the lease under its successor; this
-/// test fails the moment the arm becomes reachable, which is the signal to re-derive the guard.
+/// test fails -- at `prompt_score_indices.is_empty()`, the premise assertion -- the moment a decode
+/// row comes to ask for scores, which is the signal to re-derive the guard.
 #[test]
 fn a_continuing_step_with_a_silent_scorer_completes_and_keeps_the_lease() {
     /// A chain model that NEVER reports prompt scores, whatever a plan asked for.

@@ -118,11 +118,12 @@ def _cp4_refuse_rows(plan, reason: str, rank, rows):
     ``refuse_rows``). The same contract as ``gaudi_ds41.rs::failed_rows``: the raise must come
     BEFORE any device work, which promises no row's state changed.
     """
+    rows = list(rows)
     error = ValueError(
         f"CP4 prefill refused on rank {rank}: {reason} "
         f"| plan: {len(rows)} row(s) refused {rows}, phase {getattr(plan, 'phase', None)}"
     )
-    error._resin_failed_rows = list(rows)
+    error._resin_failed_rows = rows
     error._resin_post_accept = False
     raise error
 
@@ -459,8 +460,11 @@ class DeepSeekV41GaudiRunner:
         # is False for a CP4 process); this is the second refusal, for a plan that reached the
         # runner some other way. It REFUSES BY ROW (`_cp4_refuse_rows`), because a bare exception
         # is fatal on a distributed step -- it would take every worker down exactly as the
-        # quarantine it replaces did. A CP4 prefill plan is one row (`prefill_rows_per_step`), so
-        # "every row" is the one row.
+        # quarantine it replaces did. It refuses EVERY row, which is correct only because a CP4
+        # prefill plan has exactly one row: `prefill_rows_per_step = 1` (set in `attach`, enforced
+        # by the Engine's `selected_cohort` in engine.rs). If a multi-row CP4 plan ever existed,
+        # `range(rows)` would fail a plain survivor alongside the asking row -- the refusal would
+        # have to name the asking rows only.
         # `needs_prompt_logprobs` is a pyo3 GETTER on the plan (an attribute, not a method), and a
         # plan object that does not carry it (a stub, another model's plan) is read as False.
         if bool(getattr(plan, "needs_prompt_logprobs", False)):
