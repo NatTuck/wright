@@ -337,6 +337,25 @@ def _announce_no_ccl(rank: int) -> None:
     )
 
 
+def _window_publish_ops(m, layer: int, entries):
+    """``(src, bytes, dst)`` operands for a slice's ``win_publish`` copies.
+
+    Split out of `cp4_program` so a one-card gate drives the exact descriptor construction production
+    emits. Each entry is ``(src, reg, dst, nbytes)`` from `cp4.window_page_copies`: ``src`` is a byte
+    offset in ``win_lin`` and ``dst`` a byte offset past this layer's row in the arena block held by
+    register ``reg``.
+    """
+    layer_row = m.cp4.layer_rows[layer]
+    return (
+        [m.cp4.buf["win_lin"] + src for src, _reg, _dst, _nb in entries],
+        [nb for _src, _reg, _dst, nb in entries],
+        [
+            C4.scaled(m.arena + layer_row * C4.KV_ROW_BYTES + dst, reg, C4.KV_ROW_BYTES)
+            for _src, reg, dst, _nb in entries
+        ],
+    )
+
+
 def _win_copy_address(m, layer: int, copy, row: int):
     """One row's ``src`` address of a window copy, as an int or a `Scaled` operand (register-relative).
 
@@ -654,6 +673,12 @@ def cp4_program(runner, rnd, *, allow_partial: bool = False):
                         native.end()
                 else:
                     launch(item)
+            # THIS slice's full window pages must reach the arena NOW, while `win_lin` still holds this
+            # slice's keys: the next slice's `cp4/pre` store overwrites `win_lin`, so by `combine` only
+            # the last slice's keys remain. The owner's final page is published from `win_src` at `combine`.
+            _wp = prog.get("win_publish", {}).get((section.layer, section.slice), ())
+            if _wp:
+                copy_multi("win_publish", *_window_publish_ops(m, section.layer, _wp))
         elif kind == "pad":
             for src, dst, nbytes in prog["pad"][(section.layer, section.slice)]:
                 copy_multi("pad", 

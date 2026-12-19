@@ -1656,6 +1656,7 @@ class DeepSeekV41GaudiRunner:
         # NO STALE MAPPING: a plan that fails to bind must not leave the previous request's history rows in
         # place, or the next round scatters into another request's blocks. Cleared before the try and in it.
         m.cp4.hist_block_rows = None
+        m.cp4.win_page_rows = None
         try:
             group = plan.cache_groups[0]
             lo = int(group.block_indptr[0])
@@ -1689,6 +1690,17 @@ class DeepSeekV41GaudiRunner:
             )
             # and the PUBLISH page: the one holding this round's last real position
             m.cp4.win_pub_row = page_row(rnd.real_end - 1)
+            # EVERY real window page of THIS rank's slices, so each slice's full pages can be published
+            # right after its own attention (before the next slice overwrites `win_lin`). Without these,
+            # decode step 1's 128-key window reads the unwritten page before `win_pub_row`.
+            per_slice = C4.R // C4.WINDOW
+            m.cp4.win_page_rows = tuple(
+                page_row(rnd.start_pos + self.rank * rnd.tp + sl * C4.R + j * C4.WINDOW)
+                if j * C4.WINDOW < rnd.slice_real(self.rank, sl)
+                else 0
+                for sl in range(rnd.n_slices)
+                for j in range(per_slice)
+            )
             # THE PENDING STATE'S BLOCK, for an odd round only. The last real position opens a ratio-2 group the
             # round cannot close; its record is what the next DECODE reads to complete that group. A BLOCK ID,
             # not `page_row`: `cache.state_row` indexes the pending state by `window_block_id`.
@@ -1746,6 +1758,7 @@ class DeepSeekV41GaudiRunner:
             # turning it into a None row makes the failure appear later as a wrong-key read.
             m.cp4.win_prior_row = None
             m.cp4.win_pub_row = None
+            m.cp4.win_page_rows = None
             m.cp4.pending_block = None
             if os.environ.get("RESIN_DS41_CP4_DEBUG"):
                 print(
@@ -2103,17 +2116,19 @@ class DeepSeekV41GaudiRunner:
             cp4.win_pub_row,
             cp4.hist_block_rows if hasattr(cp4, "hist_block_rows") else None,
             cp4.layer_rows,
+            cp4.win_page_rows,
         )
         cp4.win_pub_row = 0
         cp4.hist_block_rows = lambda block: 0  # noqa: E731 - placeholder: only the presence is read
         cp4.layer_rows = tuple(int(v) for v in m._layer_rows)
+        cp4.win_page_rows = ()
         try:
             for tp in m.cp4_round_tps:
                 rnd = C4.Round(tp, 0, C4.row_tokens(tp, m.nranks), m.nranks)
                 self._cp4_pin_warm(rnd)
                 self._cp4_build_program(rnd)
         finally:
-            cp4.win_pub_row, cp4.hist_block_rows, cp4.layer_rows = saved
+            cp4.win_pub_row, cp4.hist_block_rows, cp4.layer_rows, cp4.win_page_rows = saved
 
     def _cp4_pin_warm(self, rnd) -> None:
         """Allocate both pinned staging sets for ``rnd``'s geometry (see `_cp4_pin_inventory`)."""

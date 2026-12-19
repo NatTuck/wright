@@ -653,6 +653,39 @@ def publish_copies(rnd: Round) -> list[tuple[str, int, int, int]]:
     return out
 
 
+def window_page_copies(rnd: Round, rank: int, sl: int) -> list[tuple[int, int, int, int]]:
+    """The slice's OWN full window pages before the round's final page: ``(src, reg, dst, nbytes)``.
+
+    ``win_lin`` is ONE five-page staging buffer reused by every slice on the rank, so by ``combine``
+    (``rnd.last_slice``) only the LAST slice's keys are still in it -- an earlier slice's keys were
+    overwritten by the next slice's store. Each slice's full pages must therefore be copied to the
+    arena right after THAT slice's attention, while ``win_lin`` still holds its keys.
+
+    Only FULL 128-row pages strictly before the round's final page are emitted here; the final page
+    (full or partial) is published by ``publish_copies`` from the seam's gathered block (``win_src``).
+    Every page starts at ``start_pos + rank*tp + sl*R + j*WINDOW``, a multiple of ``WINDOW`` because
+    ``start_pos`` is a multiple of 256 (``comp_seam``) and ``tp`` and ``R`` are multiples of ``WINDOW``.
+
+    The source is staging page ``1 + j`` (page 0 holds the seam's prior window). The destination is
+    ``dst`` bytes past ``layer_rows[layer]`` in the arena block held by register ``reg``; the runner
+    binds ``reg = R_WIN_BASE + sl * (R // WINDOW) + j`` to that page's block base row.
+    """
+    real = rnd.slice_real(rank, sl)
+    if real <= 0:
+        return []
+    if (rank, sl) == (rnd.owner.rank, rnd.owner.slice):
+        pages = (real - 1) // WINDOW
+    else:
+        pages = real // WINDOW
+    per_slice = R // WINDOW
+    out: list[tuple[int, int, int, int]] = []
+    for j in range(pages):
+        src = (1 + j) * (WINDOW + 1) * KV_ROW_BYTES
+        reg = R_WIN_BASE + sl * per_slice + j
+        out.append((src, reg, 0, (WINDOW + 1) * KV_ROW_BYTES))
+    return out
+
+
 def comp_history_copies(rnd: Round, geo, block_row, pool_bytes: int) -> list[tuple[int, int, int]]:
     """The round's compressed-history publication: ``(src byte offset in the pool, dst arena row, rows)``.
 
@@ -1881,6 +1914,13 @@ tiles) and writes it into this register per round. The rows arm's selection then
 ``native.select`` per column chunk -- the same control the ordinary program uses -- and the register picks
 the plain or the candidate-pruned launch. ``R_HIST_BASE..R_HIST_BASE + 15`` ends at 27, so 28/29 are the next
 two free registers (``round_registers`` guards that they stay free)."""
+R_WIN_BASE = 30
+"""arena block base rows of this rank's window pages: local slice ``sl``, page ``j`` at
+``R_WIN_BASE + sl * (R // WINDOW) + j`` (at most 2 slices x 4 pages = 8 registers, 30..37, at TP=1024;
+4 registers at TP=512). ``window_page_copies`` publishes each slice's full pages right after its own
+attention, before the next slice overwrites ``win_lin``; the owner's final page stays on ``R_WIN_PUB``."""
+WIN_PAGE_REGS = 2 * (R // WINDOW)
+"""the register window's size: the widest round (TP=1024) has two 512-row slices of four pages each"""
 PFSEL_MIN_TILES = 16
 """visible index-key tiles (of 2048) from which the round's selection takes the prefiltered arm.
 
@@ -1983,14 +2023,24 @@ def round_registers(m, rnd: Round, rank: int, ix_groups: tuple[int, int]) -> lis
             f"{len(geo.pending_owners)} ratio-2 owners need registers {R_PENDING}..{R_PENDING + len(geo.pending_owners) - 1}, "
             f"which collide with R_HIST_BASE ({R_HIST_BASE})"
         )
-    if R_HIST_BASE + 16 > min(R_PFSEL.values()) or max(R_PFSEL.values()) >= CP4_REGISTERS:
+    if R_HIST_BASE + 16 > min(R_PFSEL.values()) or max(R_PFSEL.values()) >= R_WIN_BASE:
         raise Cp4GeometryError(
             f"the fixed register layout collides: history blocks use {R_HIST_BASE}..{R_HIST_BASE + 15}, "
-            f"R_PFSEL is {R_PFSEL}, and the file has {CP4_REGISTERS} registers"
+            f"R_PFSEL is {R_PFSEL}, and window pages start at {R_WIN_BASE}"
+        )
+    if R_WIN_BASE + WIN_PAGE_REGS > CP4_REGISTERS or rnd.n_slices * (R // WINDOW) > WIN_PAGE_REGS:
+        raise Cp4GeometryError(
+            f"window pages need {rnd.n_slices * (R // WINDOW)} registers from {R_WIN_BASE} "
+            f"(window size {WIN_PAGE_REGS}, register file {CP4_REGISTERS})"
         )
     regs[R_START_POS] = rnd.start_pos
     regs[R_WIN_PRIOR] = int(cp4.win_prior_row or 0)
     regs[R_WIN_PUB] = int(cp4.win_pub_row or 0)
+    page_rows = getattr(cp4, "win_page_rows", None)
+    if page_rows is not None:
+        for idx, row in enumerate(page_rows[:WIN_PAGE_REGS]):
+            if row:
+                regs[R_WIN_BASE + idx] = int(row)
     owner = rnd.owner
     regs[R_OWNER_RANK] = owner.rank
     regs[R_OWNER_SLICE] = owner.slice
@@ -2047,6 +2097,10 @@ class Cp4:
     """the block base row of the page holding ``real_end - 1`` -- what THIS round publishes. A different page
     from ``win_prior_row`` for every round after the first; binding one for both made each continuation round
     read the page of its own last position, which it had not written yet."""
+    win_page_rows: tuple[int, ...] | None = None
+    """this rank's real window-page block base rows, indexed ``sl * (R // WINDOW) + j`` (``R_WIN_BASE + idx``).
+    ``None`` until `_cp4_bind_window_page` resolves them from the plan's window group; `_cp4_geometry` emits
+    the per-slice ``win_publish`` copies only when bound (warmed with ``()``)."""
     layer_rows: tuple[int, ...] = ()
     """each layer's row offset inside an arena block (the fill's ``layer_rows``): the window page of layer L
     is the block's base row plus ``layer_rows[L]``"""

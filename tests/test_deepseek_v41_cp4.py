@@ -2717,7 +2717,7 @@ def test_the_window_page_index_is_row_relative_not_global():
 
     import numpy as np
 
-    start, width = 30, 34
+    start, width = 0, 64
     slabs = np.array([1] * width, np.uint32)
     slots = np.arange(width, dtype=np.uint32)
     group = SimpleNamespace(
@@ -2740,14 +2740,14 @@ def test_the_window_page_index_is_row_relative_not_global():
         ))
         return model.cp4.win_prior_row, model.cp4.win_pub_row
 
-    # round 2: publication = logical 63 -> slot 33, prior = logical 31 -> slot 1
+    # round 2: publication = logical 63 -> slot 63, prior = logical 31 -> slot 31
     prior, publish = bind(cp4.Round(1024, 4096, 4096, 4))
-    assert publish == 1 * geo.slab_rows + 33 * geo.window_block_rows, publish
-    assert prior == 1 * geo.slab_rows + 1 * geo.window_block_rows, prior
-    # a round at position 0 has no prior page, and publishes logical 31 -> slot 1
+    assert publish == 1 * geo.slab_rows + 63 * geo.window_block_rows, publish
+    assert prior == 1 * geo.slab_rows + 31 * geo.window_block_rows, prior
+    # a round at position 0 has no prior page, and publishes logical 31 -> slot 31
     prior0, publish0 = bind(cp4.Round(1024, 0, 4096, 4))
     assert prior0 is None
-    assert publish0 == 1 * geo.slab_rows + 1 * geo.window_block_rows, publish0
+    assert publish0 == 1 * geo.slab_rows + 31 * geo.window_block_rows, publish0
 
 
 def test_a_round_of_a_compressed_model_refuses_a_plan_without_a_history_group():
@@ -2922,6 +2922,181 @@ def test_the_publication_reconstructs_the_page_from_the_gathered_block():
             assert page_scales[j] == np.frombuffer(
                 image[scale_row, at : at + 4].tobytes(), np.float32
             )[0], (n_real, j, page_scales[j])
+
+
+# ------------------------------------------------------- per-slice window page publication
+def _covered_window_pages(rnd):
+    """Every ``(rank, sl, j)`` real 128-token page of the round: from the per-slice copies plus the
+    owner's final page from ``publish_copies``."""
+    per_slice = cp4.R // cp4.WINDOW
+    covered = {}
+    for rank in range(rnd.ranks):
+        for sl in range(rnd.n_slices):
+            for src, reg, dst, nbytes in cp4.window_page_copies(rnd, rank, sl):
+                idx = reg - cp4.R_WIN_BASE
+                assert 0 <= idx < rnd.n_slices * per_slice, (rank, sl, reg)
+                assert idx // per_slice == sl, (rank, sl, reg)
+                j = idx % per_slice
+                assert (rank, sl, j) not in covered, ("duplicate", rank, sl, j)
+                # the source is staging page 1 + j (page 0 is the seam's prior window)
+                assert src == (1 + j) * (cp4.WINDOW + 1) * cp4.KV_ROW_BYTES, (rank, sl, j, src)
+                assert dst == 0 and nbytes == (cp4.WINDOW + 1) * cp4.KV_ROW_BYTES
+                assert src + nbytes <= cp4.WIN_STAGE_ROWS * cp4.KV_ROW_BYTES
+                covered[(rank, sl, j)] = "slice"
+    owner = rnd.owner
+    final_j = (owner.slice_real - 1) // cp4.WINDOW
+    assert (owner.rank, owner.slice, final_j) not in covered, (
+        "the owner's final page is published twice",
+        owner,
+        final_j,
+    )
+    covered[(owner.rank, owner.slice, final_j)] = "tail"
+    return covered
+
+
+def test_every_real_window_page_is_published_exactly_once():
+    """The bug behind the 16-BOS (`id 0`) collapses: `publish_copies` alone publishes ONLY the round's
+    final page, leaving the previous arena page unwritten for decode step 1's 128-key window (and any
+    later `window_prior` at a non-4096-aligned 256-block prefix). Per-slice copies plus the tail copy
+    must cover EVERY real page of the round, disjointly, on every rank."""
+    for tp in (512, 1024):
+        lo = cp4.MIN_ROUND_TOKENS
+        hi = 4 * tp
+        # exhaustive over every admitted real length at tp=1024, and a stride + boundary set at tp=512
+        lengths = range(lo, hi + 1) if tp == 1024 else sorted({*range(lo, hi + 1, 7), lo, hi, hi - 1, 512, 1024})
+        for n_real in lengths:
+            rnd = cp4.Round(tp, 73728, n_real, 4)
+            covered = _covered_window_pages(rnd)
+            expected = {
+                (rank, sl, j)
+                for rank in range(4)
+                for sl in range(rnd.n_slices)
+                for j in range(cp4.R // cp4.WINDOW)
+                if j * cp4.WINDOW < rnd.slice_real(rank, sl)
+            }
+            assert set(covered) == expected, (tp, n_real, set(covered) ^ expected)
+            assert sum(v == "tail" for v in covered.values()) == 1
+
+
+def test_the_per_slice_window_copies_read_the_slices_own_staging_pages():
+    """`win_lin` is ONE five-page buffer reused by every slice on the rank: by `combine` only the LAST
+    slice's keys are still there, so each slice's earlier pages must be copied right after ITS attention.
+    A padded round (n_real = 3866, as in `00b5`) has 8 full pages on ranks 0..2 and 6 full + 1 partial
+    on rank 3; the final partial page (26 rows) stays with `publish_copies`."""
+    rnd = cp4.Round(1024, 73728, 3866, 4)
+    assert (rnd.owner.rank, rnd.owner.slice, rnd.owner.slice_real) == (3, 1, 282)
+    for rank in (0, 1, 2):
+        for sl in (0, 1):
+            copies = cp4.window_page_copies(rnd, rank, sl)
+            assert [c[1] - cp4.R_WIN_BASE for c in copies] == [sl * 4 + j for j in range(4)]
+            assert [c[0] // cp4.KV_ROW_BYTES for c in copies] == [(1 + j) * 129 for j in range(4)]
+    # rank 3 slice 0 is full (4 pages); rank 3 slice 1 is the owner's slice (282 rows -> 2 full pages)
+    assert len(cp4.window_page_copies(rnd, 3, 0)) == 4
+    owner_copies = cp4.window_page_copies(rnd, 3, 1)
+    assert [c[1] - cp4.R_WIN_BASE for c in owner_copies] == [4, 5]
+    # slices past the real end publish nothing
+    empty = cp4.Round(1024, 73728, 3584, 4)  # ends at rank 3 slice 6; rank 3 slice 7 has 0 real rows
+    assert empty.owner == cp4.Owner(rank=3, local=511, slice=0, slice_real=512)
+    assert cp4.window_page_copies(empty, 3, 1) == []
+    # tp=512 has ONE slice per rank (4 registers used, not 8)
+    short = cp4.Round(512, 12288, 2048, 4)
+    assert len(cp4.window_page_copies(short, 0, 0)) == 4
+    assert [c[1] - cp4.R_WIN_BASE for c in cp4.window_page_copies(short, 3, 0)] == [0, 1, 2]
+
+
+def test_the_window_page_registers_bind_every_real_page_of_the_rank():
+    """Drive the REAL `_cp4_bind_window_page` with a NON-uniform slab/slot table: each register
+    `R_WIN_BASE + sl*4 + j` must resolve to the block holding `start_pos + rank*tp + sl*512 + j*128`,
+    and `round_registers` must refuse a layout where the window registers would collide."""
+    from types import MethodType
+
+    from resin_models_gaudi.deepseek_v41.runner import DeepSeekV41GaudiRunner as R
+
+    start, width = 570, 40  # logical blocks 570..609 (covers start_pos 73728 = block 576 .. block 606)
+    slabs = np.arange(10, 10 + width, dtype=np.uint32) % 3 + 1
+    slots = (np.arange(width, dtype=np.uint32) * 7) % 13
+    group = SimpleNamespace(
+        block_indptr=np.array([0, width], np.uint32),
+        block_slab_ids=slabs,
+        block_slotnums=slots,
+        block_table_start_indices=np.array([start], np.uint32),
+    )
+    geo = SimpleNamespace(
+        slab_rows=5248,
+        window_block_rows=5248,
+        history_block_rows=1024,
+        owners=(2, 8, 14, 20),
+        ratios=(2, 2, 2, 1),
+        pending_owners=(2, 8, 14),
+        state_row=lambda block_id, owner, pos: (int(block_id) * 3 + owner) * 16 + int(pos) // 2 % 16,
+    )
+    hist_width = 320
+    hist_group = SimpleNamespace(
+        block_indptr=np.array([0, hist_width], np.uint32),
+        block_slab_ids=np.ones(hist_width, np.uint32),
+        block_slotnums=np.arange(hist_width, dtype=np.uint32),
+        block_table_start_indices=np.array([0], np.uint32),
+    )
+    rnd = cp4.Round(1024, 73728, 3866, 4)
+    for rank in range(4):
+        model = SimpleNamespace(
+            cp4=cp4.Cp4(tp=1024, arena=0, layers=40, bytes=0, bindings=cp4.layer_layout(CFG)),
+            _layer_rows=[129 * i for i in range(40)],
+            geo=geo,
+        )
+        R._cp4_bind_window_page(
+            SimpleNamespace(model=model, geometry=geo, rank=rank),
+            rnd,
+            SimpleNamespace(cache_groups=(group, hist_group)),
+        )
+        regs = cp4.round_registers(model, rnd, rank, (0, 0))
+        assert len(regs) == cp4.CP4_REGISTERS
+        for sl in range(rnd.n_slices):
+            for j in range(4):
+                idx = sl * 4 + j
+                reg = regs[cp4.R_WIN_BASE + idx]
+                if j * 128 < rnd.slice_real(rank, sl):
+                    pos = rnd.start_pos + rank * rnd.tp + sl * 512 + j * 128
+                    off = pos // 128 - start
+                    expected = int(slabs[off]) * geo.slab_rows + int(slots[off]) * geo.window_block_rows
+                    assert reg == expected, (rank, sl, j, reg, expected)
+                else:
+                    assert reg == 0, (rank, sl, j, reg)
+
+    # a hypothetical wider round (tp=2048 -> 4 slices = 16 pages) must refuse rather than truncate registers
+    wide = cp4.Round(2048, 73728, 8192, 4)
+    wide_model = SimpleNamespace(
+        cp4=cp4.Cp4(
+            tp=2048,
+            arena=0,
+            layers=40,
+            bytes=0,
+            bindings=cp4.layer_layout(CFG),
+            win_pub_row=1,
+            win_page_rows=(1,) * 16,
+        ),
+        geo=geo,
+    )
+    with pytest.raises(cp4.Cp4GeometryError, match="window pages need 16 registers"):
+        cp4.round_registers(wide_model, wide, 0, (0, 0))
+
+    # the warmed program (placeholder binding) emits the SAME win_publish lists as a bound round
+    m = _prog_model()
+    m.cp4.win_page_row = MethodType(cp4.Cp4.win_page_row, m.cp4)
+    m.cp4.layer_rows = tuple(129 * i for i in range(m.n_layers))
+    m.cp4.hist_block_rows = lambda block: 0
+    m.cp4.win_prior_row = 5000
+    m.cp4.win_pub_row = 0
+    m.cp4.win_page_rows = ()
+    warm = m._cp4_program(rnd)
+    m.cp4.win_page_rows = tuple(1000 + i for i in range(8))
+    bound = m._cp4_program(rnd)
+    assert warm["win_publish"] == bound["win_publish"]
+    for sl in (0, 1):
+        assert bound["win_publish"][(0, sl)] == cp4.window_page_copies(rnd, 0, sl)
+    m.cp4.win_page_rows = None
+    unbound = m._cp4_program(rnd)
+    assert unbound["win_publish"][(0, 0)] == []
 
 
 def _rows_arm_shapes(ix_slab_cols: int):
@@ -3604,14 +3779,19 @@ def test_the_template_build_takes_no_round_and_the_fill_owns_every_round_field()
     )
     # the geometry-dependent fields, each filled from the round
     fill = code(M.DeepSeekV41Gaudi._cp4_geometry)
-    for field in ("win_copy", "publish", "hist_publish", "seam", "head_bcast", "rnd", "dyn"):
+    for field in ("win_copy", "win_publish", "publish", "hist_publish", "seam", "head_bcast", "rnd", "dyn"):
         assert f'prog["{field}"]' in fill, f"`_cp4_geometry` does not fill `{field}`"
     # and the template leaves them as placeholders rather than half-built
-    assert '"win_copy": None' in tmpl and '"publish": None' in tmpl and '"rnd": None' in tmpl
+    assert (
+        '"win_copy": None' in tmpl
+        and '"win_publish": None' in tmpl
+        and '"publish": None' in tmpl
+        and '"rnd": None' in tmpl
+    )
     # the round's own payloads, spelled out: a window seam per round, the seam's collectives per layer, the
     # publication's copies and the head's broadcast root
     for call in ("C4.window_seam(rnd", "C4.comp_seam(rnd", "C4.publish_copies(rnd",
-                 "C4.history_copies(rnd", "rnd.owner.rank"):
+                 "C4.window_page_copies(rnd", "C4.history_copies(rnd", "rnd.owner.rank"):
         assert call in fill, f"`_cp4_geometry` does not take {call}"
 
 
