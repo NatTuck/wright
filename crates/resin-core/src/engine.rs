@@ -2054,11 +2054,44 @@ impl<P: Clone> EngineCore<P> {
                 &prompt_target_indptr,
                 &prompt_target_ids,
             ),
-            None if prompt_counts.iter().any(|&count| count > 0) => Err(Error::execution(
+            // The runner FINISHED its step and merely omitted a requested score: no state is
+            // unknown, so this is the requesting rows' failure, not the engine's. `execution`
+            // here quarantined a healthy engine over one `prompt_logprobs` request to a prefill
+            // that cannot score the prompt (DSv4.1's CP4 round), and the distributed frontend
+            // treats a quarantine as fatal -- every worker exited. Naming the rows sends them
+            // down `refuse_rows`: their requests fail with the reason, the rest are re-queued,
+            // and the engine lives. A WRONG score (the arms above and below) is still a broken
+            // contract and still quarantines.
+            None if prompt_counts.iter().any(|&count| count > 0) => Err(Error::rejected_rows(
                 "runner did not return requested prompt logprobs",
+                (0..prompt_counts.len())
+                    .filter(|&row| prompt_counts[row] > 0)
+                    .collect(),
             )),
             None => Ok(()),
         } {
+            // A runner that merely OMITTED a requested score finished its step and changed no
+            // unknown state, and the error names the rows that asked: contain it as a forward-time
+            // refusal is contained (`complete_step_with`) -- those requests fail with the reason,
+            // the rest are re-queued, the engine lives. Every other prompt-score error is a broken
+            // contract (wrong ids, ragged indptr) and still quarantines.
+            //
+            // ONLY WITHOUT A RETAINED CONTINUATION. `refuse_rows` releases the runner and returns
+            // the writer lease, which the tail below forbids while a successor step is enqueued:
+            // its append range is leased inside THIS batch's lease, and the successor's completion
+            // is what retires these rows in the ordinary order (the overlapped arm in
+            // `complete_continuing_step_with` says the same). The continuation case is
+            // unreachable for this error: a retained continuation is a DECODE batch
+            // (`can_enqueue` and `retain_continuation` require `phase == Decode`), and only
+            // prefill rows ask for prompt scores (`prompt_score_range`), so such a batch takes
+            // the `None => Ok(())` arm above. If it ever became reachable, quarantining is the
+            // conservative choice.
+            if continuation.is_none()
+                && error.kind == ErrorKind::Rejected
+                && !error.rows().is_empty()
+            {
+                return self.refuse_rows(batch, runner, &error);
+            }
             return self.quarantine(batch, "invalid prompt scores", error);
         }
         // Prepare owned scores before cleanup; publish them with logical progress.

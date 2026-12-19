@@ -106,6 +106,28 @@ def _cp4_engram_chunk(view, weight, scale, rows, a: int, b: int) -> None:
     view[a:b] = _engram_expand(weight[rows[a:b]], scale[rows[a:b]])
 
 
+def _cp4_refuse_rows(plan, reason: str, rank, rows):
+    """Refuse ROWS of a CP4 plan the round cannot serve, as a contained refusal. Always raises.
+
+    THE MARKER IS THE WHOLE POINT. A bare exception out of ``forward`` is FATAL on a distributed
+    step: ``DistributedEngine.step`` turns any ``BaseException`` into a failure string, the gate
+    sees no unanimous refusal, and every worker exits -- which is the outage a refusal exists to
+    prevent. An exception carrying ``_resin_failed_rows`` (and no ``_resin_post_accept``) is the one
+    failure the transport contains: every rank stamps ``RESIN_REFUSED_ROWS[...]``, the gate matches
+    them, and the engine fails exactly those requests (``Error::rejected_rows`` ->
+    ``refuse_rows``). The same contract as ``gaudi_ds41.rs::failed_rows``: the raise must come
+    BEFORE any device work, which promises no row's state changed.
+    """
+    rows = list(rows)
+    error = ValueError(
+        f"CP4 prefill refused on rank {rank}: {reason} "
+        f"| plan: {len(rows)} row(s) refused {rows}, phase {getattr(plan, 'phase', None)}"
+    )
+    error._resin_failed_rows = rows
+    error._resin_post_accept = False
+    raise error
+
+
 def _cp4_refuse(plan, reason: str, rank):
     """The one refusal of a prefill a CP4 process cannot serve as a round. Always raises.
 
@@ -432,6 +454,29 @@ class DeepSeekV41GaudiRunner:
             # NOT A FALLBACK: a decode step is not a round. See the docstring.
             return self.executor.forward(plan)
         rows, starts, lengths = _cp4_plan(plan)
+        # THE ROUND CANNOT SCORE THE PROMPT, and refuses before any device work: its head runs on
+        # the owner's sampled column alone, so the per-position logits `prompt_logprobs` needs are
+        # never computed. The HTTP layer refuses such a request up front (`supports_prompt_logprobs`
+        # is False for a CP4 process); this is the second refusal, for a plan that reached the
+        # runner some other way. It REFUSES BY ROW (`_cp4_refuse_rows`), because a bare exception
+        # is fatal on a distributed step -- it would take every worker down exactly as the
+        # quarantine it replaces did. It refuses EVERY row, which is correct only because a CP4
+        # prefill plan has exactly one row: `prefill_rows_per_step = 1` (set in `attach`, enforced
+        # by the Engine's `selected_cohort` in engine.rs). If a multi-row CP4 plan ever existed,
+        # `range(rows)` would fail a plain survivor alongside the asking row -- the refusal would
+        # have to name the asking rows only.
+        # `needs_prompt_logprobs` is a pyo3 GETTER on the plan (an attribute, not a method), and a
+        # plan object that does not carry it (a stub, another model's plan) is read as False.
+        if bool(getattr(plan, "needs_prompt_logprobs", False)):
+            _cp4_refuse_rows(
+                plan,
+                "prompt_logprobs are not available on the CP4 prefill: a round computes logits "
+                "for its sampled column only, so the prompt cannot be scored. Omit "
+                "prompt_logprobs, or serve with DEBUG_DISABLE_RESIN_DS41_CP4=1 for the ordinary "
+                "full-layer path (debug only).",
+                self.rank,
+                range(rows),
+            )
         if os.environ.get("RESIN_DS41_CP4_DEBUG"):
             print(
                 f"[cp4plan] rank {self.rank} rows={rows} "
@@ -1642,10 +1687,12 @@ class DeepSeekV41GaudiRunner:
             )
 
     def _cp4_bind_window_page(self, rnd, plan) -> None:
-        """Bind the round's last arena window page: its BLOCK's base row, from the Engine's block table.
+        """Bind the round's arena window pages: the prior page, the final publish page, and every real
+        window page of this rank's slices (``win_page_rows``), from the Engine's block table.
 
-        ``cp4.window_prior`` (rank 0's slice 0 of a continuation round) and the round-ending publication both
-        address that page, and only the block table knows where it is. A block's base row is
+        ``cp4.window_prior`` (rank 0's slice 0 of a continuation round), the round-ending publication, and
+        the per-slice ``win_publish`` copies all address those pages, and only the block table knows where
+        they are. A block's base row is
         ``slab_id * slab_rows + slotnum * window_block_rows`` (``gaudi_ds41.rs::blocks``), and layer ``L``'s
         page is ``base + layer_rows[L]`` (the fill's own arithmetic, ``ds41/mod.rs::fill``: ``win[c] + slot +
         offset``). Nothing is bound when the plan has no window group, and then a prior copy refuses by name.
@@ -1656,6 +1703,7 @@ class DeepSeekV41GaudiRunner:
         # NO STALE MAPPING: a plan that fails to bind must not leave the previous request's history rows in
         # place, or the next round scatters into another request's blocks. Cleared before the try and in it.
         m.cp4.hist_block_rows = None
+        m.cp4.win_page_rows = None
         try:
             group = plan.cache_groups[0]
             lo = int(group.block_indptr[0])
@@ -1689,6 +1737,17 @@ class DeepSeekV41GaudiRunner:
             )
             # and the PUBLISH page: the one holding this round's last real position
             m.cp4.win_pub_row = page_row(rnd.real_end - 1)
+            # EVERY real window page of THIS rank's slices, so each slice's full pages can be published
+            # right after its own attention (before the next slice overwrites `win_lin`). Without these,
+            # decode step 1's 128-key window reads the unwritten page before `win_pub_row`.
+            per_slice = C4.R // C4.WINDOW
+            m.cp4.win_page_rows = tuple(
+                page_row(rnd.start_pos + self.rank * rnd.tp + sl * C4.R + j * C4.WINDOW)
+                if j * C4.WINDOW < rnd.slice_real(self.rank, sl)
+                else 0
+                for sl in range(rnd.n_slices)
+                for j in range(per_slice)
+            )
             # THE PENDING STATE'S BLOCK, for an odd round only. The last real position opens a ratio-2 group the
             # round cannot close; its record is what the next DECODE reads to complete that group. A BLOCK ID,
             # not `page_row`: `cache.state_row` indexes the pending state by `window_block_id`.
@@ -1746,6 +1805,7 @@ class DeepSeekV41GaudiRunner:
             # turning it into a None row makes the failure appear later as a wrong-key read.
             m.cp4.win_prior_row = None
             m.cp4.win_pub_row = None
+            m.cp4.win_page_rows = None
             m.cp4.pending_block = None
             if os.environ.get("RESIN_DS41_CP4_DEBUG"):
                 print(
@@ -2103,17 +2163,19 @@ class DeepSeekV41GaudiRunner:
             cp4.win_pub_row,
             cp4.hist_block_rows if hasattr(cp4, "hist_block_rows") else None,
             cp4.layer_rows,
+            cp4.win_page_rows,
         )
         cp4.win_pub_row = 0
         cp4.hist_block_rows = lambda block: 0  # noqa: E731 - placeholder: only the presence is read
         cp4.layer_rows = tuple(int(v) for v in m._layer_rows)
+        cp4.win_page_rows = ()
         try:
             for tp in m.cp4_round_tps:
                 rnd = C4.Round(tp, 0, C4.row_tokens(tp, m.nranks), m.nranks)
                 self._cp4_pin_warm(rnd)
                 self._cp4_build_program(rnd)
         finally:
-            cp4.win_pub_row, cp4.hist_block_rows, cp4.layer_rows = saved
+            cp4.win_pub_row, cp4.hist_block_rows, cp4.layer_rows, cp4.win_page_rows = saved
 
     def _cp4_pin_warm(self, rnd) -> None:
         """Allocate both pinned staging sets for ``rnd``'s geometry (see `_cp4_pin_inventory`)."""

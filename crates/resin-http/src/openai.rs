@@ -261,6 +261,7 @@ fn chat_request(
     if body.n.unwrap_or(1) != 1 {
         return Err(invalid_request("Resin currently supports only n=1"));
     }
+    refuse_unsupported_prompt_logprobs(state, body.prompt_logprobs)?;
     let max_output_tokens = body.max_completion_tokens.or(body.max_tokens);
     if max_output_tokens == Some(0) && !body.prompt_logprobs {
         return Err(invalid_request(
@@ -505,6 +506,7 @@ fn responses_request(
     if messages.is_empty() {
         return Err(invalid_request("input must not be empty"));
     }
+    refuse_unsupported_prompt_logprobs(state, body.prompt_logprobs)?;
     let max_output_tokens = body.max_output_tokens;
     if max_output_tokens == Some(0) && !body.prompt_logprobs {
         return Err(invalid_request(
@@ -897,6 +899,22 @@ fn raw_scores(request: &ConversationRequest, response: &ResponseAccumulator) -> 
         scores["prompt_logprobs"] = json!(response.prompt_logprobs);
     }
     scores
+}
+
+/// A `prompt_logprobs` request for a model whose prefill cannot score the prompt: refused here,
+/// before the engine, with the reason. Reaching the engine instead ran the step and then found no
+/// scores, which the engine treats as a broken contract (`runner did not return requested prompt
+/// logprobs`) and quarantines itself over -- one request took the whole server down.
+fn refuse_unsupported_prompt_logprobs(state: &AppState, requested: bool) -> RequestResult<()> {
+    if requested && state.metadata.supports_prompt_logprobs == Some(false) {
+        return Err(invalid_request(format!(
+            "{} does not support prompt_logprobs on this serving configuration: its prefill \
+             computes logits for the sampled column only, so the prompt cannot be scored. Omit \
+             prompt_logprobs, or serve it with the ordinary full-layer prefill",
+            state.model
+        )));
+    }
+    Ok(())
 }
 
 fn validate_stops(stops: Option<&OneOrManyStrings>) -> RequestResult<()> {

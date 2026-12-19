@@ -101,6 +101,7 @@ pub(crate) struct NativeHttpServer {
 pub(crate) struct Capabilities {
     function_calling: Option<bool>,
     reasoning: Option<bool>,
+    prompt_logprobs: Option<bool>,
     thinking_levels: Option<Vec<String>>,
     input_modalities: Option<Vec<String>>,
     output_modalities: Option<Vec<String>>,
@@ -177,6 +178,7 @@ pub(crate) fn model_metadata(engine: &Engine, capabilities: Capabilities) -> Mod
         supports_reasoning: capabilities.reasoning,
         thinking_levels: capabilities.thinking_levels,
         supports_prompt_caching: Some(engine.prefix_cache_stats().is_some()),
+        supports_prompt_logprobs: capabilities.prompt_logprobs,
         input_modalities: capabilities.input_modalities,
         output_modalities: capabilities.output_modalities,
         default_temperature: capabilities.default_temperature,

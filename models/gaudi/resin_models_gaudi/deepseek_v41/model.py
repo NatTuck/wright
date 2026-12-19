@@ -1749,6 +1749,7 @@ class DeepSeekV41Gaudi:
             # collectives are filled there too, one layer's list a round.
             "rnd": None,
             "publish": None,
+            "win_publish": None,
             "hist_publish": None,  # the compressed-history scatter, after the last KV source's seam
             "embed": [],
             "engram": {},
@@ -2553,6 +2554,15 @@ class DeepSeekV41Gaudi:
         # `(tp, n_real, min(start_pos, 128), owner.rank)` -- a seed baked here would be reused by a later round
         # or a later request with a different prefix (the exact bug it exists to fix). See
         # `DeepSeekV41GaudiRunner._cp4_seed_pool`.
+        # Each slice's OWN full pages before the round's final page, published right after THAT slice's
+        # attention (before the next slice's store overwrites `win_lin`). The owner's final page stays in
+        # `prog["publish"]` below, read from the seam's gathered block (`win_src`).
+        win_bound = getattr(self.cp4, "win_page_rows", None) is not None
+        prog["win_publish"] = {
+            (layer, sl): (C4.window_page_copies(rnd, self.rank, sl) if win_bound else [])
+            for layer in range(self.n_layers)
+            for sl in range(rnd.n_slices)
+        }
         # the ring publication, one list a layer (the copies are the same for every layer: the destination's
         # layer row is the `R_WIN_PUB` register's, and `win_page_row` is what says whether one exists at all)
         copies = C4.publish_copies(rnd)
