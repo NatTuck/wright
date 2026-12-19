@@ -106,6 +106,27 @@ def _cp4_engram_chunk(view, weight, scale, rows, a: int, b: int) -> None:
     view[a:b] = _engram_expand(weight[rows[a:b]], scale[rows[a:b]])
 
 
+def _cp4_refuse_rows(plan, reason: str, rank, rows):
+    """Refuse ROWS of a CP4 plan the round cannot serve, as a contained refusal. Always raises.
+
+    THE MARKER IS THE WHOLE POINT. A bare exception out of ``forward`` is FATAL on a distributed
+    step: ``DistributedEngine.step`` turns any ``BaseException`` into a failure string, the gate
+    sees no unanimous refusal, and every worker exits -- which is the outage a refusal exists to
+    prevent. An exception carrying ``_resin_failed_rows`` (and no ``_resin_post_accept``) is the one
+    failure the transport contains: every rank stamps ``RESIN_REFUSED_ROWS[...]``, the gate matches
+    them, and the engine fails exactly those requests (``Error::rejected_rows`` ->
+    ``refuse_rows``). The same contract as ``gaudi_ds41.rs::failed_rows``: the raise must come
+    BEFORE any device work, which promises no row's state changed.
+    """
+    error = ValueError(
+        f"CP4 prefill refused on rank {rank}: {reason} "
+        f"| plan: {len(rows)} row(s) refused {rows}, phase {getattr(plan, 'phase', None)}"
+    )
+    error._resin_failed_rows = list(rows)
+    error._resin_post_accept = False
+    raise error
+
+
 def _cp4_refuse(plan, reason: str, rank):
     """The one refusal of a prefill a CP4 process cannot serve as a round. Always raises.
 
@@ -432,21 +453,25 @@ class DeepSeekV41GaudiRunner:
             # NOT A FALLBACK: a decode step is not a round. See the docstring.
             return self.executor.forward(plan)
         rows, starts, lengths = _cp4_plan(plan)
-        # THE ROUND CANNOT SCORE THE PROMPT, and says so before any device work: its head runs on
+        # THE ROUND CANNOT SCORE THE PROMPT, and refuses before any device work: its head runs on
         # the owner's sampled column alone, so the per-position logits `prompt_logprobs` needs are
         # never computed. The HTTP layer refuses such a request up front (`supports_prompt_logprobs`
         # is False for a CP4 process); this is the second refusal, for a plan that reached the
-        # runner some other way. Without it the engine found no scores after the step and
-        # quarantined itself, which the distributed HTTP actor treats as fatal: one request took
-        # every worker down.
+        # runner some other way. It REFUSES BY ROW (`_cp4_refuse_rows`), because a bare exception
+        # is fatal on a distributed step -- it would take every worker down exactly as the
+        # quarantine it replaces did. A CP4 prefill plan is one row (`prefill_rows_per_step`), so
+        # "every row" is the one row.
         # `needs_prompt_logprobs` is a pyo3 GETTER on the plan (an attribute, not a method), and a
         # plan object that does not carry it (a stub, another model's plan) is read as False.
         if bool(getattr(plan, "needs_prompt_logprobs", False)):
-            raise ValueError(
+            _cp4_refuse_rows(
+                plan,
                 "prompt_logprobs are not available on the CP4 prefill: a round computes logits "
                 "for its sampled column only, so the prompt cannot be scored. Omit "
                 "prompt_logprobs, or serve with DEBUG_DISABLE_RESIN_DS41_CP4=1 for the ordinary "
-                "full-layer path (debug only)."
+                "full-layer path (debug only).",
+                self.rank,
+                range(rows),
             )
         if os.environ.get("RESIN_DS41_CP4_DEBUG"):
             print(

@@ -3638,8 +3638,14 @@ def test_a_round_refuses_prompt_logprobs_before_any_device_work():
     request reached the engine unremarked, the round ran, the engine found no scores and QUARANTINED
     itself -- which the distributed HTTP actor treats as fatal, so every worker exited over one
     request. The runner is the second refusal (the HTTP layer's `supports_prompt_logprobs` is the
-    first): it raises BEFORE the round's tables are staged or a program is looked up, naming the
-    limitation, so a plan that slipped through the frontend still costs one request, not the server."""
+    first): it raises BEFORE the round's tables are staged or a program is looked up.
+
+    IT MUST REFUSE BY ROW, and this pins that: a bare exception is FATAL on a distributed step (the
+    actor turns any exception into a failure string, the gate sees no unanimous refusal, every worker
+    exits), so the refusal carries `_resin_failed_rows` and no `_resin_post_accept` -- the one shape
+    the transport contains. The first version raised a plain `ValueError`, which would have taken
+    the server down exactly as the quarantine did, one layer up. A CP4 plan is one row, so the
+    refusal names that row."""
     from resin_models_gaudi.deepseek_v41 import runner as R
 
     runner, plan, seen, _ = _cp4_round_stub(sampled=True)
@@ -3647,8 +3653,12 @@ def test_a_round_refuses_prompt_logprobs_before_any_device_work():
     # (The first guard called it, and the `TypeError` took the worker down -- the very failure
     # this guard exists to prevent, reproduced one layer up.)
     plan.needs_prompt_logprobs = True
-    with pytest.raises(ValueError, match="prompt_logprobs"):
+    with pytest.raises(ValueError, match="prompt_logprobs") as refused:
         R.DeepSeekV41GaudiRunner._forward_cp4(runner, plan)
+    # the contained shape: the rows named, and not post-accept (no state changed)
+    assert getattr(refused.value, "_resin_failed_rows", None) == [0], vars(refused.value)
+    assert getattr(refused.value, "_resin_post_accept", None) is False
+    assert "rank 0" in str(refused.value)
     assert seen.pass_sections == [] and seen.samples == 0, "the round ran before refusing"
     assert seen.pin_order == [], "tables were staged before the refusal"
     # the control: the same plan without the request runs the round as before

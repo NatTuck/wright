@@ -1131,19 +1131,22 @@ def serve_card_models(
                 drain_seconds=drain_timeout,
                 enable_anthropic=models[0].spec.enable_anthropic,
                 capabilities=model_capabilities(
-                    models[0].spec, recipes[0], models[0].checkpoint
+                    models[0].spec, recipes[0], models[0].checkpoint, runner=runners[0]
                 ),
             )
-            for model, engine, recipe in zip(
-                models[1:], engines[1:], recipes[1:], strict=True
+            for model, engine, recipe, runner in zip(
+                models[1:], engines[1:], recipes[1:], runners[1:], strict=True
             ):
                 server.register(
                     engine,
                     recipe=recipe,
                     model=model.name,
                     stream_interval=stream_interval,
+                    # the runner is passed for uniformity with every other call site: on this
+                    # one-card-per-model path `cp4_requested` is False (it needs four ranks), so
+                    # `prompt_logprobs` is True here either way
                     capabilities=model_capabilities(
-                        model.spec, recipe, model.checkpoint
+                        model.spec, recipe, model.checkpoint, runner=runner
                     ),
                     share=model.share,
                 )

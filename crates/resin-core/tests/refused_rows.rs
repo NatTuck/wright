@@ -117,8 +117,9 @@ fn start_chain(
     }
 }
 
-/// Drain an engine whose chain has ended: plain steps until every request is done.
-fn drain(engine: &mut EngineCore<&'static str>, model: &mut Model) {
+/// Drain an engine whose chain has ended: plain steps until every request is done. Generic over
+/// the runner so a test's own stand-in can use it.
+fn drain(engine: &mut EngineCore<&'static str>, model: &mut impl Runner<&'static str>) {
     while engine.has_in_flight_step() {
         if let Some(plan) = engine.continuation_plan().unwrap() {
             let out = model.forward(plan).unwrap();
@@ -352,6 +353,100 @@ fn a_refusal_in_a_continuing_step_fails_its_requests_and_keeps_the_lease() {
     drain(&mut engine, &mut model);
     assert!(a.done());
     assert!(a.failure().is_none());
+    assert_eq!(engine.cache_writer_leased_pages(), Some(0));
+}
+
+/// The prompt-score containment in `complete_batch` is gated on `continuation.is_none()`, and this
+/// pins WHY the gate is the whole guard: a retained continuation is a DECODE batch, and a decode
+/// batch never asks for prompt scores. Driving the real `Ok(output)` path on a continuing step with
+/// a runner that returns NO prompt scores therefore must take the `None => Ok(())` arm -- the step
+/// completes normally, the lease stays with the successor exactly as the forward-time refusal
+/// above leaves it, and nothing is quarantined. If a decode row ever came to ask for scores, the
+/// gate would send that batch to quarantine rather than return the lease under its successor; this
+/// test fails the moment the arm becomes reachable, which is the signal to re-derive the guard.
+#[test]
+fn a_continuing_step_with_a_silent_scorer_completes_and_keeps_the_lease() {
+    /// A chain model that NEVER reports prompt scores, whatever a plan asked for.
+    #[derive(Default)]
+    struct Silent {
+        plans: Vec<ExecutionPlan<&'static str>>,
+        released: Vec<u64>,
+    }
+    impl Runner<&'static str> for Silent {
+        fn forward(
+            &mut self,
+            plan: ExecutionPlan<&'static str>,
+        ) -> resin_core::engine::Result<OwnedTokenRows> {
+            let fallback = plan
+                .token_indptr
+                .windows(2)
+                .map(|range| vec![plan.token_ids[range[1] as usize - 1] + 1])
+                .collect();
+            self.plans.push(plan);
+            Ok(owned_rows(fallback))
+        }
+        fn release(&mut self, ids: &[u64]) -> Result<(), Error> {
+            self.released.extend(ids);
+            Ok(())
+        }
+        fn prompt_logprobs(&self) -> Option<resin_core::logprobs::LogprobView<'_>> {
+            None
+        }
+    }
+    let mut engine = chain_engine();
+    let mut model = Silent::default();
+    let a = engine.submit(input(vec![1], 40)).unwrap();
+    let b = engine.submit(input(vec![2], 40)).unwrap();
+    // start the chain on the silent scorer: prefill, then the first decode steps
+    while !engine.has_in_flight_step() || engine.continuation_plan().is_err() {
+        let plan = engine.prepare_step(&mut model, None).unwrap().unwrap();
+        if plan.phase != Phase::Decode {
+            let out = model.forward(plan).unwrap();
+            engine
+                .complete_step_with(&mut model, Ok(out.view()), Ok)
+                .unwrap();
+            continue;
+        }
+        if !engine.retain_continuation(&plan) {
+            let out = model.forward(plan).unwrap();
+            engine
+                .complete_step_with(&mut model, Ok(out.view()), Ok)
+                .unwrap();
+            continue;
+        }
+        break;
+    }
+    let next = engine.continuation_plan().unwrap().unwrap();
+    assert_eq!(next.phase, Phase::Decode);
+    // every plan so far asked for NO prompt scores, so the scorer's silence was never consulted
+    assert!(
+        model.plans.iter().all(|plan| plan.prompt_score_indices.is_empty()),
+        "a decode chain asked for prompt scores: the gate's premise is false"
+    );
+    let leased = engine.cache_writer_leased_pages();
+    assert!(leased.unwrap() > 0, "the chain holds a writer lease");
+    // the retained step completes normally with the silent scorer: its rows' token events are
+    // delivered (unlike a refusal, which commits nothing), and the lease stays put
+    let out = model.forward(next).unwrap();
+    let events = engine
+        .complete_continuing_step_with(&mut model, Ok(out.view()), Ok)
+        .unwrap();
+    assert!(
+        !events.is_empty(),
+        "a normally completing continuing step delivers its tokens"
+    );
+    assert!(!engine.poisoned());
+    assert!(engine.has_in_flight_step());
+    assert_eq!(
+        engine.cache_writer_leased_pages(),
+        leased,
+        "the writer lease must stay with the in-flight successor"
+    );
+    assert!(model.released.is_empty(), "no row was released under the lease");
+    // and the chain finishes cleanly
+    drain(&mut engine, &mut model);
+    assert!(a.done() && a.failure().is_none());
+    assert!(b.done() && b.failure().is_none());
     assert_eq!(engine.cache_writer_leased_pages(), Some(0));
 }
 
