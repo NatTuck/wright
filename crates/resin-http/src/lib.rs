@@ -89,6 +89,12 @@ pub struct ModelMetadata {
     pub thinking_levels: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_prompt_caching: Option<bool>,
+    /// Whether `prompt_logprobs` requests are served. `Some(false)`: the model's prefill cannot
+    /// score the prompt (DeepSeek-V4.1's CP4 round computes logits for its sampled column only),
+    /// and such a request is refused with 400 before it reaches the engine -- where the missing
+    /// scores used to quarantine it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_prompt_logprobs: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_modalities: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]

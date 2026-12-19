@@ -244,6 +244,47 @@ def test_model_capabilities_come_from_the_preset_and_its_recipe(name, tmp_path):
     assert media.input_modalities == ("text", "image")
 
 
+def test_prompt_logprobs_capability_follows_the_runner(tmp_path):
+    """`supports_prompt_logprobs` is the ONE fact the HTTP layer reads to refuse `prompt_logprobs`
+    up front. It is `None` (undeclared) with no runner, `True` for a runner whose prefill scores
+    the prompt, and `False` for a CP4 process: the CP4 round runs the selected-column head only,
+    so it cannot score the prompt -- and before this the request reached the engine, the step ran,
+    and the miss quarantined it (`runner did not return requested prompt logprobs`), which took
+    every worker down.
+
+    THE FLAG IS THE MODEL'S PROPERTY, reached through the runner exactly as every runner site
+    reads it (`self.model.cp4_requested`); the runner itself carries no such attribute. The
+    first version of this read it off the runner, found nothing, and advertised nothing -- and
+    its test passed, because the stub had put the attribute where the real object did not. The
+    stubs below mirror the real layout, which is what makes this a gate."""
+    from test_recipe import _byte_tokenizer
+
+    from deploy.models import create_recipe, model_capabilities
+    from resin.server import ModelCapabilities
+
+    spec = MODEL_SPECS["deepseek_v41-gaudi2-tp4"]
+    _byte_tokenizer().save(str(tmp_path / "tokenizer.json"))
+    recipe = create_recipe(spec, tmp_path, tokenizer_checkpoint=tmp_path)
+    assert model_capabilities(spec, recipe).prompt_logprobs is None
+
+    def runner_of(cp4):
+        return SimpleNamespace(model=SimpleNamespace(cp4_requested=cp4))
+
+    ordinary = model_capabilities(spec, recipe, runner=runner_of(False))
+    assert ordinary.prompt_logprobs is True
+    cp4 = model_capabilities(spec, recipe, runner=runner_of(True))
+    assert cp4.prompt_logprobs is False
+    # a runner whose model does not carry the attribute (any other model) leaves it undeclared
+    silent = model_capabilities(spec, recipe, runner=SimpleNamespace(model=object()))
+    assert silent.prompt_logprobs is None
+    assert model_capabilities(spec, recipe, runner=object()).prompt_logprobs is None
+    # the wire form carries the flag only when declared, and the dataclass validates its type
+    assert "prompt_logprobs" not in silent.to_wire()
+    assert cp4.to_wire()["prompt_logprobs"] is False
+    with pytest.raises(ValueError, match="prompt_logprobs"):
+        ModelCapabilities(prompt_logprobs="yes")
+
+
 def make_checkpoint(path, required_files):
     path.mkdir(parents=True)
     for name in required_files:

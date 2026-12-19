@@ -1258,19 +1258,33 @@ class SamplingDefaults:
 
 
 def model_capabilities(
-    model: str | ModelSpec, recipe, checkpoint: str | Path | None = None
+    model: str | ModelSpec,
+    recipe,
+    checkpoint: str | Path | None = None,
+    *,
+    runner=None,
 ):
     """What ``GET /v1/models`` tells about a preset. Every chat recipe of MODEL_SPECS renders
     tools and parses reasoning, and the recipe gives its reasoning_effort levels. A preset
     without media serves text only. The sampling defaults come from the checkpoint's
-    ``generation_config.json`` (``checkpoint``, default the preset's path)."""
+    ``generation_config.json`` (``checkpoint``, default the preset's path).
+
+    ``runner``: the built runner, when it exists yet, so ``prompt_logprobs`` follows the
+    prefill that will actually answer -- a DeepSeek-V4.1 CP4 process (the default on four
+    ranks) cannot score the prompt and refuses such requests with 400. The flag is the MODEL's
+    own ``cp4_requested``, reached through the runner exactly as every runner site reads it
+    (``self.model.cp4_requested``; the runner itself has no such attribute), never from the
+    environment: by the time the runner exists the A/B switch has been decided. A runner whose
+    model does not carry the attribute (any other model) leaves the capability undeclared."""
     from resin.server import ModelCapabilities
 
     spec = get_model(model)
     defaults = SamplingDefaults.read(spec.path if checkpoint is None else checkpoint)
+    cp4 = getattr(getattr(runner, "model", None), "cp4_requested", None)
     return ModelCapabilities(
         function_calling=True,
         reasoning=True,
+        prompt_logprobs=None if cp4 is None else not cp4,
         thinking_levels=tuple(recipe.reasoning_efforts) or None,
         input_modalities=("text", "image") if spec.media else ("text",),
         output_modalities=("text",),

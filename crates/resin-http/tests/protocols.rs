@@ -664,6 +664,111 @@ async fn output_token_limits_preserve_omission_and_explicit_values() {
     }
 }
 
+/// A model whose `supports_prompt_logprobs` is `Some(false)`: a request that asks for prompt
+/// logprobs is refused with 400 BEFORE anything reaches the engine, and the server keeps serving.
+fn no_prompt_logprobs_router() -> (axum::Router, mpsc::Receiver<GenerationJob>) {
+    let (jobs, receiver) = mpsc::channel::<GenerationJob>(32);
+    let model = ServedModel::new(
+        "test-model",
+        ModelMetadata {
+            supports_prompt_logprobs: Some(false),
+            ..ModelMetadata::default()
+        },
+    );
+    (
+        router(model, jobs, RouteConfig::default(), None),
+        receiver,
+    )
+}
+
+#[tokio::test]
+async fn prompt_logprobs_are_refused_up_front_when_the_model_does_not_support_them() {
+    for (path, input) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        ("/v1/responses", json!({"input": "hi"})),
+    ] {
+        for (stream, extra) in [
+            (false, json!({})),
+            (true, json!({})),
+            // the `max_output_tokens: 0` + `prompt_logprobs` combination is otherwise legal, and
+            // must not slip past on its way to the engine
+            (false, json!({"max_completion_tokens": 0, "max_tokens": 0, "max_output_tokens": 0})),
+        ] {
+            let (app, mut receiver) = no_prompt_logprobs_router();
+            let mut body = input.clone();
+            body["model"] = json!("test-model");
+            body["prompt_logprobs"] = json!(true);
+            body["stream"] = json!(stream);
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let (status, response) = json_response(
+                app,
+                Request::post(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body} -> {response}");
+            assert_eq!(response["error"]["type"], "invalid_request_error");
+            // the message is the model's, the limitation's and the way out -- spelled whole, so a
+            // glued or truncated string cannot pass as "mentions prompt_logprobs"
+            assert_eq!(
+                response["error"]["message"],
+                concat!(
+                    "test-model does not support prompt_logprobs on this serving configuration: ",
+                    "its prefill computes logits for the sampled column only, so the prompt ",
+                    "cannot be scored. Omit prompt_logprobs, or serve it with the ordinary ",
+                    "full-layer prefill"
+                )
+            );
+            // nothing was queued: the refusal happened before the engine
+            assert!(receiver.try_recv().is_err(), "{path}: the request reached the engine");
+        }
+    }
+    // and with the capability undeclared (`None`) or `Some(true)`, the request is admitted as before
+    for declared in [None, Some(true)] {
+        let (jobs, mut receiver) = mpsc::channel::<GenerationJob>(32);
+        tokio::spawn(async move {
+            while let Some(job) = receiver.recv().await {
+                let _ = job.events.try_send(GenerationEvent::Started { input_tokens: 3 });
+                let _ = job.events.try_send(GenerationEvent::Finished {
+                    reason: FinishReason::Stop,
+                    input_tokens: 3,
+                    cached_tokens: 0,
+                    output_tokens: 0,
+                    elapsed_ms: 1.0,
+                    generation_elapsed_ms: 1.0,
+                    time_to_first_token_ms: 0.0,
+                });
+            }
+        });
+        let model = ServedModel::new(
+            "test-model",
+            ModelMetadata {
+                supports_prompt_logprobs: declared,
+                ..ModelMetadata::default()
+            },
+        );
+        let app = router(model, jobs, RouteConfig::default(), None);
+        let (status, _) = json_response(
+            app,
+            Request::post("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "test-model", "messages": [{"role": "user", "content": "hi"}],
+                           "prompt_logprobs": true, "max_completion_tokens": 0})
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "declared={declared:?}");
+    }
+}
+
 #[tokio::test]
 async fn explicit_zero_output_limit_requires_prompt_logprobs() {
     for (path, input, limits) in [
@@ -1046,6 +1151,7 @@ async fn models_lists_the_metadata_that_is_known() {
             supports_reasoning: Some(true),
             thinking_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
             supports_prompt_caching: Some(true),
+            supports_prompt_logprobs: Some(false),
             input_modalities: Some(vec!["text".to_owned()]),
             ..ModelMetadata::default()
         },
@@ -1070,9 +1176,19 @@ async fn models_lists_the_metadata_that_is_known() {
             "supports_reasoning": true,
             "thinking_levels": ["low", "high"],
             "supports_prompt_caching": true,
+            "supports_prompt_logprobs": false,
             "input_modalities": ["text"],
         }])
     );
+    // and an undeclared capability is not advertised at all
+    let (jobs, _receiver) = mpsc::channel(32);
+    let (status, body) = json_response(
+        router("test-model", jobs, RouteConfig::default(), None),
+        Request::get("/v1/models").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["data"][0].get("supports_prompt_logprobs").is_none());
 }
 
 #[tokio::test]

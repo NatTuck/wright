@@ -211,6 +211,52 @@ def test_models_lists_given_capabilities_and_prefix_cache():
     }
 
 
+def test_prompt_logprobs_capability_is_advertised_and_refused_on_the_wire():
+    """THE WHOLE BRIDGE, ON THE REAL EXTENSION: `ModelCapabilities.prompt_logprobs=False` must
+    reach `GET /v1/models` as `supports_prompt_logprobs: false`, and a `prompt_logprobs` request
+    must come back 400 BEFORE the runner sees it -- then the server must still serve.
+
+    Why this exists: the Rust `protocols.rs` tests the router with hand-built metadata and the
+    Python test checks `model_capabilities()` returns the flag, but neither crosses the pyo3
+    bridge (`to_wire()` -> `Capabilities::from_python` -> `model_metadata`). On the first 4-rank
+    confirmation the field was missing from the live `/v1/models` while every unit test was green;
+    this is the test that would have caught whatever the gap turns out to be.
+    """
+    runner = Runner()
+    capabilities = ModelCapabilities(function_calling=True, reasoning=True, prompt_logprobs=False)
+    with running_server(runner, capabilities=capabilities) as served:
+        base = served[4]
+        (model,) = get_json(base, "/v1/models")["data"]
+        assert model["supports_prompt_logprobs"] is False, model
+        body = json.dumps(
+            {
+                "model": "test",
+                "messages": [{"role": "user", "content": "hi"}],
+                "prompt_logprobs": True,
+                "max_tokens": 0,
+            }
+        ).encode()
+        try:
+            with post(base, body) as response:
+                status, payload = response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            status, payload = error.code, json.load(error)
+        assert status == 400, (status, payload)
+        assert payload["error"]["type"] == "invalid_request_error", payload
+        assert "does not support prompt_logprobs" in payload["error"]["message"], payload
+        # the runner never saw the plan, and the server is still serving
+        assert runner.counts == {}, runner.counts
+        with post(
+            base,
+            json.dumps({"model": "test", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}).encode(),
+        ) as response:
+            assert response.status == 200
+    # and the default (undeclared) capability is neither advertised nor refused
+    with running_server(Runner()) as served:
+        (model,) = get_json(served[4], "/v1/models")["data"]
+        assert "supports_prompt_logprobs" not in model
+
+
 def test_programmatic_shutdown_stops_idle_server_and_closes_engine():
     with running_server(Runner()) as (server, engine, thread, errors, _base, port):
         server.shutdown()

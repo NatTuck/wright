@@ -3632,6 +3632,31 @@ def test_a_sampled_round_still_runs_the_whole_program_and_the_sampler():
     assert list(out.token_ids) == [123], "the sampled token was not returned"
 
 
+def test_a_round_refuses_prompt_logprobs_before_any_device_work():
+    """THE CP4 ROUND CANNOT SCORE THE PROMPT: its head runs on the owner's sampled column alone, so
+    the per-position logits `prompt_logprobs` needs are never computed. Until this guard the plan's
+    request reached the engine unremarked, the round ran, the engine found no scores and QUARANTINED
+    itself -- which the distributed HTTP actor treats as fatal, so every worker exited over one
+    request. The runner is the second refusal (the HTTP layer's `supports_prompt_logprobs` is the
+    first): it raises BEFORE the round's tables are staged or a program is looked up, naming the
+    limitation, so a plan that slipped through the frontend still costs one request, not the server."""
+    from resin_models_gaudi.deepseek_v41 import runner as R
+
+    runner, plan, seen, _ = _cp4_round_stub(sampled=True)
+    # the plan exposes `needs_prompt_logprobs` as a pyo3 GETTER: a bool attribute, not a method.
+    # (The first guard called it, and the `TypeError` took the worker down -- the very failure
+    # this guard exists to prevent, reproduced one layer up.)
+    plan.needs_prompt_logprobs = True
+    with pytest.raises(ValueError, match="prompt_logprobs"):
+        R.DeepSeekV41GaudiRunner._forward_cp4(runner, plan)
+    assert seen.pass_sections == [] and seen.samples == 0, "the round ran before refusing"
+    assert seen.pin_order == [], "tables were staged before the refusal"
+    # the control: the same plan without the request runs the round as before
+    plan.needs_prompt_logprobs = False
+    out = R.DeepSeekV41GaudiRunner._forward_cp4(runner, plan)
+    assert seen.samples == 1 and list(out.token_ids) == [123]
+
+
 def test_a_2048_token_prompt_takes_the_short_round_in_the_runner():
     """The runner hands `plan_route` the MODEL's round geometries (`C4.round_tps(m)`), so a 2,048-token
     prompt at start 0 is the one unpadded `tp = 512` round -- one slice, owner rank 3 column 511 -- and not a

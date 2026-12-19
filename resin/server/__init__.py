@@ -32,6 +32,12 @@ class ModelCapabilities:
     to the most effort, for example ``NativeRecipe.reasoning_efforts``. They require
     reasoning=True.
 
+    prompt_logprobs tells whether ``prompt_logprobs`` requests are served. False means the
+    model's prefill cannot score the prompt (DeepSeek-V4.1's CP4 round computes logits for
+    the sampled column only), and the server refuses such a request with 400 instead of
+    letting it reach the engine, where the missing scores quarantined it. None leaves it
+    undeclared: the request is admitted and the engine decides.
+
     default_temperature, default_top_p and default_top_k are the sampling settings of a
     request that gives none: the model's recommended values, as in its
     ``generation_config.json``. Without them the server uses temperature 1.0, top_p 1.0 and
@@ -40,6 +46,7 @@ class ModelCapabilities:
 
     function_calling: bool | None = None
     reasoning: bool | None = None
+    prompt_logprobs: bool | None = None
     thinking_levels: tuple[str, ...] | None = None
     input_modalities: tuple[str, ...] | None = None
     output_modalities: tuple[str, ...] | None = None
@@ -48,7 +55,7 @@ class ModelCapabilities:
     default_top_k: int | None = None
 
     def __post_init__(self) -> None:
-        for name in ("function_calling", "reasoning"):
+        for name in ("function_calling", "reasoning", "prompt_logprobs"):
             value = getattr(self, name)
             if value is not None and type(value) is not bool:
                 raise ValueError(f"{name} must be a bool or None")
@@ -94,6 +101,7 @@ class ModelCapabilities:
             for name, value in (
                 ("function_calling", self.function_calling),
                 ("reasoning", self.reasoning),
+                ("prompt_logprobs", self.prompt_logprobs),
                 ("thinking_levels", self.thinking_levels),
                 ("input_modalities", self.input_modalities),
                 ("output_modalities", self.output_modalities),

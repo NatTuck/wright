@@ -803,11 +803,18 @@ def resolve_draft_tokens(spec, args) -> int:
 
 @contextmanager
 def _one_card_engine(args, spec, device: str, rank: int = 0, *, shared_card: bool = False):
-    """Load a one-card model on ``device`` and warm it up; yield (engine, recipe, checkpoint).
-    The Engine and the runner close when the body ends; with ``shared_card``, the card stays
-    open for the other model on it."""
+    """Load a one-card model on ``device`` and warm it up; yield (engine, recipe, checkpoint,
+    capabilities). The capabilities are built HERE because the runner does: `prompt_logprobs`
+    follows the prefill that will answer (a CP4 DSv4.1 process cannot score the prompt), and the
+    runner is this context's own. The Engine and the runner close when the body ends; with
+    ``shared_card``, the card stays open for the other model on it."""
     with _one_card_model(args, spec, device, rank, shared_card=shared_card) as loaded:
-        yield loaded.engine, loaded.recipe, loaded.checkpoint
+        yield (
+            loaded.engine,
+            loaded.recipe,
+            loaded.checkpoint,
+            model_capabilities(spec, loaded.recipe, loaded.checkpoint, runner=loaded.runner),
+        )
 
 
 @contextmanager
@@ -940,7 +947,7 @@ def _one_card_model(
 def _serve_one(args, spec, device: str) -> None:
     from resin.server import HttpServer
 
-    with _one_card_engine(args, spec, device) as (engine, recipe, checkpoint):
+    with _one_card_engine(args, spec, device) as (engine, recipe, checkpoint, capabilities):
         server = HttpServer(
             engine,
             recipe=recipe,
@@ -949,7 +956,7 @@ def _serve_one(args, spec, device: str) -> None:
             request_queue_capacity=args.request_queue_capacity,
             drain_seconds=args.drain_timeout,
             enable_anthropic=spec.enable_anthropic,
-            capabilities=model_capabilities(spec, recipe, checkpoint),
+            capabilities=capabilities,
         )
         _serve_http(
             server,
@@ -1423,8 +1430,7 @@ def _serve_replica(model: int, index: int, options: dict) -> None:
             raise SystemExit(EXIT_REPORTED)
         logger.info(f"card: module {claim.card.module}, accel {claim.card.accel}, pci {claim.card.pci}")
         device = f"hpu:{claim.card.accel}"
-        with _one_card_engine(args, spec, device) as (engine, recipe, checkpoint):
-            capabilities = model_capabilities(spec, recipe, checkpoint)
+        with _one_card_engine(args, spec, device) as (engine, recipe, checkpoint, capabilities):
             server = _ReplicaServer(
                 options["replicated"][model]["path"],
                 options["replica_token"],
@@ -1612,7 +1618,9 @@ def _hosted_replica(rank: int, options: dict, claim):
         recipe, checkpoint = loaded.recipe, loaded.checkpoint
         progress.attach(board, rank)
         gate = None if throughput or follower else CardGate(device, share=served["share"])
-        capabilities = model_capabilities(spec, recipe, checkpoint).to_wire()
+        capabilities = model_capabilities(
+            spec, recipe, checkpoint, runner=loaded.runner
+        ).to_wire()
         context_length = args.context_length or spec.context_length
 
         @contextmanager
@@ -2024,7 +2032,7 @@ def _serve_claimed_rank(rank: int, options: dict, claim, replica=None) -> None:
             request_queue_capacity=options["request_queue_capacity"],
             drain_seconds=options["drain_timeout"],
             enable_anthropic=spec.enable_anthropic,
-            capabilities=model_capabilities(spec, recipe, checkpoint),
+            capabilities=model_capabilities(spec, recipe, checkpoint, runner=runner),
         )
         for name, router in routers:
             server.register_replicas(router, model=name)

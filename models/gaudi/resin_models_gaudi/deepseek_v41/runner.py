@@ -432,6 +432,22 @@ class DeepSeekV41GaudiRunner:
             # NOT A FALLBACK: a decode step is not a round. See the docstring.
             return self.executor.forward(plan)
         rows, starts, lengths = _cp4_plan(plan)
+        # THE ROUND CANNOT SCORE THE PROMPT, and says so before any device work: its head runs on
+        # the owner's sampled column alone, so the per-position logits `prompt_logprobs` needs are
+        # never computed. The HTTP layer refuses such a request up front (`supports_prompt_logprobs`
+        # is False for a CP4 process); this is the second refusal, for a plan that reached the
+        # runner some other way. Without it the engine found no scores after the step and
+        # quarantined itself, which the distributed HTTP actor treats as fatal: one request took
+        # every worker down.
+        # `needs_prompt_logprobs` is a pyo3 GETTER on the plan (an attribute, not a method), and a
+        # plan object that does not carry it (a stub, another model's plan) is read as False.
+        if bool(getattr(plan, "needs_prompt_logprobs", False)):
+            raise ValueError(
+                "prompt_logprobs are not available on the CP4 prefill: a round computes logits "
+                "for its sampled column only, so the prompt cannot be scored. Omit "
+                "prompt_logprobs, or serve with DEBUG_DISABLE_RESIN_DS41_CP4=1 for the ordinary "
+                "full-layer path (debug only)."
+            )
         if os.environ.get("RESIN_DS41_CP4_DEBUG"):
             print(
                 f"[cp4plan] rank {self.rank} rows={rows} "
