@@ -1642,10 +1642,12 @@ class DeepSeekV41GaudiRunner:
             )
 
     def _cp4_bind_window_page(self, rnd, plan) -> None:
-        """Bind the round's last arena window page: its BLOCK's base row, from the Engine's block table.
+        """Bind the round's arena window pages: the prior page, the final publish page, and every real
+        window page of this rank's slices (``win_page_rows``), from the Engine's block table.
 
-        ``cp4.window_prior`` (rank 0's slice 0 of a continuation round) and the round-ending publication both
-        address that page, and only the block table knows where it is. A block's base row is
+        ``cp4.window_prior`` (rank 0's slice 0 of a continuation round), the round-ending publication, and
+        the per-slice ``win_publish`` copies all address those pages, and only the block table knows where
+        they are. A block's base row is
         ``slab_id * slab_rows + slotnum * window_block_rows`` (``gaudi_ds41.rs::blocks``), and layer ``L``'s
         page is ``base + layer_rows[L]`` (the fill's own arithmetic, ``ds41/mod.rs::fill``: ``win[c] + slot +
         offset``). Nothing is bound when the plan has no window group, and then a prior copy refuses by name.

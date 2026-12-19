@@ -1326,7 +1326,13 @@ class _Stub:
              "cp4_zero", "cp4_one_c", "cp4_one_s", "cp4_identity", "cp4_one_w", "sh", "sh_s",
              "x0", "x1", "x2", "pre_mix", "p_attn0", "p_attn1", "p_ffn0", "rt", "q_all",
              "o_out", "head_x", "head_p", "head_c", "win_lat", "win_slots"))}
-        self.cp4 = SimpleNamespace(tp=tp, buf=buf)
+        self.cp4 = SimpleNamespace(
+            tp=tp,
+            buf=buf,
+            layer_rows=tuple(129 * i for i in range(layers)),
+            win_page_row=lambda layer, publish=False: 5000 + layer,
+        )
+        self.arena = 0x40000000
         self.geo = SimpleNamespace(owners=tuple(cfg.kv_source_layers))
         buf["comp_pool_bytes"] = 0x1000
         self._rnd = cp4.Round(tp, 0, 4 * tp, ranks)
@@ -1383,6 +1389,12 @@ class _Stub:
             ("broadcast:last_c", (0, 0, 24, 3)),
         ]
         prog["head_gather"] = ("allgather:logits", (0, 0, 32320))
+        self.cp4.win_page_rows = tuple(1000 + i for i in range(rnd.n_slices * (cp4.R // cp4.WINDOW)))
+        prog["win_publish"] = {
+            (layer, sl): cp4.window_page_copies(rnd, 0, sl)
+            for layer in range(self.n_layers)
+            for sl in range(rnd.n_slices)
+        }
         # the debug capture, as `_cp4_program` builds it: a count in BYTES a source and a destination whose
         # per-layer stride is that same count. `native.cp4_program` must pass the count through unchanged.
         H = self.cfg.hidden_size
@@ -1424,6 +1436,36 @@ def test_the_round_program_follows_the_plans_section_order():
         if name.endswith(("attn 0", "attn 1", "route 0", "route 1", "combine 0", "combine 1",
                           "win copy 0", "win copy 1")) or name == "embed":
             assert prog.collective_free(name), name
+
+
+def test_cp4_program_emits_each_slices_window_publish_at_the_end_of_its_attention():
+    """Pin the `native.cp4_program` hook itself (not just `_window_publish_ops`): every `layer L attn S`
+    section ends with ONE `copy_multi` carrying that slice's full pages, resolved through `R_WIN_BASE`,
+    and executes before the next slice's `win copy` / `attn` overwrites `win_lin`."""
+    rnd = round_of(tp=1024, start_pos=73728, n_real=3866)
+    stub, prog = _program_calls(rnd, CFG, 40)
+    regs = [0] + [0x100 + i for i in range(1, cp4.CP4_REGISTERS)]
+    for layer in range(40):
+        for sl in (0, 1):
+            entries = cp4.window_page_copies(rnd, 0, sl)
+            calls = prog.calls(regs, [f"layer {layer} attn {sl}"])
+            kind, args = calls[-1]
+            assert kind == "copy_multi", (layer, sl, calls[-1])
+            n = len(entries)
+            assert n == args[0] == 4  # rank 0's two slices are both full (512 real rows)
+            srcs = args[1 : 1 + n]
+            sizes = args[1 + n : 1 + 2 * n]
+            dsts = args[1 + 2 * n :]
+            assert srcs == [stub.cp4.buf["win_lin"] + e[0] for e in entries]
+            assert sizes == [e[3] for e in entries]
+            assert dsts == [
+                stub.arena + layer * 129 * cp4.KV_ROW_BYTES + regs[e[1]] * cp4.KV_ROW_BYTES
+                for e in entries
+            ]
+    sections = prog.sections
+    for layer in range(40):
+        assert sections.index(f"layer {layer} attn 0") < sections.index(f"layer {layer} win copy 1")
+        assert sections.index(f"layer {layer} attn 1") < sections.index(f"layer {layer} combine 0")
 
 
 def test_the_capture_copies_are_their_count_in_bytes_not_four_times_it():
