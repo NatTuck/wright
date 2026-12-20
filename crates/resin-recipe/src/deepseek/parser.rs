@@ -20,9 +20,14 @@ tokens! { DeepSeekV41Tokens {
 /// so the client learns the turn is dead before it has waited a second.
 const MAX_IGNORED_CONTROL_RUN: usize = 16;
 
-/// What an opener puts before the sentinel. The sentinel alone is the closing half of the protocol
-/// (#12); this is the only thing that tells the two apart.
-const OPENER_BEFORE: &str = "\n\n<";
+/// What an opener puts before the sentinel: the `<`, at a boundary (`Buffer::at_boundary`). The
+/// sentinel alone is the closing half of the protocol (#12); the `<` in front of it is the one
+/// thing that tells the two apart, and the boundary is what keeps a sentinel glued to a word on
+/// the prose side. The exact NUMBER of line breaks in front is NOT part of the contract: the
+/// template's example shows `\n\n<` and the model writes `\n<` too. A quote is NOT a boundary --
+/// the template quotes the opener in its instruction line, and a model describing the format
+/// writes that (see `Buffer::at_boundary`).
+const OPENER_BEFORE: &str = "<";
 
 /// How much delivered content is kept for a report's excerpt. Enough to show the markup that led up
 /// to a stray sentinel, far short of keeping the turn.
@@ -53,17 +58,21 @@ enum Stage {
 /// spelled both ways -- `control()` pushes the token as text, and the model also writes it out as
 /// ordinary tokens -- and the vendor parser (`encoding.py`) reads tool calls from text with no
 /// token-id check, so a marker that required the control token would miss a well-formed call.
-/// Protocol is told apart from prose by the opener's `\n\n<` prefix, not by provenance. The
-/// thinking markers are a different matter and do keep the distinction: they are matched by token
-/// id in `control()`, which is what keeps a literal `</think>` in ordinary text from ending the
+/// Protocol is told apart from prose by the opener STARTING a line, quote or the turn, not by
+/// provenance and not by an exact whitespace prefix (see `Marker::opener`). The thinking markers
+/// are a different matter and do keep the distinction: they are matched by token id in
+/// `control()`, which is what keeps a literal `</think>` in ordinary text from ending the
 /// reasoning block.
 struct Marker {
     text: String,
-    /// Text that must not immediately precede the match. The opener's own DSML sits at the same
-    /// offset a stray sentinel would, and the only thing telling them apart is the `\n\n<` before
-    /// it: without this, the first half of a split opener reads as the closing half of a call the
-    /// model never opened.
+    /// Text that must not immediately precede the match. The bare sentinel uses this so a
+    /// sentinel that is really an opener still arriving is not read as the closing half of a call
+    /// the model never opened.
     not_after: &'static str,
+    /// Whether the match must sit at a boundary: start of buffer, after a newline, after a quote,
+    /// or after whitespace. An opener does (it begins a line of protocol); a glued sentinel does
+    /// not, and stays prose.
+    at_boundary: bool,
 }
 
 impl Marker {
@@ -71,6 +80,7 @@ impl Marker {
         Self {
             text: text.to_owned(),
             not_after: "",
+            at_boundary: false,
         }
     }
 
@@ -78,16 +88,49 @@ impl Marker {
         Self {
             text: format!("{before}{DSML}{after}"),
             not_after: "",
+            at_boundary: false,
         }
     }
 
-    /// The sentinel alone, but never the opener's own: a sentinel with
-    /// `OPENER_BEFORE` in front of it is an opener that has not finished arriving.
+    /// The opener: the `<` sentinel then ` calls>`, wherever a line of protocol may start. The
+    /// template's example puts it after `\n\n`, and the model also writes it after one newline
+    /// (typhon:8002 chatcmpl_0040: `...aul\n<｜DSML｜ calls>`, delivered as content because the
+    /// prefix was matched literally). The LINE-START boundary is what keeps a sentinel glued to a
+    /// word (`aul｜DSML｜ calls>`) -- and one mid-sentence, after a quote or a space -- on the prose
+    /// side, where #12 put it.
+    fn opener(after: &str) -> Self {
+        Self {
+            text: format!("{OPENER_BEFORE}{DSML}{after}"),
+            not_after: "",
+            at_boundary: true,
+        }
+    }
+
+    /// The sentinel alone, but never the opener's own: a sentinel with the opener's `<` in front
+    /// of it is an opener that has not finished arriving.
     fn sentinel() -> Self {
         Self {
             text: DSML.to_owned(),
             not_after: OPENER_BEFORE,
+            at_boundary: false,
         }
+    }
+}
+
+impl Buffer {
+    /// Whether `at` sits where a line of protocol may begin: the start of the buffer, or right
+    /// after a line break. ONLY a line break -- a quote or a space is prose, and the template
+    /// quotes the opener in its own instruction line (`"<｜DSML｜ calls>"`): a model explaining the
+    /// format writes that, and reading it as an opener swallowed the real call that followed
+    /// (the adversarial probe `quoted-then-real`). The template's EXAMPLE puts the opener on its
+    /// own line after `\n\n`; the model is entitled to one newline, not to mid-sentence.
+    fn at_boundary(&self, at: usize) -> bool {
+        let before = match at {
+            0 => self.last_delivered, // the buffer was flushed: the byte the client last saw
+            _ => self.text.as_bytes().get(at - 1).copied(),
+        };
+        // `None` at `at == 0` with nothing delivered is the true start of the turn.
+        before.is_none_or(|byte| matches!(byte, b'\n' | b'\r'))
     }
 }
 
@@ -99,6 +142,12 @@ struct Buffer {
     /// Which bytes came from a control token. Markers ignore it (see `Marker`); `skip_whitespace`
     /// still reads it, so a sentinel is never consumed as whitespace.
     special: Vec<bool>,
+    /// The last byte this buffer ever DELIVERED as content, across flushes. `Parser::run` flushes
+    /// the decoder before every control token, so an opener that arrives as the control token is
+    /// pushed into an EMPTY buffer where `at == 0` -- which `at_boundary` would read as the start
+    /// of the turn, making `write <｜DSML｜ calls>` (a space, prose) an opener. The byte in front
+    /// of the flush is what decides.
+    last_delivered: Option<u8>,
 }
 
 impl Buffer {
@@ -110,6 +159,9 @@ impl Buffer {
 
     fn take(&mut self, length: usize) -> AttributedText {
         self.special.drain(..length);
+        if length > 0 {
+            self.last_delivered = self.text.as_bytes().get(length - 1).copied();
+        }
         self.text.take(length)
     }
 
@@ -121,6 +173,7 @@ impl Buffer {
     fn matches(&self, at: usize, marker: &Marker, length: usize) -> bool {
         self.text.as_bytes().get(at..at + length) == Some(&marker.text.as_bytes()[..length])
             && (marker.not_after.is_empty() || !self.follows(at, marker.not_after))
+            && (!marker.at_boundary || self.at_boundary(at))
     }
 
     /// Whether `text` ends exactly where `at` begins.
@@ -150,14 +203,19 @@ impl Buffer {
 
     /// How many trailing bytes could still turn into one of the markers, and so cannot be delivered
     /// yet. A marker split across two pushes is recognised when its second half arrives; the halves
-    /// are never delivered as text.
+    /// are never delivered as text. The opener is anchored at its `<`, so the line breaks the
+    /// template puts in front of it are not part of its text -- and they must be held BOTH while
+    /// the buffer ends on them (a chunk boundary inside the breaks) AND while it ends on a partial
+    /// opener (`\n\n<`, `\n\n<｜DSML｜ c`): in the second case the breaks are no longer trailing,
+    /// so they are counted from the partial's start instead. Otherwise `answer\n\n` is delivered
+    /// the moment `<` arrives, and the call is announced after a stray blank line.
     fn held(&self, markers: &[Marker]) -> usize {
         let longest = markers
             .iter()
             .map(|marker| marker.text.len())
             .max()
             .unwrap_or(0);
-        (1..=self.text.len().min(longest.saturating_sub(1)))
+        let partial = (1..=self.text.len().min(longest.saturating_sub(1)))
             .rev()
             .find(|&length| {
                 let start = self.text.len() - length;
@@ -166,7 +224,17 @@ impl Buffer {
                         length < marker.text.len() && self.matches(start, marker, length)
                     })
             })
-            .unwrap_or(0)
+            .unwrap_or(0);
+        if !markers.iter().any(|marker| marker.at_boundary) {
+            return partial;
+        }
+        // the text a partial opener (if any) begins at: its own line breaks sit just before it.
+        // Only line breaks: a space before the opener is prose and is never held.
+        let stable = self.text.len() - partial;
+        let before_partial = &self.text.text[..stable];
+        let breaks = before_partial.len()
+            - before_partial.trim_end_matches(['\n', '\r']).len();
+        partial + breaks
     }
 
     /// Return stable text before the first marker, consuming it if one matched. The index says which
@@ -211,7 +279,7 @@ impl Buffer {
 }
 
 /// Incremental DSML parsing. A DSML marker is recognised by its text, whether the sentinel arrived
-/// as the control token or was spelled out as ordinary tokens; only the opener's `\n\n<` prefix and
+/// as the control token or was spelled out as ordinary tokens; only the opener's line start and
 /// the thinking markers' control provenance tell protocol from prose.
 pub type DeepSeekV41Parser = Parser<DeepSeekV41Grammar>;
 pub struct DeepSeekV41Grammar {
@@ -446,10 +514,26 @@ impl DeepSeekV41Grammar {
                     // the model sometimes emits with nothing before it (#12): an opener-only search
                     // delivers that as content and never notices, so the client persists a
                     // degenerate turn and the log says nothing about why.
-                    let (text, found) = self.buffer.until(&[
-                        Marker::dsml(OPENER_BEFORE, &format!("{calls}>")),
+                    let (mut text, found) = self.buffer.until(&[
+                        Marker::opener(&format!("{calls}>")),
                         Marker::sentinel(),
                     ]);
+                    // The opener's own LINE BREAKS belong to the opener, not to the prose in
+                    // front of it: the template puts `\n\n` there, and `answer\n\n<｜DSML｜ calls>`
+                    // always delivered `answer` because the opener consumed both. With the opener
+                    // anchored at the `<` (so one newline works too), drop the line
+                    // breaks that precede it -- but only when an opener matched: the bare
+                    // sentinel's bytes are the model's own, and #12 delivers every one of them,
+                    // and a SPACE before the opener is prose (an unterminated ` <｜DSML｜` keeps
+                    // it, `an_unterminated_literal_opener_stays_content`). Nothing is lost: the
+                    // renderer writes its own `\n\n<` when it puts a call back into history.
+                    let text = match found {
+                        Some((0, _)) => {
+                            let end = text.text.trim_end_matches(['\n', '\r']).len();
+                            text.take(end)
+                        }
+                        _ => text,
+                    };
                     self.content(text, "", events);
                     match found {
                         None => break,
